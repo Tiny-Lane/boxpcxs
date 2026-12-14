@@ -663,7 +663,7 @@ struct NativeView {
     enum class Kind : uint8_t {
         None, Constants, Structured, Texture2D, Line, Surface, Volume, BufferUav, UintUav,
         DwordSrv, // Reflected buffer, specialized to RAW or UINT on first use.
-        UintSrv
+        UintSrv, Texture3D, Texture2DArray, SurfaceArray, Texture1D, TextureCube
     };
     Kind kind = Kind::None;
     uint8_t table = 0;
@@ -672,7 +672,10 @@ struct NativeView {
     uint32_t stride = 0; // Guest structure size before normalization to RAW.
     bool uint4 = false; // Packed four-word stores require a lossless UINT view.
     bool variableAddress = false; // Any dynamic buffer operand requires the original view contract.
-    // Only pure stores can use a second, explicitly compiled handle type.
+    // FSSM records a typed binding as a DWORD. The consuming FORMAT
+    // instruction determines the number of channels required at Close.
+    uint8_t floatChannels = 0;
+    // Pure stores and packed images with only X reads can use a second handle.
     // One dispatch-local root bit chooses it from the immutable leased view.
     bool alternateUav = false;
 };
@@ -686,8 +689,19 @@ inline uint32_t NativeUavMaskDwords(std::span<const NativeView> views) noexcept
     return 0;
 }
 
+// Direct samplers can be rewritten between dispatches. Keep the
+// instruction requirements with the slot, never a cached live token.
+struct NativeSamplerUse {
+    UINT slot;
+    bool comparison;
+    bool gather;
+};
+
 struct TranslatedComputePlan {
     std::vector<NativeView> nativeViews;
+    // Compact list of sampler descriptors read from the bound heap.
+    // These have separate lifetime and addressing from static samplers.
+    std::vector<NativeSamplerUse> nativeSamplerSlots;
     bool RequiresNativeViews() const noexcept { return !nativeViews.empty(); }
     TranslatedStagePlan cs{};
     std::vector<DesktopRootDescriptorBind> rootDescriptors;

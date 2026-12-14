@@ -10,6 +10,68 @@ using View = translated_shader_cache::NativeView;
 using Kind = View::Kind;
 using Words = std::array<UINT, 5>;
 
+// Build an independent physical contract before considering a different
+// logical root. A partial declaration still supports the ordinary matching
+// path, but cannot establish a remap for an unseen register or sampler.
+static NativeRootLayout CompleteRootLayout(const native_shader::Program& program,
+    size_t layout, UINT ranges, const std::array<UINT,2>& heaps) noexcept
+{
+    NativeRootLayout result;
+    std::array<std::bitset<NativeRootLayout::maxDescriptors>,32> offsets{};
+    std::bitset<256> samplerSlots;
+    UINT samplerCount=0;
+    for (UINT j=0;j<ranges;++j) {
+        Words declaration{};
+        if (!ReadPod(program.payload,layout+j*20ull,declaration)) return {};
+        const auto [kind,offset,count,reg,user]=declaration;
+        const UINT slot=user>>8, first=user&255;
+        if (kind==5 || kind==6) continue; // Validated independently below.
+        if (reg==UINT_MAX) return {};
+        if (kind==4) {
+            if (offset || count || first || slot>=samplerSlots.size() || samplerSlots.test(slot)) return {};
+            samplerSlots.set(slot);
+            samplerCount=(std::max)(samplerCount,slot+1);
+            continue;
+        }
+        if (slot>=result.params.size()) return {};
+        auto& param=result.params[slot];
+        if (kind==0) {
+            if (offset || !count || count>32 || param.firstUser!=UINT_MAX) return {};
+            param.constantCount=count;
+        } else if (kind==3) {
+            const UINT index=offset/8;
+            if (count!=1 || offset%8 || index>=offsets[slot].size() || offsets[slot].test(index) ||
+                param.constantCount || (param.firstUser!=UINT_MAX && param.firstUser!=first)) return {};
+            offsets[slot].set(index);
+            param.descriptors=(std::max)(param.descriptors,index+1);
+        } else return {};
+        param.firstUser=first;
+        result.count=(std::max)(result.count,slot+1);
+    }
+    if (!result.count || samplerSlots.count()!=samplerCount) return {};
+
+    // COMPUTE_PGM_RSRC2.USER_SGPR bounds all arguments. The first user
+    // register is shader-specific. Require an uninterrupted sequence of
+    // table pointers and constant blocks followed by the implicit heaps.
+    UINT config=0;
+    if (!ReadPod(program.io,36,config)) return {};
+    const UINT limit=(config>>1)&31;
+    UINT cursor=result.params[0].firstUser;
+    for (UINT slot=0;slot<result.count;++slot) {
+        const auto& param=result.params[slot];
+        if (cursor>=limit || param.firstUser!=cursor || offsets[slot].count()!=param.descriptors) return {};
+        cursor+=param.descriptors ? 1u : param.constantCount;
+    }
+    for (size_t i=0;i<heaps.size();++i) {
+        if (heaps[i]==UINT_MAX) continue;
+        if (heaps[i]!=cursor++) return {};
+        result.heapFlags|=i ? D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED
+                            : D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED;
+    }
+    if (cursor!=limit) return {};
+    return result;
+}
+
 // The shader's user SGPR can move before s_load. Cross-check the physical
 // address, declaration and reflection independently of the registered root.
 bool ReadImageBindings(const native_shader::Program& program, Bytes psv, Bytes root,
@@ -37,7 +99,8 @@ bool ReadImageBindings(const native_shader::Program& program, Bytes psv, Bytes r
     const auto overlaps = [&](uint64_t off, uint64_t len) {
         return off < r+136 || (off < start+program.code.size() && off+len > start);
     };
-    if (overlaps(layout, ranges*20ull) || overlaps(used, count*20ull) ||
+    if (!ContainsRange(p.size(),layout,ranges*20ull) || !ContainsRange(p.size(),used,count*20ull) ||
+        overlaps(layout, ranges*20ull) || overlaps(used, count*20ull) ||
         (layout < used+count*20ull && used < layout+ranges*20ull)) return false;
     namespace cache = translated_shader_cache;
     std::array<NativeTableRange,ImageProgram::maxViews> required{};
@@ -47,7 +110,8 @@ bool ReadImageBindings(const native_shader::Program& program, Bytes psv, Bytes r
     std::bitset<32> occupied;
     for (UINT i=0; i<count; ++i) {
         Words b{};
-        if (!ReadPod(p,used+i*20ull,b) || b[1]%8 || b[1]/8>=1024 || b[4]>>24) return false;
+        if (!ReadPod(p,used+i*20ull,b) || b[1]%8 ||
+            b[1]/8>=NativeRootLayout::maxDescriptors || b[4]>>24) return false;
         const bool sampler=b[0]==0x401, constant=b[0]==2;
         const UINT user=(b[4]>>8)&255, slot=b[4]>>16;
         if (sampler && (samplerSlots.test(slot) || b[1] || b[3] || (b[4]&65535)!=4)) return false;
@@ -128,15 +192,14 @@ bool ReadImageBindings(const native_shader::Program& program, Bytes psv, Bytes r
                     view.stride=4;
                     rangeType=D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
                     access=kShaderTableAccessBufferUav;
-                } else if (b[0]==0x300 && b[3]==4 && width==8 && type==3 && shape==2) {
-                    view.kind=Kind::Texture2D;
-                    rangeType=D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
-                    access=kShaderTableAccessTextureSrv;
-                } else if (b[0]==0x303 && b[3]==4 && width==8 && type==6 &&
-                           (shape==1 || shape==2 || shape==4)) {
-                    view.kind=shape==1 ? Kind::Line : shape==2 ? Kind::Surface : Kind::Volume;
-                    rangeType=D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
-                    access=kShaderTableAccessTextureUav;
+                } else if (b[3]==4 && width==8 &&
+                           ((b[0]==0x300 && type==3) || (b[0]==0x303 && type==6))) {
+                    const bool srv=type==3;
+                    for (const auto& image:imageShapes)
+                        if (image.psv==shape) view.kind=srv ? image.srv : image.uav;
+                    if (view.kind==Kind::None) continue;
+                    rangeType=srv ? D3D12_DESCRIPTOR_RANGE_TYPE_SRV : D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
+                    access=srv ? kShaderTableAccessTextureSrv : kShaderTableAccessTextureUav;
                 } else continue;
                 required[numRequired++]={rangeType,space,UINT_MAX,slot,
                                          constant ? lo : UINT_MAX,constant ? words : 0u,
@@ -191,10 +254,12 @@ bool ReadImageBindings(const native_shader::Program& program, Bytes psv, Bytes r
         out.heapRegisters[range[0]-5]=reg;
     }
 
-    // Every physical slot in the accessed prefix must be declared once.
-    // Holes never become handles and are absent from the compact view list.
-    for (const auto& span : out.spans) {
-        std::bitset<1024> declared;
+    const auto full=psv.empty() ? NativeRootLayout{} :
+        CompleteRootLayout(program,layout,ranges,out.heapRegisters);
+    // A complete table already proves every offset in the accessed prefix.
+    // For partial layouts prove just the prefix before ordinary matching.
+    if (!full.count) for (const auto& span : out.spans) {
+        std::bitset<NativeRootLayout::maxDescriptors> declared;
         const auto input=std::find_if(out.inputs.begin(),out.inputs.end(),
                                       [&](const auto& u){return u.slot==span.slot;});
         if (input==out.inputs.end()) return false;
@@ -209,6 +274,6 @@ bool ReadImageBindings(const native_shader::Program& program, Bytes psv, Bytes r
         if (declared.count()!=span.descriptors) return false;
     }
     return (out.flags & (kShaderTableAccessTextureUav|kShaderTableAccessBufferUav)) &&
-           HasComputeTableRanges(root,{required.data(),numRequired},out.samplerBindings);
+           HasComputeTableRanges(root,{required.data(),numRequired},out.samplerBindings,full);
 }
 } // namespace pc_compat::compute_detail

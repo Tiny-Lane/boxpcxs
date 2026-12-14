@@ -10,6 +10,13 @@ bool Emitter::Descriptor(UINT first, UINT count, Kind expected, UINT& index)
     if (index>=out.views.size()) return false;
     for (UINT i=1; i<count; ++i)
         if (state.s[first+i] != state.s[first]+static_cast<int>(i)) return false;
+    if (!UseView(index,expected)) return false;
+    RequireIdentity(first,count);
+    return true;
+}
+
+bool Emitter::UseView(UINT index, Kind expected)
+{
     // PSV records the element width but not the component type. Choose
     // the host handle from the consuming operation, as in LARP buffer().
     // Mixed typed and raw accesses need two views and remain unsupported.
@@ -17,7 +24,6 @@ bool Emitter::Descriptor(UINT first, UINT count, Kind expected, UINT& index)
     if (kind==Kind::DwordSrv && (expected==Kind::Structured || expected==Kind::UintSrv))
         kind=expected;
     if (kind != expected) return false;
-    RequireIdentity(first,count);
     // A read, atomic, indexed buffer store or packed image store clears
     // eligibility permanently, including when it follows an earlier store.
     if (!accessed[index] && (kind==Kind::UintUav || kind==Kind::Surface))
@@ -43,7 +49,9 @@ bool Emitter::ScalarLoad(UINT op)
     // Resolve constant descriptor offsets before matching physical slots.
     UINT offset = ((arg & 0x1fffff)^0x100000u)-0x100000u;
     UINT addend = 0;
+    if (scalar<106 && state.pendingScalar[scalar]) return false;
     const bool fixed = scalar==125 || (scalar<106 && state.Constant(scalar,0,addend));
+    const bool dynamic = scalar<106 && (state.s[scalar]==Data || state.s[scalar]==LoopInput);
     if (fixed) offset+=addend;
     if (offset%4) return false;
     if (kind==0 && state.s[base]==CodeLow && state.s[base+1]==CodeHigh) {
@@ -60,10 +68,25 @@ bool Emitter::ScalarLoad(UINT op)
         return valid;
     }
     if (kind == 2 || kind == 3) {
+        if (state.s[base]==SamplerHeap) {
+            // Sampler heap slots are 16 bytes. The four SGPR tags identify
+            // a live descriptor, never the bit pattern of a static sampler.
+            if (kind!=2 || (dst&3) || dst+4>106 || !fixed || offset%16 ||
+                offset/16>=D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE ||
+                state.s[base+1]!=Zero || state.pendingScalar[base] || state.pendingScalar[base+1])
+                return false;
+            RequireIdentity(base,2);
+            for (UINT i=0;i<4;++i) {
+                state.s[dst+i]=HeapSampler+int(offset/4+i);
+                state.descriptorDefined[dst+i]=pc;
+                state.pendingScalar.set(dst+i);
+            }
+            return true;
+        }
         if (state.s[base]==ResourceHeap) {
             const UINT width=1u<<kind;
             if (state.s[base+1]!=Zero || dst+width>106 || (dst&3) ||
-                fixed || scalar>=106 || state.s[scalar]!=Data || offset%32) return false;
+                !dynamic || offset%32) return false;
             // Snapshot the byte offset at SMEM issue. The offset SGPR
             // may be overwritten by this very descriptor load.
             RequireIdentity(base,2);
@@ -74,7 +97,7 @@ bool Emitter::ScalarLoad(UINT op)
                 const auto dims="dims"+to_string(temp++);
                 // GFX10 splits width-1 over two DWORDs. The host SRV
                 // already starts at its first visible mip (base=0).
-                body+="uint4 "+dims+"=measure2D(heapOffset["+to_string(dst/4)+"],0u);\n"+
+                body+="uint4 "+dims+"=measureImage(heapOffset["+to_string(dst/4)+"],0u,0u);\n"+
                     S(dst+1)+"=(max(1u,"+dims+".x)-1u)<<30;\n"+
                     S(dst+2)+"=((max(1u,"+dims+".x)-1u)>>2)|((max(1u,"+dims+".y)-1u)<<14);\n"+
                     S(dst+3)+"=0x90000facu|((max(1u,"+dims+".w)-1u)<<16);\n";
@@ -100,6 +123,10 @@ bool Emitter::ScalarLoad(UINT op)
                           type==Kind::BufferUav || type==Kind::UintUav ||
                           type==Kind::DwordSrv || type==Kind::UintSrv;
         if (width != (buffer ? 4u : 8u)) return false;
+        // Preserve the selected compact view along the executed edge.
+        // The descriptor tag still prevents scalar reads of guest VA
+        // fields. DXC can discard the selector when there is no join.
+        if (width==8) body+=S(dst)+"="+Bits(index)+";\n";
         for (UINT i=0; i<width; ++i) {
             state.s[dst+i]=static_cast<int>(8*index+i);
             state.descriptorDefined[dst+i]=pc;
@@ -112,7 +139,7 @@ bool Emitter::ScalarLoad(UINT op)
     const UINT width = 1u<<(kind-8);
     if (dst+width>106) return false;
     if (state.s[base]==HeapWord(base,0,false)) {
-        if (!DirectDescriptor(base) || (!fixed && (scalar>=106 || state.s[scalar]!=Data))) return false;
+        if (!DirectDescriptor(base) || (!fixed && !dynamic)) return false;
         // Like LARP smem(), a heap-selected SRV has a byte address, even
         // when the live resource has a structure stride. The descriptor
         // and SOFFSET may both alias the destination. Capture them first.
@@ -133,13 +160,13 @@ bool Emitter::ScalarLoad(UINT op)
     }
     const bool structured = Descriptor(base,4,Kind::Structured,index);
     if (!structured && !Descriptor(base,4,Kind::Constants,index)) return false;
-    if (fixed && offset>65536-width*4) return false;
+    if (fixed && offset>(structured ? UINT_MAX : 65536u)-width*4) return false;
     auto& end = out.views[index].bytes;
     for (UINT i=0; i<width; ++i) state.pendingScalar.set(dst+i);
     std::string address;
     if (fixed) end = (std::max)(end, offset+width*4);
     else {
-        if (scalar>=106 || state.s[scalar]!=Data) return false;
+        if (!dynamic) return false;
         // Capture before writing any destination, including a SOFFSET
         // which aliases the low word of this load. SMEM ignores bits 0:1.
         address="base"+to_string(temp++);
@@ -158,13 +185,39 @@ bool Emitter::ScalarLoad(UINT op)
     return true;
 }
 
-void Emitter::PublishLoad(UINT data, UINT width, const std::string& value)
+void Emitter::PublishLoad(UINT data, UINT width, const std::string& value, bool packed)
 {
     for (auto& age:state.pendingBuffer) if (age && age<64) ++age;
     for (UINT i=0;i<width;++i) {
-        Put(data+i,value+(width==1 ? "" : "["+to_string(i)+"]"));
+        Put(data+i,value+(width==1 ? "" : "["+to_string(i)+"]"),packed);
         state.pendingBuffer[data+i]=1;
     }
+}
+
+// MTBUF specifies a GFX10 Ufmt independently of the descriptor. Read
+// the packed bytes once, then convert components before publishing any
+// VGPR. The address VGPR can be one of those destinations.
+void Emitter::PublishBuffer(UINT data, UINT width, const std::string& value, UINT format, UINT channels)
+{
+    if (!format) return PublishLoad(data,width,value);
+    const auto result="converted"+to_string(temp++);
+    const std::string type=channels==1 ? "uint" : "uint"+to_string(channels);
+    body+=type+" "+result+"="+type+"(";
+    for (UINT i=0;i<channels;++i) {
+        if (i) body+=",";
+        const UINT bits=format==24 || format==69 ? 16 : format==50 ? (i==3 ? 2u : 10u) : 8;
+        const UINT shift=format==50 ? i*10 : i*bits;
+        const std::string word=width==1 ? value : value+"["+to_string(shift/32)+"]";
+        const auto max=Bits((1u<<bits)-1);
+        const auto field="(("+word+">>"+Bits(shift%32)+")&"+max+")";
+        if (format==24) // R16G16_SNORM includes two encodings for -1.
+            body+="asuint(max(-1.0,float(asint("+field+"<<16)>>16)/32767.0))";
+        else if (format==50 || format==56)
+            body+="asuint(float("+field+")/float("+max+"))";
+        else body+=field;
+    }
+    body+=");\n";
+    PublishLoad(data,channels,result);
 }
 
 bool Emitter::DirectDescriptor(UINT base)
@@ -179,7 +232,7 @@ bool Emitter::DirectDescriptor(UINT base)
 }
 
 bool Emitter::DirectBufferLoad(UINT base, UINT data, UINT addr, UINT width, UINT offset,
-                               bool indexed, bool byteOffset)
+                               bool indexed, bool byteOffset, UINT scalar, UINT format, UINT channels)
 {
     if (!DirectDescriptor(base) || (indexed && byteOffset && addr==255)) return false;
     const auto value="direct"+to_string(temp++);
@@ -189,54 +242,109 @@ bool Emitter::DirectBufferLoad(UINT base, UINT data, UINT addr, UINT width, UINT
     // Snapshot the element before publishing any overlapping VGPRs.
     const auto element=indexed ? Read(256+addr,0) : "0u";
     const auto off=byteOffset ? Read(256+addr+UINT(indexed),0) : "0u";
+    const auto bias=scalar==125 ? "0u" : Read(scalar,0);
     body+="uint"+suffix+" "+value+"=0u;{uint o=heapOffset["+to_string(base/4)+
-          "],slot=o>>5,element="+element+",off="+off+";[branch] if("+
+          "],slot=o>>5,element="+element+",off="+off+",bias="+bias+";[branch] if("+
           std::string(masked ? "active&&" : "")+
-          "isRawBuffer(o)&&(off&3u)==0u){uint stride=heapStrides.Load(slot*4u);"
+          "isRawBuffer(o)&&((off|bias)&3u)==0u){uint stride=heapStrides.Load(slot*4u);"
           "ByteAddressBuffer raw=ResourceDescriptorHeap[NonUniformResourceIndex(slot)];"
           "uint bytes;raw.GetDimensions(bytes);";
     const auto end=Bits(offset+4*width);
     // OFFEN alone addresses bytes across the entire view. With IDXEN it
     // is a field within one record and cannot cross that record's end.
     if (indexed)
-        body+="if(stride>="+end+"&&off<=stride-"+end+"&&element<bytes/stride)";
-    else body+="if(bytes>="+end+"&&off<=bytes-"+end+")";
-    body+=value+"=raw.Load"+suffix+"(element*stride+off+"+Bits(offset)+");}}\n";
-    PublishLoad(data,width,value);
+        body+="if(stride>="+end+"&&off<=stride-"+end+"&&element<bytes/stride"
+              "&&bias<=bytes-element*stride-off-"+end+")";
+    else body+="if(bytes>="+end+"&&off<=bytes-"+end+"&&bias<=bytes-off-"+end+")";
+    body+=value+"=raw.Load"+suffix+"(element*stride+off+bias+"+Bits(offset)+");}}\n";
+    PublishBuffer(data,width,value,format,channels);
     return valid;
 }
 
 bool Emitter::Buffer(UINT op)
 {
     const UINT arg=Next(), data=(arg>>8)&255, base=((arg>>16)&31)*4;
-    const UINT addr=arg&255, opcode=(op>>18)&127;
-    const bool load=opcode>=12 && opcode<=15;
+    const bool mtbuf=op>>26==0x3a;
+    const UINT addr=arg&255, scalar=arg>>24;
+    // MUBUF bit 25 is opcode bit 7 (D16), not a cache modifier.
+    const UINT opcode=mtbuf ? ((op>>16)&7) : (op>>18)&255;
+    const UINT format=mtbuf ? (op>>19)&127 : 0;
+    const UINT channels=(opcode&3)+1;
+    if (mtbuf && (opcode>=4 || (format==24 ? channels>2 :
+                 format!=50 && format!=56 && format!=60 && format!=69))) return false;
+    const bool load=mtbuf || (opcode>=12 && opcode<=15);
     const bool compareSwap=opcode==0x31;
-    const bool atomic=compareSwap || opcode==50 || opcode==54 || opcode==58;
+    const bool atomic=(opcode>=48 && opcode<=51) || opcode==54 || (opcode>=56 && opcode<=59);
     const bool store=opcode>=28 && opcode<=31;
     const bool indexEnabled=(op&0x2000)!=0, offsetEnabled=(op&0x1000)!=0;
     const bool returns=atomic && (op&0x4000);
     constexpr UINT widths[]{1,2,4,3};
-    const UINT width=atomic ? 1 : widths[opcode&3], offset=op&4095, end=offset+4*width;
+    const UINT width=mtbuf ? (format==69 ? 2u : 1u) : atomic ? 1 : widths[opcode&3];
+    const UINT offset=op&4095, end=offset+4*width;
     UINT index=0;
-    if ((arg&0xe00000) || (op&0x38000) || (!atomic && (op&0x4000)) ||
-        (offset&3) || data+width>256 || (compareSwap && data==255) ||
+    if ((arg&0xe00000) || (op&(mtbuf ? 0x8000 : 0x38000)) || (!atomic && (op&0x4000)) ||
+        (offset&3) || (compareSwap && data==255) || (indexEnabled && offsetEnabled && addr==255) ||
         (!indexEnabled && !offsetEnabled && addr)) return false;
-    if (op==0xe0002000 || op==0xe0000000 || op==0xe0100000 || op==0xe01c0000 ||
-        op==0xe0102000 || op==0xe01c2000) {
-        // Format stores use the bound channel count. R32_UINT consumes
-        // only X, even for an XYZW instruction. Validate the whole source.
-        const UINT components=opcode==7 ? 4 : 1;
-        if (arg>>24!=128 || data+components>256) return false;
-        if (!(opcode==0 && Descriptor(base,4,Kind::UintSrv,index)) &&
+    if (!mtbuf && (opcode&127)<8) {
+        const bool d16=(opcode&128)!=0, read=(opcode&4)==0;
+        const UINT regs=d16 ? (channels+1)/2 : channels;
+        if ((scalar!=128 && scalar!=125) || offset || offsetEnabled || data+regs>256) return false;
+        if (base<106 && state.s[base]==HeapWord(base,0,false)) {
+            if (d16 || !read || !DirectDescriptor(base)) return false;
+            out.directTypedRead=true;
+            const auto element=indexEnabled ? Read(256+addr,0) : "0u";
+            const auto value="formatted"+to_string(temp++);
+            body+="uint4 "+value+"=readTyped(heapOffset["+to_string(base/4)+"],"+element+");\n";
+            PublishLoad(data,channels,value+(channels==1 ? ".x" : ""));
+            return valid;
+        }
+        if (!(read && Descriptor(base,4,Kind::UintSrv,index)) &&
             !Descriptor(base,4,Kind::UintUav,index)) return false;
         auto& view=out.views[index];
         const auto r="r"+to_string(index), id=to_string(temp++);
         const auto element=indexEnabled ? Read(256+addr,0) : "0u";
         view.variableAddress|=indexEnabled;
+        if (d16 || (read && channels>1)) {
+            // The reflection has no numeric class. Use an explicitly
+            // float-compatible view of the right arity, checked at Close.
+            // Never reinterpret a RAW or UINT alias as a float descriptor.
+            if (view.bytes || (view.floatChannels && view.floatChannels!=channels)) return false;
+            view.floatChannels=static_cast<uint8_t>(channels);
+            view.alternateUav=false;
+            const auto suffix=channels==1 ? std::string{} : to_string(channels);
+            const auto value="typed"+id;
+            const auto guard="if("+std::string(masked ? "active&&" : "")+element+"<count"+id+") ";
+            body+="uint count"+id+";"+r+".GetDimensions(count"+id+");\n";
+            if (!read) {
+                body+=guard+r+"["+element+"]=float"+suffix+"(";
+                for (UINT i=0;i<channels;++i)
+                    body+=(i ? "," : "")+std::string("f16tof32(")+Read(256+data+i/2,0)+
+                          (i&1 ? ">>16)" : "&65535u)");
+                body+=");\n";
+                hasStore=true;
+                return valid;
+            }
+            body+="uint"+suffix+" "+value+"=0u;"+guard+value+"=asuint("+r+"["+element+"]);\n";
+            if (d16) {
+                const auto packed="halfBits"+id;
+                const auto type=regs==1 ? std::string("uint") : "uint"+to_string(regs);
+                body+=type+" "+packed+"="+type+"(";
+                for (UINT i=0;i<channels;++i) {
+                    if (i) body+=i&1 ? "|" : ",";
+                    body+="halfNearestEven("+value+(channels==1 ? "" : "["+to_string(i)+"]")+")";
+                    if (i&1) body+="<<16";
+                }
+                body+=");\n";
+                PublishLoad(data,regs,packed,true);
+            } else PublishLoad(data,regs,value);
+            return valid;
+        }
+        if (view.floatChannels) return false;
+        // Format stores use the bound channel count. R32_UINT consumes
+        // only X, even for an XYZW instruction. Validate the whole source.
         view.bytes=4;
-        if (opcode) {
-            for (UINT i=0;i<components;++i)
+        if (!read) {
+            for (UINT i=0;i<channels;++i)
                 if (!state.v[data+i] || state.pendingBuffer[data+i]) return false;
             if (!indexEnabled) {
                 // Both validated views start at logical DWORD zero. The
@@ -252,7 +360,7 @@ bool Emitter::Buffer(UINT op)
         // publishing a result that can alias the address VGPR.
         body+="uint count"+id+";"+r+".GetDimensions(count"+id+");\n";
         const auto guard="if("+std::string(masked ? "active&&" : "")+element+"<count"+id+") ";
-        if (opcode==0) {
+        if (read) {
             const auto word="typed"+id;
             body+="uint "+word+"=0u;"+guard+word+"="+r+"["+element+"];\n";
             PublishLoad(data,1,word);
@@ -262,31 +370,64 @@ bool Emitter::Buffer(UINT op)
         hasStore=true;
         return valid;
     }
-    if (!store && !load && !atomic) return false;
+    if ((!store && !load && !atomic) || data+(mtbuf ? channels : width)>256 ||
+        (scalar>=106 && scalar!=128 && scalar!=125)) return false;
     if (base<106 && state.s[base]>=HeapBuffer)
-        return load && (arg>>24)==128 &&
-               DirectBufferLoad(base,data,addr,width,offset,indexEnabled,offsetEnabled);
+        return load && DirectBufferLoad(base,data,addr,width,offset,indexEnabled,offsetEnabled,
+                                        scalar,format,channels);
     // As in LARP buffer_atomic, CMPSWAP consumes replacement then
     // comparison, but DXIL compares first. Only one DWORD is addressed.
     const auto atomicArgs=[&]() {
         const auto operand=Read(256+data,0);
         if (compareSwap) return Read(257+data,0)+","+operand;
+        if (opcode==51) return "(0u-"+operand+")";
         return operand;
     };
-    const std::string_view method=compareSwap ? "InterlockedCompareExchange" :
-        opcode==58 ? "InterlockedOr" : opcode==54 ? "InterlockedMin" : "InterlockedAdd";
-    if (atomic && indexEnabled && !offsetEnabled && !offset && arg>>24==128 &&
+    const std::string_view method=opcode==48 ? "InterlockedExchange" : compareSwap ? "InterlockedCompareExchange" :
+        opcode==57 ? "InterlockedAnd" : opcode==58 ? "InterlockedOr" : opcode==59 ? "InterlockedXor" :
+        opcode==56 ? "InterlockedMax" : opcode==54 ? "InterlockedMin" : "InterlockedAdd";
+    const bool needOld=returns || compareSwap || opcode==48;
+    const bool noScalar=scalar==125 || scalar==128;
+    if (load && !mtbuf && !offsetEnabled && Descriptor(base,4,Kind::Constants,index)) {
+        // A CBV uses a 16-byte row per IDXEN element. A constant byte
+        // bias can select a field or later row. Keep the source index
+        // intact until every component is read (VADDR can alias VDATA).
+        UINT bias=0;
+        if (!noScalar && (state.pendingScalar[scalar] || !state.Constant(scalar,0,bias))) return false;
+        if ((bias&3u) || bias>65536u-end) return false;
+        auto& view=out.views[index];
+        view.variableAddress|=indexEnabled;
+        view.bytes=(std::max)(view.bytes,bias+end);
+        const auto row=indexEnabled ? Read(256+addr,0) : "0u";
+        const auto value="constantLoad"+to_string(temp++);
+        const auto type=width==1 ? std::string("uint") : "uint"+to_string(width);
+        body+=type+" "+value+"="+type+"(";
+        for (UINT i=0;i<width;++i) {
+            const UINT word=(bias+offset)/4+i, advance=word/4;
+            if (i) body+=",";
+            // Guard before the addition so a large unsigned guest
+            // index cannot wrap onto row 0. OOB is per component.
+            body+=row+"<"+Bits(4096-advance)+"?r"+to_string(index)+".words["+
+                  row+"+"+Bits(advance)+"]["+to_string(word%4)+"]:0u";
+        }
+        body+=");\n";
+        PublishLoad(data,width,value);
+        return valid;
+    }
+    if (atomic && !offsetEnabled && !offset && noScalar &&
         Descriptor(base,4,Kind::UintUav,index)) {
         auto& view=out.views[index];
+        if (view.floatChannels) return false;
+        view.bytes=4;
         view.alternateUav=false;
         view.variableAddress=true;
         const auto r="r"+to_string(index), id=to_string(temp++);
-        const auto element=Read(256+addr,0);
+        const auto element=indexEnabled ? Read(256+addr,0) : "0u";
         body+="uint count"+id+";"+r+".GetDimensions(count"+id+");\n";
-        if (returns || compareSwap) body+="uint old"+id+"=0u;\n";
+        if (needOld) body+="uint old"+id+"=0u;\n";
         body+="if("+std::string(masked ? "active&&" : "")+element+"<count"+id+") "+
             std::string(method)+"("+r+"["+element+"],"+atomicArgs()+
-            (returns || compareSwap ? ",old"+id : "")+");\n";
+            (needOld ? ",old"+id : "")+");\n";
         if (returns) PublishLoad(data,1,"old"+id);
         hasStore=true;
         return valid;
@@ -299,8 +440,7 @@ bool Emitter::Buffer(UINT op)
     const std::string resource="r"+to_string(index);
     const auto id=to_string(temp++);
     std::string address=Bits(offset), condition;
-    const UINT scalar=arg>>24;
-    if (!indexEnabled && !offsetEnabled && scalar==128) {
+    if (!indexEnabled && !offsetEnabled && noScalar) {
         view.bytes=(std::max)(view.bytes,end);
     } else {
         view.variableAddress=true;
@@ -308,13 +448,8 @@ bool Emitter::Buffer(UINT op)
         // element check before multiplication so a large guest index
         // cannot wrap to the first element. Snapshot all inputs since
         // the address VGPR can also be the first result register.
-        if (scalar!=128 && (scalar>=106 || structured)) return false;
         std::string off=offsetEnabled ? Read(256+addr+UINT(indexEnabled),0) : "0u";
-        if (scalar!=128) {
-            const auto so=Read(scalar,0);
-            condition=off+"<=~"+so+"&&";
-            off="("+off+"+"+so+")";
-        }
+        const auto bias=noScalar ? "0u" : Read(scalar,0);
         const auto n="bytes"+id, at="addr"+id, ok="inside"+id;
         body+="uint "+n+";"+resource+".GetDimensions("+n+");\n";
         const auto element=indexEnabled ? Read(256+addr,0) : "0u";
@@ -322,7 +457,10 @@ bool Emitter::Buffer(UINT op)
             condition+=element+"<"+n+"/"+Bits(view.stride)+"&&"+off+"<="+Bits(view.stride-end);
             address=element+"*"+Bits(view.stride)+"+"+address;
         } else condition+=n+">="+Bits(end)+"&&"+off+"<="+n+"-"+Bits(end);
-        body+="bool "+ok+"="+condition+"&&("+off+"&3u)==0;uint "+at+"="+address+"+"+off+";\n";
+        // SOFFSET biases the view's base, it is not a field offset
+        // inside the selected record. Check the final extent before use.
+        condition+="&&"+bias+"<="+n+"-("+address+"+"+off+")-"+Bits(4*width);
+        body+="bool "+ok+"="+condition+"&&(("+off+"|"+bias+")&3u)==0;uint "+at+"="+address+"+"+off+"+"+bias+";\n";
         condition=ok;
         address=at;
     }
@@ -333,15 +471,15 @@ bool Emitter::Buffer(UINT op)
         if (masked) condition=condition.empty() ? "active" : "active&&"+condition;
         if (!condition.empty()) body+="if("+condition+") ";
         body+=value+"="+resource+".Load"+suffix+"("+address+");\n";
-        PublishLoad(data,width,value);
+        PublishBuffer(data,width,value,format,channels);
         return valid;
     }
-    if (returns || compareSwap) body+="uint old"+id+"=0u;\n";
+    if (needOld) body+="uint old"+id+"=0u;\n";
     if (masked) condition=condition.empty() ? "active" : "active&&"+condition;
     if (!condition.empty()) body+="if("+condition+") ";
     if (atomic) {
         body+=resource+"."+std::string(method)+"("+address+","+atomicArgs();
-        if (returns || compareSwap) body+=",old"+id;
+        if (needOld) body+=",old"+id;
         body+=");\n";
         if (returns) PublishLoad(data,1,"old"+id);
     } else {

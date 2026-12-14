@@ -8,31 +8,41 @@ namespace pc_compat::test_fixtures {
 // The registered root has s3/space4 (clamp), then s3/space3 (border).
 // PSV lists them in the opposite order. Neither the FSSM ordinals nor
 // the address of the scalar tuple identify a host sampler register.
+enum class SamplerLoop { None, Wave32, Wave64, Changed };
 inline std::vector<uint8_t> MultiSamplerShader(uint32_t secondSpace=4, uint32_t lastAddress=0x92,
-                                               uint32_t secondOrdinal=1)
+                                               uint32_t secondOrdinal=1, SamplerLoop loop=SamplerLoop::None)
 {
-    const uint32_t words[]{
+    std::vector<uint32_t> words{
         0xbe850380,0xf40c0202,0xfa000000,0xf40c0402,0xfa000020,
         0xb0000092,0xbe8103ff,0x100000,0xbe8203ff,0x04000000,0xbe830380,
         0x7e040d00,0x7e060d01,0x060404f0,0x060606f0,
         0x0e0404ff,0x3e800000,0x0e0606ff,0x3e800000,0xbf8cc07f,
         0xf09c0108,0x00020402,                 // clamp R
         0xb00001b6,0xf09c0208,0x00020502,      // replace s0, border G
-        0xb0000000u|lastAddress,0xf09c0c08,0x00020602, // restore clamp BA
-        0xbf8c3f70,0xf0201f08,0x00040400,0xbf810000
+        0xb0000000u|lastAddress,                // restore clamp
     };
+    if (loop!=SamplerLoop::None) {
+        // The low wave sees y=1 on the first visit. The high wave waits
+        // for y=4. Store the iteration count in A and keep sampled B.
+        words.insert(words.end(),{0xbe990380,0xf09c0c08,0x00020602,0xbf8c3f70,
+            loop==SamplerLoop::Changed ? 0xb00001b6u : 0xbf800000u,
+            0x81198119,0x7d840219,0xbf86fff9,0x7e0e0c19});
+    } else words.insert(words.end(),{0xf09c0c08,0x00020602,0xbf8c3f70});
+    words.insert(words.end(),{0xf0201f08,0x00040400,0xbf810000});
+    const auto length=UINT(words.size()*sizeof(uint32_t));
     constexpr uint32_t layout=256, used=layout+4*20, code=used+4*20;
-    std::vector<uint32_t> raw((16+code+sizeof(words))/4);
+    std::vector<uint32_t> raw((16+code+length)/4);
     raw[0]=0x4d535346;
     raw[1]=0x101;
-    raw[2]=code+sizeof(words);
+    raw[2]=code+length;
     auto* p=raw.data()+4;
     p[0]=6;
     for (UINT i=2;i<24;++i) p[i]=0xdeadbeef;
     p[24]=112;
     auto* r=p+28;
     r[0]=code;
-    r[2]=sizeof(words);
+    r[2]=length;
+    if (loop==SamplerLoop::Wave32 || loop==SamplerLoop::Changed) r[5]=32;
     r[10]=layout;
     r[12]=used;
     r[14]=r[15]=4;
@@ -47,7 +57,7 @@ inline std::vector<uint8_t> MultiSamplerShader(uint32_t secondSpace=4, uint32_t 
     };
     static_assert(sizeof(tables)==code-layout);
     std::memcpy(p+layout/4,tables,sizeof(tables));
-    std::memcpy(p+code/4,words,sizeof(words));
+    std::memcpy(p+code/4,words.data(),length);
     const uint32_t reflection[]{
         0x30565350,160,52,0,0,0,0,0,UINT32_MAX,5,0,0,8,8,1,0,
         4,24, 1,3,3,3,14,0, 1,secondSpace,3,3,14,0, 3,3,7,7,2,0, 6,3,6,6,2,0
@@ -65,16 +75,22 @@ bool CheckNativeMultiSampler(const Create& create, const Readback& sampleReadbac
         create(MultiSamplerShader(3))!=DXGI_ERROR_UNSUPPORTED || pso ||
         create(MultiSamplerShader(4,0x92,5))!=DXGI_ERROR_UNSUPPORTED || pso ||
         create(MultiSamplerShader(4,0x49))!=DXGI_ERROR_UNSUPPORTED || pso ||
-        FAILED(create(MultiSamplerShader())) || !pso || !sampleReadback(1)) return false;
-    bool exact=true;
-    for (UINT y=0;y<8;++y) for (UINT x=0;x<8;++x) {
-        const auto* clamped=canaries+64*(std::min)(y,3u)+4*(std::min)(x,3u);
-        const uint32_t expected[]{clamped[0],(x<4 && y<4) ? clamped[1] : 0u,clamped[2],clamped[3]};
-        const auto* observed=static_cast<const uint8_t*>(mapped)+256*y+16*x;
-        exact &= std::memcmp(observed,expected,sizeof(expected))==0;
+        create(MultiSamplerShader(4,0x92,1,SamplerLoop::Changed))!=DXGI_ERROR_UNSUPPORTED || pso) return false;
+    for (const auto loop:{SamplerLoop::None,SamplerLoop::Wave32,SamplerLoop::Wave64}) {
+        if (FAILED(create(MultiSamplerShader(4,0x92,1,loop))) || !pso || !sampleReadback(1)) return false;
+        bool exact=true;
+        for (UINT y=0;y<8;++y) for (UINT x=0;x<8;++x) {
+            const auto* clamped=canaries+64*(std::min)(y,3u)+4*(std::min)(x,3u);
+            const float count=loop==SamplerLoop::Wave32 && y>=4 ? 4.f : 1.f;
+            const uint32_t expected[]{clamped[0],(x<4 && y<4) ? clamped[1] : 0u,clamped[2],
+                loop==SamplerLoop::None ? clamped[3] : std::bit_cast<uint32_t>(count)};
+            const auto* observed=static_cast<const uint8_t*>(mapped)+256*y+16*x;
+            exact &= std::memcmp(observed,expected,sizeof(expected))==0;
+        }
+        pixels->Unmap(0,nullptr);
+        if (!exact) return false;
     }
-    pixels->Unmap(0,nullptr);
-    return exact;
+    return true;
 }
 
 } // namespace pc_compat::test_fixtures

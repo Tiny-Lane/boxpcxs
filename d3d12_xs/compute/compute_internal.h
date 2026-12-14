@@ -2,6 +2,7 @@
 
 #include "../scarlett_compute_translation.h"
 
+#include <array>
 #include <cstddef>
 #include <cstring>
 #include <span>
@@ -81,9 +82,24 @@ struct NativeStaticSampler {
     UINT reg = 0, space = 0;
     translated_shader_cache::StaticSamplerSpec spec{};
     bool referenced = false;
+    // A physically equivalent root with a different register layout cannot
+    // identify a static sampler by name. Require a complete inline descriptor.
+    bool inlineState = false;
+};
+// A complete native user-data layout contains unused arguments too. The
+// table lengths belong to the shader, not to the root supplied at creation.
+struct NativeRootLayout {
+    static constexpr UINT maxDescriptors = 1024;
+    struct Parameter {
+        UINT firstUser = UINT_MAX;
+        UINT constantCount = 0, descriptors = 0;
+    };
+    std::array<Parameter,32> params{};
+    UINT count = 0, heapFlags = 0;
 };
 bool HasComputeTableRanges(std::span<const uint8_t> root,
-    std::span<const NativeTableRange> ranges, std::span<NativeStaticSampler> samplers = {}) noexcept;
+    std::span<const NativeTableRange> ranges, std::span<NativeStaticSampler> samplers,
+    const NativeRootLayout& layout) noexcept;
 
 bool ParseLlvm37Bitcode(
     std::span<const unsigned char> bitcode,

@@ -1,0 +1,290 @@
+#pragma once
+
+#include "native_compute_fixture.h"
+
+namespace pc_compat::test_fixtures {
+
+template<class Reject, class CheckPair>
+bool CheckNativeAluWidths(const Reject& reject, const CheckPair& checkPair, UINT canary)
+{
+    // MIN/MAX consume an aliased operand and publish a strict comparison.
+    // Both source widths and CMPK signedness matter when the high bit is set.
+    const auto scalar=[](UINT kind, UINT other, UINT compare) {
+        return TwoTableProgram({
+            0xf4200506,0xfa000000,0xbf8cc07f,0xbe950306,
+            0x8015ff15u|(kind<<23),other,0x85168014,compare,0x85178006,
+            0x7e000215,0x4a000016,0x7e020217,0xe0740000,0x80040000
+        });
+    };
+    if (!checkPair(scalar(7,UINT_MAX,0xb4950014),canary+20,20) ||
+        !checkPair(scalar(8,20,0xb495ffff),20,0) ||
+        !checkPair(scalar(6,UINT_MAX,0xb195ffff),UINT_MAX,20) ||
+        !checkPair(scalar(9,UINT_MAX,0xb495ffff),UINT_MAX,0)) return false;
+
+    // Round both directions at a binary16 tie. The high half is an
+    // independently initialized -2.0, extracted with SDWA WORD_1.
+    const auto narrow=[](UINT bits, UINT select=0x00050600) {
+        return TwoTableProgram({
+            0xf4200506,0xfa000000,0xbf8cc07f,0x7e0002ff,0xc000ffff,
+            0x7e0014ff,bits,0x7e0216f9,select,0x4a000014,0xe0740000,0x80040000
+        });
+    };
+    if (!reject(narrow(0,0x00030600)) ||
+        !checkPair(narrow(0x3f801000),canary+0xc0003c00u,0xc0000000) ||
+        !checkPair(narrow(0x3f803000),canary+0xc0003c02u,0xc0000000) ||
+        !checkPair(narrow(0x33000001,0x00040600),canary+0xc0000001u,0x33800000) ||
+        !checkPair(narrow(0x477ff000),canary+0xc0007c00u,0xc0000000) ||
+        !checkPair(narrow(0xff800001),canary+0xc000fe00u,0xc0000000)) return false;
+
+    // Select WORD_1 before XOR. XAD adds after XOR. The upper bytes
+    // of both MAD factors are ignored, while the addend is full width.
+    const auto mixed=[](UINT selection, UINT op) {
+        return TwoTableProgram({
+            0xf4200506,0xfa000000,0xbf8cc07f,0x7e0402ff,0xa5fffffe,
+            0x7e0602ff,0xb0000003,0x3a0004f9,selection,
+            0xd7450000,256u|(6u<<9)|(20u<<18),op,258u|(259u<<9)|(20u<<18),
+            0xe0740000,0x80040000
+        });
+    };
+    const UINT expected=(0xa5fffffeu^0xa5ffu^20u)+canary;
+    if (!reject(mixed(0x06070602,0xd5430001)) || !reject(mixed(0x06050602,0xd5430101)) ||
+        !checkPair(mixed(0x06050602,0xd5430001),expected,canary+0x2fffffau) ||
+        !checkPair(mixed(0x06050602,0xd5420001),expected,canary-6)) return false;
+
+    // Spill four immutable descriptor words in v2, reuse their source
+    // SGPRs and reload to a different tuple. Both edges must agree on
+    // the saved lane. Overwriting a lane or the entire VGPR invalidates it.
+    const auto spill=[](UINT source, UINT overwrite=0xbe8c0380, UINT lane=1) {
+        return TwoTableProgram({
+            0xd7610002,0x0001000c,0xd7610002,0x0001020d,
+            0xd7610002,0x0001040e,0xd7610002,0x0001060f,
+            0xbf069406,0xbf840002,0xd7610002,0x00010200u|source,
+            overwrite,0xbe8d0380,0xbe8e0380,0xbe8f0380,
+            0xd7600018,0x00010102,0xd7600019,258u|((128u+lane)<<9),
+            0xd760001a,0x00010502,0xd760001b,0x00010702,
+            0xf420050c,0xfa000000,0xbf8cc07f,0x7da40080,
+            0x7e000214,0x7e020206,0xe0740000,0x80040000
+        },9,32,0,0,0,1,6,true);
+    };
+    if (!reject(spill(17)) || !reject(spill(6)) || !reject(spill(13,0x7e040280)) ||
+        !reject(spill(13,0xbe8c0380,2)) || !checkPair(spill(13),canary,20)) return false;
+
+    // FF1 supplies a dynamic lane in the upper half of a guest wave64.
+    // The source mask, returned SGPR and selected VGPR are independent.
+    const auto dynamic=[](bool w32) {
+        return TwoTableProgram({
+            0xf4200506,0xfa000000,0xbf8cc07f,0x4a040006,
+            0xd4c20016,256u|((128u+(w32 ? 17u : 47u))<<9),
+            w32 ? 0xbe981316u : 0xbe981416u,0xd7600018,258u|(24u<<9),
+            0x7da40080,0x7e000214,0x7e020218,0xe0740000,0x80040000
+        },9,w32 ? 32 : 64,0,0,0,1,6,w32);
+    };
+    if (!checkPair(dynamic(true),canary,37) || !checkPair(dynamic(false),canary,67)) return false;
+
+    // MADMK computes 2*3+4. MADAK computes 2*4+3.
+    return checkPair(TwoTableProgram({
+        0xf4200506,0xfa000000,0xbf8cc07f,0x7e0402f6,
+        0x400004f4,0x40400000,0x420204f4,0x40400000,
+        0x4a000014,0xe0740000,0x80040000
+    }),canary+0x41200000u,0x41300000u);
+}
+
+template<class Reject, class CheckPair>
+bool CheckNativeWaveOps(const Reject& reject, const CheckPair& checkPair, UINT canary)
+{
+    // One full wave and a tail wave share an EXECNZ loop. Guest lanes
+    // 0 and 64 count two visits and one visit respectively. Adding the
+    // saved EXEC population also checks the missing high half of the tail.
+    const auto visitCount=[](UINT edge) {
+        return TwoTableProgram({
+            0xf4200506,0xfa000000,0xbf8cc07f,0xbe88047e,
+            0x7e040300,0x7e060280,0x4a060681,0x4a0404ff,96,0x7da804ff,130,edge,
+            0xbefe0408,0xbe961008,0x4a060614,0x4a060616,
+            0x360a00bf,0x7da40a80,0x2c0a0084,0xe0701000,0x80040305
+        },9,96);
+    };
+    if (!reject(visitCount(0xbf89fffc)) || // Target is the literal 96.
+        !checkPair(visitCount(0xbf89fffa),canary+66u,canary+33u)) return false;
+
+    // Only the empty mask arm defines s22. Repeating its nonzero test
+    // after narrowing EXEC to a single lane is valid on a nonempty
+    // wave. Inverting the second edge would read an undefined word.
+    const auto savedCondition=[](UINT compare, UINT edge) {
+        return TwoTableProgram({
+            0xf4200506,0xfa000000,0xbf8cc07f,0xbe970306,
+            compare,0x8588807e,0x87ea087e,0xbf870001,0xbe960314,
+            0x7da40080,0xbf880003,0x87ea087e,edge,0xbe970316,
+            0x7e000217,0x7e020214,0xe0740000,0x80040000
+        },9,64);
+    };
+    if (!reject(savedCondition(0xbf069406,0xbf860001)) ||
+        !checkPair(savedCondition(0xbf069406,0xbf870001),20u,canary) ||
+        !checkPair(savedCondition(0xbf068106,0xbf870001),canary,canary)) return false;
+
+    // Copy the low three bits of the root into M0, then clobber its
+    // source. Offset four reads v6 and writes it back through v[2+M0].
+    // Offset twenty lies outside the declared seven-register file.
+    const auto relative=[](UINT select,UINT middle,UINT readBack) {
+        return TwoTableProgram({
+            0xf4200506,0xfa000000,0xbf8cc07f,select,0xbefc0315,0xbe950380,
+            0x7e040285,0x7e060295,middle,0x7e0a0280,0x7e0c0214,
+            0x7e008702,0x7e048503,readBack,0xe0740000,0x80040000
+        });
+    };
+    if (!reject(relative(0x87158706,0xbf800000,0x7e028702)) ||
+        !checkPair(relative(0x87158706,0x7e080280,0x7e028702),canary,21u) ||
+        !checkPair(relative(0xbe950306,0x7e080280,0x7e020306),0u,canary)) return false;
+
+    // Only bit 17 of s21 is set. Preserve s20 and s22, save the complete
+    // ballot in lane 31 and select the old EXEC using BCNT's nonzero SCC.
+    // FF1 between BCNT and CSELECT must leave that SCC unchanged.
+    const auto save=[](UINT count, UINT lane, bool wave32=true) {
+        return TwoTableProgram({
+            0xf4200506,0xfa000000,0xbf8cc07f,0xbe960306,
+            0xd4c20015,0x00020091,count,0xbe981315,0x8519807e,0xbe9a0f19,
+            0xd7610002,21u|((128u+lane)<<9),0xd760001b,258u|(159u<<9),
+            0x7da40080,0x7e000214,0x4a000016,0x4a000017,0x4a000018,
+            0x7e02021b,0x4a02021a,0xe0740000,0x80040000
+        },9,32,0,0,0,1,6,wave32);
+    };
+    if (!reject(save(0xbe971015,31)) || !reject(save(0xbe970f15,32)) ||
+        !reject(save(0xbe970f15,31,false)) ||
+        !checkPair(save(0xbe970f15,31),canary+20u+1u+17u,(1u<<17)+32u)) return false;
+
+    // v0 < 34 gives masks of 32 and 2 bits in two different waves. At
+    // lane 31 the exclusive ranks are 31 and 2. MBCNT_HI adds zero and
+    // MBCNT_LO(-1) contributes 31 in each wave. Store one word per wave.
+    const auto ranks=[](UINT low) {
+        return TwoTableProgram({
+            0xf4200506,0xfa000000,0xbf8cc07f,0xd4c10015,256u|(162u<<9),
+            low,21u|(128u<<9),0xd7660002,193u|(258u<<9),
+            0xd7650003,193u|(128u<<9),0xd7600017,258u|(159u<<9),
+            0xd7600018,259u|(159u<<9),0x7e080217,0x4a080818,0x4a080814,
+            0x360a009f,0x7da40a80,0x2c0a0083,0xe0701000,0x80040405
+        },9,64,0,0,0,1,6,true);
+    };
+    if (!reject(ranks(0xd7650102)) ||
+        !checkPair(ranks(0xd7650002),canary+62u,canary+33u)) return false;
+
+    // MOV_B64 copies zero and an independent wave32 ballot to s[28:29].
+    // Its first set bit is 63. Copying that same pair to VCC drops the
+    // high half. EXEC also reads as zero in its high half. FF1 of zero
+    // returns UINT_MAX. An unequal root value selects zero instead of EXEC.
+    const auto pair=[](UINT first, UINT move=0xbe9c0416) {
+        return TwoTableProgram({
+            0xf4200506,0xfa000000,0xbf8cc07f,0xbe960380,
+            0xd4c20017,0x0002009f,move,0xbe98101c,first,0xbe9a1316,
+            0xbe9e047e,0xbea00f1f,0xbeea041c,0xbea1106a,0xbefe041e,
+            0xbf068106,0x8500807e,0xbe9b0f00,0x7da40080,
+            0x7e000214,0x4a000018,0x4a00001a,0x7e020219,0x4a02021b,
+            0x4a020220,0x4a020221,
+            0xe0740000,0x80040000
+        },9,32,0,0,0,1,6,true);
+    };
+    if (!reject(pair(0xbe99141d)) || !reject(pair(0xbe99141c,0xbe9d0416)) ||
+        !reject(pair(0xbe99141c,0xbe9c0417)) || !checkPair(pair(0xbe99141c),canary,63u)) return false;
+
+    // ANDN2 modifies a data SGPR in place. The low word is 20 & ~mask.
+    // A zero result must clear SCC even though the group has active lanes.
+    const auto clearBits=[](UINT mask, bool w32) {
+        return TwoTableProgram({
+            0xf4200506,0xfa000000,0xbf8cc07f,0xbe950306,0x8a15ff15,mask,
+            0x85168014,0x7e000215,0x7e020216,0xe0740000,0x80040000
+        },9,1,0,0,0,1,6,w32);
+    };
+    if (!checkPair(clearBits(4,true),16,canary) || !checkPair(clearBits(20,false),0,0)) return false;
+
+    // Flip five low lane bits in place under a scalar branch. Read the
+    // last 32-lane domain of each guest wave. Wave64 must keep bit 5.
+    const auto swizzle=[](bool w32, UINT arg=0x02000002) {
+        return TwoTableProgram({
+            0xf4200506,0xfa000000,0xbf8cc07f,0x7e040300,
+            0xbf069406,0xbf840002,0xd8d47c1f,arg,
+            0xd7600017,258u|((w32 ? 128u : 160u)<<9),0x7e080217,0x4a080814,
+            0x360a00ff,w32 ? 31u : 63u,0x7da40a80,0x2c0a0080u|(w32 ? 3u : 4u),
+            0xe0701000,0x80040405
+        },9,w32 ? 64 : 128,0,0,0,1,6,w32);
+    };
+    if (!reject(swizzle(true,0x02000102)) || !reject(swizzle(false,0x02000003)) ||
+        !checkPair(swizzle(true),canary+31,canary+63) ||
+        !checkPair(swizzle(false),canary+63,canary+127)) return false;
+
+    // Lane zero reads inactive lane one (zero). The inactive destination
+    // still contains the original 21. READLANE ignores the new EXEC mask.
+    if (!checkPair(TwoTableProgram({
+            0xf4200506,0xfa000000,0xbf8cc07f,0x4a040006,0x7da40080,
+            0xd8d48001,0x02000002,0xd7600017,258u|(129u<<9),
+            0x4a000414,0x7e020217,0xe0740000,0x80040000
+        },9,32,0,0,0,1,6,true),canary,21)) return false;
+
+    // Compare the raw float bits, including the signed major coordinate.
+    // The third component aliases the second result. Z wins a three-way
+    // tie, Y wins an X/Y tie. ABS and NEG apply before selecting the face.
+    const auto cube=[](UINT x, UINT y, UINT z, UINT op0, UINT op1, UINT mods=0) {
+        const UINT src=258u|(259u<<9)|(257u<<18)|mods;
+        return TwoTableProgram({
+            0xf4200506,0xfa000000,0xbf8cc07f,
+            0x7e0402ff,x,0x7e0602ff,y,0x7e0202ff,z,op0,src,op1|1u,src,
+            0x4a000014,0xe0740000,0x80040000
+        });
+    };
+    constexpr UINT one=0x3f800000,two=0x40000000,minusOne=0xbf800000,minusTwo=0xc0000000;
+    if (!reject(cube(one,two,one,0xd5440800,0xd5470000)) ||
+        !checkPair(cube(one,one,minusOne,0xd5440000,0xd5470000),canary+0x40a00000u,minusTwo) ||
+        !checkPair(cube(one,one,minusOne,0xd5450000,0xd5460000),canary+minusOne,minusOne) ||
+        !checkPair(cube(two,minusTwo,one,0xd5450000,0xd5460000),canary+two,minusOne) ||
+        !checkPair(cube(two,one,one,0xd5450000,0xd5460000,1u<<29),canary+one,minusOne) ||
+        !checkPair(cube(minusTwo,one,one,0xd5440100,0xd5470100),canary,0x40800000u)) return false;
+
+    // The first selection uses an explicit predicate and the second
+    // uses VCC. An adjacent class bit must not match the same value.
+    const auto classify=[](UINT bits, UINT bit, UINT compare=0xd4880016) {
+        return TwoTableProgram({
+            0xf4200506,0xfa000000,0xbf8cc07f,0x7e0402ff,bits,0x7e0602ff,bit^1023u,
+            compare,258u|(255u<<9),bit,0xd5010000,128u|(20u<<9)|(22u<<18),
+            0x7d100702,0xd5010001,6u|(128u<<9)|(106u<<18),0xe0740000,0x80040000
+        });
+    };
+    constexpr UINT examples[]{0x7f800001,0xffc00000,0xff800000,minusOne,0x80000001,
+                              0x80000000,0,1,one,0x7f800000};
+    if (!reject(classify(one,256,0xd4880216))) return false;
+    for (UINT i=0;i<10;++i)
+        if (!checkPair(classify(examples[i],1u<<i),canary,20)) return false;
+
+    // One lane writes LDS, modifies the DWORD, then exchanges it with
+    // the SRV word. The result aliases the address register. The next
+    // LDS read uses an independent zero and sees the exchanged value.
+    const auto atomic=[](UINT op, UINT arg=0x00000200) {
+        return TwoTableProgram({
+            0xf4200506,0xfa000000,0xbf8cc07f,0x7e020206,0x7e0402a2,0x7e060214,
+            0xd8340004,0x00000100,0xbf8cc07f,op,arg,0xbf8cc07f,
+            0xd8b40004,0x00000300,0xbf8cc07f,0x7e080280,
+            0xd8d80004,0x01000004,0xbf8cc07f,0xe0740000,0x80040000
+        },9,1,8,1);
+    };
+    if (!reject(atomic(0xd8000004,0x01000200)) || !reject(atomic(0xd8200004,0x00010200)) ||
+        !reject(atomic(0xd8010004)) || !reject(atomic(0xd8000200)) ||
+        !checkPair(atomic(0xd8000004),54,canary) || !checkPair(atomic(0xd8040004),20u-34u,canary) ||
+        !checkPair(atomic(0xd8200004),34,canary) || !checkPair(atomic(0xd8240004),0,canary) ||
+        !checkPair(atomic(0xd82c0004),54,canary)) return false;
+
+    // At guest lane 32, DPP8 selects 33 and DPP16 reads 34. BPERMUTE
+    // adds a byte offset before reducing the index to this 32-lane half.
+    const auto permute=[](UINT op, UINT control=0xff0cb604, UINT perm=0x05000000) {
+        return TwoTableProgram({
+            0xf4200506,0xfa000000,0xbf8cc07f,0x7e040d00,
+            op,0xde54c102,0x7e0802fa,control,0x7e080f04,
+            0xdacc0004,perm,0xd7600016,260u|(160u<<9),
+            0xd7600017,261u|(160u<<9),0x7da40080,0x7e000216,0x4a000014,
+            0x7e020217,0xe0740000,0x80040000
+        },9,64);
+    };
+    return reject(permute(0x200804e9,0xff0eb604)) &&
+           reject(permute(0x200804e9,0xff0cb604,0x05010000)) &&
+           checkPair(permute(0x200804e9),canary+35,41) &&
+           checkPair(permute(0x1e0804e9),canary+34,41) &&
+           checkPair(permute(0x060804e9),canary+69,41) &&
+           CheckNativeAluWidths(reject,checkPair,canary);
+}
+
+} // namespace pc_compat::test_fixtures

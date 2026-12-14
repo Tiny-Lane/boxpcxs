@@ -1,7 +1,6 @@
 #pragma once
 
 #include "native_image.h"
-#include "native_control_flow.h"
 #include "native_schedule.h"
 #include "../descriptors/stride_layout.h"
 
@@ -9,6 +8,7 @@
 #include <array>
 #include <bitset>
 #include <map>
+#include <memory>
 #include <optional>
 
 namespace pc_compat::compute_detail::rdna {
@@ -20,29 +20,84 @@ using Kind = View::Kind;
 // SGPRs can hold a scalar word, a lane predicate, or part of a descriptor. Keep
 // these distinct and intersect definite assignments at each join.
 enum Value : int {
-    Unknown = -1, Data = -2, Zero = -4, Predicate = -5, Immediate = -6,
+    Unknown = -1, Data = -2, LoopInput = -3, Zero = -4, Predicate = -5, Immediate = -6,
     ResourceHeap = -7, SamplerHeap = -8, Table = -64, HeapBuffer = ImageProgram::maxViews*8, HeapTexture = HeapBuffer+108,
-    HeapTextureTail = HeapTexture+108, CodeLow=HeapTextureTail+108, CodeHigh
+    HeapTextureTail = HeapTexture+108, CodeLow=HeapTextureTail+108, CodeHigh, JoinedImage,
+    HeapSampler=JoinedImage+8
 };
+using ViewSet = std::bitset<ImageProgram::maxViews>;
 struct State {
     std::array<int, 108> s;
     std::array<UINT,108> literals{};
     // If every incoming edge reloads a descriptor inside this loop, a
     // prior iteration need not carry that descriptor around the latch.
     std::array<size_t,108> descriptorDefined{};
+    // A branch can choose between several complete table images in
+    // the same SGPR tuple. Track only actual joins, indexed by SGPR.
+    std::map<UINT,ViewSet> images;
+    // WRITELANE can spill immutable table descriptor words. They have
+    // no host integer value. Share the sparse map across CFG edges
+    // until a lane is changed, keyed by VGPR and guest lane number.
+    using Spills=std::map<UINT,int>;
+    std::shared_ptr<Spills> spills;
     std::bitset<256> v, conditional, uniform, packed, zero;
     // One-based age among ordered VM loads. A wait for N outstanding
     // loads retires only results older than the N youngest instructions.
     std::array<uint8_t,256> pendingBuffer{};
     bool scc = false, uniformScc = false;
     int knownScc = -1;
+    // A whole-wave scalar select yields either an empty or a full mask.
+    // Its unique definition, not the current register number, identifies
+    // a predicate across reconvergence and later narrowing of EXEC.
+    std::array<int,108> wholeMask{}, wordWhen{};
+    int vccVote=0, path=0;
+    bool nonemptyExec=true;
+    // A live M0 may be a different scalar on different incoming edges.
+    // Keep validity separate from a proven compile-time index.
+    bool hasM0=false;
     std::optional<UINT> m0;
     std::bitset<108> pendingScalar;
     State() { s.fill(Unknown); }
 
+    bool HasSpill(UINT reg) const
+    {
+        if (!spills) return false;
+        const auto it=spills->lower_bound(reg*64);
+        return it!=spills->end() && it->first/64==reg;
+    }
+
+    Spills& EditSpills()
+    {
+        if (!spills) spills=std::make_shared<Spills>();
+        else if (spills.use_count()>1) spills=std::make_shared<Spills>(*spills);
+        return *spills;
+    }
+
+    void OverwriteSpills(UINT reg, bool partial)
+    {
+        if (!HasSpill(reg)) return;
+        auto& words=EditSpills();
+        auto it=words.lower_bound(reg*64);
+        const auto end=words.lower_bound((reg+1)*64);
+        // A masked write can leave descriptor lanes unwritten. Neither
+        // a definite descriptor nor a numeric VGPR can be inferred.
+        if (partial) for (;it!=end;++it) it->second=Unknown;
+        else words.erase(it,end);
+        if (words.empty()) spills.reset();
+    }
+
+    void Narrow(int condition)
+    {
+        if (!condition) return;
+        path=condition;
+        for (UINT i=0;i<106;++i)
+            if (s[i]==Unknown && wordWhen[i]==condition) s[i]=Data;
+    }
+
     bool Constant(UINT src, UINT literal, UINT& value) const
     {
         if (src<106 && (s[src]==Zero || s[src]==Immediate)) value=literals[src];
+        else if (src==124 && m0) value=*m0;
         else if (src==255) value=literal;
         else return native_shader::InlineBits(src,value);
         return true;
@@ -54,12 +109,60 @@ struct State {
         literals[dst]=bits;
     }
 
+    ViewSet ImageChoices(UINT first) const
+    {
+        if (first>98 || (first&3)) return {};
+        const auto tag=s[first];
+        if (tag!=JoinedImage && (tag<0 || tag>=HeapBuffer || tag%8)) return {};
+        for (UINT i=1;i<8;++i) if (s[first+i]!=tag+int(i)) return {};
+        if (tag==JoinedImage) {
+            const auto it=images.find(first);
+            return it!=images.end() ? it->second : ViewSet{};
+        }
+        ViewSet one;
+        one.set(tag/8);
+        return one;
+    }
+
     void Merge(const State& other)
     {
+        // Keep a conditional numeric word only when its defining path
+        // is proven. Never promote descriptors, pending reads or masks.
+        const auto word=[](int x) { return x==Data || x==LoopInput || x==Zero || x==Immediate; };
+        for (size_t i=0;i<s.size();++i) {
+            if (wholeMask[i]!=other.wholeMask[i]) wholeMask[i]=0;
+            const int a=s[i]==Unknown ? wordWhen[i] : 0;
+            const int b=other.s[i]==Unknown ? other.wordWhen[i] : 0;
+            wordWhen[i]=0;
+            if (pendingScalar[i] || other.pendingScalar[i]) continue;
+            if (a && (a==b || word(other.s[i]))) wordWhen[i]=a;
+            else if (b && word(s[i])) wordWhen[i]=b;
+            else if (path && path==-other.path) {
+                if (word(s[i]) && other.s[i]==Unknown) wordWhen[i]=path;
+                if (word(other.s[i]) && s[i]==Unknown) wordWhen[i]=other.path;
+            }
+        }
+        if (path!=other.path) path=0;
+        if (vccVote!=other.vccVote) vccVote=0;
+        nonemptyExec &= other.nonemptyExec;
         for (size_t i=0; i<s.size(); ++i) {
+            // Every incoming edge must define all eight words. A
+            // clobbered half or an absent definition loses identity.
+            if (!(i&3) && (s[i]==JoinedImage || s[i]!=other.s[i]) && s[i]>=0 && other.s[i]>=0) {
+                const auto a=ImageChoices(UINT(i)), b=other.ImageChoices(UINT(i));
+                if (a.any() && b.any()) {
+                    images[UINT(i)]=a|b;
+                    for (int k=0;k<8;++k) {
+                        s[i+k]=JoinedImage+k;
+                        descriptorDefined[i+k]=(std::min)(descriptorDefined[i+k],other.descriptorDefined[i+k]);
+                    }
+                    i+=7;
+                    continue;
+                }
+            }
             descriptorDefined[i]=(std::min)(descriptorDefined[i],other.descriptorDefined[i]);
-            if (s[i] == other.s[i] && (s[i]!=Immediate || literals[i]==other.literals[i])) continue;
-            const auto word = [](int x) { return x==Data || x==Zero || x==Immediate; };
+            if (s[i] == other.s[i] && ((s[i]!=Immediate && s[i]!=LoopInput) ||
+                                       literals[i]==other.literals[i])) continue;
             s[i] = word(s[i]) && word(other.s[i]) ? Data : Unknown;
         }
         // A lane can leave a masked retry loop with a value that the
@@ -70,13 +173,25 @@ struct State {
         uniform &= other.uniform;
         packed &= other.packed;
         zero &= other.zero;
+        if (spills!=other.spills) {
+            // Different identities, or a word absent from one arm,
+            // cannot be restored as either data or a descriptor.
+            auto& joined=EditSpills();
+            for (auto& [key,tag]:joined)
+                if (!other.spills || !other.spills->contains(key) || other.spills->at(key)!=tag)
+                    tag=Unknown;
+            if (other.spills)
+                for (const auto& item:*other.spills) joined.try_emplace(item.first,Unknown);
+            for (const auto& item:joined) conditional.reset(item.first/64);
+        }
         for (size_t i=0;i<pendingBuffer.size();++i) {
             auto& age=pendingBuffer[i];
             const auto incoming=other.pendingBuffer[i];
             if (!age || (incoming && incoming<age)) age=incoming;
         }
         if (knownScc!=other.knownScc) knownScc=-1;
-        if (m0!=other.m0) m0.reset();
+        hasM0 &= other.hasM0;
+        if (!hasM0 || m0!=other.m0) m0.reset();
         pendingScalar |= other.pendingScalar;
         scc &= other.scc;
         uniformScc &= other.uniformScc;
@@ -89,11 +204,11 @@ struct Emitter {
     const native_shader::Program& program;
     ImageProgram& out;
     Bytes code=program.code;
-    SharedEpilogue epilogue;
     ComputeSchedule schedule;
     State state;
     std::map<size_t, State> targets;
     std::bitset<ImageProgram::maxViews> accessed;
+    ViewSet measured;
     std::string body;
     size_t pc = 0;
     bool valid = true, reachable = true, guarded = false, hasStore = false, reduces = false;
@@ -102,25 +217,22 @@ struct Emitter {
     UINT waveSize = 0, threads = 0, snapshots = 0;
     UINT localWords = 0;
     std::array<UINT,256> snapshot{};
-    bool sampled = false, readsCode = false;
-    std::bitset<ImageProgram::maxViews> floatAccess;
+    bool sampled = false, readsCode = false, quadLanes = false;
+    ViewSet imageReads, imageWrites, wideReads, halfAccess;
     size_t blockStart = 0;
-    UINT repeats = 0;
-    std::vector<bool> boundaries;
-    // Some loops branch over their update on entry. A runtime back edge
-    // must name that update exactly and close the innermost loop first.
+    std::map<size_t,UINT> staticPasses;
+    size_t expandedWords=0;
+    // A single latch merges all backedges. Descriptor identity required
+    // on entry must hold on every one of those edges.
     struct Loop {
-        size_t updatePc, header;
-        UINT update;
+        size_t header;
         std::array<int,108> initial;
+        std::array<UINT,108> literals;
         std::bitset<108> required;
+        std::shared_ptr<State::Spills> spills;
     };
     std::vector<Loop> loops;
     bool runtimeLoop = false, firstActive = false;
-    // A loop whose only entry is its first instruction needs a guard
-    // even when no forward branch has been seen yet. Confirm the predicted
-    // edge at decode time so a literal cannot be mistaken for a branch.
-    std::map<size_t,size_t> headers;
     bool exchange = false, ballots = false, earlyExit = false;
 
     void RequireIdentity(UINT reg, UINT count)
@@ -141,19 +253,16 @@ struct Emitter {
     static std::string S(UINT i) { return "s[" + to_string(i) + "]"; }
     static std::string Mask(UINT i) { return "mask[" + to_string(i) + "]"; }
     static std::string Bits(UINT value) { return to_string(value)+"u"; }
-    std::string Read(UINT src, UINT literal)
+    std::string Read(UINT src, UINT literal, UINT needed=UINT_MAX)
     {
+        if (src==124 && state.hasM0) return "m0";
         if (src<106 && state.pendingScalar[src]) { valid=false; return {}; }
-        if (src < 106 && (state.s[src]==Data || state.s[src]==Zero || state.s[src]==Immediate ||
+        if (src < 106 && (state.s[src]==Data || state.s[src]==LoopInput ||
+                          state.s[src]==Zero || state.s[src]==Immediate ||
                           state.s[src]==CodeLow || state.s[src]==CodeHigh)) return S(src);
-        if (src<106 && state.s[src]==static_cast<int>(HeapTexture+src)) {
-            // The native image descriptor carries view-relative dimensions.
-            // Never manufacture its guest base address, format or tile mode.
-            const UINT component=src%4;
-            if (component && state.s[src-component]==static_cast<int>(HeapTexture+src-component)) {
-                RequireIdentity(src-component,4);
-                return S(src);
-            }
+        if (src<106 && state.s[src]>=0 && needed!=UINT_MAX) {
+            auto value=DimensionWord(src,needed);
+            if (!value.empty()) return value;
         }
         if (src >= 256 && src < 512 && !state.pendingBuffer[src-256] &&
             (state.v[src-256] || (masked && state.conditional[src-256]))) return V(src-256);
@@ -163,9 +272,10 @@ struct Emitter {
         valid = false;
         return {};
     }
-    void DefineVector(UINT dst, bool packed)
+    void DefineVector(UINT dst, bool packed, bool laneWrite=false)
     {
-        state.v.set(dst);
+        if (!laneWrite) state.OverwriteSpills(dst,masked);
+        state.v.set(dst,!state.HasSpill(dst));
         state.conditional.reset(dst);
         state.packed.set(dst,packed);
         state.zero.reset(dst);
@@ -180,28 +290,35 @@ struct Emitter {
     }
 
     bool Descriptor(UINT first, UINT count, Kind expected, UINT& index);
+    bool UseView(UINT index, Kind expected);
     static int HeapWord(UINT first, UINT component, bool texture);
     bool ScalarLoad(UINT op);
-    void PublishLoad(UINT data, UINT width, const std::string& value);
+    void PublishLoad(UINT data, UINT width, const std::string& value, bool packed=false);
+    void PublishBuffer(UINT data, UINT width, const std::string& value, UINT format, UINT channels);
     bool DirectDescriptor(UINT base);
     bool DirectBufferLoad(UINT base, UINT data, UINT addr, UINT width, UINT offset,
-                          bool indexed, bool byteOffset);
+                          bool indexed, bool byteOffset, UINT scalar, UINT format, UINT channels);
     bool Buffer(UINT op);
-    bool Sample2D(UINT op, UINT arg);
+    bool SampleImage(UINT op, UINT arg, const ImageShape& shape);
     std::string Lanes(UINT reg);
     bool Swizzle(UINT op);
     bool LocalMemory(UINT op);
     bool DirectImage(UINT op, UINT arg, UINT base);
+    bool HeapImage(UINT base);
+    std::string DimensionWord(UINT src, UINT needed);
+    bool DeclareImage(UINT index, const std::string& handle, std::string& declarations);
     static std::string SwizzleMask(UINT mask);
     bool Image(UINT op);
     bool PermutedBinary(UINT op, UINT dst, UINT src);
     bool Vector(UINT op);
     void EndBlock();
     void BeginBlock(size_t start);
+    bool UniformScc();
     std::string CountMask(UINT src);
+    std::string ScalarWord(UINT src, UINT literal=0);
     bool CloseLoop(size_t target, UINT kind);
-    bool Preheader(size_t target);
-    bool OpenLoop(size_t update, size_t target, UINT instruction, bool induction);
+    bool FoldScalarLoop(size_t edge);
+    bool OpenLoop(size_t target);
     bool Branch(UINT op);
     // GFX10 wave32 predicates occupy one SGPR, including odd SGPRs.
     // Never clobber the independent word next to a saved EXEC mask.
@@ -212,8 +329,33 @@ struct Emitter {
     }
     void DefinePredicate(UINT reg)
     {
+        state.wholeMask[reg]=0;
+        if (reg==106) state.vccVote=0;
         state.s[reg]=Predicate;
         if (waveSize==64) state.s[reg+1]=Predicate;
+    }
+    void WriteExec()
+    {
+        masked=true;
+        state.nonemptyExec=false;
+    }
+    void DefineMaskOperation(UINT dst, UINT kind, UINT a, UINT b)
+    {
+        const auto full=[&](UINT src) { return src==193 || (src==126 && !masked); };
+        const auto identity=[&](UINT src) { return IsPredicate(src) ? state.wholeMask[src] : 0; };
+        int mask=0, vote=0;
+        if ((kind|1u)==11 && ((full(a) && b==128) || (full(b) && a==128))) {
+            mask=vote=static_cast<int>(++temp);
+        } else if ((kind|1u)==15) {
+            // An intersection with narrowed EXEC retains the original
+            // nonzero test only on a proven nonempty incoming edge.
+            if (full(a)) mask=vote=identity(b);
+            else if (full(b)) mask=vote=identity(a);
+            else if (state.nonemptyExec && (a==126 || b==126)) vote=identity(a==126 ? b : a);
+        }
+        DefinePredicate(dst);
+        state.wholeMask[dst]=mask;
+        if (dst==106) state.vccVote=vote;
     }
     std::string PredicateSource(UINT src);
     bool ScalarBinary(UINT op);

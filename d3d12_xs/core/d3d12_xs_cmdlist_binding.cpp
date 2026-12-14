@@ -59,6 +59,18 @@ using namespace cmdlist_binding_detail;
 
 namespace {
 
+// A failed recording may release its active objects. Keep direct and
+// indirect validation failures attributable to the same guest bindings.
+void FormatNativeBindingFailure(
+    const scarlett_compute::ComputeCommandRecording& recording,
+    const scarlett_compute::ComputeCommandRecording::DispatchReport& report,
+    char (&details)[224]) noexcept
+{
+    std::snprintf(details,sizeof(details),"%s computeTitlePso=%p root=%p param=%u",
+                  report.reason,recording.ActiveTitlePso(),
+                  recording.ActiveTitleRoot(),report.failedParamIndex);
+}
+
 void CaptureComputeProbeTargets(ScarlettCommandList& list,
                                 const ScarlettPassProbeCapture::ShaderDigest& digest,
                                 std::span<const TextureViewAccess> views) noexcept
@@ -277,6 +289,52 @@ try {
     return false;
 }
 
+// Publication uses a unified internal dimension while a mirror inspection
+// returns a D3D12 SRV dimension. Compare the exact same kind in both paths.
+struct NativeTextureSrv {
+    TextureViewDimension published;
+    D3D12_SRV_DIMENSION mirror;
+};
+static constexpr NativeTextureSrv NativeSrvShape(translated_shader_cache::NativeView::Kind kind) noexcept
+{
+    using Kind=translated_shader_cache::NativeView::Kind;
+    switch (kind) {
+    case Kind::Texture1D: return {TextureViewDimension::Texture1D,D3D12_SRV_DIMENSION_TEXTURE1D};
+    case Kind::Texture2D: return {TextureViewDimension::Texture2D,D3D12_SRV_DIMENSION_TEXTURE2D};
+    case Kind::Texture3D: return {TextureViewDimension::Texture3D,D3D12_SRV_DIMENSION_TEXTURE3D};
+    case Kind::TextureCube: return {TextureViewDimension::TextureCube,D3D12_SRV_DIMENSION_TEXTURECUBE};
+    case Kind::Texture2DArray: return {TextureViewDimension::Texture2DArray,D3D12_SRV_DIMENSION_TEXTURE2DARRAY};
+    default: return {TextureViewDimension::Unknown,D3D12_SRV_DIMENSION_UNKNOWN};
+    }
+}
+
+// FORMAT uses element addressing. FSSM's typed-buffer entry does not
+// encode the DXGI component width. Validate the published byte stride
+// against the actual format and the arity against the consuming opcode.
+static bool FloatBufferFormat(DXGI_FORMAT format, UINT stride, UINT channels) noexcept
+{
+    const UINT width=srv_backing::TypedBufferElementBytes(format);
+    if (!width || stride!=width) return false;
+    switch (format) {
+    case DXGI_FORMAT_R32_FLOAT: case DXGI_FORMAT_R16_FLOAT:
+    case DXGI_FORMAT_R8_UNORM: case DXGI_FORMAT_R8_SNORM:
+    case DXGI_FORMAT_R16_UNORM: case DXGI_FORMAT_R16_SNORM:
+        return channels==1;
+    case DXGI_FORMAT_R32G32_FLOAT: case DXGI_FORMAT_R16G16_FLOAT:
+    case DXGI_FORMAT_R16G16_UNORM: case DXGI_FORMAT_R16G16_SNORM:
+    case DXGI_FORMAT_R8G8_UNORM: case DXGI_FORMAT_R8G8_SNORM:
+        return channels==2;
+    case DXGI_FORMAT_R32G32B32_FLOAT: case DXGI_FORMAT_R11G11B10_FLOAT:
+        return channels==3;
+    case DXGI_FORMAT_R32G32B32A32_FLOAT: case DXGI_FORMAT_R16G16B16A16_FLOAT:
+    case DXGI_FORMAT_R16G16B16A16_UNORM: case DXGI_FORMAT_R16G16B16A16_SNORM:
+    case DXGI_FORMAT_R8G8B8A8_UNORM: case DXGI_FORMAT_R8G8B8A8_SNORM:
+    case DXGI_FORMAT_R10G10B10A2_UNORM:
+        return channels==4;
+    default: return false;
+    }
+}
+
 // A table argument can span hundreds of descriptors. Validate only the
 // physical slots referenced by this shader, against this recording's lease.
 // A published UAV already provides the format, resource and original stride.
@@ -299,7 +357,9 @@ static bool MatchesNativeViews(
         ComPtr<ID3D12Resource> resource;
         Token token{};
         const bool bufferSrv=view.kind==Kind::Structured || view.kind==Kind::UintSrv;
-        if ((view.kind==Kind::Constants || bufferSrv || view.kind==Kind::Texture2D) &&
+        const auto texture=NativeSrvShape(view.kind);
+        const bool textureSrv=texture.published!=TextureViewDimension::Unknown;
+        if ((view.kind==Kind::Constants || bufferSrv || textureSrv) &&
             !binding_detail::CopyTitleTableBytes(&token,reinterpret_cast<const void*>(address),sizeof(token)))
             return false;
         if (view.kind == Kind::Constants) {
@@ -319,10 +379,13 @@ static bool MatchesNativeViews(
             if (view.kind==Kind::UintSrv) {
                 // A four-byte stride alone cannot distinguish FLOAT from
                 // UINT. Match the actual view and the component mapping.
-                if (desc.Format!=DXGI_FORMAT_R32_UINT || desc.Buffer.StructureByteStride ||
+                const auto encoded=resolved.view.encodedStride;
+                const bool compatible=(encoded&stride_layout::typedSrv) && (view.floatChannels ?
+                    FloatBufferFormat(desc.Format,encoded&~stride_layout::typedSrv,view.floatChannels) :
+                    desc.Format==DXGI_FORMAT_R32_UINT && (encoded&stride_layout::elementBytes)==view.stride);
+                if (!compatible || !desc.Buffer.NumElements || desc.Buffer.StructureByteStride ||
                     desc.Buffer.Flags!=D3D12_BUFFER_SRV_FLAG_NONE ||
-                    desc.Shader4ComponentMapping!=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING ||
-                    (resolved.view.encodedStride&0x3fffffffu)!=view.stride) return false;
+                    desc.Shader4ComponentMapping!=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING) return false;
             } else if (resolved.view.encodedStride!=view.stride ||
                        desc.Format!=DXGI_FORMAT_R32_TYPELESS ||
                        !(desc.Buffer.Flags&D3D12_BUFFER_SRV_FLAG_RAW)) return false;
@@ -334,7 +397,7 @@ static bool MatchesNativeViews(
                             HasResourceAccessFlag(b.flags, ResourceAccessFlags::ReadSrv);
                     })) return false;
             }
-        } else if (view.kind == Kind::Texture2D) {
+        } else if (textureSrv) {
             // The live title slot can still be lazy after publication.
             // Prefer the immutable view retained by this exact GPU lease.
             if (lease && lease->ResourceAccessSummary()) {
@@ -342,17 +405,18 @@ static bool MatchesNativeViews(
                 const auto it = std::find_if(entries.begin(), entries.end(),
                     [i](const auto& view) { return view.slot == i; });
                 if (it != entries.end() && it->viewKnown) {
-                    if (!it->resource || it->isUav || it->viewDimension != TextureViewDimension::Texture2D ||
+                    if (!it->resource || it->isUav || it->viewDimension != texture.published ||
                         srv_backing::IsIntegerUmaSrvFormat(it->viewFormat)) return false;
                     continue;
                 }
             }
             D3D12_SHADER_RESOURCE_VIEW_DESC desc{};
             bridge.InspectCpuMirrorSrv(token, desc, resource);
-            if (!resource || desc.ViewDimension != D3D12_SRV_DIMENSION_TEXTURE2D ||
+            if (!resource || desc.ViewDimension != texture.mirror ||
                 srv_backing::IsIntegerUmaSrvFormat(desc.Format)) return false;
         } else if (view.kind == Kind::Line || view.kind == Kind::Surface ||
-                   view.kind == Kind::Volume || view.kind == Kind::BufferUav || view.kind == Kind::UintUav) {
+                   view.kind == Kind::Volume || view.kind == Kind::SurfaceArray ||
+                   view.kind == Kind::BufferUav || view.kind == Kind::UintUav) {
             D3D12_UNORDERED_ACCESS_VIEW_DESC desc{};
             UINT stride=0;
             // Selection belongs to this dispatch, including when the table
@@ -401,10 +465,13 @@ static bool MatchesNativeViews(
                         !selectAlternate()) return mismatch("uint-raw-store");
                     continue;
                 }
-                if (desc.ViewDimension!=D3D12_UAV_DIMENSION_BUFFER || desc.Format!=DXGI_FORMAT_R32_UINT ||
+                const bool compatible=view.floatChannels ?
+                    FloatBufferFormat(desc.Format,stride,view.floatChannels) :
+                    desc.Format==DXGI_FORMAT_R32_UINT && (stride&0x3fffffffu)==view.stride;
+                if (desc.ViewDimension!=D3D12_UAV_DIMENSION_BUFFER || !compatible ||
                     desc.Buffer.StructureByteStride || desc.Buffer.CounterOffsetInBytes ||
-                    desc.Buffer.Flags!=D3D12_BUFFER_UAV_FLAG_NONE || !desc.Buffer.NumElements ||
-                    (stride&0x3fffffffu)!=view.stride) return mismatch("uint-buffer");
+                    desc.Buffer.Flags!=D3D12_BUFFER_UAV_FLAG_NONE || !desc.Buffer.NumElements)
+                    return mismatch("typed-buffer");
                 continue;
             }
             if (view.kind==Kind::BufferUav) {
@@ -421,9 +488,10 @@ static bool MatchesNativeViews(
                 continue;
             }
             const auto dim = view.kind == Kind::Line ? D3D12_UAV_DIMENSION_TEXTURE1D :
+                             view.kind == Kind::SurfaceArray ? D3D12_UAV_DIMENSION_TEXTURE2DARRAY :
                              view.kind == Kind::Surface ? D3D12_UAV_DIMENSION_TEXTURE2D :
                                                          D3D12_UAV_DIMENSION_TEXTURE3D;
-            if (view.kind==Kind::Surface && !view.uint4 && desc.ViewDimension==dim &&
+            if ((view.kind==Kind::Surface || view.uint4) && desc.ViewDimension==dim &&
                 desc.Format==DXGI_FORMAT_R32_UINT) {
                 if (!selectAlternate()) return mismatch("image-uint-store");
                 continue;
@@ -444,27 +512,42 @@ static bool MatchesNativeViews(
 static bool MatchesNativeArguments(
     const translated_shader_cache::TranslatedComputePlan& plan,
     const scarlett_compute::RootSignatureCatalog::Entry& root,
-    const scarlett_compute::ComputeCommandRecording& recording) noexcept
+    const scarlett_compute::ComputeCommandRecording& recording, UINT& failedSlot) noexcept
 {
     using Kind=translated_shader_cache::NativeView::Kind;
     if (!plan.RequiresNativeViews() || plan.cs.userData.empty() || !plan.rootDescriptors.empty())
         return false;
+    // Preserve the guest argument that failed, before a rejected list
+    // releases its staged root and descriptor tables.
+    const auto reject=[&](const char* reason,UINT slot,UINT ordinal=UINT_MAX,
+                          UINT expected=UINT_MAX,UINT actual=UINT_MAX) {
+        failedSlot=slot;
+        if (TraceEnabled()) {
+            const auto table=recording.GetStagedTable(slot);
+            const auto* param=slot<root.params.size() ? &root.params[slot] : nullptr;
+            Trace("[pc_compat][native-root] pso=%p root=%p reason=%s slot=%u param=%u "
+                  "ranges=%u bound=%u handle=0x%llX ordinal=%u expected=%u actual=%u",
+                  recording.ActiveTitlePso(),recording.ActiveTitleRoot(),reason,slot,
+                  param ? UINT(param->type) : UINT_MAX,param ? UINT(param->ranges.size()) : 0u,
+                  UINT(table.bound),table.titleHandle,ordinal,expected,actual);
+        }
+        return false;
+    };
     for (const auto& arg:plan.cs.userData) {
         if (arg.rootKind==translated_shader_cache::kRootKindTable) {
             const auto table=recording.GetStagedTable(arg.slot);
-            if (!root.AcceptsDescriptorTable(arg.slot) || !table.bound || !table.titleHandle) return false;
+            if (!root.AcceptsDescriptorTable(arg.slot)) return reject("table-type",arg.slot);
+            if (!table.bound || !table.titleHandle) return reject("table-missing",arg.slot);
         } else if (arg.rootKind==translated_shader_cache::kRootKindConstants) {
-            const UINT32* data=nullptr;
-            UINT count=0;
             if (!root.Accepts32BitConstants(arg.slot,1,arg.dword) ||
-                !recording.TryGetStagedConstantsPadded(arg.slot,data,count) || !data ||
-                arg.dword>=count) return false;
-        } else return false;
+                !recording.HasStagedConstant(arg.slot,arg.dword)) return reject("constant",arg.slot,arg.dword);
+        } else return reject("argument",arg.slot);
     }
     for (const auto& view:plan.nativeViews) {
-        if (!root.AcceptsDescriptorTable(view.table)) return false;
+        if (!root.AcceptsDescriptorTable(view.table)) return reject("view-type",view.table);
         const auto expected=view.kind==Kind::Constants ? D3D12_DESCRIPTOR_RANGE_TYPE_CBV :
-            (view.kind==Kind::Structured || view.kind==Kind::UintSrv || view.kind==Kind::Texture2D) ?
+            (view.kind==Kind::Structured || view.kind==Kind::UintSrv ||
+             NativeSrvShape(view.kind).published!=TextureViewDimension::Unknown) ?
             D3D12_DESCRIPTOR_RANGE_TYPE_SRV : D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
         UINT64 end=0;
         bool found=false;
@@ -473,10 +556,11 @@ static bool MatchesNativeArguments(
             const UINT64 first=offset==D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND ? end : offset;
             end=first+range.numDescriptors;
             if (view.ordinal<first || view.ordinal>=end) continue;
-            if (found || range.rangeType!=expected) return false;
+            if (found || range.rangeType!=expected)
+                return reject(found ? "overlap" : "range-type",view.table,view.ordinal,expected,range.rangeType);
             found=true;
         }
-        if (!found) return false;
+        if (!found) return reject("range-missing",view.table,view.ordinal,expected);
     }
     return true;
 }
@@ -494,8 +578,8 @@ bool TryRecordTranslatedComputeOptimized(
     using Outcome = Rec::DispatchOutcome;
     // Report why recording could not start, separately from a rejected
     // view during recording. Preserve the original failure HRESULT.
-    const auto unavailable=[&](const char* reason) {
-        outReport={Outcome::StrictRejected,E_FAIL,reason};
+    const auto unavailable=[&](const char* reason,UINT slot=UINT_MAX) {
+        outReport={Outcome::StrictRejected,E_FAIL,reason,slot};
         return true;
     };
     if (!self || !self->desktop) return unavailable("translated-no-command-list");
@@ -507,9 +591,11 @@ bool TryRecordTranslatedComputeOptimized(
     if (!activePso->translatedPlan || !activePso->translatedRoot || !activePso->root)
         return unavailable("translated-incomplete-plan");
     if (!activeRoot || !activeRoot->root) return unavailable("translated-no-bound-root");
-    if (activePso->root.Get()!=activeRoot->root.Get() &&
-        !MatchesNativeArguments(*activePso->translatedPlan,*activeRoot,self->computeRecording))
-        return unavailable("translated-root-mismatch");
+    if (activePso->root.Get()!=activeRoot->root.Get()) {
+        UINT failedSlot=UINT_MAX;
+        if (!MatchesNativeArguments(*activePso->translatedPlan,*activeRoot,self->computeRecording,failedSlot))
+            return unavailable("translated-root-mismatch",failedSlot);
+    }
 
     ID3D12GraphicsCommandList* const desktop = self->desktop.Get();
     const pc_compat::ScarlettDescriptorBridge* const descriptors = self->descriptors.get();
@@ -625,6 +711,9 @@ bool TryRecordTranslatedComputeOptimized(
     // Always run the resource preparation and write-publication path. The
     // descriptor bridge owns immutable leases; do not replay a dispatch snapshot.
     ID3D12DescriptorHeap* fallbackSamplerHeap = nullptr;
+    if (!plan.nativeSamplerSlots.empty() && (!descriptors ||
+        !descriptors->PrepareDirectSamplers(state.samplerHeap,plan.nativeSamplerSlots)))
+        return rejectDispatch("translated-missing-direct-sampler", &counters.skippedUnresolvedTable);
     if (!state.samplerHeap) {
         ID3D12Device* dev = resolveCtx.desktopDevice;
         ComPtr<ID3D12Device> fallbackDev;
@@ -3359,12 +3448,8 @@ void ScarlettCommandList::DispatchCommon(
         TraceSampledComputeSkipDiagnostic(Slot, self, report, caller);
     }
     if (activeComputePso->translatedPlan && activeComputePso->translatedPlan->RequiresNativeViews()) {
-        // The generic failure wrapper may have already released its PSO.
-        // Preserve the actual compute identity and the failing root slot.
         char details[224]{};
-        std::snprintf(details,sizeof(details),"%s computeTitlePso=%p root=%p param=%u",
-                      report.reason,self->computeRecording.ActiveTitlePso(),
-                      self->computeRecording.ActiveTitleRoot(),report.failedParamIndex);
+        FormatNativeBindingFailure(self->computeRecording,report,details);
         self->RecordFailure("DispatchX: native resource binding rejected", Slot, caller, report.status,
                             threadGroupCountX, threadGroupCountY, threadGroupCountZ, details);
         return;
@@ -3493,9 +3578,12 @@ bool ScarlettCommandList::TryRecordTranslatedIndirectCompute(
                 static_cast<unsigned long long>(sample));
         }
     }
-    if (activeComputePso->translatedPlan->RequiresNativeViews())
+    if (activeComputePso->translatedPlan->RequiresNativeViews()) {
+        char details[224]{};
+        FormatNativeBindingFailure(computeRecording,report,details);
         RecordFailure("ExecuteIndirectX: native resource binding rejected", 0x1E8, _ReturnAddress(),
-                      report.status, maxCount, 0, 0, report.reason);
+                      report.status, maxCount, 0, 0, details);
+    }
     // Drop only this indirect compute workload on transient resource/descriptor
     // rejection; TryRecordTranslatedExecuteIndirect records the skip without poisoning.
     return false;

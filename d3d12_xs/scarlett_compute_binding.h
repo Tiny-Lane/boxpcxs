@@ -605,6 +605,13 @@ public:
     StagedTableView GetStagedTable(UINT rootParamIndex) const noexcept;
     StagedRootDescView GetStagedRootDescriptor(UINT rootParamIndex) const noexcept;
     bool TryGetStagedConstantsPadded(UINT rootParamIndex, const UINT32*& outPtr, UINT& outCount) const noexcept;
+    // A different guest root must prove each physical argument, including
+    // words below a higher staged offset. A padded zero is not such proof.
+    bool HasStagedConstant(UINT rootParamIndex, UINT dword) const noexcept
+    {
+        UINT32 ignored=0;
+        return stagedConstants_.TryGetWrittenDword(rootParamIndex,dword,ignored);
+    }
     bool HasAnyStagedRootBinding() const noexcept;
 
     bool PrepareTranslatedUmaPoolBarriers(

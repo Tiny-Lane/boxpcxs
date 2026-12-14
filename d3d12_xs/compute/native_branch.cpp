@@ -15,9 +15,32 @@ void Emitter::BeginBlock(size_t start)
     guarded=true;
 }
 
+bool Emitter::UniformScc()
+{
+    if (!state.scc) return false;
+    if (state.uniformScc) return true;
+    // Logical mask instructions retain a per-lane predicate until a
+    // scalar consumer needs the nonzero bit. The rendezvous is global,
+    // but parked waves must keep their own pending SCC definition.
+    EndBlock();
+    reduces=true;
+    const auto vote="vote"+to_string(temp++);
+    body+="bool "+vote+"=anyLane(scc,lane);\n";
+    BeginBlock(pc-1);
+    body+="scc="+vote+";\n";
+    state.uniformScc=true;
+    return true;
+}
+
 std::string Emitter::CountMask(UINT src)
 {
-    if (waveSize!=64 || threads%64) { valid=false; return {}; }
+    if (program.resources && out.directRegister==UINT_MAX && (waveSize==32 || threads<=32)) {
+        // One host wave supplies exactly one guest mask, even at an
+        // odd SGPR. No group scratch or cross-wave barrier is necessary.
+        const auto name="ballot"+to_string(temp++);
+        body+="uint2 "+name+"=uint2(WaveActiveBallot("+PredicateSource(src)+").x,0u);\n";
+        return name;
+    }
     ballots=true;
     EndBlock();
     const auto name="ballot"+to_string(temp++);
@@ -28,111 +51,107 @@ std::string Emitter::CountMask(UINT src)
 
 bool Emitter::CloseLoop(size_t target, UINT kind)
 {
-    const bool vcc=kind==6 || kind==7;
-    if (schedule.Active()) {
-        if (kind!=2 || loops.empty() || loops.back().header!=target ||
-            headers.at(target)!=pc-1) return false;
-        EndBlock();
-        const auto& loop=loops.back();
-        for (UINT i=0;i<106;++i)
-            if (loop.required[i] && state.s[i]!=loop.initial[i]) return false;
-        const auto id=to_string(target);
-        body+="repeat"+id+"=jump<="+to_string(pc-1)+"u;"
-              "if(repeat"+id+")jump="+id+"u;}while(groupAny(repeat"+id+",lane));\n";
-        loops.pop_back();
-        reachable=false;
-        return true;
-    }
-    if (loops.empty() || target!=loops.back().updatePc ||
-        (vcc ? !IsPredicate(106) : !state.scc)) return false;
-    const Loop edge=loops.back();
-    const bool predicate=(edge.update>>16)==0x87fe;
-    // The loop either removes completed lanes from a saved EXEC or
-    // compares a scalar countdown with zero. Reject other back edges.
-    UINT prev=0, prior=0;
-    if (pc<3 || !ReadPod(code,(pc-2)*4,prev) ||
-        !ReadPod(code,(pc-3)*4,prior)) return false;
-    if (!edge.update) {
-        if (headers.at(target)!=pc-1 || (!vcc && kind!=4)) return false;
-    } else if (predicate) {
-        const UINT mask=(edge.update>>8)&255;
-        if (kind!=5 || prev!=(0x8a807e00u|(mask<<16)|mask)) return false;
-    } else {
-        const UINT counter=prev&255;
-        if (kind!=4 || (prev>>8)!=0xbf0680 || counter>=106 ||
-            prior!=(0x8100c100u|(counter<<16)|counter)) return false;
-    }
+    if (kind!=2 || loops.empty() || loops.back().header!=target ||
+        schedule.loops.at(target)!=pc-1) return false;
     EndBlock();
-    // Every host wave participates in the vote. A finished guest wave
-    // parks at the exit PC while its peers continue their own work.
-    const auto id=to_string(edge.header);
-    body+="bool take"+id+"=anyLane("+(vcc ? "mask[106]" : "scc")+",lane);\n";
-    body+="repeat"+id+"=jump<="+to_string(pc-1)+"u&&"+(kind&1 ? "" : "!")+"take"+id+";\n";
-    body+="if(repeat"+id+"){\n";
-    State exit=state;
-    if (edge.update && !ScalarBinary(edge.update)) return false;
-    for (UINT i=0;i<106;++i) if (edge.required[i] && state.s[i]!=edge.initial[i]) return false;
-    state=exit;
-    state.knownScc=-1;
-    body+="jump="+id+"u;}else{jump=max(jump,"+to_string(pc)+"u);}\n";
-    body+="}while(groupAny(repeat"+id+",lane));\n";
+    const auto& loop=loops.back();
+    for (UINT i=0;i<106;++i) {
+        if (!loop.required[i]) continue;
+        // A descriptor can already be pending on entry, then retire at
+        // a wait in the loop. Check readiness at the consuming operation.
+        if (state.s[i]!=loop.initial[i]) return false;
+        if (state.s[i]==LoopInput && state.literals[i]!=loop.literals[i]) return false;
+    }
+    // A lane used to restore a descriptor must still refer to the same
+    // table word when the next iteration starts.
+    if (loop.spills!=state.spills &&
+        (!loop.spills || !state.spills || *loop.spills!=*state.spills)) return false;
+    // Every lane executes the latch, including waves parked at an exit
+    // or skipping this loop altogether. Only backedges reset their PC.
+    const auto id=to_string(target);
+    body+="repeat"+id+"=jump<="+to_string(pc-1)+"u;"
+          "if(repeat"+id+")jump="+id+"u;}while(groupAny(repeat"+id+",lane));\n";
     loops.pop_back();
-    blockStart=pc;
+    reachable=false;
     return true;
 }
 
-bool Emitter::Preheader(size_t target)
+// Reuse the scalar emitter for proof of a bounded, constant SCC cycle.
+// This probe is isolated from the output and accepts only arithmetic
+// SOP2 / SOPC. A dynamic condition goes through the ordinary CFG.
+bool Emitter::FoldScalarLoop(size_t edge)
 {
-    const size_t start=pc;
-    size_t update=0;
-    UINT instruction=0;
-    while (pc<target) {
-        boundaries[pc]=true;
-        const UINT word=Next();
-        if ((word>>16)==0xbf80) continue;
-        if (instruction) return false;
-        update=pc-1;
-        instruction=word;
-    }
-    if (!instruction) return true;
-    const UINT reg=instruction&255;
-    const UINT step=(instruction>>8)&255;
-    const bool add=(instruction>>23)==0x102 && reg<106 && ((instruction>>16)&127)==reg;
-    // Constant updates such as -4 select a different group of VGPRs
-    // through M0 on each pass. Keep the proven unroll path for them.
-    UINT value=0;
-    if (add && step!=129 && state.Constant(reg,0,value) && state.Constant(step,0,value) && step!=255) {
-        blockStart=start;
+    if (guarded || !targets.empty() || !loops.empty() || earlyExit) return true;
+    UINT op=0;
+    if (!ReadPod(code,edge*4,op)) return false;
+    Emitter trial{program,out};
+    trial.code=code;
+    trial.state=state;
+    trial.temp=temp;
+    trial.waveSize=waveSize;
+    for (unsigned pass=0;pass<64;++pass) {
+        trial.pc=pc;
+        while (trial.pc<edge) {
+            const auto start=trial.pc;
+            const UINT word=trial.Next();
+            if (word>>23!=0x17e && (word>>30!=2 || word>>28==11)) return true;
+            // A descriptor operand could publish a resource use during
+            // probing. Restrict this pass to actual scalar constants.
+            UINT bits=0;
+            if (!trial.state.Constant(word&255,0,bits) ||
+                !trial.state.Constant((word>>8)&255,0,bits)) return true;
+            if (!trial.Instruction(word) || !trial.valid || !schedule.Consumed(start,trial.pc) ||
+                trial.masked || trial.ballots || trial.reduces || !trial.state.uniformScc) return true;
+        }
+        if (trial.pc!=edge || !trial.state.scc || trial.state.knownScc<0) return true;
+        if (body.size()+trial.body.size()>440000) return false;
+        if (trial.state.knownScc==int((op>>16)&1)) continue;
+        body+=trial.body;
+        state=std::move(trial.state);
+        temp=trial.temp;
+        pc=schedule.loops.at(pc)+1;
+        blockStart=pc;
         return true;
     }
-    const bool induction=add && step==129;
-    const bool predicate=(instruction>>16)==0x87fe;
-    if (!predicate && !induction) return false;
-    if (induction && state.s[reg]!=Data && state.s[reg]!=Immediate && state.s[reg]!=Zero)
-        return false;
-    return OpenLoop(update,target,instruction,induction);
+    // An always-taken constant branch must not become an infinite GPU loop.
+    return false;
 }
 
-bool Emitter::OpenLoop(size_t update, size_t target, UINT instruction, bool induction)
+bool Emitter::OpenLoop(size_t target)
 {
-    if (loops.size()>=8 || waveSize!=64) return false;
+    // The loop latch votes once per guest wave. Wave32 uses the host
+    // ballot directly, wave64 joins both halves through group memory.
+    // In either case groupAny keeps exited waves parked at barriers.
+    if (loops.size()>=8) return false;
     EndBlock();
-    // The update is physically before the header but runs only on
-    // subsequent visits. Guard effects even if the first visit is full.
-    if ((instruction>>16)==0x87fe) masked=true;
+    // An EXEC write can be ordered after all vector operations on the
+    // first pass and reach their inputs on every subsequent pass.
+    WriteExec();
+    // A definition in a later dynamic iteration cannot prove which
+    // scalar words a previous iteration supplied to the header.
+    state.path=state.vccVote=0;
+    state.wholeMask.fill(0);
+    state.wordWhen.fill(0);
     runtimeLoop=reduces=true;
-    loops.push_back({update,target,instruction,state.s,{}});
     body+="bool repeat"+to_string(target)+";[loop] do{\n";
     // A register carried around the loop can change after its first
     // iteration. Refrain from folding its initial numeric value.
     for (size_t i=0;i<state.s.size();++i) {
         // Zero is also the upper word of a table address. Preserve
         // that identity, but never fold a zero-initialized counter.
-        const bool tableHigh=i && (state.s[i-1]<=Table || state.s[i-1]==ResourceHeap);
-        if (state.s[i]==Immediate || (state.s[i]==Zero && !tableHigh)) state.s[i]=Data;
+        // Both direct heaps have the same two-word base identity as a descriptor table.
+        const bool tableHigh=i && (state.s[i-1]<=Table || state.s[i-1]==ResourceHeap ||
+                                   state.s[i-1]==SamplerHeap);
+        // An incoming literal can still describe a static sampler.
+        // LoopInput is a runtime word for arithmetic. A sampler relying
+        // on it requires the same definition at every latch.
+        if (state.s[i]==Immediate || (state.s[i]==Zero && !tableHigh)) state.s[i]=LoopInput;
     }
-    if (induction) state.s[instruction&255]=Data;
+    loops.push_back({target,state.s,state.literals,{},state.spills});
+    state.uniformScc=false;
     state.knownScc=-1;
+    state.uniform.reset();
+    state.zero.reset();
     state.m0.reset();
     blockStart=target;
     return valid;
@@ -140,36 +159,38 @@ bool Emitter::OpenLoop(size_t update, size_t target, UINT instruction, bool indu
 
 bool Emitter::Branch(UINT op)
 {
-    if (targets.empty() && loops.empty() && headers.empty() && threads<=waveSize)
-        epilogue.Arrange(code,pc,op);
-    if (!epilogue.Rebase(pc,op)) return false;
     const UINT kind = (op>>16)&127;
     if (op&0x8000) {
         // Expand loops with a constant SCC and resolved joins. Each
         // pass re-evaluates the induction SGPR and any M0-relative reads.
-        // Other back edges must match a checked structured loop.
+        // All runtime backedges point at a scheduler-generated latch.
         const size_t delta=65536-(op&65535);
-        if (delta<=pc && !loops.empty() && pc-delta==loops.back().updatePc)
-            return CloseLoop(pc-delta,kind);
-        if ((kind!=4 && kind!=5) || state.knownScc<0 ||
-            delta>pc || !boundaries[pc-delta]) return false;
-        if (pc-delta<blockStart && (!loops.empty() || !targets.empty() || earlyExit)) return false;
+        if (delta>pc) return false;
+        if (schedule.Active()) return CloseLoop(pc-delta,kind);
+        if ((kind!=4 && kind!=5) || state.knownScc<0) return false;
         if (state.knownScc==int(kind&1)) {
-            if (++repeats>64) return false;
+            // Bound each induction independently. A nested reduction
+            // can finish many short inner loops in one outer loop.
+            // Also cap total expanded code, including no-op instructions.
+            if (++staticPasses[pc]>64 || (expandedWords+=delta)>262144) return false;
             if (pc-delta<blockStart) {
                 EndBlock();
-                // A forward jump taken in the previous iteration
-                // must not suppress the next iteration's first block.
-                body+="jump="+to_string(pc-delta)+"u;\n";
+                // Reset only participants. Waves parked beyond this
+                // latch by an outer conditional keep their exit PC.
+                body+="if(jump<="+to_string(pc-1)+"u)jump="+to_string(pc-delta)+"u;\n";
             }
             pc-=delta;
-        }
+        } else staticPasses.erase(pc);
         return true;
     }
     const size_t target = pc+(op&65535);
     if (target>=code.size()/4) return false;
     if (!schedule.Active() && kind==2 && (targets.empty() || targets.begin()->first>target)) {
-        return Preheader(target);
+        // In an unrolled M0 cycle the initial edge skips the induction
+        // block. Decode has already validated it and every entry into it.
+        blockStart=pc;
+        pc=target;
+        return true;
     }
     std::string test;
     if (kind>=4 && kind<=9) {
@@ -179,16 +200,35 @@ bool Emitter::Branch(UINT op)
         // independently branching guest waves, but all host lanes must
         // still encounter the same sequence of group barriers.
         EndBlock();
-        reduces = true;
-        const auto vote = "vote"+to_string(temp++);
-        const auto predicate = kind<6 ? "scc" : kind<8 ? "mask[106]" : "active";
-        body += "bool "+vote+"=anyLane("+predicate+",lane);\n";
+        // Arithmetic writes a whole-wave SCC. Only a mask result,
+        // EXEC or VCC needs a reduction across host wave halves.
+        std::string vote="scc";
+        if (kind>=6 || !state.uniformScc) {
+            reduces=true;
+            vote="vote"+to_string(temp++);
+            const auto predicate=kind<6 ? "scc" : kind<8 ? "mask[106]" : "active";
+            body+="bool "+vote+"=anyLane("+predicate+",lane);\n";
+        }
         if (!targets.empty() || !loops.empty() || earlyExit) body += "if(jump<="+to_string(pc-1)+"u) ";
         test = kind&1 ? vote : "!"+vote;
     } else if (kind!=2) return false;
     blockStart=pc;
-    auto [pending, fresh] = targets.emplace(target,state);
-    if (!fresh) pending->second.Merge(state);
+    if (kind==8 || kind==9 || ((kind==6 || kind==7) && state.vccVote)) {
+        State taken=state;
+        if (kind>=8) {
+            taken.nonemptyExec=kind==9;
+            state.nonemptyExec=kind==8;
+        } else {
+            const int condition=kind==7 ? state.vccVote : -state.vccVote;
+            taken.Narrow(condition);
+            state.Narrow(-condition);
+        }
+        auto [pending,fresh]=targets.try_emplace(target,std::move(taken));
+        if (!fresh) pending->second.Merge(taken);
+    } else {
+        auto [pending,fresh]=targets.try_emplace(target,state);
+        if (!fresh) pending->second.Merge(state);
+    }
     if (!test.empty()) body += "if ("+test+") ";
     body += "jump="+to_string(target)+"u;\n";
     EndBlock();

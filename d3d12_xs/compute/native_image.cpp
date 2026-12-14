@@ -2,27 +2,16 @@
 
 namespace pc_compat::compute_detail::rdna {
 
-// A descriptor's type is known when its table is resolved, after DXC and
-// PSO creation. As in LARP's guarded buffer lowering, instantiate each
-// handle only on the branch where the bound view has that exact class.
-// Mixed accesses use the primary type unconditionally.
-static std::string StoreHelper(const View& view, size_t index, const std::string& handle)
+// The live descriptor selects a typed or raw buffer at dispatch time.
+static std::string BufferStoreHelper(const View& view, size_t index, const std::string& handle)
 {
-    const bool buffer=view.kind==Kind::UintUav;
-    std::string code="void writeView"+to_string(index)+
-                     (buffer ? "(uint x){" : "(uint2 p,uint4 x){");
+    std::string code="void writeView"+to_string(index)+"(uint x){";
     if (view.alternateUav) {
-        code+="[branch]if((viewMask"+to_string(index/32)+"&"+to_string(1u<<(index%32))+"u)!=0u){";
-        if (buffer)
-            code+="RWByteAddressBuffer raw="+handle+";uint n;raw.GetDimensions(n);if(n>=4u)raw.Store(0u,x);";
-        else
-            code+="RWTexture2D<uint> dstUint="+handle+";dstUint[p]=x.x;";
-        code+="}else{";
+        code+="[branch]if((viewMask"+to_string(index/32)+"&"+to_string(1u<<(index%32))+"u)!=0u){"
+              "RWByteAddressBuffer raw="+handle+";uint n;raw.GetDimensions(n);if(n>=4u)raw.Store(0u,x);"
+              "}else{";
     }
-    if (buffer)
-        code+="RWBuffer<uint> typed="+handle+";uint n;typed.GetDimensions(n);if(n!=0u)typed[0u]=x;";
-    else
-        code+="RWTexture2D<float4> color="+handle+";color[p]=asfloat(x);";
+    code+="RWBuffer<uint> typed="+handle+";uint n;typed.GetDimensions(n);if(n!=0u)typed[0u]=x;";
     return code+(view.alternateUav ? "}}\n" : "}\n");
 }
 
@@ -59,26 +48,11 @@ bool Emitter::Run(UINT config, UINT wave)
     }
     bool ended = false;
     out.rejection={"schedule"};
-    if (!schedule.Arrange(code)) return false;
+    const bool waveLds=localWords && threads<=waveSize;
+    if (!schedule.Arrange(code,waveLds)) return false;
     out.rejection={"control-flow"};
-    headers=schedule.loops;
-    boundaries.resize(code.size()/4);
-    // The direct forms use VCC or a scalar sentinel comparison.
-    // Preheaders with a separate update are handled by Preheader.
-    for (size_t i=1; !schedule.Active() && i<boundaries.size(); ++i) {
-        UINT word=0, prev=0;
-        if (!ReadPod(code,i*4,word) || !(word&0x8000)) continue;
-        const UINT kind=word>>16, distance=65536-(word&65535);
-        if (distance<=1 || distance>i+1) continue;
-        if (kind==0xbf84) {
-            if (!ReadPod(code,(i-1)*4,prev)) return false;
-            if ((prev>>8)!=0xbf06c1 && !IsCounterLoop(code,i+1-distance,i)) continue;
-        } else if (kind!=0xbf86 && kind!=0xbf87) continue;
-        headers.emplace(i+1-distance,i);
-    }
     while (pc<code.size()/4) {
         const auto start = pc;
-        boundaries[start]=true;
         if (!targets.empty() && targets.begin()->first<pc) return false;
         const auto next = targets.find(pc);
         if (next!=targets.end()) {
@@ -86,18 +60,21 @@ bool Emitter::Run(UINT config, UINT wave)
             // path spills it and restores both halves with READLANE.
             // Reconstruct the predicate inside the fall-through guard,
             // before merging, so the bypassed wave keeps its original mask.
-            if (reachable && guarded && waveSize==64) {
+            if (reachable && guarded) {
                 const auto& incoming=next->second.s;
-                for (UINT i=0;i<106;i+=2) {
-                    if (incoming[i]!=Predicate || incoming[i+1]!=Predicate ||
-                        state.s[i]!=Data || state.s[i+1]!=Data ||
-                        state.pendingScalar[i] || state.pendingScalar[i+1]) continue;
+                for (UINT i=0;i<106;i+=waveSize/32) {
+                    if (incoming[i]!=Predicate || state.s[i]!=Data || state.pendingScalar[i]) continue;
+                    if (waveSize==64 && (incoming[i+1]!=Predicate || state.s[i+1]!=Data ||
+                                         state.pendingScalar[i+1])) continue;
                     body+=Mask(i)+"="+PredicateSource(i)+";\n";
-                    state.s[i]=state.s[i+1]=Predicate;
+                    DefinePredicate(i);
                 }
             }
             EndBlock();
-            if (pc==epilogue.join && localWords)
+            // A single guest wave can span two host waves. At a join,
+            // complete the LDS writes of either predecessor before a
+            // peer in the other half of the wave consumes those words.
+            if (waveLds && (!program.resources || threads>32))
                 body+="GroupMemoryBarrierWithGroupSync();\n";
             if (reachable) state.Merge(next->second);
             else state=next->second;
@@ -105,7 +82,14 @@ bool Emitter::Run(UINT config, UINT wave)
             reachable=true;
             blockStart=pc;
         }
-        if (headers.contains(pc) && !OpenLoop(pc,pc,0,false)) return false;
+        if (schedule.loops.contains(pc)) {
+            const auto edge=schedule.scalarEdges.find(pc);
+            if (edge!=schedule.scalarEdges.end()) {
+                if (!FoldScalarLoop(edge->second)) return false;
+                if (pc!=start) continue;
+            }
+            if (!OpenLoop(pc)) return false;
+        }
         const UINT op = Next();
         if (ended) {
             // A counted data block may follow a second S_ENDPGM.
@@ -137,8 +121,7 @@ bool Emitter::Run(UINT config, UINT wave)
         // is uniform across a wave, including VCCZ and VCCNZ.
         BeginBlock(start);
         if (!Instruction(op) || !valid || !schedule.Consumed(start,pc) || body.size()>440000) {
-            const bool reordered=schedule.Active() || !epilogue.storage.empty();
-            out.rejection={reordered ? "scheduled-instruction" : "instruction",start,op};
+            out.rejection={schedule.Active() ? "scheduled-instruction" : "instruction",start,op};
             return false;
         }
     }
@@ -147,17 +130,29 @@ bool Emitter::Run(UINT config, UINT wave)
         sampled!=!out.samplerBindings.empty() ||
         std::any_of(out.samplerBindings.begin(),out.samplerBindings.end(),
                     [](const auto& binding){return !binding.referenced;})) return false;
-    // Each group-index range of 64 lanes has a separate vote. The
-    // third barrier protects readers from resets by the next vote.
-    const bool groupVote = reduces && wave==64 && x*y*z>32;
+    // A reflected program requests [WaveSize(32)]. With two physical
+    // halves, publish one ballot per host wave. The second barrier keeps
+    // a later vote from reusing the slots while a peer is reading.
+    const bool pinned=program.resources && out.directRegister==UINT_MAX;
+    const bool groupVote=reduces && (!pinned || (wave==64 && threads>32));
+    const bool groupLoop=runtimeLoop && threads>wave;
     const UINT waves=(threads+wave-1)/wave;
-    if (localWords+snapshots*threads+(groupVote ? waves : 0)+
-        (exchange ? threads : 0)+(ballots ? 2*waves : 0)+
-        (firstActive ? waves+threads : 0)+UINT(runtimeLoop)>8192) return false;
-    if (groupVote) {
+    const UINT hostWaves=(threads+31)/32;
+    const UINT voteWords=groupVote ? (pinned ? hostWaves : waves) : 0;
+    const UINT ballotWords=ballots ? (pinned ? hostWaves : 2*waves) : 0;
+    if (localWords+snapshots*threads+voteWords+ballotWords+(exchange ? threads : 0)+
+        (firstActive ? waves+threads : 0)+UINT(groupLoop)>8192) return false;
+    if (groupVote && pinned) {
         out.source =
-            "groupshared uint votes["+to_string((x*y*z+63)/64)+"];\n"
-            "bool anyLane(bool p,uint i){uint w=i>>6;if((i&63)==0)votes[w]=0;"
+            "groupshared uint votes["+to_string(voteWords)+"];\n"
+            "bool anyLane(bool p,uint i){uint w=(i>>6)*2u;bool a=WaveActiveAnyTrue(p);"
+            "if(WaveIsFirstLane())votes[i>>5]=uint(a);GroupMemoryBarrierWithGroupSync();"
+            "bool b=(votes[w]|votes[min(w+1u,"+Bits(hostWaves-1)+")])!=0u;"
+            "GroupMemoryBarrierWithGroupSync();return b;}\n";
+    } else if (groupVote) {
+        out.source =
+            "groupshared uint votes["+to_string(waves)+"];\n"
+            "bool anyLane(bool p,uint i){uint w=i/"+Bits(wave)+";if((i&"+Bits(wave-1)+")==0)votes[w]=0;"
             "GroupMemoryBarrierWithGroupSync();if(p)InterlockedOr(votes[w],1u);"
             "GroupMemoryBarrierWithGroupSync();bool result=votes[w]!=0;"
             "GroupMemoryBarrierWithGroupSync();return result;}\n";
@@ -167,15 +162,22 @@ bool Emitter::Run(UINT config, UINT wave)
     if (exchange) out.source+="groupshared uint exchangeWords["+to_string(threads)+"];"
         "uint pickWord(uint v,uint i,uint k){exchangeWords[i]=v;GroupMemoryBarrierWithGroupSync();"
         "uint x=exchangeWords[(i&~"+Bits(wave-1)+")+k];GroupMemoryBarrierWithGroupSync();return x;}\n";
-    if (ballots) out.source+="groupshared uint maskWords["+to_string(2*waves)+"];"
-        "uint2 guestMask(bool p,uint i){uint w=i>>5;if(!(i&31u))maskWords[w]=0;"
-        "GroupMemoryBarrierWithGroupSync();if(p)InterlockedOr(maskWords[w],1u<<(i&31u));"
-        "GroupMemoryBarrierWithGroupSync();uint2 m=uint2(maskWords[w&~1u],maskWords[w|1u]);"
+    if (ballots && pinned) out.source+="groupshared uint maskWords["+to_string(ballotWords)+"];"
+        "uint2 guestMask(bool p,uint i){uint w=(i>>6)*2u;uint word=WaveActiveBallot(p).x;"
+        "if(WaveIsFirstLane())maskWords[i>>5]=word;GroupMemoryBarrierWithGroupSync();"
+        "uint2 m=uint2(maskWords[w],w+1u<"+Bits(hostWaves)+"?maskWords[min(w+1u,"+
+        Bits(hostWaves-1)+")]:0u);GroupMemoryBarrierWithGroupSync();return m;}\n";
+    else if (ballots) out.source+="groupshared uint maskWords["+to_string(ballotWords)+"];"
+        "uint2 guestMask(bool p,uint i){uint w=(i/"+Bits(wave)+")*2u,l=i&"+Bits(wave-1)+";"
+        "if(!l){maskWords[w]=0;maskWords[w+1]=0;}"
+        "GroupMemoryBarrierWithGroupSync();if(p)InterlockedOr(maskWords[w+(l>>5)],1u<<(l&31u));"
+        "GroupMemoryBarrierWithGroupSync();uint2 m=uint2(maskWords[w],maskWords[w+1]);"
         "GroupMemoryBarrierWithGroupSync();return m;}\n";
-    if (runtimeLoop) out.source+=
+    if (groupLoop) out.source+=
         "groupshared uint running;bool groupAny(bool a,uint i){if(i==0)running=0;"
         "GroupMemoryBarrierWithGroupSync();if(a)InterlockedOr(running,1u);"
         "GroupMemoryBarrierWithGroupSync();bool b=running!=0;GroupMemoryBarrierWithGroupSync();return b;}\n";
+    else if (runtimeLoop) out.source+="bool groupAny(bool a,uint i){return anyLane(a,i);}\n";
     if (firstActive) out.source+="groupshared uint firstIndex["+to_string(waves)+"],"
         "firstWords["+to_string(threads)+"];uint firstActiveWord(uint v,bool a,uint i){"
         "uint w=i/"+Bits(wave)+";if(i%"+Bits(wave)+"==0)firstIndex[w]=0xffffffffu;"
@@ -197,8 +199,18 @@ bool Emitter::Run(UINT config, UINT wave)
         out.source+="};\n";
     }
     // Root synthesis consumes this exact first-use order in register space 0.
-    for (size_t i=0;i<out.samplers.size();++i)
-        out.source+="SamplerState samp"+to_string(i)+":register(s"+to_string(i)+");\n";
+    for (size_t i=0;i<out.samplers.size();++i) {
+        const bool comparison=(out.samplers[i].filter&0x180)==0x80;
+        out.source+=comparison ? "SamplerComparisonState " : "SamplerState ";
+        out.source+="samp"+to_string(i)+":register(s"+to_string(i)+");\n";
+    }
+    // GFX10 supplies S,T in [1,2] and a face number. Undo the division by
+    // the major axis in face order +X,-X,+Y,-Y,+Z,-Z before sampling.
+    if (std::any_of(out.views.begin(),out.views.end(),[](const auto& v){return v.kind==Kind::TextureCube;}))
+        out.source+="float3 cubeDirection(float3 stf){float2 uv=stf.xy*2.0f-3.0f;"
+            "float u=uv.x,v=uv.y;uint f=uint(stf.z);"
+            "return f==1?float3(-1,-v,u):f==2?float3(u,1,v):f==3?float3(u,-1,-v):"
+            "f==4?float3(u,-v,1):f==5?float3(-u,-v,-1):float3(1,-v,-u);}\n";
     if (snapshots) out.source += "groupshared uint lanes["+to_string(snapshots)+"]["+
                                  to_string(threads)+"];\n";
     const bool direct=out.directRegister!=UINT_MAX;
@@ -211,17 +223,7 @@ bool Emitter::Run(UINT config, UINT wave)
         for (UINT i=0;i<maskWords;++i) out.source+="uint viewMask"+to_string(i)+";";
         out.source+="};\n";
     }
-    out.source +=
-        // Four 16-bit partial products avoid a shaderInt64 requirement.
-        "uint highProduct(uint a,uint b){uint al=a&65535u,ah=a>>16,bl=b&65535u,bh=b>>16;"
-        "uint m=ah*bl+((al*bl)>>16);return ah*bh+(m>>16)+(((m&65535u)+al*bh)>>16);}\n"
-        "uint permute(uint a,uint b,uint s){uint r=0;[unroll]for(uint i=0;i<32;i+=8){"
-        "uint k=(s>>i)&255u;uint p=k<8?((k<4?b:a)>>((k&3)*8)):"
-        "k<12?(0u-(((k<10?b:a)>>(15+16*(k&1)))&1u)):k==12?0u:255u;"
-        "r|=(p&255u)<<i;}return r;}\n"
-        "float legacyMul(float a,float b){return a==0||b==0?0.0:a*b;}\n"
-        "float median3(float a,float b,float c){return max(min(a,b),min(max(a,b),c));}\n"
-        "struct Constants{uint4 words[4096];};\n";
+    out.source += native_shader::registerHelpers;
     const bool heapRead=out.directBufferRead || out.directTextureRead;
     if (heapRead) out.source+="ByteAddressBuffer heapStrides:register(t255,space1);\n"
         "uint directCount(){return heapStrides.Load("+Bits(stride_layout::directCountOffset)+");}\n";
@@ -229,12 +231,37 @@ bool Emitter::Run(UINT config, UINT wave)
         "bool isRawBuffer(uint o){if((o&31u)||(o>>5)>=directCount())return false;"
         "uint stride=heapStrides.Load((o>>5)*4u);"
         "return stride==1u||(stride>=4u&&stride<=2048u&&(stride&3u)==0u);}\n";
+    if (out.directTypedRead) {
+        // Do not create a handle for another view class, even transiently.
+        // Preserve the actual SRV component mapping and reinterpret each
+        // returned channel as bits. DXIL supplies format conversion.
+        out.source+="uint4 readTyped(uint o,uint element){"
+            "if((o&31u)||(o>>5)>=directCount())return 0u;"
+            "uint slot=o>>5,tag=heapStrides.Load(slot*4u);"
+            "if(!(tag&"+Bits(stride_layout::typedSrv)+"))return 0u;uint n;";
+        for (const auto& [numeric,type] : {std::pair{0u,"float"}, {2u,"uint"}, {3u,"int"}})
+            out.source+="[branch]if((tag>>30)=="+Bits(numeric)+"){Buffer<"+type+
+                "4> t=ResourceDescriptorHeap[NonUniformResourceIndex(slot)];"
+                "t.GetDimensions(n);if(element<n)return asuint(t[element]);}";
+        out.source+="return 0u;}\n";
+    }
     if (out.directTextureRead) out.source+=
-        "bool isTexture(uint o){if((o&31u)||(o>>5)>=directCount())return false;"
-        "return heapStrides.Load((o>>5)*4u)=="+Bits(stride_layout::texture2D)+";}\n"
-        "uint4 measure2D(uint o,uint lod){[branch]if(!isTexture(o))return 0u;"
+        "uint textureTag(uint o){if((o&31u)||(o>>5)>=directCount())return 0u;"
+        "return heapStrides.Load((o>>5)*4u);}\n"
+        "bool isTexture(uint o){return textureTag(o)=="+Bits(stride_layout::texture2D)+";}\n"
+        // SMEM does not encode a dimension. An explicit GET_RESINFO
+        // must instead agree with the current SRV's published class.
+        "uint4 measureImage(uint o,uint lod,uint expected){uint tag=textureTag(o);"
+        "if(expected!=0u&&tag!=expected)return 0u;"
+        "[branch]if(tag=="+Bits(stride_layout::texture1D)+"){"
+        "Texture1D<float4> t=ResourceDescriptorHeap[NonUniformResourceIndex(o>>5)];"
+        "uint w,n;t.GetDimensions(lod,w,n);return uint4(w,1u,1u,n);}"
+        "[branch]if(tag!="+Bits(stride_layout::texture2D)+")return 0u;"
         "Texture2D<float4> t=ResourceDescriptorHeap[NonUniformResourceIndex(o>>5)];"
         "uint w,h,n;t.GetDimensions(lod,w,h,n);return uint4(w,h,1u,n);}\n"
+        "uint4 fetch1D(uint o,int2 p){[branch]if(textureTag(o)!="+Bits(stride_layout::texture1D)+")return 0u;"
+        "Texture1D<float4> t=ResourceDescriptorHeap[NonUniformResourceIndex(o>>5)];"
+        "return asuint(t.Load(p));}\n"
         "uint4 fetch2D(uint o,int3 p){[branch]if(!isTexture(o))return 0u;"
         "Texture2D<float4> t=ResourceDescriptorHeap[NonUniformResourceIndex(o>>5)];"
         "return asuint(t.Load(p));}\n";
@@ -247,26 +274,40 @@ bool Emitter::Run(UINT config, UINT wave)
         if (input==out.inputs.end() || type==Kind::None || type==Kind::DwordSrv) return false;
         const auto handle="ResourceDescriptorHeap[(ud"+to_string(input->index)+
                           ">>5)+"+to_string(view.ordinal)+"]";
-        if (type==Kind::UintUav || (type==Kind::Surface && !view.uint4)) {
-            out.source+=StoreHelper(view,i,handle);
+        if (view.floatChannels) {
+            const auto suffix=view.floatChannels==1 ? std::string{} : to_string(view.floatChannels);
+            declarations+=(type==Kind::UintUav ? "RWBuffer<float" : "Buffer<float")+
+                           suffix+"> r"+to_string(i)+"="+handle+";\n";
+            continue;
+        }
+        if (type==Kind::UintUav) {
+            out.source+=BufferStoreHelper(view,i,handle);
             if (view.alternateUav) continue;
         }
-        declarations += type==Kind::Constants ? "ConstantBuffer<Constants> " :
-                      type==Kind::Structured ? "ByteAddressBuffer " :
-                      type==Kind::UintSrv ? "Buffer<uint> " :
-                      type==Kind::BufferUav ? "RWByteAddressBuffer " :
-                      type==Kind::UintUav ? "RWBuffer<uint> " :
-                      type==Kind::Line ? "RWTexture1D<float4> " :
-                      type==Kind::Surface ? (out.views[i].uint4 ? "RWTexture2D<uint4> " : "RWTexture2D<float4> ") :
-                      type==Kind::Volume ? "RWTexture3D<float4> " : "Texture2D<float4> ";
+        if (type==Kind::Constants) declarations+="ConstantBuffer<Constants> ";
+        else if (type==Kind::Structured) declarations+="ByteAddressBuffer ";
+        else if (type==Kind::UintSrv) declarations+="Buffer<uint> ";
+        else if (type==Kind::BufferUav) declarations+="RWByteAddressBuffer ";
+        else if (type==Kind::UintUav) declarations+="RWBuffer<uint> ";
+        else {
+            if (!DeclareImage(UINT(i),handle,declarations)) return false;
+            continue;
+        }
         declarations+="r"+to_string(i)+"="+handle+";\n";
     }
     if (!direct && program.resources) out.source+="[WaveSize(32)]";
     out.source +=
         "[numthreads("+to_string(x)+","+to_string(y)+","+to_string(z)+")]"
         "void main(uint3 group:SV_GroupID,uint3 local:SV_GroupThreadID,uint lane:SV_GroupIndex){\n"
-        "uint s[106],v[256]=(uint[256])0,jump=0;bool mask[108],scc=false,active=true;mask[106]=false;\n";
+        "uint s[106],v[256]=(uint[256])0,jump=0,m0;bool mask[108],scc=false,active=true;mask[106]=false;\n";
     if (heapRead) out.source+="uint heapOffset[26];\n";
+    if (quadLanes) {
+        // As in LARP thread_id, assign guest coordinates in physical
+        // lane order. A 2D host quad need not contain four consecutive
+        // SV_GroupIndex values. Keep the original PSV group dimensions.
+        out.source+="lane=(WaveReadLaneFirst(lane)&~31u)+WaveGetLaneIndex();"
+            "local=uint3(lane%"+Bits(x)+",(lane/"+Bits(x)+")%"+Bits(y)+",lane/"+Bits(x*y)+");\n";
+    }
     out.source += declarations;
     out.source += body+"}";
     out.rejection={};

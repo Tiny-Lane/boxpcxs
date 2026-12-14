@@ -36,7 +36,14 @@ HRESULT Unpack(Bytes part, Stage stage, Program& out)
 
     // A program with additional hardware stages needs explicit linkage.
     // Never select a convenient subset of its records.
-    const size_t selected = stage == Stage::Compute ? 96 : stage == Stage::Vertex ? 40 : 48;
+    size_t selected = 0;
+    switch (stage) {
+    case Stage::Vertex: selected = 40; break;
+    case Stage::Pixel: selected = 48; break;
+    case Stage::Mesh: selected = 72; break;
+    case Stage::Compute: selected = 96; break;
+    default: return DXGI_ERROR_UNSUPPORTED;
+    }
     for (size_t i : {8, 16, 24, 32, 40, 48, 72, 96}) {
         uint64_t offset = 0;
         if (!ReadPod(p, i, offset)) return DXGI_ERROR_UNSUPPORTED;
@@ -50,12 +57,17 @@ HRESULT Unpack(Bytes part, Stage stage, Program& out)
         !ReadPod(p, r, start) || !ReadPod(p, r+8, size) ||
         !ReadPod(p, r+40, layout) || !ReadPod(p, r+48, used) ||
         !ReadPod(p, r+56, ranges) || !ReadPod(p, r+60, out.resources) ||
-        !ReadPod(p, r+76, lds) || (lds && stage!=Stage::Compute) || !size || size%4 || start < r+84 ||
+        !ReadPod(p, r+76, lds) || (lds && stage!=Stage::Compute && stage!=Stage::Mesh) ||
+        !size || size%4 || start < r+84 ||
         !ContainsRange(p.size(), start, size) ||
         (ranges && !ContainsRange(p.size(), layout, ranges*20ull)) ||
         (out.resources && !ContainsRange(p.size(), used, out.resources*20ull)))
         return DXGI_ERROR_UNSUPPORTED;
-    if (stage==Stage::Compute) {
+    if (stage==Stage::Mesh) {
+        // The mesh record extends the vertex table with launch and
+        // output limits. These are maxima, never the emitted counts.
+        if (start<r+84+0x45c || lds>28672) return DXGI_ERROR_UNSUPPORTED;
+    } else if (stage==Stage::Compute) {
         // FSSM records the requested bytes. COMPUTE_PGM_RSRC2 records the
         // allocation rounded up to a 512-byte granule. Require agreement.
         UINT config=0;

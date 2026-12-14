@@ -1,6 +1,6 @@
 #pragma once
 
-#include "../translated/native_program.h"
+#include "native_control_flow.h"
 
 #include <algorithm>
 #include <map>
@@ -39,30 +39,7 @@ class ComputeSchedule {
     // moves or gets cloned. Only GETPC needs an origin lookup.
     std::map<Index,UINT> nextPc;
     Index blockBudget=0, wordBudget=0;
-
-    // This reads instruction lengths only. The emitter checks the actual
-    // opcode and operands and verifies that it consumed exactly this span.
-    Index Length(Index i) const
-    {
-        const UINT op=words[i], tag=op>>26, a=op&255, b=(op>>8)&255;
-        // GFX10 SOPK S_SETREG_IMM32_B32 always consumes a literal,
-        // even when the write has no observable host effect.
-        if ((op>>23)==0x175) return 2;
-        if (tag==0x35 || op>>16==0xcc20) {
-            if (i+1>=words.size()) return 0;
-            const UINT arg=words[i+1];
-            return 2+((arg&511)==255 || ((arg>>9)&511)==255 || ((arg>>18)&511)==255);
-        }
-        if (tag==0x3c) return 2+((op>>1)&3);
-        if (tag==0x38 || tag==0x36 || tag==0x3d) return 2;
-        if (!(op>>31)) {
-            const UINT src=op&511;
-            return 1+(src==233 || src==234 || src==255 || src==249 || src==250 || op>>25==0x2d);
-        }
-        if ((op>>23)==0x17d) return 1+(a==255);
-        if ((op>>23)==0x17e || (op>>30==2 && op>>28!=11)) return 1+(a==255 || b==255);
-        return 1;
-    }
+    bool getPc=false, relative=false, reverse=false, onlyScc=true;
 
     static bool Branch(UINT op)
     {
@@ -70,16 +47,20 @@ class ComputeSchedule {
         return tag==0xbf82 || (tag>=0xbf84 && tag<=0xbf89);
     }
 
-    bool Decode()
+    bool Decode(bool waveLds)
     {
         Index n=words.size();
         std::map<Index,Index> starts{{0,0}};
         std::vector<Index> ends(n);
+        decoded.resize(n);
         for (Index i=0;i<n;) {
             const UINT op=words[i];
-            const auto length=Length(i);
+            const auto length=InstructionLength(words,i);
             if (!length || length>n-i) return false;
             const Index end=i+length;
+            decoded[i]=true;
+            getPc|=(op&0xff80ffffu)==0xbe801f00u;
+            relative|=RelativeVector(op);
             ends[i]=end;
             if (op==0xbf810000 && end+1<n && words[end]==0xbf810000) {
                 Index after=0;
@@ -97,12 +78,16 @@ class ComputeSchedule {
             if (Branch(op)) {
                 const auto dest=static_cast<int64_t>(end)+static_cast<int16_t>(op);
                 if (dest<0 || dest>=static_cast<int64_t>(n)) return false;
+                if (dest<static_cast<int64_t>(end)) {
+                    reverse=true;
+                    onlyScc&=(op>>16)==0xbf84 || (op>>16)==0xbf85;
+                }
                 starts.emplace(static_cast<Index>(dest),0);
             }
             if ((Branch(op) || op==0xbf810000) && end<n) starts.emplace(end,0);
             i=end;
         }
-        if (starts.size()>1024) return false;
+        if (starts.size()>16384) return false;
         for (auto& [i,id]:starts) {
             if (!ends[i]) return false;
             id=blocks.size();
@@ -136,6 +121,34 @@ class ComputeSchedule {
             for (Index i=b.begin;i<b.end;++i)
                 if (words[i]!=0xbf800000 && words[i]!=0xbf810000 && words[i]!=0xbf9f0000)
                     return false;
+        if (waveLds && reverse) {
+            // An outlined arm after END can publish LDS to the other
+            // host half. Its backward exit must name the actual common
+            // entry, not an instruction partway through that prologue.
+            Index terminal=0;
+            for (const auto& b:blocks) {
+                if (!b.reachable) continue;
+                if (words[b.last]==0xbf810000) terminal=b.end;
+                if (!terminal || words[b.last]>>16!=0xbf82) continue;
+                const auto& join=blocks[b.next.front()];
+                if (join.begin>=terminal) continue;
+                for (const auto pred:join.prev) {
+                    const auto& arm=blocks[pred];
+                    if (arm.end!=join.begin) continue;
+                    // A fall-through from arbitrary arithmetic is a
+                    // normal join. An EXECZ destination restoring EXEC
+                    // is the start of a reconvergence region, though:
+                    // jumping past that restore loses the writers in
+                    // the nonempty arm before the shared LDS read.
+                    const UINT restore=words[arm.last]&0xffffff00u;
+                    if (restore!=0xbefe0300 && restore!=0xbefe0400) continue;
+                    for (const auto source:arm.prev) {
+                        const auto& entry=blocks[source];
+                        if (words[entry.last]>>16==0xbf88 && entry.next.front()==pred) return false;
+                    }
+                }
+            }
+        }
         return true;
     }
 
@@ -181,28 +194,42 @@ class ComputeSchedule {
         std::vector<bool> pending(blocks.size());
         for (auto i:region) pending[i]=true;
         std::vector<Index> finish;
-        // Successors in reverse order keep fall-through next when possible.
-        const auto walk=[&](auto&& self,Index i)->void {
-            if (!pending[i]) return;
-            pending[i]=false;
-            for (auto j:blocks[i].next) self(self,j);
-            finish.push_back(i);
+        // Worklists keep long chains of conditionals off the compiler
+        // thread's call stack. Only actual loop nesting uses recursion.
+        std::vector<Index> work;
+        const auto visit=[&](Index i) {
+            if (pending[i]) {
+                work.push_back(i);
+                pending[i]=false;
+            }
         };
-        for (auto i:region) walk(walk,i);
+        for (const auto root:region) {
+            visit(root);
+            while (!work.empty()) {
+                const auto i=work.back();
+                const auto& next=blocks[i].next;
+                const auto it=std::find_if(next.begin(),next.end(),[&](Index j){return pending[j];});
+                if (it!=next.end()) visit(*it);
+                else {
+                    finish.push_back(i);
+                    work.pop_back();
+                }
+            }
+        }
         for (auto i:region) pending[i]=true;
         std::vector<bool> member(blocks.size());
         std::vector<Index> component;
-        const auto collect=[&](auto&& self,Index i)->void {
-            if (!pending[i]) return;
-            pending[i]=false;
-            member[i]=true;
-            component.push_back(i);
-            for (auto j:blocks[i].prev) self(self,j);
-        };
         for (auto it=finish.rbegin();it!=finish.rend();++it) {
             if (!pending[*it]) continue;
             component.clear();
-            collect(collect,*it);
+            visit(*it);
+            while (!work.empty()) {
+                const auto i=work.back();
+                work.pop_back();
+                member[i]=true;
+                component.push_back(i);
+                for (auto j:blocks[i].prev) visit(j);
+            }
             const auto& edges=blocks[*it].next;
             if (component.size()==1 && std::find(edges.begin(),edges.end(),*it)==edges.end()) {
                 order.push_back({*it,false});
@@ -231,6 +258,7 @@ class ComputeSchedule {
 
     bool Emit()
     {
+        decoded.clear();
         // Backedges address a synthetic latch rather than jumping over
         // barriers in the emitted HLSL. Exits retain their own destination.
         struct Fixup { Index word, dest; };
@@ -257,7 +285,7 @@ class ComputeSchedule {
             const auto op=words[b.last];
             const bool jump=Branch(op);
             for (Index i=b.begin;i<(jump ? b.last : b.end);) {
-                const Index length=Length(i);
+                const Index length=InstructionLength(words,i);
                 if ((words[i]&0xff80ffffu)==0xbe801f00u)
                     nextPc.emplace(output.size(),static_cast<UINT>((i+1)*4));
                 decoded.push_back(true);
@@ -265,6 +293,12 @@ class ComputeSchedule {
                 output.insert(output.end(),words.begin()+i,words.begin()+i+length);
                 i+=length;
             }
+            // A single-block scalar cycle can be constant-folded by
+            // the same SALU implementation as ordinary instructions.
+            if (jump && (op>>16==0xbf84 || op>>16==0xbf85) && b.next.front()==id &&
+                k+2<order.size() && order[k+1].latch && order[k+1].id==id &&
+                !order[k+2].latch && order[k+2].id==b.next.back())
+                scalarEdges.emplace(address[id],output.size());
             if (jump) branch(op,b.next.front());
             if (!b.next.empty() && op>>16!=0xbf82 &&
                 (k+1==order.size() || order[k+1].latch || order[k+1].id!=b.next.back()))
@@ -279,7 +313,7 @@ class ComputeSchedule {
     }
 
 public:
-    std::map<Index,Index> loops;
+    std::map<Index,Index> loops, scalarEdges;
     Index tableStart=0;
     UINT CodeAddress(Index start) const
     {
@@ -289,37 +323,25 @@ public:
     bool Active() const { return !output.empty(); }
     bool Consumed(Index start,Index end) const
     {
-        if (!Active()) return true;
+        // Constant-folded M0 loops change PC during lowering. Their
+        // original one-word branch was checked against the decoded CFG.
+        if (!Active() && Branch(words[start])) return end<decoded.size() && decoded[end];
         if (end<=start || end>decoded.size() || !decoded[start] ||
             (end<decoded.size() && !decoded[end])) return false;
         for (Index i=start+1;i<end;++i) if (decoded[i]) return false;
         return true;
     }
 
-    bool Arrange(native_shader::Bytes& code)
+    bool Arrange(native_shader::Bytes& code, bool waveLds)
     {
-        // Simple fall-through programs and static M0 loops need no layout
-        // change. This scan only selects candidates, never validates edges.
-        unsigned reverse=0, unconditional=0;
-        bool getPc=false;
-        for (Index i=0;i<code.size()/4;++i) {
-            UINT op=0;
-            if (!ReadPod(code,i*4,op)) return false;
-            getPc|=(op&0xff80ffffu)==0xbe801f00u;
-            if (Branch(op) && (op&0x8000u)) {
-                ++reverse;
-                if (op>>16==0xbf82) ++unconditional;
-            }
-        }
-        // A conditional latch and an unconditional latch can share
-        // the same header. A lone reverse jump can be an outlined
-        // epilogue, which requires separate LDS barrier handling.
-        if (!getPc && (!unconditional || reverse<2)) return true;
-        if (code.size()%4) return false;
+        if (code.empty() || code.size()%4) return false;
         words.resize(code.size()/4);
         std::memcpy(words.data(),code.data(),code.size());
-        if (!Decode()) return false;
-        blockBudget=(std::min)(Index{1024},blocks.size()*4+64);
+        if (!Decode(waveLds)) return false;
+        // Only M0-relative addressing requires a distinct static register
+        // index on each pass. All other backedges use the same scheduler.
+        if (!getPc && (!reverse || (relative && onlyScc))) return true;
+        blockBudget=(std::min)(Index{16384},blocks.size()*4+64);
         wordBudget=words.size()*3;
         for (;;) {
             const Index before=blocks.size();

@@ -2,12 +2,50 @@
 
 namespace pc_compat::compute_detail::rdna {
 
+// A scalar instruction reads the bits of a ballot, not this lane's
+// Boolean predicate. Only wave64 shares a ballot between adjacent SGPRs.
+std::string Emitter::ScalarWord(UINT src, UINT literal)
+{
+    if (waveSize==32 && (src==107 || src==127)) return "0u";
+    const UINT base=waveSize==32 ? src : src&~1u;
+    if (base==126 || IsPredicate(base))
+        return CountMask(base)+(src==base ? ".x" : ".y");
+    return Read(src,literal);
+}
+
+namespace {
+// B64 always consumes an aligned pair. EXEC and VCC are a single
+// ballot with an empty high half in wave32. General SGPRs stay independent.
+bool ScalarPairWords(Emitter& e, UINT src, std::string& lo, std::string& hi)
+{
+    if (src==126 || (src==106 && e.IsPredicate(src)) ||
+        (e.waveSize==64 && e.IsPredicate(src))) {
+        const auto bits=e.CountMask(src);
+        lo=bits+".x";
+        hi=bits+".y";
+    } else if (src<105 && !(src&1)) {
+        lo=e.ScalarWord(src);
+        hi=e.ScalarWord(src+1);
+    } else if (src==255) {
+        lo=e.Bits(e.Next());
+        hi="0u";
+    } else if (src>=128 && src<=208) {
+        lo=e.Read(src,0);
+        hi=src>=193 ? "~0u" : "0u";
+    } else return false;
+    return e.valid;
+}
+} // namespace
+
 std::string Emitter::PredicateSource(UINT src)
 {
     if (src==126) return "active";
     if (src==128) return "false";
     if (src==193) return "true";
-    if (IsPredicate(src)) return Mask(src);
+    if (IsPredicate(src)) {
+        if (state.pendingScalar[src] || (waveSize==64 && state.pendingScalar[src+1])) valid=false;
+        return Mask(src);
+    }
     if (waveSize==32 && src<106)
         return "((("+Read(src,0)+">>(lane&31u))&1u)!=0u)";
     if (src<105 && !(src&1) && waveSize==64) {
@@ -23,24 +61,26 @@ std::string Emitter::PredicateSource(UINT src)
 bool Emitter::ScalarBinary(UINT op)
 {
     const UINT kind=(op>>23)&127, dst=(op>>16)&127, a=op&255, b=(op>>8)&255;
-    const bool mask32=waveSize==32 && (kind==14 || kind==16 || kind==18 || kind==20) &&
+    const bool mask32=waveSize==32 && (kind==10 || kind==14 || kind==16 || kind==18 || kind==20) &&
         (dst==126 || dst==106 || a==126 || b==126 || IsPredicate(a) || IsPredicate(b));
     if (mask32 || kind==11 || kind==15 || kind==17 || kind==19 || kind==21) {
         if ((dst>106 && dst!=126) || (!mask32 && ((dst&1) || waveSize!=64))) return false;
         const auto left=PredicateSource(a), right=PredicateSource(b);
         std::string result;
-        if (kind==11) {
-            if (!state.scc || !state.uniformScc) return false;
+        if (kind==10 || kind==11) {
+            if (!UniformScc()) return false;
+            // SCC after a mask operation is the wave-wide nonzero test.
+            // Select the old operands before overwriting EXEC or an SGPR.
             result="scc?"+left+":"+right;
         } else {
             const UINT op64=kind|1;
             result=left+(op64==15 ? "&&" : op64==17 ? "||" : op64==19 ? "!=" : "&&!")+right;
         }
         const auto target=dst==126 ? std::string("active") : Mask(dst);
-        if (dst==126) masked=true;
-        else DefinePredicate(dst);
+        if (dst==126) WriteExec();
+        else DefineMaskOperation(dst,kind,a,b);
         body += target+"="+result+";\n";
-        if (kind!=11) {
+        if (kind!=10 && kind!=11) {
             body += "scc="+target+";\n";
             state.scc=true;
             state.uniformScc=false;
@@ -50,9 +90,43 @@ bool Emitter::ScalarBinary(UINT op)
     }
     if (dst>=106 && dst!=124) return false;
     const UINT literal = a==255 || b==255 ? Next() : 0;
-    const auto left=Read(a,literal), right=Read(b,literal);
+    // Only admit descriptor data when the other operand proves which
+    // bits influence both the result and SCC. Variable shifts require
+    // the full word, as do consumers such as addition and comparison.
+    UINT neededA=UINT_MAX,neededB=UINT_MAX,control=0;
+    if (state.Constant(b,literal,control)) {
+        const UINT shift=control&31u;
+        if (kind==14) neededA=control;
+        if (kind==30) neededA=UINT_MAX>>shift;
+        if (kind==32) neededA=UINT_MAX<<shift;
+        if (kind==39 || kind==40) {
+            const UINT width=(control>>16)&127;
+            neededA=(width>=32 ? UINT_MAX : (1u<<width)-1u)<<shift;
+        }
+    }
+    if (kind==14 && state.Constant(a,literal,control)) neededB=control;
+    const auto left=Read(a,literal,neededA), right=Read(b,literal,neededB);
+    if (kind>=6 && kind<=9) {
+        if (dst>=106) return false;
+        // MIN/MAX publish whether SRC0 strictly won. Ties clear SCC,
+        // even for two equal nonzero words. Test before overwriting dst.
+        const bool sign=!(kind&1), minimum=kind<=7;
+        const auto cast=[&](const std::string& value) {return sign ? "asint("+value+")" : value;};
+        body+="scc="+cast(left)+(minimum ? "<" : ">")+cast(right)+";"+
+              S(dst)+"=scc?"+left+":"+right+";\n";
+        state.scc=state.uniformScc=true;
+        state.knownScc=-1;
+        UINT x=0,y=0;
+        if (state.Constant(a,literal,x) && state.Constant(b,literal,y)) {
+            const UINT bias=sign ? 0x80000000u : 0u;
+            const bool wins=minimum ? (x^bias)<(y^bias) : (x^bias)>(y^bias);
+            state.SetConstant(dst,wins ? x : y);
+            state.knownScc=int(wins);
+        } else state.s[dst]=Data;
+        return valid;
+    }
     if (kind==0 || kind==4) {
-        if (dst>=106 || (kind==4 && (!state.scc || !state.uniformScc))) return false;
+        if (dst>=106 || (kind==4 && !UniformScc())) return false;
         const auto tag=kind==0 ? CodeLow : CodeHigh;
         const bool address=(a<106 && state.s[a]==tag) || (b<106 && state.s[b]==tag);
         // S_ADDC_U32 consumes SCC before publishing the outgoing carry.
@@ -91,7 +165,7 @@ bool Emitter::ScalarBinary(UINT op)
         return valid;
     }
     if (kind==10) {
-        if (dst>=106 || !state.scc || !state.uniformScc) return false;
+        if (dst>=106 || !UniformScc()) return false;
         body+=S(dst)+"=scc?"+left+":"+right+";\n";
         state.s[dst]=Data;
         return valid;
@@ -121,7 +195,8 @@ bool Emitter::ScalarBinary(UINT op)
         state.s[dst]=Data;
         return valid;
     }
-    if (kind!=2 && kind!=3 && kind!=14 && kind!=16 && kind!=18 && kind!=30 && kind!=32) return false;
+    if (kind!=2 && kind!=3 && kind!=14 && kind!=16 && kind!=18 && kind!=20 &&
+        kind!=30 && kind!=32) return false;
     state.knownScc=-1;
     UINT x=0,y=0;
     if (kind==2 && state.Constant(a,literal,x) && state.Constant(b,literal,y)) {
@@ -129,25 +204,34 @@ bool Emitter::ScalarBinary(UINT op)
         state.scc=state.uniformScc=true;
         state.knownScc=int(((x^result)&(y^result))>>31);
         body += state.knownScc ? "scc=true;" : "scc=false;";
-        if (dst==124) state.m0=result;
+        if (dst==124) {
+            state.hasM0=true;
+            state.m0=result;
+            body+="m0="+Bits(result)+";\n";
+        }
         else {
             state.SetConstant(dst,result);
             body += S(dst)+"="+Bits(result)+";\n";
         }
         return valid;
     }
-    if (dst==124) return false;
+    const auto target=dst==124 ? std::string("m0") : S(dst);
     if (kind==2 || kind==3) {
         // Overflow is evaluated before an aliased input is overwritten.
         const std::string sum="sum"+to_string(temp++);
         body += "uint "+sum+"="+left+(kind==2 ? "+" : "-")+right+";scc=((("+left+"^"+sum+")&("+
-                right+"^"+(kind==2 ? sum : left)+"))>>31)!=0;"+S(dst)+"="+sum+";\n";
+                right+"^"+(kind==2 ? sum : left)+"))>>31)!=0;"+target+"="+sum+";\n";
     } else {
-        body += S(dst)+"="+left+(kind==14 ? "&"+right : kind==16 ? "|"+right : kind==18 ? "^"+right :
-                (kind==30 ? "<<(" : ">>(")+right+"&31u)")+";";
-        body += "scc="+S(dst)+"!=0;\n";
+        // ANDN2 inverts only SRC1. Unlike a predicate this computes all
+        // 32 data bits, even for an incomplete wave or an empty EXEC.
+        body += target+"="+left+(kind==14 ? "&"+right : kind==16 ? "|"+right : kind==18 ? "^"+right :
+                kind==20 ? "&~"+right : (kind==30 ? "<<(" : ">>(")+right+"&31u)")+";";
+        body += "scc="+target+"!=0;\n";
     }
-    state.s[dst]=Data;
+    if (dst==124) {
+        state.hasM0=true;
+        state.m0.reset();
+    } else state.s[dst]=Data;
     state.scc=state.uniformScc=true;
     return valid;
 }
@@ -184,6 +268,10 @@ bool Emitter::Instruction(UINT op)
     if ((op>>23)==0x175) { // SOPK S_SETREG_IMM32_B32
         constexpr UINT scratchLo=20, scratchHi=21;
         const UINT reg=op&63, offset=(op>>6)&31, width=1+((op>>11)&31);
+        // MODE[3:2] controls half/double rounding. Only the default
+        // round-to-nearest-even is implemented. A partial update or an
+        // unsupported rounding direction cannot be ignored.
+        if (reg==1 && offset==2 && width==2 && !(op&0x7f0000)) return Next()==0 && valid;
         // Full-width writes to HW_REG_SHADER_FLAT_SCRATCH_LO/HI.
         // No accepted instruction reads these registers. Keep rejecting
         // FLAT, scratch memory and GETREG until their backing is modeled.
@@ -200,27 +288,71 @@ bool Emitter::Instruction(UINT op)
         body+=S(dst)+"="+Bits(offset)+";"+S(dst+1)+"=0u;\n";
         return true;
     }
-    if ((op&0xff80ff00)==0xbe801000) {
-        const UINT dst=(op>>16)&127;
+    const UINT sop1=op&0xff80ff00;
+    if (sop1==0xbe801500 || sop1==0xbe801700) {
+        const UINT dst=(op>>16)&127, src=op&255;
         if (dst>=106) return false;
-        const auto bits=CountMask(op&255);
-        body+=S(dst)+"=countbits("+bits+".x)+countbits("+bits+".y);scc="+S(dst)+"!=0u;\n";
+        const auto word=ScalarWord(src,src==255 ? Next() : 0);
+        // HLSL numbers bits from the LSB. FLBIT numbers from the MSB
+        // and leaves SCC unchanged, including the no-bit sentinel.
+        const auto value=sop1==0xbe801700 ? "asint("+word+")" : word;
+        body+="{int i=firstbithigh("+value+");"+S(dst)+"=i<0?~0u:31u-uint(i);}\n";
         state.s[dst]=Data;
-        state.scc=state.uniformScc=true;
-        state.knownScc=-1;
         return valid;
+    }
+    if (sop1==0xbe800f00 || sop1==0xbe801300 || sop1==0xbe801000 || sop1==0xbe801400) {
+        const UINT dst=(op>>16)&127, src=op&255;
+        const bool wide=sop1==0xbe801000 || sop1==0xbe801400;
+        const bool count=sop1==0xbe800f00 || sop1==0xbe801000;
+        if (dst>=106) return false;
+        std::string lo,hi;
+        if (!wide) {
+            lo=ScalarWord(src,src==255 ? Next() : 0);
+        } else if (!ScalarPairWords(*this,src,lo,hi)) return false;
+        if (!valid) return false;
+        if (count) {
+            body+=S(dst)+"=countbits("+lo+")";
+            if (wide) body+="+countbits("+hi+")";
+            body+=";scc="+S(dst)+"!=0u;\n";
+            state.scc=state.uniformScc=true;
+            state.knownScc=-1;
+        } else {
+            // FF1 on zero yields UINT_MAX and preserves SCC.
+            body+=S(dst)+"=";
+            if (wide) body+="("+lo+")!=0u?uint(firstbitlow("+lo+")):("+hi+
+                ")!=0u?32u+uint(firstbitlow("+hi+")):~0u";
+            else body+="asuint(firstbitlow("+lo+"))";
+            body+=";\n";
+        }
+        state.s[dst]=Data;
+        return true;
     }
     if ((op&0xff80ff00)==0xbe800400) {
         const UINT dst = (op>>16)&127, src = op&255;
         // SGPR mask pairs and VCC can move without changing EXEC.
-        if (dst&1 || (dst>106 && dst!=126)) return false;
+        if ((dst&1) || (dst>106 && dst!=126)) return false;
+        if (waveSize==32) {
+            std::string lo,hi;
+            if (!ScalarPairWords(*this,src,lo,hi)) return false;
+            if (dst<106) {
+                body+="{uint2 pairWords=uint2("+lo+","+hi+");"+S(dst)+
+                      "=pairWords.x;"+S(dst+1)+"=pairWords.y;}\n";
+                state.s[dst]=state.s[dst+1]=Data;
+            } else {
+                const auto target=dst==126 ? std::string("active") : Mask(dst);
+                body+=target+"=(("+lo+">>(lane&31u))&1u)!=0u;\n";
+                if (dst==126) WriteExec();
+                else DefinePredicate(dst);
+            }
+            return true;
+        }
         const auto source=PredicateSource(src);
         if (!valid) return false;
         if (dst==126) {
-            masked = true;
+            WriteExec();
             body += "active="+source+";\n";
         } else {
-            state.s[dst]=state.s[dst+1]=Predicate;
+            DefinePredicate(dst);
             body += Mask(dst)+"="+source+";\n";
         }
         return true;
@@ -235,15 +367,6 @@ bool Emitter::Instruction(UINT op)
         state.s[dst]=Data;
         return valid;
     }
-    if ((op&0xff80ff00)==0xbe801400) {
-        const UINT dst=(op>>16)&127;
-        if (dst>=106) return false;
-        const auto words=CountMask(op&255);
-        body+=S(dst)+"="+words+".x?uint(firstbitlow("+words+".x)):"+words+
-              ".y?32u+uint(firstbitlow("+words+".y)):~0u;\n";
-        state.s[dst]=Data;
-        return valid;
-    }
     if ((op&0xff80ff00)==0xbe800900 || (op&0xff80ff00)==0xbe800a00) {
         // WQM expands each set bit to the entire aligned quad. All four
         // bits are in the same host ballot, even for the high EXEC word.
@@ -253,7 +376,7 @@ bool Emitter::Instruction(UINT op)
         const auto source=PredicateSource(op&255);
         const auto target=dst==126 ? std::string("active") : Mask(dst);
         body+=target+"=(WaveActiveBallot("+source+").x&(15u<<(WaveGetLaneIndex()&28u)))!=0u;\n";
-        if (dst==126) masked=true;
+        if (dst==126) WriteExec();
         else DefinePredicate(dst);
         body+="scc="+target+";\n";
         state.scc=true;
@@ -261,17 +384,38 @@ bool Emitter::Instruction(UINT op)
         state.knownScc=-1;
         return valid;
     }
-    if ((op&0xff80fe00)==0xbe802400 || (op&0xff80fe00)==0xbe803c00) {
-        const bool single=((op>>8)&0xfe)==0x3c;
+    const UINT execOp=(op>>8)&255;
+    if (op>>23==0x17d && ((execOp>=0x24 && execOp<=0x2b) ||
+                         (execOp>=0x37 && execOp<=0x3a) ||
+                         (execOp>=0x3c && execOp<=0x47))) {
+        const bool single=execOp>=0x3c;
         const UINT dst=(op>>16)&127;
         if (single!=(waveSize==32) || dst>=106 || (!single && (dst&1))) return false;
         const auto next="next"+to_string(temp++);
-        // Capture the source before saving EXEC. A wave32 save may
-        // alias an odd SGPR and must preserve the following word.
-        body += "bool "+next+"=active"+((op&256) ? "||" : "&&")+PredicateSource(op&255)+";"+Mask(dst)+
-                "=active;active="+next+";scc=active;\n";
+        // As in LARP's mask combiner SRC0 is the left operand, old
+        // EXEC the right. WREXEC publishes the new mask to both outputs.
+        // Capture the result first since SRC0 can alias the destination.
+        const auto input=PredicateSource(op&255);
+        const UINT fn=single ? execOp-0x3c : execOp>=0x37 ? execOp-0x37+8 : execOp-0x24;
+        std::string result;
+        switch (fn) {
+        case 0: result=input+"&&active"; break;
+        case 1: result=input+"||active"; break;
+        case 2: result=input+"!=active"; break;
+        case 3: case 11: result=input+"&&!active"; break;
+        case 4: result=input+"||!active"; break;
+        case 5: result="!("+input+"&&active)"; break;
+        case 6: result="!("+input+"||active)"; break;
+        case 7: result=input+"==active"; break;
+        case 8: case 10: result="!"+input+"&&active"; break;
+        case 9: result="!"+input+"||active"; break;
+        default: return false;
+        }
+        body+="bool "+next+"="+result+";"+Mask(dst)+"="+(fn>=10 ? next : "active")+
+              ";active="+next+";scc=active;\n";
         DefinePredicate(dst);
-        masked = state.scc = true;
+        WriteExec();
+        state.scc=true;
         state.uniformScc=false;
         state.knownScc=-1;
         return valid;
@@ -303,23 +447,6 @@ bool Emitter::Instruction(UINT op)
         state.s[reg]=Data;
         return valid;
     }
-    if ((op>>23)==0x16b || (op>>23)==0x16d) {
-        const UINT reg=(op>>16)&127, limit=op&65535;
-        const bool greater=(op>>23)==0x16b;
-        if (reg>=106) return false;
-        UINT word=0;
-        state.knownScc=state.Constant(reg,0,word) ? int(greater ? word>limit : word<limit) : -1;
-        state.scc=state.uniformScc=true;
-        body+="scc="+Read(reg,0)+(greater ? ">" : "<")+Bits(limit)+";\n";
-        return valid;
-    }
-    if ((op&0xff80ff00)==0xbe801300) {
-        const UINT dst=(op>>16)&127, src=op&255;
-        if (dst>=106) return false;
-        body+=S(dst)+"=asuint(firstbitlow("+Read(src,src==255 ? Next() : 0)+"));\n";
-        state.s[dst]=Data;
-        return valid;
-    }
     if ((op&0xff80ff00)==0xbe800b00) {
         const UINT dst=(op>>16)&127, src=op&255;
         UINT word=0, reversed=0;
@@ -333,10 +460,13 @@ bool Emitter::Instruction(UINT op)
         const UINT dst = (op>>16)&127, src = op&255;
         if (waveSize==32 && (src==126 || IsPredicate(src) || dst==106 || dst==126)) {
             if (dst>106 && dst!=126) return false;
-            const auto value=PredicateSource(src);
+            UINT bits=0;
+            const bool immediate=src==255 || native_shader::InlineBits(src,bits);
+            if (src==255) bits=Next();
+            const auto value=immediate ? "(("+Bits(bits)+">>(lane&31u))&1u)!=0u" : PredicateSource(src);
             if (!valid) return false;
             if (dst==126) {
-                masked=true;
+                WriteExec();
                 body+="active="+value+";\n";
             } else {
                 DefinePredicate(dst);
@@ -345,9 +475,15 @@ bool Emitter::Instruction(UINT op)
             return true;
         }
         if (dst==124) {
+            // Snapshot the source now. A later SGPR overwrite must not
+            // redirect a relative VGPR read using this M0 definition.
+            const UINT literal=src==255 ? Next() : 0;
+            const auto value=Read(src,literal);
             UINT bits=0;
-            if (!state.Constant(src,src==255 ? Next() : 0,bits)) return false;
-            state.m0=bits;
+            if (state.Constant(src,literal,bits)) state.m0=bits;
+            else state.m0.reset();
+            state.hasM0=true;
+            body+="m0="+value+";\n";
             return valid;
         }
         if (dst==126 || dst==127) {
@@ -355,7 +491,7 @@ bool Emitter::Instruction(UINT op)
             if (waveSize!=64) return false;
             const auto bits=Read(src,src==255 ? Next() : 0);
             body+="if((lane&32u)=="+Bits((dst-126)*32)+")active=(("+bits+">>(lane&31u))&1u)!=0;\n";
-            masked=true;
+            WriteExec();
             return valid;
         }
         if (dst==125) {
@@ -375,12 +511,16 @@ bool Emitter::Instruction(UINT op)
         }
         return valid;
     }
-    if ((op>>16)>=0xbf00 && (op>>16)<=0xbf0b) {
-        // SOPC integer predicates use the same six relations twice.
-        // Bias the sign bit for constant folding of signed comparisons.
-        const UINT a=op&255,b=(op>>8)&255, kind=(op>>16)-0xbf00;
-        const UINT literal=a==255 || b==255 ? Next() : 0;
+    const bool cmpk=(op>>23)>=0x163 && (op>>23)<=0x16e;
+    if (cmpk || ((op>>16)>=0xbf00 && (op>>16)<=0xbf0b)) {
+        // SOPK embeds the second operand, sign extended only for I32.
+        // SOPC and SOPK share the same relations and SCC propagation.
+        const UINT kind=cmpk ? (op>>23)-0x163 : (op>>16)-0xbf00;
         const bool signedCompare=kind<6;
+        const UINT a=cmpk ? (op>>16)&127 : op&255, b=cmpk ? 255 : (op>>8)&255;
+        if (cmpk && a>=106) return false;
+        const UINT literal=cmpk ? (signedCompare ? static_cast<UINT>(static_cast<int16_t>(op)) : op&65535)
+                                : (a==255 || b==255 ? Next() : 0);
         const auto operand=[&](UINT src) {
             const auto word=Read(src,literal);
             return signedCompare ? "asint("+word+")" : word;
@@ -399,11 +539,11 @@ bool Emitter::Instruction(UINT op)
     }
     if (op>>30==2 && op>>28!=11) return ScalarBinary(op);
     if (op>>26==0x3d) return ScalarLoad(op);
-    if (op>>26==0x38) return Buffer(op);
-    if (op>>16==0xd8d4) return Swizzle(op);
+    if (op>>26==0x38 || op>>26==0x3a) return Buffer(op);
+    if (op>>16==0xd8d4 || op>>16==0xdacc) return Swizzle(op);
     if (op>>26==0x36) return LocalMemory(op);
     if (op>>26==0x3c) return Image(op);
-    if (op>>26==0x35 || op>>16==0xcc20 || !(op>>31)) return Vector(op);
+    if (op>>26==0x35 || op>>26==0x33 || !(op>>31)) return Vector(op);
     return false;
 }
 

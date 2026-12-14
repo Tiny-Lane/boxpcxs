@@ -117,7 +117,7 @@ void FinalizeDecodedPendingRawBufferSrv(
                         matRes.srvDesc.Buffer.NumElements = static_cast<UINT>(elemCount64);
                         matRes.srvDesc.Buffer.StructureByteStride = 0u;
                         matRes.srvDesc.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_NONE;
-                        matRes.encodedStride = ScarlettDescriptorBridge::EncodeBufferStride(origFmt, 0u, false);
+                        matRes.encodedStride = ScarlettDescriptorBridge::EncodeBufferSrvStride(origFmt, 0u, false);
                     };
                     if (matRes.uavShadow.shadowResource != nullptr) {
                         const UINT64 spanBytes = matRes.uavShadow.copyByteSize;

@@ -2,6 +2,8 @@
 
 #include "native_compute_fixture.h"
 #include <algorithm>
+#include <array>
+#include <cstdio>
 
 namespace pc_compat::test_fixtures {
 
@@ -27,32 +29,150 @@ inline std::vector<uint8_t> ZeroLodShader(uint32_t op=0xf09c050a, uint32_t nsa=8
     return TwoViewShader(words,4,true,true);
 }
 
+// The four consecutive guest lanes are four adjacent X coordinates.
+// Their Y gradient (lane 2 minus lane 0) spans two texels, selecting
+// mip 1. A desktop 2x2 quad or a forced zero LOD selects mip 0.
+inline std::vector<uint8_t> QuadImageShader(bool explicitHalf, UINT destination=0x40040408)
+{
+    const uint32_t words[]{
+        0xbe850380,0xf40c0202,0xfa000000,0xf40c0402,0xfa000020,
+        0xb0000092,0xbe8103ff,0x100000,0xbe8203ff,0x04000000,0xbe830380,
+        0x7e040d00,0x7e060d01,0x060404f0,0x060606f0,
+        0x0e0404ff,0x3e800000,0x0e0606ff,0x3e800000,
+        0xd76f0008,0x04012101, // v8 = (y << 16) | x
+        0x7e1202ff,0x39003600,0x7e1402ff,0x3c00, // packed (.375,.625), LOD 1
+        0xbf8cc07f,explicitHalf ? 0xf0900f08u : 0xf0800f08u,
+        explicitHalf ? 0x40020409u : 0x00020402u,0xbf8c3f70,
+        0xf0201f08,destination,0xbf810000
+    };
+    return TwoViewShader(words,4,true,true);
+}
+
+// The input view spans two mips of a 4x4 texture. The output is a
+// single 8x8 UAV. Read the input descriptor as numbers only, reusing
+// s9 before extracting height from s10, just as a register allocator can.
+inline std::vector<uint8_t> ImageSizeShader(UINT first=0x90099e09, UINT wait=0xbf8cc07f,
+                                           UINT mipField=0x0008000c)
+{
+    const uint32_t words[]{
+        0xbe850380,0xf40c0202,0xfa000000,0xf40c0402,0xfa000020,wait,
+        first,0x8f01820a,0x88010109,0x8701ff01,0x0000ffff, // (width - 1)
+        0x9382ff0a,0x0010000e,0x9383ff0b,mipField,         // height - 1, last:base mip
+        0x90009e11,0x8f188212,0x88001800,0x8700ff00,0x0000ffff,
+        0x81018101,0x81028102,0x81008100,
+        0x7e080c01,0x7e0a0c02,0x7e0c0c03,0x7e0e0c00,
+        0xf0201f08,0x00040400,0xbf810000
+    };
+    return TwoViewShader(words,4,true);
+}
+
+// Sample outside U with a bound sampler, then sample alpha using the
+// inline clamp sampler. The dynamic sampler lives at byte 32 (slot 2).
+inline std::vector<uint8_t> HeapSamplerShader(UINT offset=32,UINT tail=0xbf800000,
+                                             UINT sample=0xf09c0708)
+{
+    const uint32_t words[]{
+        0xbe850380,0xf40c0202,0xfa000000,0xf40c0402,0xfa000020,
+        0xb0000092,0xbe8103ff,0x100000,0xbe8203ff,0x04000000,0xbe830380,
+        0xbe870380,0xf4080603,0xfa000000u|offset,
+        0x7e1002ff,0x3fb00000,0x7e1202ff,0x3f200000,
+        0xbf8cc07f,tail,sample,0x00c20408,0xbf8c3f70,0xf09c0808,0x00020708,
+        0xbf8c3f70,0xf0201f08,0x00040400,0xbf810000
+    };
+    return TwoViewShader(words,4,true,true,false,2,0,true,6,10);
+}
+
+// Sample RGB through an independently indexed heap and alpha through
+// the table. The SMEM destination aliases its byte-offset register.
+inline std::vector<uint8_t> DirectSampleShader(UINT slot, bool level=false,
+                                              UINT wait=0xbf8cc07f, UINT tail=0xbf800000)
+{
+    const uint32_t words[]{
+        0xbe850380,0xf40c0202,0xfa000000,0xf40c0402,0xfa000020,
+        0xb0000092,0xbe8103ff,0x100000,0xbe8203ff,0x04000000,0xbe830380,
+        0xbe870380,0x7e1802ff,slot<<5,0x7e30050c,0xf40c0603,0x30000000,
+        0x7e1002ff,0x3ec00000,0x7e1202ff,0x3f200000,0x7e1402f2,
+        wait,tail,level ? 0xf0900708u : 0xf09c0708u,0x00060408,
+        0xf09c0808,0x00020708,0xbf8c3f70,0xf0201f08,0x00040400,0xbf810000
+    };
+    return TwoViewShader(words,4,true,true,false,2,0,true);
+}
+
 template<class Create, class Readback>
 bool CheckNativeTexture(const Create& create, const Readback& sampleReadback,
-                        ID3D12Resource* pixels, void*& mapped, const uint32_t* canaries)
+                        ID3D12Resource* pixels, void*& mapped, const uint32_t* canaries, UINT slot)
 {
     // An explicit LOD consumes the second NSA byte. LZ cannot use it,
     // and A16 LZ fits in a single word and cannot use NSA at all.
     // Also reject empty masks, undefined Y, VGPR overflow and use of
     // a still-pending result even if the final store waits.
-    if (create(ZeroLodShader(0xf09c000a))!=DXGI_ERROR_UNSUPPORTED ||
-        FAILED(create(ZeroLodShader(0xf090050a,0x308))) ||
-        create(ZeroLodShader(0xf09c050a,0x308))!=DXGI_ERROR_UNSUPPORTED ||
-        create(ZeroLodShader(0xf09c050a,8,0x40020402))!=DXGI_ERROR_UNSUPPORTED ||
-        create(ZeroLodShader(0xf09c050a,10))!=DXGI_ERROR_UNSUPPORTED ||
-        create(ZeroLodShader(0xf09c050a,8,0x0002ff02))!=DXGI_ERROR_UNSUPPORTED ||
-        create(ZeroLodShader(0xf09c050a,8,0x00020402,0xbf8c3f73))!=DXGI_ERROR_UNSUPPORTED ||
-        FAILED(create(ZeroLodShader())) || !sampleReadback(1)) return false;
-    bool exact=true;
-    for (UINT y=0;y<8;++y) for (UINT x=0;x<8;++x) {
+    const auto pipeline=[&](const char* name, const auto& shader, bool accept=false) {
+        const HRESULT result=create(shader);
+        if (accept ? SUCCEEDED(result) : result==DXGI_ERROR_UNSUPPORTED) return true;
+        std::printf("FAIL: native texture %s expected %s, got 0x%08x\n",
+                    name,accept ? "PSO" : "rejection",UINT(result));
+        return false;
+    };
+    const auto verify=[&](const char* name, const auto& shader, const auto& expected, UINT extent=8) {
+        if (!pipeline(name,shader,true)) return false;
+        if (!sampleReadback(1)) {
+            std::printf("FAIL: native texture %s submit or map\n",name);
+            return false;
+        }
+        bool exact=true;
+        for (UINT y=0;y<extent;++y) for (UINT x=0;x<extent;++x) {
+            const auto* observed=static_cast<const uint32_t*>(mapped)+64*y+4*x;
+            const auto reference=expected(x,y);
+            for (UINT i=0;i<4;++i) {
+                if (exact && reference[i]!=observed[i]) {
+                    std::printf("FAIL: native texture %s (%u,%u) channel %u expected %08x, got %08x\n",
+                                name,x,y,i,reference[i],observed[i]);
+                    exact=false;
+                }
+            }
+        }
+        pixels->Unmap(0,nullptr);
+        return exact;
+    };
+    if (!pipeline("empty mask",ZeroLodShader(0xf09c000a)) ||
+        !pipeline("explicit NSA",ZeroLodShader(0xf090050a,0x308),true) ||
+        !pipeline("extra NSA byte",ZeroLodShader(0xf09c050a,0x308)) ||
+        !pipeline("packed NSA",ZeroLodShader(0xf09c050a,8,0x40020402)) ||
+        !pipeline("undefined Y",ZeroLodShader(0xf09c050a,10)) ||
+        !pipeline("VGPR overflow",ZeroLodShader(0xf09c050a,8,0x0002ff02)) ||
+        !pipeline("missing wait",ZeroLodShader(0xf09c050a,8,0x00020402,0xbf8c3f73)) ||
+        !pipeline("undefined packed XY",QuadImageShader(false,0x4004040b))) return false;
+    if (!verify("zero LOD",ZeroLodShader(),[&](UINT x, UINT y) {
         const UINT row=64*(std::min)(y,3u), col=4*(std::min)(x,3u);
-        const uint32_t expected[]{canaries[64+col],canaries[64+col+2],
-                                  canaries[row+col+1],canaries[2*64+4+3]};
-        const auto* observed=static_cast<const uint8_t*>(mapped)+256*y+16*x;
-        exact &= std::memcmp(observed,expected,sizeof(expected))==0;
+        return std::array{canaries[64+col],canaries[64+col+2],
+                          canaries[row+col+1],canaries[2*64+4+3]};
+    })) return false;
+    for (bool half:{false,true}) {
+        if (!verify(half ? "A16 explicit LOD" : "implicit LOD",QuadImageShader(half),[&](UINT x, UINT y) {
+            const UINT u=half ? 0 : (std::min)(x/2,1u);
+            const UINT v=half ? 1 : (std::min)(y/2,1u);
+            return canaries+256+64*v+4*u;
+        })) return false;
     }
-    pixels->Unmap(0,nullptr);
-    return exact;
+    if (!pipeline("direct descriptor wait",DirectSampleShader(slot,false,0xbf800000)) ||
+        !pipeline("direct descriptor tail",DirectSampleShader(slot,false,0xbf8cc07f,0xbe9f0380)))
+        return false;
+    for (UINT mode=0;mode<3;++mode) {
+        const bool mip=mode==1, invalid=mode==2;
+        const UINT base=mip ? 256+64 : 128+4;
+        if (!verify(invalid ? "direct OOB" : mip ? "direct level" : "direct zero LOD",
+                    DirectSampleShader(invalid ? UINT_MAX : slot,mip),[&](UINT,UINT) {
+            return std::array{invalid ? 0u : canaries[base],invalid ? 0u : canaries[base+1],
+                              invalid ? 0u : canaries[base+2],canaries[128+4+3]};
+        })) return false;
+    }
+    return pipeline("address word",ImageSizeShader(0x90099e08)) &&
+           pipeline("format bit",ImageSizeShader(0x90099d09)) &&
+           pipeline("swizzle bit",ImageSizeShader(0x90099e09,0xbf8cc07f,0x0008000b)) &&
+           pipeline("descriptor wait",ImageSizeShader(0x90099e09,0xbf800000)) &&
+           verify("view dimensions",ImageSizeShader(),[](UINT,UINT) {
+               return std::array{0x40800000u,0x40800000u,0x41800000u,0x41000000u};
+           },4);
 }
 
 } // namespace pc_compat::test_fixtures

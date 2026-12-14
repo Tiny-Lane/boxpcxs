@@ -37,6 +37,7 @@ HRESULT TranslateNativeCompute(ID3D12Device* device, const ParsedDxbcChunks& chu
         out.rejection={"host-layout"};
         auto plan = std::make_shared<cache::TranslatedComputePlan>();
         plan->nativeViews = std::move(image.views);
+        plan->nativeSamplerSlots = std::move(image.directSamplerSlots);
         plan->threadGroupDimensions = image.group;
         plan->sourceSha256 = ComputeSha256Array(part.data(), part.size());
         cache::TranslatedShaderRecord stage{};
@@ -52,6 +53,8 @@ HRESULT TranslateNativeCompute(ID3D12Device* device, const ParsedDxbcChunks& chu
         // Table reads use their leases. Direct reads use live view metadata and
         // request refresh for the resource classes consumed by this shader.
         stage.featureMask = cache::kFeatPreciseDirectHeapClass | cache::kFeatUavWriteKinds;
+        if (!plan->nativeSamplerSlots.empty())
+            stage.featureMask |= cache::kFeatDirectHeap | cache::kFeatDirectSamplerHeap;
         if (image.directBufferRead || image.directTextureRead)
             stage.featureMask |= cache::kFeatSlotStrides | cache::kFeatDirectHeap |
                 cache::kFeatDirectResourceHeapRead;

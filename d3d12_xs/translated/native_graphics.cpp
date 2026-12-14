@@ -1,4 +1,6 @@
-#include "native_graphics_io.h"
+#include "native_graphics_bindings.h"
+#include "native_graphics_mesh.h"
+#include "native_graphics_wave.h"
 
 #include <algorithm>
 #include <array>
@@ -10,229 +12,307 @@ namespace pc_compat::native_shader {
 namespace {
 
 using compute_detail::ReadPod;
+using compute_detail::rdna::Emitter;
 using std::to_string;
 
-// Use the raw 32-bit export patch recorded for this target. The unpatched
-// stream may contain a packing instruction for a different render format.
-bool PatchColorExport(Program& program)
-{
-    constexpr size_t patchTable = 0x14c, stride = 4 + 10 * 40;
-    const auto io = program.io;
-    UINT patchWords = 0, mask = 0;
-    if (!ReadPod(io, 0x13c, mask) ||
-        !mask || (mask & ~15u) || !ReadPod(io, 0x148, patchWords) || patchWords > 10)
-        return false;
-    for (size_t i = 0; i < 8; ++i) {
-        const size_t slot = patchTable + i * stride;
-        UINT begin = 0;
-        if (!ReadPod(io, slot, begin)) return false;
-        if (begin == UINT_MAX) continue;
-        const auto bytes = patchWords * 4;
-        const size_t patch = slot + 4 + 9 * 40;
-        if (i || !bytes || !compute_detail::ContainsRange(io.size(), patch, bytes) ||
-            !compute_detail::ContainsRange(program.code.size(), begin * 4ull, bytes)) return false;
-        const auto start = program.code.data() - program.storage.data();
-        std::memcpy(program.storage.data() + start + begin * 4ull, io.data() + patch, bytes);
-    }
-    return true;
-}
+// A patch slot describes an export instruction in code. A logical RTV
+// number instead belongs to CB_SHADER_MASK and the output signature.
+struct PixelExports {
+    UINT slots=0, targets=0, depthKind=0;
+    std::array<UINT,8> widths{}, masks{}, types{};
+    bool depth=false;
 
-// Model each defined VGPR as a uint. Every write receives a fresh name so
-// that subsequent assignments cannot change an already exported value.
-struct Registers {
-    std::array<std::string, 256> names;
-    std::string body;
-    UINT next = 0;
-
-    std::string Operand(UINT src) const
+    bool Prepare(Program& program, Bytes container)
     {
-        if (src >= 256 && src < 512) return names[src-256];
-        UINT bits = 0;
-        if (InlineBits(src, bits)) return to_string(bits) + "u";
-        return {};
+        const auto io=program.io;
+        UINT mask=0, words=0, db=0;
+        if (!ReadPod(io,0x13c,mask) || !ReadPod(io,0x138,db) ||
+            !ReadPod(io,0x148,words) || words>10) return false;
+        if (db&1) depthKind=65;
+        std::array<UINT,8> starts{};
+        for (UINT i=0;i<8;++i) {
+            masks[i]=(mask>>(4*i))&15;
+            types[i]=3; // A raw, untyped export uses the float output ABI.
+            if (masks[i]) targets |= 1u<<i;
+            const size_t entry=0x14c+404*i;
+            auto& start=starts[i];
+            if (!ReadPod(io,entry,start)) return false;
+            if (start==UINT_MAX) continue;
+            const auto bytes=words*4;
+            const size_t patch=entry+4+9*40; // 32_ABGR, before render-target conversion
+            if (!bytes || !compute_detail::ContainsRange(io.size(),patch,bytes) ||
+                !compute_detail::ContainsRange(program.code.size(),start*4ull,bytes)) return false;
+            for (UINT j=0;j<i;++j)
+                if (starts[j]!=UINT_MAX && start<starts[j]+words && starts[j]<start+words) return false;
+            const auto offset=program.code.data()-program.storage.data();
+            std::memcpy(program.storage.data()+offset+start*4ull,io.data()+patch,bytes);
+        }
+        Bytes table;
+        if (!translated_shader_cache::detail::FindDxbcChunk(container,"OSG1",table)) return true;
+        UINT n=0, first=0, sig=0;
+        if (!ReadPod(table,0,n) || !ReadPod(table,4,first) || first!=8 || n>9) return false;
+        bool declaredDepth=false;
+        for (UINT i=0;i<n;++i) {
+            std::array<UINT,8> row{};
+            if (!ReadPod(table,first+i*32,row)) return false;
+            const UINT kind=row[3], index=row[2], channels=row[6]&255;
+            if (row[0] || row[4]<1 || row[4]>3 || !channels || channels>15) return false;
+            if (kind==65 || kind==67 || kind==68) {
+                if (declaredDepth || !depthKind || row[4]!=3 || channels!=1) return false;
+                declaredDepth=true;
+                depthKind=kind;
+                continue;
+            }
+            if (kind!=64 || index>=8 || row[5]!=index || (sig & (1u<<index))) return false;
+            sig|=1u<<index;
+            masks[index]&=channels;
+            types[index]=row[4];
+        }
+        return sig==targets && declaredDepth==bool(depthKind);
     }
 
-    void Write(UINT dst, const std::string& rhs)
+    bool Finish(std::string& args, std::string& body, GraphicsSignature& signature) const
     {
-        auto& name = names[dst];
-        name = "r" + to_string(next++);
-        body += "uint " + name + "=" + rhs + ";\n";
+        // Some compilers emit dense physical slots even for a sparse
+        // logical signature. Decide once over all exports, never per slot.
+        if (!slots && !depth) return false;
+        if (depth!=bool(depthKind)) return false;
+        if (slots!=targets && slots!=(1u<<std::popcount(targets))-1) return false;
+        UINT remaining=slots;
+        for (UINT pending=targets;pending;pending&=pending-1) {
+            const UINT target=std::countr_zero(pending), slot=std::countr_zero(remaining);
+            remaining&=remaining-1;
+            const UINT width=widths[slot], type=types[target];
+            if (!width || (((1u<<width)-1)&~masks[target])) return false;
+            const auto n=to_string(target);
+            if (type==1) signature.uintTargets|=1u<<target;
+            if (type==2) signature.intTargets|=1u<<target;
+            if (!args.empty()) args+=",";
+            args+="out "+std::string(type==1 ? "uint" : type==2 ? "int" : "float")+
+                  to_string(width)+" color"+n+":SV_Target"+n;
+            const auto value="exported"+to_string(slot);
+            body+="color"+n+"="+(type==1 ? value : (type==2 ? "asint(" : "asfloat(")+value+")")+";\n";
+        }
+        if (depth) {
+            if (!args.empty()) args+=",";
+            args+="out float depth:";
+            args+=depthKind==67 ? "SV_DepthGreaterEqual" : depthKind==68 ? "SV_DepthLessEqual" : "SV_Depth";
+        }
+        signature.colorTargets=targets;
+        signature.writesDepth=depth;
+        return true;
     }
 };
 
-bool Lower(const Program& program, Stage stage, std::string& source, UINT& varyingRows)
+// A pending P1 result cannot be consumed as a completed value. Keep it
+// undefined until P2 for the same attribute and channel arrives.
+bool Interpolate(Emitter& e, const GraphicsLinkage& link, UINT op,
+                 std::array<UINT,256>& partial)
 {
-    const bool vertex = stage == Stage::Vertex;
-    Registers regs{};
-    GraphicsLinkage linkage;
-    if (!linkage.Read(program.io, vertex)) return false;
-    if (vertex) regs.names[0] = "id";
-    const auto code = program.code;
-    bool ended = false, m0 = false, dummyParam = false;
-    std::string result;
-    std::array<std::string, GraphicsLinkage::rowCount> parameters;
-    std::array<UINT,256> interp{}; // attribute/channel pair pending a matching P2
-    UINT channels = 0;
-    for (size_t at = 0; at < code.size(); at += 4) {
-        UINT op = 0, extra = 0;
-        if (!ReadPod(code, at, op)) return false;
-        if (ended) {
-            if (op != 0xbf9f0000) return false;
-            continue;
-        }
-        if (op == 0xbf810000) { ended = true; continue; }
-        if ((op >> 16) == 0xd580) {
-            if (!SkipVectorNop(code, at)) return false;
-            continue;
-        }
-        if ((op >> 16) == 0xbf80 || (op >> 16) == 0xbfa0 || (op >> 16) == 0xbf8c)
-            continue; // no outstanding memory operations in this subset
-        if ((op & 0xffffe000) == 0xf8000000) {
-            if (!ReadPod(code, at+4, extra) || (op & 0x400)) return false;
-            at += 4;
-            const auto target = (op >> 4) & 63;
-            const auto mask = op & 15;
-            const UINT width = std::popcount(mask);
-            if (!width || mask != (1u << width)-1) return false;
-            const bool param = vertex && target >= 32;
-            if (!param && (!result.empty() || target != (vertex ? 12u : 0u))) return false;
-            if (vertex && width != 4) return false;
-            std::string value = "float" + to_string(width) + "(";
-            for (UINT i = 0; i < width; ++i) {
-                const auto& name = regs.names[(extra >> (i*8)) & 255];
-                if (name.empty()) return false;
-                if (i) value += ",";
-                value += "asfloat(" + name + ")";
-            }
-            if (param) {
-                const UINT slot = target - 32;
-                // A VS without varyings can emit a dummy PARAM0.
-                if (!slot && !linkage.rows) {
-                    if (dummyParam) return false;
-                    dummyParam = true;
-                    continue;
-                }
-                if (!linkage.maskBySlot[slot]) return false;
-                auto& parameter = parameters[linkage.rowBySlot[slot]];
-                if (!parameter.empty()) return false;
-                parameter = value + ")";
-            }
-            else { result = value + ")"; channels = width; }
-            continue;
-        }
-        if (!vertex && linkage.rows && (op & 0xffffff00) == 0xbefc0300 && (op & 255) < 106) {
-            m0 = true; // interpolation base, supplied by the rasterizer
-            continue;
-        }
-        if (!vertex && (op >> 26) == 0x32) {
-            const UINT reg = (op >> 18) & 255, chan = (op >> 8) & 3;
-            const UINT step = (op >> 16) & 3;
-            const UINT slot = (op >> 10) & 63, pair = slot*4 + chan + 1;
-            if (!m0 || slot >= linkage.rowCount || !(linkage.maskBySlot[slot] & (1u << chan)) ||
-                step > 1 || (op & 255) != step || !regs.names[step].empty() || interp[step] ||
-                interp[reg] != (step ? pair : 0)) return false;
-            // Hardware P1/P2 forms one interpolation. No other instruction
-            // may consume the partial product or clobber its destination.
-            interp[reg] = step ? 0 : pair;
-            if (step) regs.Write(reg, "asuint(attr" + to_string(linkage.rowBySlot[slot]) + "." +
-                                 "xyzw"[chan] + ")");
-            else regs.names[reg].clear();
-            continue;
-        }
-        const UINT dst = (op >> 17) & 255;
-        if (interp[(op >> 26) == 0x35 ? op & 255 : dst]) return false;
-        if ((op >> 25) == 0x3f) {
-            const auto kind = (op >> 9) & 255;
-            const auto src = op & 511;
-            auto value = regs.Operand(src);
-            if (src == 255) {
-                if (!ReadPod(code, at+4, extra)) return false;
-                at += 4;
-                value = to_string(extra) + "u";
-            }
-            if (value.empty()) return false;
-            if (kind == 1) regs.Write(dst, value);
-            else if (kind == 32) regs.Write(dst, "asuint(frac(asfloat(" + value + ")))");
-            else if (kind == 6 || kind == 17)
-                regs.Write(dst, "asuint(float(" + value + (kind==17 ? "&255u" : "") + "))");
-            else return false;
-        } else if ((op >> 25) == 0x1a || (op >> 25) == 0x1b) {
-            const auto left = regs.Operand(op & 511);
-            const auto right = regs.names[(op >> 9) & 255];
-            if (left.empty() || right.empty()) return false;
-            regs.Write(dst, (op >> 25) == 0x1a ? right + "<<(" + left + "&31u)" : right + "&" + left);
-        } else if ((op >> 25) == 3 || (op >> 25) == 7 || (op >> 25) == 0x2b ||
-                   (op & 0xffffff00) == 0xd5078000) {
-            const bool clamp = (op & 0xffffff00) == 0xd5078000;
-            const UINT kind = clamp ? 7 : op >> 25;
-            const UINT dest = clamp ? op & 255 : dst;
-            if (clamp) {
-                if (!ReadPod(code, at+4, extra) || (extra >> 18)) return false;
-                at += 4;
-            }
-            const UINT src0 = (clamp ? extra : op) & 511;
-            const UINT src1 = clamp ? ((extra >> 9) & 511) : 256 + ((op >> 9) & 255);
-            auto a = regs.Operand(src0), b = regs.Operand(src1);
-            if (src0 == 255) {
-                UINT literal = 0;
-                if (!ReadPod(code, at+4, literal)) return false;
-                a = to_string(literal) + "u";
-                at += 4;
-            }
-            if (a.empty() || b.empty()) return false;
-            a = "asfloat(" + a + ")";
-            b = "asfloat(" + b + ")";
-            std::string value;
-            if (kind == 3) value = a + "+" + b;
-            else if (kind == 7) {
-                // Legacy multiply returns positive zero even for 0 * infinity.
-                value = "((" + a + "==0||" + b + "==0)?0.0:" + a + "*" + b + ")";
-            } else {
-                if (regs.names[dest].empty()) return false;
-                value = "mad(" + a + "," + b + ",asfloat(" + regs.names[dest] + "))";
-            }
-            if (clamp) value = "saturate(" + value + ")";
-            regs.Write(dest, "asuint(" + value + ")");
-        } else if ((op & 0xffffff00) == 0xd54b0000) {
-            // v_fma_f32, without modifiers. Scaling by +/- one or two is
-            // exact for the integer-derived coordinates in this frontend.
-            if (!ReadPod(code, at+4, extra) || (extra >> 27)) return false;
-            at += 4;
-            const auto factor = (extra >> 9) & 511;
-            const auto a = regs.Operand(extra & 511), b = regs.Operand(factor);
-            const auto c = regs.Operand((extra >> 18) & 511);
-            if (a.empty() || factor < 242 || factor > 245 || c.empty()) return false;
-            regs.Write(op & 255, "asuint(mad(asfloat(" + a + "),asfloat(" + b + "),asfloat(" + c + ")))");
-        } else return false;
-        if (regs.body.size() > 15000) return false;
-    }
-    if (!ended || result.empty() || std::any_of(interp.begin(), interp.end(), [](UINT i){ return i != 0; }))
+    const UINT dst=(op>>18)&255, src=op&255, step=(op>>16)&3;
+    const UINT slot=(op>>10)&63, chan=(op>>8)&3, pair=slot*4+chan+1;
+    if (slot>=link.rowCount || !(link.maskBySlot[slot]&(1u<<chan)) || e.state.pendingBuffer[dst])
         return false;
-    varyingRows = linkage.Key();
-    if (vertex) {
-        // DXC places the return value before out parameters. Export the
-        // varyings first to match the pixel input registers, then position.
-        source = "void main(uint id:SV_VertexID";
-        if (linkage.rows) source += "," + linkage.Parameters(true);
-        source += ",out float4 pos:SV_Position){";
+    const UINT row=link.rowBySlot[slot];
+    if (partial[dst]!=(step==1 ? pair : 0)) return false;
+    if (link.flat&(1u<<row)) {
+        if (step!=2 || src!=2) return false; // P0, the provoking vertex
     } else {
-        source = "float" + to_string(channels) + " main(" + linkage.Parameters(false) + "):SV_Target0{";
+        if (step>1 || src!=step || e.state.v[src] || partial[src]) return false;
+        if (!step) {
+            partial[dst]=pair;
+            e.state.v.reset(dst);
+            return true;
+        }
+        partial[dst]=0;
     }
-    source += regs.body;
-    if (vertex) for (UINT pending = linkage.rows; pending; pending &= pending-1) {
-        const auto row = std::countr_zero(pending);
-        if (parameters[row].empty()) return false;
-        source += "attr" + to_string(row) + "=" + parameters[row] + ";";
+    e.Put(dst,"asuint(attr"+to_string(row)+"."+ "xyzw"[chan]+")");
+    return true;
+}
+
+// Graphics can share register ALU, descriptor SMEM and load operations.
+// Compute-only lane numbering, group barriers, EXEC control flow and stores
+// require different stage contracts and must never enter this straight line.
+bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps)
+{
+    const UINT family=op>>26;
+    if (ps && ps->survivors!=UINT_MAX) {
+        const bool wide=e.waveSize==64;
+        if ((op>>16)==0xbf80) return true;
+        if ((op>>16)==0xbf84) return ps->BranchNoSurvivors(e,op);
+        if ((op>>16)==(wide ? 0x87feu : 0x877eu)) return ps->Intersect(e,op);
+        if ((op>>8)==(wide ? 0xbefe04u : 0xbefe03u)) return ps->Move(e,op);
+        return false;
     }
-    source += (vertex ? "pos=" : "return ") + result + ";}";
+    if (!(op>>31) || family==0x35 || op>>16==0xcc20) {
+        const UINT tag=op>>25;
+        const UINT kind=family==0x35 ? (op>>16)&1023 : tag==63 ? 384+((op>>9)&255) :
+                        tag==62 ? (op>>17)&255 : 256+tag;
+        if (kind==0x182 || (kind>=0x360 && kind<=0x366) || kind==0x377 || kind==0x378) return false;
+        if (family!=0x35 && ((op&511)==233 || (op&511)==234 || (op&511)==250)) return false;
+        if (kind<256 && (kind&16)) return ps && ps->Select(e,op);
+        // An explicit predicate destination can clobber a saved EXEC.
+        const bool predicate=kind<256 || kind==0x30f || kind==0x319 ||
+                             (kind>=0x128 && kind<=0x12a);
+        if (ps && predicate) {
+            if (e.masked) return false;
+            const UINT dst=family!=0x35 ? 106 : kind<256 ? op&255 : (op>>8)&127;
+            if (dst<ps->saved.size()) ps->saved[dst]=PixelExecution::Scope::Unknown;
+        }
+        return e.Vector(op) && !e.exchange && !e.firstActive && !e.snapshots;
+    }
+    if (ps) {
+        const bool wide=e.waveSize==64;
+        if ((op>>16)==0xd8d4) return ps->Swizzle(e,op);
+        if ((op>>16)==0xbf88) return ps->BranchEmpty(e,op);
+        if ((op>>23)==(wide ? 0x115u : 0x114u)) return ps->Exclude(e,op);
+        if ((op&0xff80ff00)==(wide ? 0xbe800400u : 0xbe800300u) &&
+            ((op&255)==126 || ((op>>16)&127)==126)) return ps->Move(e,op);
+        if (op==(wide ? 0xbefe0a7eu : 0xbefe097eu)) return ps->Expand(e);
+        if ((op>>16)==(wide ? 0x87feu : 0x877eu)) return ps->Intersect(e,op);
+        if ((op>>16)==0xbf8c && ps->outstanding.any()) ps->Wait(e,op);
+        if (e.masked && (op>>16)!=0xbf8c && (op>>16)!=0xbf80) return false;
+        if (ps->outstanding.any() && family==0x3d) return false;
+    }
+    if (family==0x3d || family==0x38 || (family==0x3c && (op&0x1000)) ||
+        ((op>>30)==2 && (op>>28)!=11 && ((op>>16)&127)<106 &&
+         (((op>>23)&127)==2 || ((op>>23)&127)==3 || ((op>>23)&127)==14 ||
+          ((op>>23)&127)==16 || ((op>>23)&127)==30 || ((op>>23)&127)==32 ||
+          ((op>>23)&127)==38 || ((op>>23)&127)==53)) ||
+        (op>>16)==0xbf8c || (op>>16)==0xbfa0 || (op>>16)==0xbf80 ||
+        ((op&0xff80ff00)==0xbe800300 && ((op>>16)&127)<106 && (op&255)!=126) ||
+        (op>>23)==0x160)
+        return e.Instruction(op) && !e.hasStore;
+    return false;
+}
+
+bool Lower(Program& program, Stage stage, Bytes container, Bytes psv, std::string& source,
+           UINT& varyingRows, GraphicsSignature& signature)
+{
+    const bool mesh=stage==Stage::Mesh, vertex=stage==Stage::Vertex, pixel=stage==Stage::Pixel;
+    GraphicsLinkage link;
+    PixelExports outputs;
+    PixelExecution execution;
+    MeshExports geometry;
+    if (!link.Read(program.io,stage) || (pixel && !outputs.Prepare(program,container))) return false;
+    compute_detail::ImageProgram resources;
+    Emitter e{program,resources};
+    UINT flags=0;
+    source=registerHelpers;
+    if (!ReadPod(program.payload,program.record+20,flags) || !GraphicsBindings(e,psv,stage,source))
+        return false;
+    e.waveSize=(flags&32) ? 32 : 64;
+    std::string args;
+    if (vertex) {
+        args="uint id:SV_VertexID,uint instance:SV_InstanceID";
+        e.Put(0,"id");
+        e.Put(3,"instance");
+    } else if (mesh) {
+        if (!geometry.Prepare(e,psv)) return false;
+    } else {
+        signature.readsPosition=(link.address&0xf00)!=0;
+        args=link.PixelInputs(e);
+    }
+    bool ended=false, m0=false, dummy=false, position=false, fetched=false;
+    std::array<UINT,256> partial{};
+    UINT written=0;
+    while (e.pc<program.code.size()/4) {
+        if (pixel && !execution.Begin(e)) return false;
+        const UINT op=e.Next();
+        if (!e.valid || e.body.size()>512*1024) return false;
+        if (ended) {
+            if (op!=0xbf9f0000) return false;
+            continue;
+        }
+        if (op==0xbf810000) {
+            if (!execution.End(e,ended)) return false;
+            continue;
+        }
+        if ((op&0xffffe000)==0xf8000000) {
+            const UINT extra=e.Next(), slot=(op>>4)&63, mask=op&15;
+            const UINT width=std::popcount(mask);
+            if (!e.valid || (op&0x400) || !execution.Export(e,op)) return false;
+            if (execution.nullPath) continue;
+            if (!width || mask!=(1u<<width)-1) return false;
+            std::string value="uint"+to_string(width)+"(";
+            for (UINT i=0;i<width;++i) {
+                if (i) value+=",";
+                value+=e.Read(256+((extra>>(8*i))&255),0);
+            }
+            if (!e.valid) return false;
+            value+=")";
+            // Snapshot at EXP, before subsequent register writes.
+            if (mesh && !geometry.vertices) return false;
+            const auto output=mesh ? "if(lane<"+e.Bits(geometry.vertices)+")result[lane]." : std::string{};
+            if (!pixel && slot>=32 && width==4) {
+                if (slot==32 && !link.rows && !dummy) { dummy=true; continue; }
+                if (!link.maskBySlot[slot-32]) return false;
+                const auto row=link.rowBySlot[slot-32];
+                if (written&(1u<<row)) return false;
+                written|=1u<<row;
+                e.body+=output+"attr"+to_string(row)+"=asfloat("+value+");\n";
+            } else if (!pixel && slot==12 && width==4 && !position) {
+                position=true;
+                e.body+=output+"pos=asfloat("+value+");\n";
+            } else if (mesh && slot==20 && width==1) {
+                if (!geometry.ExportIndices(e,value)) return false;
+            } else if (pixel && slot<8 && !outputs.widths[slot]) {
+                outputs.slots|=1u<<slot;
+                outputs.widths[slot]=width;
+                e.body+="uint"+to_string(width)+" exported"+to_string(slot)+"="+value+";\n";
+            } else if (pixel && slot==8 && width==1 && !outputs.depth) {
+                outputs.depth=true;
+                e.body+="depth=asfloat("+value+");\n";
+            } else return false;
+            continue;
+        }
+        if (vertex && op==0xbe842104) {
+            // S_SWAPPC_B64 s[4:5],s[4:5] calls the input fetch program.
+            if (fetched || !link.Fetch(program.io,container,e,args,signature)) return false;
+            fetched=true;
+            continue;
+        }
+        if (pixel && link.rows && (op&0xffffff00)==0xbefc0300 && (op&255)<106) {
+            if (e.masked) return false;
+            m0=true;
+            continue;
+        }
+        if (pixel && (op>>26)==0x32) {
+            if (e.masked || !m0 || !Interpolate(e,link,op,partial)) return false;
+            continue;
+        }
+        if (!RegisterInstruction(e,op,pixel ? &execution : nullptr) &&
+            !(mesh && geometry.Instruction(e,op))) return false;
+        if (!e.valid) return false;
+        // P1 values are deliberately absent from the definite-assignment
+        // set. A write to any such register breaks the pair.
+        for (UINT i=0;i<partial.size();++i) if (partial[i] && e.state.v[i]) return false;
+    }
+    if (!ended || e.accessed.count()!=resources.views.size() ||
+        std::any_of(partial.begin(),partial.end(),[](UINT i){return i!=0;})) return false;
+    if (vertex) {
+        if (!position || written!=link.rows || fetched!=bool(link.fetchCount)) return false;
+        if (link.rows) args+=","+link.Parameters(true);
+        args+=",out float4 pos:SV_Position";
+    } else if (mesh) {
+        if (!geometry.indices || !position || written!=link.rows) return false;
+    } else if (!outputs.Finish(args,e.body,signature)) return false;
+    varyingRows=link.Key();
+    source+=mesh ? geometry.Entry(link) : "void main("+args+")";
+    source+="{uint s[106],v[256],m0;bool mask[108],active=true,scc;\n"+e.body+"}";
     return true;
 }
 
 } // namespace
 
-bool TranslateGraphics(const D3D12_SHADER_BYTECODE& bc, Stage stage, HostCode& out, UINT& varyingRows) noexcept
+bool TranslateGraphics(const D3D12_SHADER_BYTECODE& bc, Stage stage, HostCode& out, UINT& varyingRows,
+                       GraphicsSignature* signature) noexcept
 try {
-    if (!bc.pShaderBytecode || (stage != Stage::Vertex && stage != Stage::Pixel)) return false;
+    out.reset();
+    varyingRows=UINT_MAX;
+    if (signature) *signature={};
+    if (!bc.pShaderBytecode || (stage!=Stage::Vertex && stage!=Stage::Pixel && stage!=Stage::Mesh))
+        return false;
     // Different streams routinely share a stage. A hash chooses a bucket,
     // but reuse requires equal stage and every byte of the guest container.
     // No caller pointer, root, PSO or device is retained by this cache.
@@ -241,6 +321,7 @@ try {
         std::string bytes;
         HostCode code;
         UINT rows = UINT_MAX;
+        GraphicsSignature signature;
     };
     struct Bucket {
         std::mutex mutex;
@@ -254,6 +335,7 @@ try {
         for (const auto& entry : bucket.entries) {
             if (!entry.bytes.empty() && entry.stage == stage && bytes == entry.bytes) {
                 varyingRows = entry.rows;
+                if (signature) *signature=entry.signature;
                 out = entry.code;
                 return true;
             }
@@ -266,8 +348,8 @@ try {
     }
     // Collisions must not serialize decompression or DXC. Compile shares
     // identical sources and the second lookup prevents duplicate entries.
-    const auto chunks = compute_detail::ParseDxbcContainer({
-        static_cast<const uint8_t*>(bc.pShaderBytecode), bc.BytecodeLength});
+    const Bytes container{static_cast<const uint8_t*>(bc.pShaderBytecode), bc.BytecodeLength};
+    const auto chunks = compute_detail::ParseDxbcContainer(container);
     Program program{};
     if (!chunks.valid) return false;
     const HRESULT hr = Unpack(chunks.dxilChunk, stage, program);
@@ -275,17 +357,18 @@ try {
     std::string source;
     UINT rows = UINT_MAX;
     HostCode code;
-    const bool supported = SUCCEEDED(hr) && !program.resources &&
-        (stage != Stage::Pixel || PatchColorExport(program)) && Lower(program, stage, source, rows);
+    GraphicsSignature io{};
+    const bool supported = SUCCEEDED(hr) && Lower(program,stage,container,chunks.psv0Chunk,source,rows,io);
     // Cache deterministic rejections, never compiler or allocation failures.
     if (supported && FAILED(Compile(std::move(source), stage, false, code))) return false;
     if (bytes.size() + (code ? code->size() : 0) <= 8192) {
-        Entry candidate{stage, std::string(bytes), code, rows};
+        Entry candidate{stage, std::string(bytes), code, rows, io};
         const std::lock_guard lock(bucket.mutex);
         if (lookupLocked()) return out != nullptr;
         bucket.entries[bucket.next++ % bucket.entries.size()] = std::move(candidate);
     }
     varyingRows = rows;
+    if (signature) *signature=io;
     out = std::move(code);
     return supported;
 } catch (...) {

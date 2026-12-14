@@ -1,5 +1,6 @@
 // Out-of-line mirror stores, native-view index, pending-raw history, and GPU resolution helpers.
 #include "../scarlett_descriptor_bridge.h"
+#include "../scarlett_translated_shader_cache.h"
 #include "../scarlett_resource_registry.h"
 #include "../memory/scarlett_writable_buffer_use.h"
 #include "../core/d3d12_xs_internal.h"
@@ -3995,6 +3996,34 @@ void ScarlettDescriptorBridge::AppendDirectHeapBufferReferences(
             }
         }
     }
+}
+
+bool ScarlettDescriptorBridge::PrepareDirectSamplers(ID3D12DescriptorHeap* visible,
+    std::span<const translated_shader_cache::NativeSamplerUse> slots) const
+{
+    if (!visible) return false;
+    std::shared_lock lock(mutex_);
+    Heap* heap = FindVisibleViewHeap(heaps_, visible);
+    if (!heap || heap->type_!=D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER) return false;
+    // Reuse copy-source validation for stale mirror tokens. A default
+    // descriptor in an uninitialized desktop slot is not a guest binding.
+    for (const auto& use : slots) {
+        const UINT slot=use.slot;
+        if (slot>=heap->DirectVisibleCount() ||
+            FAILED(PrepareCopySource({heap,slot,1},true)) || !Initialized(*heap,slot,1))
+            return false;
+        // Gather4_LZ requires a live level zero. The reduction mode
+        // must agree with the HLSL sampler type on every dispatch.
+        SamplerMirrorToken token{};
+        D3D12_SAMPLER_DESC desc{};
+        const auto& range=heap->cpuRanges_[0];
+        if (!range.base || range.increment<sizeof(token) ||
+            !ReadMirroredSamplerToken(reinterpret_cast<const uint8_t*>(range.At(slot)),false,token) ||
+            !samplerMirrorStore_.Lookup(token,desc) ||
+            bool(D3D12_DECODE_IS_COMPARISON_FILTER(desc.Filter))!=use.comparison ||
+            (use.gather && !(desc.MinLOD<=0.f && desc.MaxLOD>=0.f))) return false;
+    }
+    return true;
 }
 
 ID3D12Resource* ScarlettDescriptorBridge::AcquireLiveStrideBufferForNativeHeap(ID3D12DescriptorHeap* nativeVisibleHeap) const noexcept

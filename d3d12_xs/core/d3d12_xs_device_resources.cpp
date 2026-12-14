@@ -3028,13 +3028,13 @@ bool TryDecodeUnalignedGpuStructuredBufferSrv(
         if (!acquireShadow(viewSpanBytes, viewSpanBytes, shRes, shEntry)) return false;
         D3D12_SHADER_RESOURCE_VIEW_DESC d{viewFmt, D3D12_SRV_DIMENSION_BUFFER, sanitizedMapping, {}};
         d.Buffer = {0ull, numElements, 0u, D3D12_BUFFER_SRV_FLAG_NONE};
-        return finishSrv(std::move(shRes), d, pc_compat::ScarlettDescriptorBridge::EncodeBufferStride(viewFmt, 0u, false), std::move(shEntry));
+        return finishSrv(std::move(shRes), d, pc_compat::ScarlettDescriptorBridge::EncodeBufferSrvStride(viewFmt, 0u, false), std::move(shEntry));
     }
     if (isStridedTyped && strideBytes == typedElemBytes && self->desktop &&
         SupportsTypedBufferSrvFormat(*self->desktop.Get(), viewFmt)) {
         const UINT64 elemCount = (std::min)(viewSpanBytes / typedElemBytes, UINT64{UINT_MAX});
         if (!elemCount) return false;
-        const UINT enc = pc_compat::ScarlettDescriptorBridge::EncodeBufferStride(viewFmt, 0u, false);
+        const UINT enc = pc_compat::ScarlettDescriptorBridge::EncodeBufferSrvStride(viewFmt, 0u, false);
         D3D12_SHADER_RESOURCE_VIEW_DESC d{viewFmt, D3D12_SRV_DIMENSION_BUFFER, sanitizedMapping, {}};
         if ((totalStartBytes % typedElemBytes) == 0ull && !isReadback) {
             d.Buffer = {totalStartBytes / typedElemBytes, static_cast<UINT>(elemCount), 0u, D3D12_BUFFER_SRV_FLAG_NONE};
@@ -3465,13 +3465,12 @@ bool DecodePendingRawSrvSnapshot(
                 strideFmt = translatedOrigFmt;
             }
         }
-        outResult.encodedStride = (bufMeta.stride > 0u)
+        const bool rawView = (outResult.srvDesc.Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW) != 0u;
+        outResult.encodedStride = (bufMeta.stride > 0u && (rawView || outResult.srvDesc.Buffer.StructureByteStride))
             ? pc_compat::ScarlettDescriptorBridge::EncodeBufferStride(
                   strideFmt, bufMeta.stride, false)
-            : pc_compat::ScarlettDescriptorBridge::EncodeBufferStride(
-                  strideFmt,
-                  outResult.srvDesc.Buffer.StructureByteStride,
-                  (outResult.srvDesc.Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW) != 0u);
+            : pc_compat::ScarlettDescriptorBridge::EncodeBufferSrvStride(
+                  strideFmt, outResult.srvDesc.Buffer.StructureByteStride, rawView);
         if (outResult.resource != nullptr) {
             const bool isRawFlag = (outResult.srvDesc.Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW) != 0u;
             const bool alreadyAlignedRaw = isRawFlag && ((outResult.srvDesc.Buffer.FirstElement & 3ull) == 0ull);

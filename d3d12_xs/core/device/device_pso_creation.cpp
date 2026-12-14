@@ -753,6 +753,7 @@ static_assert(static_cast<UINT>(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER2)
 // request. Keep it alive through every driver attempt, including OOM retry.
 struct GraphicsStages {
     native_shader::HostCode vertex, pixel;
+    native_shader::GraphicsSignature vertexIO, pixelIO;
     UINT vsRows = UINT_MAX, psRows = UINT_MAX;
     bool desktop = false;
 
@@ -775,12 +776,15 @@ struct GraphicsStages {
             desktop = true;
             return S_OK;
         }
-        const bool vs = tag == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS;
+        const bool ms = tag == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS;
+        const bool producer = ms || tag == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS;
         if (desktop || info.format != ComputeBytecodeFormat::ScarlettNativeProgram ||
-            (!vs && tag != D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS)) return DXGI_ERROR_UNSUPPORTED;
-        auto& host = vs ? vertex : pixel;
-        const auto stage = vs ? native_shader::Stage::Vertex : native_shader::Stage::Pixel;
-        if (host || !native_shader::TranslateGraphics(bc, stage, host, vs ? vsRows : psRows))
+            (!producer && tag != D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS)) return DXGI_ERROR_UNSUPPORTED;
+        auto& host = producer ? vertex : pixel;
+        const auto stage = ms ? native_shader::Stage::Mesh :
+                           producer ? native_shader::Stage::Vertex : native_shader::Stage::Pixel;
+        if (host || !native_shader::TranslateGraphics(bc, stage, host, producer ? vsRows : psRows,
+                                                      producer ? &vertexIO : &pixelIO))
             return DXGI_ERROR_UNSUPPORTED;
         bc = {host->data(), host->size()};
         return S_OK;
@@ -790,12 +794,49 @@ struct GraphicsStages {
                 const DXGI_FORMAT* targets, DXGI_FORMAT depth) const noexcept
     {
         if (!Translated()) return true;
-        // The native VS frontend accepts SV_VertexID only. Link by the
-        // original signature rows after all stream subobjects are known.
-        if (!vertex || !root || inputs || (psRows != UINT_MAX && vsRows != psRows)) return false;
+        // A fetch maps ISG1 semantics to desktop IA inputs. The driver
+        // checks their formats and names against the original input layout.
+        if (!vertex || !root || inputs < vertexIO.inputElements || (!vertexIO.inputElements && inputs) ||
+            ((psRows != UINT_MAX || pixelIO.readsPosition) && vsRows != psRows)) return false;
         if (!pixel) return !count && depth != DXGI_FORMAT_UNKNOWN;
-        if (count != 1) return false;
-        switch (targets[0]) {
+        if (count > D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT || (pixelIO.colorTargets >> count) ||
+            (pixelIO.writesDepth && depth == DXGI_FORMAT_UNKNOWN)) return false;
+        for (UINT i=0; i<count; ++i) {
+            const UINT bit=1u<<i;
+            if (!(pixelIO.colorTargets & bit)) continue;
+            if (!AcceptsTarget(targets[i], (pixelIO.uintTargets & bit)!=0, (pixelIO.intTargets & bit)!=0))
+                return false;
+        }
+        return true;
+    }
+
+    static bool AcceptsTarget(DXGI_FORMAT format, bool unsignedOutput, bool signedOutput) noexcept
+    {
+        switch (format) {
+        case DXGI_FORMAT_R32G32B32A32_UINT: case DXGI_FORMAT_R16G16B16A16_UINT:
+        case DXGI_FORMAT_R8G8B8A8_UINT: case DXGI_FORMAT_R10G10B10A2_UINT:
+        case DXGI_FORMAT_R32G32_UINT: case DXGI_FORMAT_R16G16_UINT: case DXGI_FORMAT_R8G8_UINT:
+        case DXGI_FORMAT_R32_UINT: case DXGI_FORMAT_R16_UINT: case DXGI_FORMAT_R8_UINT:
+            return unsignedOutput;
+        case DXGI_FORMAT_R32G32B32A32_SINT: case DXGI_FORMAT_R16G16B16A16_SINT:
+        case DXGI_FORMAT_R8G8B8A8_SINT:
+        case DXGI_FORMAT_R32G32_SINT: case DXGI_FORMAT_R16G16_SINT: case DXGI_FORMAT_R8G8_SINT:
+        case DXGI_FORMAT_R32_SINT: case DXGI_FORMAT_R16_SINT: case DXGI_FORMAT_R8_SINT:
+            return signedOutput;
+        case DXGI_FORMAT_R10G10B10A2_UNORM:
+        case DXGI_FORMAT_R11G11B10_FLOAT:
+        case DXGI_FORMAT_R16G16B16A16_UNORM:
+        case DXGI_FORMAT_R16G16B16A16_SNORM:
+        case DXGI_FORMAT_R8G8B8A8_SNORM:
+        case DXGI_FORMAT_R32G32_FLOAT:
+        case DXGI_FORMAT_R16G16_FLOAT:
+        case DXGI_FORMAT_R16G16_UNORM:
+        case DXGI_FORMAT_R16G16_SNORM:
+        case DXGI_FORMAT_R8G8_UNORM:
+        case DXGI_FORMAT_R8G8_SNORM:
+        case DXGI_FORMAT_R16_UNORM:
+        case DXGI_FORMAT_R16_SNORM:
+        case DXGI_FORMAT_R8_SNORM:
         case DXGI_FORMAT_R8G8B8A8_UNORM:
         case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
         case DXGI_FORMAT_B8G8R8A8_UNORM:
@@ -805,7 +846,8 @@ struct GraphicsStages {
         case DXGI_FORMAT_R16_FLOAT:
         case DXGI_FORMAT_R32_FLOAT:
         case DXGI_FORMAT_R8_UNORM:
-            return true;
+        case DXGI_FORMAT_A8_UNORM:
+            return !unsignedOutput && !signedOutput;
         default: return false;
         }
     }

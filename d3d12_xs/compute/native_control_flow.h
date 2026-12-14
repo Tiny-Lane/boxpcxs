@@ -1,83 +1,53 @@
 #pragma once
 
 #include "../translated/native_program.h"
-#include <algorithm>
-#include <cstring>
+
+#include <span>
 
 namespace pc_compat::compute_detail {
 
-// A counted loop can interleave independent vector work between its
-// scalar increment, comparison and branch. Constant-bound register
-// loops stay on the statically checked M0 unroll path.
-inline bool IsCounterLoop(native_shader::Bytes code, size_t header, size_t edge)
+// Decode the boundary before interpreting a word as control flow. As in
+// LARP gfx10::instruction, this only determines the extent of the encoding.
+// Lowering must still validate every opcode and consume exactly that extent.
+inline size_t InstructionLength(std::span<const UINT> words, size_t pc)
 {
-    UINT counter=UINT_MAX;
-    for (size_t i=edge;i>header;) {
-        UINT op=0;
-        if (!ReadPod(code,(--i)*4,op)) return false;
-        if (counter==UINT_MAX) {
-            if (((op>>16)==0xbf06 || (op>>16)==0xbf09) &&
-                (op&255)<106 && ((op>>8)&255)<106) counter=op&255;
-        } else if (op==(0x81008100u|(counter<<16)|counter)) return true;
+    const UINT op=words[pc], tag=op>>26;
+    if (!(op>>31)) {
+        const UINT kind=op>>25, src=op&511;
+        if (kind==0x3f) {
+            const UINT unary=(op>>9)&255;
+            if (unary==0 || unary==0x1b || unary==0x41) return 1; // No SRC0.
+        }
+        // MK/AK forms carry one constant. It shares the slot otherwise
+        // selected by a literal or a DPP/SDWA extension.
+        const bool constant=kind==0x20 || kind==0x21 || kind==0x2c ||
+                            kind==0x2d || kind==0x37 || kind==0x38;
+        return 1+(constant || src==233 || src==234 || src==249 || src==250 || src==255);
     }
-    return false;
+    if (op>>30==2) {
+        const UINT kind=op>>23, a=op&255, b=(op>>8)&255;
+        if (kind==0x17d) return 1+(a==255); // SOP1
+        if (kind==0x17f) return 1; // SOPP
+        if (kind!=0x17e && op>>28==11) return 1+(kind==0x175); // SOPK
+        return 1+(a==255 || b==255); // SOPC / SOP2
+    }
+    if (tag==0x32) return 1;
+    if (tag==0x33 || tag==0x35) {
+        if (pc+1>=words.size()) return 0;
+        const UINT arg=words[pc+1];
+        return 2+((arg&511)==255 || ((arg>>9)&511)==255 || ((arg>>18)&511)==255);
+    }
+    if (tag==0x3c) return 2+((op>>1)&3); // MIMG non-sequential addresses.
+    if (tag==0x36 || tag==0x37 || tag==0x38 || tag==0x3a || tag==0x3d || tag==0x3e) return 2;
+    return 0;
 }
 
-// Some compute programs lay out a shared epilogue first. The nonempty
-// EXEC path jumps over it to an outlined body whose exits all branch
-// back to the epilogue. Rotate the two blocks in a private copy. Only
-// decoded SOPP branches are rebased, never literals or operand words.
-struct SharedEpilogue {
-    std::vector<uint8_t> storage;
-    size_t body = 0, join = 0, shift = 0;
-
-    bool Arrange(native_shader::Bytes& code, size_t pc, UINT& op)
-    {
-        const auto word=[&](size_t index) {
-            UINT value=0;
-            return ReadPod(code,index*4,value) ? value : UINT_MAX;
-        };
-        if (!storage.empty() || op>>16!=0xbf88 || (op&0x8000) || !pc ||
-            (word(pc)&0xffff8000)!=0xbf820000) return false;
-        const size_t common=pc+(op&65535), start=pc+1+(word(pc)&65535);
-        size_t end=code.size()/4;
-        while (end && word(end-1)==0xbf9f0000) --end;
-        const size_t padEnd=end;
-        if (end && word(end-1)==0xbf810000) --end;
-        size_t terminal=start;
-        while (terminal>common && word(terminal-1)==0xbf800000) --terminal;
-        if (common<=pc || terminal<=common || start>=end || end-common>32768 ||
-            word(terminal-1)!=0xbf810000 || word(end-1)!=(0xbf820000u|(65536u-(end-common)))) return false;
-        for (size_t n=pc+1;n<common;++n) if (word(n)!=0xbf800000) return false;
-        if (end-(start-common)-pc>32767) return false;
-        body=common;
-        shift=start-common;
-        join=end-shift;
-        storage.assign(code.begin(),code.end());
-        std::rotate(storage.begin()+4*common,storage.begin()+4*start,storage.begin()+4*end);
-        const UINT nop=0xbf800000;
-        std::memcpy(storage.data()+4*pc,&nop,sizeof(nop));
-        // The old alignment NOPs are now unreachable terminal padding.
-        const UINT padding=0xbf9f0000;
-        for (size_t i=end-(start-terminal);i<padEnd;++i)
-            std::memcpy(storage.data()+4*i,&padding,sizeof(padding));
-        code=storage;
-        op=0xbf880000u|static_cast<UINT>(join-pc);
-        return true;
-    }
-
-    bool Rebase(size_t pc, UINT& op) const
-    {
-        if (storage.empty() || pc<=body) return true;
-        const auto dest=static_cast<int64_t>(pc)+static_cast<int16_t>(op);
-        if (pc>join) return dest>=static_cast<int64_t>(join);
-        if (dest+static_cast<int64_t>(shift)==static_cast<int64_t>(body)) {
-            op=(op&0xffff0000u)|static_cast<UINT>(join-pc);
-            return true;
-        }
-        // All other edges must remain internal to their original block.
-        return dest>=static_cast<int64_t>(body) && dest<static_cast<int64_t>(join);
-    }
-};
+inline bool RelativeVector(UINT op)
+{
+    // V_MOVRELD/S/SD_B32 use the scalar M0 index.
+    const UINT kind=(op>>9)&255;
+    return (op>>16>=0xd5c2 && op>>16<=0xd5c4) ||
+           (op>>25==0x3f && kind>=0x42 && kind<=0x44);
+}
 
 } // namespace pc_compat::compute_detail

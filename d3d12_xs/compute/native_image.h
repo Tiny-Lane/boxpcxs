@@ -4,6 +4,22 @@
 
 namespace pc_compat::compute_detail {
 
+// PSV resource kind and GFX10 MIMG.DIM use different numbers. Keep the
+// coordinate count and the read/write handle types attached to both keys.
+// Three coordinates alone cannot distinguish a volume from an array.
+struct ImageShape {
+    using Kind = translated_shader_cache::NativeView::Kind;
+    UINT psv, dim, coords;
+    Kind srv, uav;
+};
+inline constexpr std::array<ImageShape,5> imageShapes{{
+    {1,0,1,ImageShape::Kind::Texture1D,      ImageShape::Kind::Line},
+    {2,1,2,ImageShape::Kind::Texture2D,      ImageShape::Kind::Surface},
+    {4,2,3,ImageShape::Kind::Texture3D,      ImageShape::Kind::Volume},
+    {5,3,3,ImageShape::Kind::TextureCube,    ImageShape::Kind::None},
+    {7,5,3,ImageShape::Kind::Texture2DArray, ImageShape::Kind::SurfaceArray},
+}};
+
 // The compact views name physical FSSM offsets. Root arguments and table
 // spans retain title slots, so offsets from two different heaps never alias.
 struct ImageProgram {
@@ -15,6 +31,7 @@ struct ImageProgram {
     std::array<UINT, 3> group{};
     UINT flags = 0;
     bool directBufferRead = false, directTextureRead = false;
+    bool directTypedRead = false;
     UINT directRegister = UINT_MAX;
     std::vector<translated_shader_cache::NativeView> views;
     std::vector<translated_shader_cache::UserDataEntry> inputs;
@@ -28,6 +45,7 @@ struct ImageProgram {
     // follow first use of a four-word inline descriptor in the program.
     std::vector<NativeStaticSampler> samplerBindings;
     std::vector<std::array<UINT,4>> samplerWords;
+    std::vector<translated_shader_cache::NativeSamplerUse> directSamplerSlots;
 };
 
 bool ReadImageBindings(const native_shader::Program& program, native_shader::Bytes psv,

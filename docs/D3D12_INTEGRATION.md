@@ -291,6 +291,12 @@ a RAW alias with that exact original stride. BUFFER_LOAD_FORMAT_X resolves
 that declaration to Buffer<uint> on first use. Close requires an R32_UINT
 SRV with default component mapping. A floating-point view or a RAW view
 cannot satisfy the formatted read. Reject mixed uses of the same handle.
+Vector FORMAT reads and D16 transfers use a float-compatible binding with
+the requested channel count. D16 packs two half channels per VGPR in
+little-endian order, rounding to nearest even. MTBUF carries its own Ufmt
+and unpacks the original bytes, including the two encodings of SNORM -1.
+The vector address selects a record and field. SOFFSET shifts the base
+in bytes and is checked against the remaining extent before addition.
 For pure stores the leased descriptor determines the numeric type at
 dispatch. A fixed, single-DWORD formatted store can target either an
 R32_UINT buffer or DWORD zero of a bounded RAW view. A floating-point
@@ -306,10 +312,10 @@ becomes pending. The GPU test checks both a match and a mismatch.
 It snapshots addresses before writing aliased destinations. Scalar loads add
 a signed 21-bit displacement to a scalar register. Scalar waits are
 tracked per destination. For two ordered vector loads, vmcnt(1) retires
-only the older result. A full wait retires both. The [control flow
-reader](../d3d12_xs/compute/native_control_flow.h) linearizes a single-wave
-outlined body with a shared epilogue and synchronizes LDS before the join.
-For multiple reverse jumps the [block scheduler](../d3d12_xs/compute/native_schedule.h)
+only the older result. A full wait retires both. The [instruction length
+decoder](../d3d12_xs/compute/native_control_flow.h) accounts for literal
+words, DPP, SDWA and extra MIMG address words before identifying edges.
+The [block scheduler](../d3d12_xs/compute/native_schedule.h)
 checks the operand boundaries, visits only reachable blocks and orders
 single-entry loop components. Each component funnels returns through one
 latch. A lane group exiting a loop keeps its own destination until the other
@@ -347,6 +353,12 @@ must have a distinct reflected register in its class and space, with at
 least one moved entry. The shader still consumes the full FSSM span
 from the same root slot.
 Reject an isolated mismatch or a CBV already assigned elsewhere.
+If a compact root omits logical keys, require an independent, complete
+physical layout. Verify the contiguous user SGPR allocation, table offsets,
+root constant widths, heap flags and parameter boundaries. A shared
+register of the same class and space must move within its original slot.
+Ambiguous keys, unrelated tables and holes cannot establish that identity.
+On this path, missing static sampler keys require validated inline state.
 
 The synthesized root belongs to the host PSO. A different guest root
 at dispatch must supply every consumed table and constant DWORD.
@@ -367,27 +379,36 @@ remain outside that prefix. A dynamic structured read checks alignment,
 stride, field extent and element count before accessing the normalized RAW
 SRV. OFFEN without IDXEN addresses the full view in bytes. Scalar loads
 snapshot the byte address before any writes and check each DWORD separately.
+In the [live stride table](../d3d12_xs/descriptors/stride_layout.h), bit 29
+identifies a typed buffer SRV. Bits 31 and 30 retain integer and signed
+classification. The direct typed load checks the heap prefix and the
+descriptor class before creating a float, uint or int handle. Replacing
+a descriptor republishes the classification along with the element width.
 An unclassified heap entry cannot establish a CBV binding. Full-width
 FLAT_SCRATCH_LO and HI writes consume their literal and have no effect
 on accepted instructions. Scratch reads and writes remain unsupported.
 Missing live stride metadata rejects the dispatch or draw. No zero-filled
 allocation can substitute for the active heap.
 
-An eight-word resource-heap load accepts 2D float SRVs. The live slot
+An eight-word resource-heap load accepts 1D and 2D float SRVs for
+integer texel reads, and 2D float SRVs for filtered reads. The live slot
 metadata distinguishes these views from integers, buffers and empty slots.
 A mip query uses the level relative to the bound SRV. Width minus one is
 split across descriptor words 1 and 2. Word 2 also carries height minus one,
 and word 3 carries the last visible level. The host base address is never
-exposed. Image loads compact the selected channels only after evaluating
+exposed. A constant ALIGNBIT or ALIGNBYTE shift can read the known
+dimension bits across two words. A dynamic shift requires all input bits.
+Image loads compact the selected channels only after evaluating
 the address. Both images and buffers participate in the ordered VM wait.
 
-The frontend lowers forward branches,
-constant and structured scalar loads, vector arithmetic, 2D texture loads
-and 1D, 2D or 3D float4 stores. Image loads accept an explicit mip on SRVs
-and the selected mip on UAVs. Explicit-level and level-zero 2D samples
-require a static sampler. Coordinates can occupy consecutive VGPRs or
-separately named VGPRs. A16 level-zero samples pack binary16 X and Y in
-one word. DMASK compacts the selected channels, and each sample advances
+The [image shape table](../d3d12_xs/compute/native_image.h) relates PSV
+resource kind to MIMG dimension and coordinate count for 1D, 2D, 3D,
+2D array and cube views. Cube sampling needs an SRV. Image loads accept
+an explicit mip on SRVs and the selected mip on UAVs. Implicit samples
+compute gradients from neighboring guest lanes within a quad and exclude
+the array slice. Coordinates can occupy consecutive VGPRs or separately
+named VGPRs. A16 packs binary16 X and Y in one word. DMASK compacts
+the selected channels, and each sample advances
 the VM count once. The sampler ordinal is local to FSSM. The register and space in PSV0 must
 identify a unique compute-visible static sampler for each reflected key.
 At each ordinary sample or gather, match the four inline sampler words
@@ -395,6 +416,16 @@ against the filter, address modes, LOD and border. Reuse identical tuples
 and assign host registers in first-use order. Overwriting the same four
 SGPRs can select a different sampler. Static samplers occupy no physical
 resource heap slots.
+
+Four-word SMEM reads through a sampler-heap base use 16-byte slots.
+Keep both halves of the base and check descriptor identity across loop
+backedges. A fixed offset records the slot, comparison mode and level-zero
+gather requirement on the PSO. At recording time resolve the current
+mirror token on the bound heap, check the direct prefix, initialization,
+filter class and required LOD range. Never use the fallback heap for
+these reads. A sampler rewrite changes the result without rebuilding
+the PSO. A dynamic SGPR offset needs a separate proof of the live slot.
+
 Gathers use a single selected channel and signed six-bit texel offsets.
 For explicit LOD, compute the level relative to the SRV, then read the
 four neighboring texels in GFX10 order. Each tap independently honors
@@ -408,9 +439,12 @@ published in the access summary.
 
 Comparisons can update a predicate or narrow the active lane mask. Saving,
 inverting and restoring that mask controls vector writes. Constant SCC
-back-edges expand across resolved forward joins, at most 64 repeats
-per program. Each iteration resolves M0-relative reads against the new
-induction value. Scalar countdown, sentinel, VCC and saved-EXEC loops run in lockstep
+back-edges expand across resolved forward joins, at most 64 repeats per
+static edge, with limits on expanded words and emitted source size.
+Dynamic M0 addressing checks the VGPR range declared in RECORD_REGS.
+Every selectable source must be defined and ready. A write preserves
+unselected registers and inactive lanes. Scalar countdown, sentinel,
+VCC and saved-EXEC loops run in lockstep
 across the group. Each wave that finishes parks at its exit until every
 wave has finished. The translator checks the FSSM local-memory request
 against COMPUTE_PGM_RSRC2 in 512-byte units and reserves space for the
@@ -435,35 +469,42 @@ targets, nontermination and incompatible views are negative cases.
 
 The [native program reader](../d3d12_xs/translated/native_program.cpp)
 checks the compressed length, stage directory, executable bounds and
-resource tables for compute, vertex and pixel shaders. The signed DXIL
+resource tables for compute, vertex, pixel and mesh shaders. The signed DXIL
 [compile cache](../d3d12_xs/translated/native_compile_cache.h) keys up to
 128 entries by full source, stage and heap indexing mode. Callers for the
-same key share a pending result. Up to eight request threads compile and
-validate different keys outside the cache lock. Failure wakes all waiters
+same key wait on that generation's completion flag. Up to eight request
+threads compile and validate different keys outside the cache lock.
+Each completion releases one compiler slot. Failure wakes that key's waiters
 and removes the failed generation, so a later request can retry. The compute
 PSO lookup uses the actual host root and DXIL. The proxy retains the guest
 descriptor. New variants use the Windows SDK 10.0.28000.0 x64 DXC and validator.
 The first compile verifies both SDK file hashes and retains read handles
 without write or delete sharing until the runtime unloads. Later compiles
-check each file ID against its pinned handle. Each compile owns its COM
+check each file ID against its pinned handle. Devices and active jobs
+hold shared module references. The last owner releases the DLLs after
+the compiler interfaces have been released. Each compile owns its COM
 objects and runs the validator on the complete signed DXIL. Close the
 runtime before replacing either SDK binary.
 
-[Native graphics](../d3d12_xs/translated/native_graphics.cpp) supports a
-restricted resource-free VS/PS pair. The standard graphics descriptor
+[Native graphics](../d3d12_xs/translated/native_graphics.cpp) shares
+register operations and the memory decoder with compute. The
+[graphics binding reader](../d3d12_xs/translated/native_graphics_bindings.h)
+checks FSSM slots and PSV register spaces against each other and retains
+the original graphics register declarations. The standard graphics descriptor
 (0x50), extended descriptor (0x1E0) and stream (0x2B0) use the same
 [stage preparation and linkage checks](../d3d12_xs/core/device/device_pso_creation.cpp).
 Replacing any stage discards the caller's cached driver blob on the
-private copy. Desktop-only stages keep their original cache. The VS derives
-positions from vertex ID, links unpacked perspective-center varyings by signature row,
-applies the full-width color export patch and emits a floating-point target.
+private copy. Desktop-only stages keep their original cache. Vertex fetch
+and vertex ID feed the VS. The signature links interpolated and flat rows.
+PS exports carry the target mask and depth flag into pipeline validation.
 The bounded stage cache compares the full guest container and stage. It
 reuses successful translations and deterministic unsupported results.
-Linkage, root and target checks run for each PSO. The two compiled blobs
+Linkage, root and target checks run for each PSO. The compiled blobs
 remain live across driver retries. A vertex-only
-pass requires a depth format and zero color targets. Unsupported resources,
-mesh programs, nonempty input layouts, mixed desktop and guest stages,
-branches and unknown instructions reject the native translation.
+pass requires a depth format and zero color targets. Mesh translation
+requires bounded output counts, vertex positions and triangle indices.
+Dynamic mesh allocation, unsupported resource shapes, native amplification
+programs and unhandled instructions still reject the native translation.
 
 Run `scarlett_pipeline_stream` to validate real PSO creation, two uniform
 colors and an interpolated 8×8 gradient on the GPU. The fixture uses the

@@ -109,6 +109,12 @@ struct Rts0Header {
     UINT rawFlags = 0u;
 };
 
+struct NativeRootInfo {
+    std::span<compute_detail::NativeStaticSampler> samplers;
+    UINT parameters = 0;
+    bool missingSamplers = false;
+};
+
 bool ReadRts0Header(std::span<const unsigned char> rts, Rts0Header& out) noexcept
 {
     return compute_detail::ReadPod(rts, 0u, out.version) &&
@@ -122,7 +128,7 @@ bool ReadRts0Header(std::span<const unsigned char> rts, Rts0Header& out) noexcep
 bool ParseComputeRootSigProvided(
     std::span<const unsigned char> rawBlob,
     SmallBuf<ProvidedRootBinding, 128>& outProvided,
-    UINT& outFlags, std::span<compute_detail::NativeStaticSampler> samplers = {}) noexcept
+    UINT& outFlags, NativeRootInfo* native = nullptr) noexcept
 {
     outFlags = 0u;
     const std::span<const unsigned char> rts = UnwrapRts0Payload(rawBlob);
@@ -245,7 +251,8 @@ bool ParseComputeRootSigProvided(
     }
 
     std::bitset<128> found;
-    if (samplers.size()>hdr.numStaticSamplers) return false;
+    const auto samplers=native ? native->samplers : std::span<compute_detail::NativeStaticSampler>{};
+    if (samplers.size()>found.size()) return false;
     for (UINT s = 0u; s < hdr.numStaticSamplers; ++s) {
         const size_t sOff = static_cast<size_t>(hdr.staticSamplersOffset) +
                             static_cast<size_t>(s) * static_cast<size_t>(samplerStride);
@@ -280,7 +287,13 @@ bool ParseComputeRootSigProvided(
             }
         }
     }
-    return found.count()==samplers.size();
+    // A missing sampler name is distinct from corrupt or duplicated state.
+    // Only a separately proven physical remap can use inline state instead.
+    if (native) {
+        native->parameters=hdr.numParams;
+        native->missingSamplers=found.count()!=samplers.size();
+    }
+    return true;
 }
 
 bool ParsePsv0RequiredRanges(
@@ -454,13 +467,87 @@ bool ParseRdefRequiredRanges(
 
 namespace compute_detail {
 
+// As in LARP user(), the word at each slot is either a table pointer or
+// part of a constant block. A shifted (type, space, register) in the same
+// table independently demonstrates that the public names have moved.
+// A different constant or sampler alone is never evidence for this path.
+static bool HasPhysicalRemap(const NativeRootLayout& layout, const NativeRootInfo& native, UINT flags,
+    std::span<const ProvidedRootBinding> bindings, std::span<const NativeTableRange> ranges) noexcept
+{
+    constexpr UINT heapFlags=UINT(D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED) |
+                             UINT(D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED);
+    if (!layout.count || layout.count!=native.parameters || (flags&heapFlags)!=layout.heapFlags) return false;
+    // FSSM does not carry the reflection space. Equal register numbers
+    // in different spaces cannot establish an independent correspondence.
+    for (size_t i=0;i<ranges.size();++i)
+        for (const auto& other:ranges.first(i))
+            if (other.type==ranges[i].type && other.reflectedRegister==ranges[i].reflectedRegister)
+                return false;
+    if (native.missingSamplers)
+        for (size_t i=0;i<native.samplers.size();++i)
+            for (const auto& other:native.samplers.first(i))
+                if (other.reg==native.samplers[i].reg) return false;
+    bool shifted=false;
+    for (UINT slot=0;slot<layout.count;++slot) {
+        const auto& param=layout.params[slot];
+        std::bitset<NativeRootLayout::maxDescriptors> offsets;
+        UINT extent=0;
+        for (const auto& b:bindings) {
+            if (b.slot!=slot) continue;
+            if (param.constantCount) {
+                if (b.constantCount!=param.constantCount || extent) return false;
+                extent=1;
+                continue;
+            }
+            if (!b.isDescriptorTable || b.rangeType==D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER ||
+                b.tableOffset+b.numDescriptors>offsets.size() || b.numDescriptors>UINT_MAX-b.baseReg)
+                return false;
+            const auto end=static_cast<UINT>(b.tableOffset+b.numDescriptors);
+            for (UINT i=static_cast<UINT>(b.tableOffset);i<end;++i) {
+                if (offsets.test(i)) return false;
+                offsets.set(i);
+            }
+            extent=(std::max)(extent,end);
+        }
+        if (!extent) return false;
+        if (param.constantCount) continue;
+        if (offsets.count()!=extent) return false;
+
+        // A compact root can omit an entire view class. Each accessed
+        // table must still share a resource class and cover the reflected
+        // spaces. The recorder checks the actual leased views by ordinal.
+        bool accessed=false, sharedClass=false;
+        for (const auto& v:ranges) {
+            if (v.slot!=slot) continue;
+            if (v.directRegister!=UINT_MAX || v.ordinal>=param.descriptors) return false;
+            accessed=true;
+            bool space=false, named=false;
+            for (const auto& b:bindings) {
+                if (b.space!=v.space) continue;
+                space|=b.slot==slot;
+                if (b.rangeType!=v.type) continue;
+                sharedClass|=b.slot==slot;
+                if (v.reflectedRegister<b.baseReg || v.reflectedRegister-b.baseReg>=b.numDescriptors) continue;
+                if (named) return false;
+                named=true;
+                if (b.slot==slot) shifted|=v.ordinal!=b.tableOffset+(v.reflectedRegister-b.baseReg);
+            }
+            if (!space) return false;
+        }
+        if (accessed && !sharedClass) return false;
+    }
+    return shifted;
+}
+
 bool HasComputeTableRanges(std::span<const uint8_t> root,
-    std::span<const NativeTableRange> ranges, std::span<NativeStaticSampler> samplers) noexcept
+    std::span<const NativeTableRange> ranges, std::span<NativeStaticSampler> samplers,
+    const NativeRootLayout& layout) noexcept
 {
     SmallBuf<ProvidedRootBinding, 128> provided;
+    NativeRootInfo native{samplers};
     UINT flags = 0;
     if (ranges.empty() || ranges.size()>ImageProgram::maxViews ||
-        !ParseComputeRootSigProvided(root, provided, flags, samplers)) return false;
+        !ParseComputeRootSigProvided(root, provided, flags, &native)) return false;
     const std::span<const ProvidedRootBinding> bindings{provided.data(),provided.size()};
     std::array<UINT,64> viewCounts{};
     for (size_t i=0; i<ranges.size(); ++i) {
@@ -553,7 +640,7 @@ bool HasComputeTableRanges(std::span<const uint8_t> root,
         }
         return anchored;
     };
-    bool needsRemap=false;
+    bool needsRemap=false, missingTableClass=false;
     for (const auto& range : ranges) {
         if (range.rootConstant==UINT_MAX && range.directRegister==UINT_MAX &&
             shiftedTables.test(range.slot)) continue;
@@ -583,9 +670,16 @@ bool HasComputeTableRanges(std::span<const uint8_t> root,
                 break;
             }
         }
-        if (!found) return false;
+        if (!found) {
+            if (range.rootConstant!=UINT_MAX || range.directRegister!=UINT_MAX) return false;
+            missingTableClass=true;
+        }
     }
-    return !needsRemap || provesRemap();
+    if (!native.missingSamplers && !missingTableClass && (!needsRemap || provesRemap())) return true;
+    if (!HasPhysicalRemap(layout,native,flags,bindings,ranges)) return false;
+    if (native.missingSamplers)
+        for (auto& sampler:samplers) sampler.inlineState=true;
+    return true;
 }
 
 bool ValidateComputeShaderMatchesSerializedRootSignature(

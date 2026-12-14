@@ -5,7 +5,7 @@ namespace pc_compat::compute_detail::rdna {
 namespace {
 // SDWA selects a subword before the instruction interprets signedness.
 // Keep all shifts in range, including the whole-DWORD selection.
-std::string SelectedWord(const std::string& input, UINT selector)
+std::string SelectedWord(std::string input, UINT selector)
 {
     const UINT select=selector&7;
     if (select==6) return input;
@@ -70,16 +70,25 @@ std::string Emitter::Lanes(UINT reg)
 bool Emitter::Swizzle(UINT op)
 {
     const UINT arg=Next(), dst=arg>>24;
-    if (arg&0xffff00) return false;
-    const auto source=Lanes(arg&255);
+    const bool permute=op>>16==0xdacc;
+    if ((arg&(permute ? 0xff0000 : 0xffff00)) || !program.resources || threads%32) return false;
+    // GFX10 SWIZZLE and BPERMUTE never cross a 32-lane boundary, even in wave64.
+    // Read every host lane before applying the destination EXEC mask.
+    // A masked source supplies zero and an inactive destination survives.
+    const UINT reg=(permute ? arg>>8 : arg)&255;
+    const auto source=Read(256+reg,0);
     std::string location;
-    if (op&0x8000) {
-        location="(lane&~3u)|(("+Bits(op&255)+">>((lane&3u)*2u))&3u)";
+    if (permute) {
+        location="(("+Read(256+(arg&255),0)+"+"+Bits(op&65535)+")>>2)&31u";
+    } else if (op&0x8000) {
+        location="(l&~3u)|(("+Bits(op&255)+">>((l&3u)*2u))&3u)";
     } else {
-        location="(lane&~31u)|(((lane&"+Bits(op&31)+")|"+Bits((op>>5)&31)+")^"+
-                 Bits((op>>10)&31)+")";
+        location="((l&"+Bits(op&31)+")|"+Bits((op>>5)&31)+")^"+Bits((op>>10)&31);
     }
-    Put(dst,source+"["+location+"]");
+    body+="{uint l=WaveGetLaneIndex(),k="+location+";uint value=WaveReadLaneAt("+
+          (masked ? "active?"+source+":0u" : source)+",k);";
+    Put(dst,"value",state.packed[reg]);
+    body+="}\n";
     return valid;
 }
 
@@ -87,12 +96,17 @@ bool Emitter::LocalMemory(UINT op)
 {
     const UINT kind=(op>>18)&255;
     const bool load=kind>=54 && kind<=56;
-    const bool atomic=kind==7 || kind==10 || kind==32 || kind==48;
+    // The return variants share the low five opcode bits. WRXCHG
+    // exists only in the return form. Opcode 13 is a plain write.
+    const UINT operation=kind&31;
+    const bool atomic=kind<64 && (operation<=1 || (operation>=7 && operation<=11) ||
+                                 operation==16 || kind==45);
+    const bool returns=atomic && kind>=32, compare=atomic && operation==16;
     if (!localWords || (!load && !atomic && (kind<13 || kind>15)) || (op&0x30000)) return false;
     const auto arg=Next();
     const UINT addr=arg&255, first=(arg>>8)&255, second=(arg>>16)&255, dst=arg>>24;
     const bool pair=!atomic && kind!=13 && kind!=54;
-    if (atomic ? ((kind!=48 && second) || ((kind==7 || kind==10) && dst)) :
+    if (atomic ? ((!compare && second) || (!returns && dst)) :
         load ? (first || second || (pair && dst==255)) : (dst || (!pair && second))) return false;
     // DS_READ2 and DS_WRITE2 encode two independent dword offsets.
     // The ST64 variants scale each by 64 dwords, not 64 bytes.
@@ -105,18 +119,30 @@ bool Emitter::LocalMemory(UINT op)
         if (off%4 || off>=localWords*4) return false;
         const auto ok="("+base+"&3u)==0&&"+base+"<"+Bits(localWords*4-off);
         const auto at="lds[("+base+"+"+Bits(off)+")>>2]";
-        if (kind==7 || kind==10) {
-            body+="if("+std::string(masked ? "active&&" : "")+ok+") "+
-                  (kind==7 ? "InterlockedMin(" : "InterlockedOr(")+
-                  at+","+Read(256+first,0)+");\n";
-        } else if (atomic) {
+        if (atomic) {
             // The previous value is written after reading both operands.
             // In particular DATA1 and VDST can be the same VGPR.
-            const auto old="previous"+to_string(temp++);
-            body+="uint "+old+"=0u;if("+std::string(masked ? "active&&" : "")+ok+") ";
-            body+=std::string(kind==32 ? "InterlockedAdd(" : "InterlockedCompareExchange(")+
-                  at+","+Read(256+first,0)+","+(kind==48 ? Read(256+second,0)+"," : "")+old+");\n";
-            Put(dst,old,true);
+            const char* fn;
+            switch (operation) {
+            case 0: case 1: fn="Add"; break;
+            case 7: fn="Min"; break;
+            case 8: fn="Max"; break;
+            case 9: fn="And"; break;
+            case 10: fn="Or"; break;
+            case 11: fn="Xor"; break;
+            case 13: fn="Exchange"; break;
+            case 16: fn=returns ? "CompareExchange" : "CompareStore"; break;
+            default: return false;
+            }
+            const auto data=Read(256+first,0);
+            body+="{";
+            if (returns) body+="uint prev=0u;";
+            body+="if("+std::string(masked ? "active&&" : "")+ok+") Interlocked"+fn+
+                  "("+at+","+(operation==1 ? "0u-"+data : data);
+            if (compare) body+=","+Read(256+second,0);
+            body+=returns ? ",prev);" : ");";
+            if (returns) Put(dst,"prev",true);
+            body+="}\n";
         } else if (load) {
             // Capture the complete address before a destination clobbers it.
             Put(dst+i,"("+ok+")?"+at+":0u");
@@ -135,14 +161,34 @@ bool Emitter::PermutedBinary(UINT op, UINT dst, UINT src)
 {
     if (threads%32 || !program.resources) return false;
     const UINT ext=Next(), ctrl=(ext>>8)&511, n=ctrl&15;
-    const auto a=Read(256+(ext&255),0), b=Read(256+((op>>9)&255),0);
+    const UINT tag=op>>25;
+    const bool move=tag==63, floating=tag==3 || tag==15 || tag==16;
+    const auto a=Read(256+(ext&255),0);
+    const auto b=move ? std::string{} : Read(256+((op>>9)&255),0);
+    std::string result;
+    switch (tag) {
+    case 3: result="asuint(asfloat(value)+asfloat("+b+"))"; break;
+    case 15: case 16:
+        result=std::string("asuint(")+(tag==15 ? "min" : "max")+"(asfloat(value),asfloat("+b+")))";
+        break;
+    case 19: case 20: result=std::string(tag==19 ? "min" : "max")+"(value,"+b+")"; break;
+    case 27: result=b+"&value"; break;
+    case 28: result=b+"|value"; break;
+    case 29: result=b+"^value"; break;
+    case 37: result=b+"+value"; break;
+    case 63:
+        if (((op>>9)&255)!=1) return false;
+        result="value";
+        break;
+    default: return false;
+    }
     std::string pick, inside;
     const bool row=src==250;
     const UINT rows=row ? ext>>28 : 15, banks=row ? (ext>>24)&15 : 15;
     if (!row) {
         pick="(l&24u)|((" +Bits(ext>>8)+">>((l&7u)*3u))&7u)";
     } else {
-        // Integer OR/ADD have no ABS or NEG modifiers. Bit 17 is reserved.
+        // No source modifiers on this path. Bit 17 is reserved.
         if (ext&0x00f20000u) return false;
         if (ctrl<=0xff) pick="(l&28u)|(("+Bits(ctrl)+">>((l&3u)*2u))&3u)";
         else if (n && ctrl>=0x101 && ctrl<=0x12f) {
@@ -176,36 +222,79 @@ bool Emitter::PermutedBinary(UINT op, UINT dst, UINT src)
     // of wave64. A second guest wave32 instead restarts at row 0.
     if (maskRows) body+="if(("+Bits(rows)+">>((lane>>4)&"+Bits(waveSize/16-1)+"))&1u)";
     if (banks!=15) body+="if(("+Bits(banks)+">>((l>>2)&3u))&1u)";
-    Put(dst,b+((op>>25)==0x1c ? "|value" : "+value"),!partial || state.packed[dst]);
+    const bool packed=!floating && (!move || state.packed[ext&255]);
+    Put(dst,result,packed && (!partial || state.packed[dst]));
     body+="}\n";
     return valid;
 }
 
+namespace {
+// An inline floating operand in a half-width operation occupies only
+// the low half. A literal is already a raw DWORD, including its high half.
+std::string HalfOperand(Emitter& e, UINT source, UINT literal)
+{
+    const auto word=e.Read(source,literal);
+    return source>=240 && source<=248 ? "halfNearestEven("+word+")" : word;
+}
+
+bool PackedFloat(Emitter& e, UINT op)
+{
+    const UINT kind=op>>16, dst=op&255;
+    const bool mixed=kind>=0xcc20 && kind<=0xcc22;
+    if (!mixed && (kind<0xcc0e || kind>0xcc12)) return false;
+    const UINT fields=e.Next(), count=mixed || kind==0xcc0e ? 3 : 2;
+    const UINT low=(op>>11)&7, high=((fields>>27)&3)|((op>>12)&4);
+    const UINT negLo=fields>>29, negHi=(op>>8)&7;
+    if (count==2 && (((fields>>18)&511) || ((negLo|negHi|low)&4))) return false;
+    std::array<std::string,3> words;
+    std::optional<UINT> literal;
+    for (UINT i=0;i<count;++i) {
+        const UINT reg=(fields>>(9*i))&511;
+        if (reg==255 && !literal) literal=e.Next();
+        words[i]=mixed && !(high&(1u<<i)) ? e.Read(reg,literal.value_or(0)) :
+                                             HalfOperand(e,reg,literal.value_or(0));
+    }
+    // Packed operations choose and negate each source separately for
+    // each result. MIX uses OP_SEL_HI for widths and NEG_HI for ABS.
+    const auto evaluate=[&](bool upper) {
+        std::array<std::string,3> values;
+        for (UINT i=0;i<count;++i) {
+            const UINT bit=1u<<i;
+            auto value=mixed && !(high&bit) ? "asfloat("+words[i]+")" :
+                "f16tof32("+words[i]+(((upper ? high : low)&bit) ? ">>16)" : "&65535u)");
+            if (mixed && (negHi&bit)) value="abs("+value+")";
+            if ((upper ? negHi : negLo)&bit) value="-"+value;
+            values[i]=std::move(value);
+        }
+        const auto& x=values[0];
+        const auto& y=values[1];
+        std::string value;
+        switch (kind) {
+        case 0xcc0f: value=x+"+"+y; break;
+        case 0xcc10: value=x+"*"+y; break;
+        case 0xcc11: value="min("+x+","+y+")"; break;
+        case 0xcc12: value="max("+x+","+y+")"; break;
+        default: value="mad("+x+","+y+","+values[2]+")"; break;
+        }
+        if (op&0x8000) value="saturate("+value+")";
+        value="asuint("+value+")";
+        return kind==0xcc20 ? value : "halfNearestEven("+value+")";
+    };
+    auto result=evaluate(false);
+    if (!mixed) result+="|("+evaluate(true)+"<<16)";
+    else if (kind!=0xcc20) {
+        if (e.state.pendingBuffer[dst] || e.state.HasSpill(dst)) return false;
+        result=kind==0xcc21 ? result+"|("+e.V(dst)+"&0xffff0000u)" :
+                              "("+result+"<<16)|("+e.V(dst)+"&65535u)";
+    }
+    e.Put(dst,result,kind!=0xcc20);
+    return e.valid;
+}
+} // namespace
+
 bool Emitter::Vector(UINT op)
 {
-    if ((op>>16)==0xcc20) {
-        // V_FMA_MIX_F32 selects the width of each source separately.
-        // In this encoding NEG_HI means absolute value, before NEG.
-        const UINT fields=Next(), half=((fields>>27)&3)|((op>>12)&4);
-        std::array<std::string,3> values;
-        std::optional<UINT> literal;
-        for (UINT i=0;i<3;++i) {
-            const UINT reg=(fields>>(9*i))&511;
-            if (reg==255 && !literal) literal=Next();
-            auto input=Read(reg,literal.value_or(0));
-            if ((half>>i)&1) {
-                if (reg<256 && reg>=106) return false;
-                input="f16tof32("+input+(((op>>(11+i))&1) ? ">>16)" : "&65535u)");
-            } else input="asfloat("+input+")";
-            if ((op>>(8+i))&1) input="abs("+input+")";
-            if ((fields>>(29+i))&1) input="-"+input;
-            values[i]=std::move(input);
-        }
-        auto result="mad("+values[0]+","+values[1]+","+values[2]+")";
-        if (op&0x8000) result="saturate("+result+")";
-        Put(op&255,"asuint("+result+")");
-        return valid;
-    }
+    if (op>>26==0x33) return PackedFloat(*this,op);
     const bool extended = (op>>26)==0x35;
     const UINT tag = op>>25;
     const bool unary = tag==63, compare = tag==62;
@@ -224,7 +313,7 @@ bool Emitter::Vector(UINT op)
     const UINT a = arg&511, b = (arg>>9)&511, c = (arg>>18)&511;
     const UINT absMask = extended ? (op>>8)&7 : 0, neg = extended ? arg>>29 : 0;
     const bool clamp = extended && (op&0x8000);
-    if (!extended && (kind==0x11c || kind==0x125) && (a==233 || a==234 || a==250))
+    if (!extended && (a==233 || a==234 || a==250))
         return PermutedBinary(op,dst,a);
     if (kind==0x377 || kind==0x378) {
         if ((op&0xb700) || (arg>>27) || a<256 || b==255 || c==255 ||
@@ -248,25 +337,56 @@ bool Emitter::Vector(UINT op)
         // in the inactive half of a guest wave. Like LARP's general lane
         // write, select by guest lane and preserve every other word.
         UINT lane=0;
-        if ((op&0xff00) || a>=106 || (arg>>18) || !native_shader::InlineBits(b,lane) ||
+        if ((op&0xff00) || a>=128 || (arg>>18) || !native_shader::InlineBits(b,lane) ||
             lane>=waveSize || threads%waveSize || state.pendingBuffer[dst]) return false;
-        // Masks are represented by one predicate per guest lane. A save
-        // of one SGPR needs its actual low or high 32 membership bits.
-        const auto value=state.s[a]==Predicate ?
-            CountMask(a&~1u)+(a&1 ? ".y" : ".x") : Read(a,0);
+        const UINT key=dst*64+lane;
+        if (a<106 && state.s[a]>=0 && state.s[a]<HeapBuffer) {
+            // Save the table component identity, not its SGPR number.
+            // A reload of the same SGPR must not change a saved word.
+            if (state.pendingScalar[a]) return false;
+            RequireIdentity(a,1);
+            state.EditSpills()[key]=state.s[a];
+            DefineVector(dst,false,true);
+            return true;
+        }
+        const auto value=ScalarWord(a);
+        if (state.spills && state.spills->contains(key)) {
+            state.EditSpills().erase(key);
+            if (state.spills->empty()) state.spills.reset();
+        }
         // VGPRs start at zero. A lane write invalidates both the uniform
         // value and any snapshot taken by an earlier READLANE.
         body+="if((lane&"+Bits(waveSize-1)+")=="+Bits(lane)+")"+V(dst)+"="+value+";\n";
-        DefineVector(dst,false);
+        DefineVector(dst,false,true);
         return valid;
     }
     if (kind==0x360) {
         UINT lane=0;
+        const bool dynamic=b<106;
         if ((op&0xff00) || dst>=106 || a<256 || (arg>>18) ||
-            !native_shader::InlineBits(b,lane) || lane>=waveSize) return false;
+            (!dynamic && (!native_shader::InlineBits(b,lane) || lane>=waveSize))) return false;
+        if (state.HasSpill(a-256)) {
+            // A dynamic selection could mix views or even data and
+            // descriptors. Only restore an unambiguous static word.
+            if (dynamic || state.pendingBuffer[a-256] || state.pendingScalar[dst]) return false;
+            const auto it=state.spills->find((a-256)*64+lane);
+            if (it==state.spills->end() || it->second==Unknown) return false;
+            state.s[dst]=it->second;
+            state.descriptorDefined[dst]=pc;
+            return true;
+        }
+        // The SGPR may be the result of FF1 and may alias the scalar
+        // destination. Address the guest wave, including inactive lanes.
+        const auto index=dynamic ? "("+Read(b,0)+"&"+Bits(waveSize-1)+")" : Bits(lane);
         std::string word;
-        if (!masked && !guarded && threads==waveSize && loops.empty())
-            word=Lanes(a-256)+"["+Bits(lane)+"]";
+        // An EXEC-masked consumer may cause a host lane read to execute
+        // only in the consuming branch. READLANE must still see the old
+        // word of a disabled lane. Publish all lanes through pickWord
+        // in this case, even on a single wave32.
+        if (!masked && waveSize==32 && !(threads%32) && program.resources)
+            word="WaveReadLaneAt("+Read(a,0)+","+index+")";
+        else if (!masked && !guarded && threads==waveSize && loops.empty())
+            word=Lanes(a-256)+"["+index+"]";
         else {
             if (threads%waveSize) return false;
             EndBlock();
@@ -274,7 +394,7 @@ bool Emitter::Vector(UINT op)
             word="picked"+to_string(temp++);
             // READLANE ignores EXEC. Publish all lanes of each guest
             // wave and rendezvous again before scratch can be reused.
-            body+="uint "+word+"=pickWord("+Read(a,0)+",lane,"+Bits(lane)+");\n";
+            body+="uint "+word+"=pickWord("+Read(a,0)+",lane,"+index+");\n";
             BeginBlock(pc-2);
         }
         state.s[dst]=Data;
@@ -282,32 +402,101 @@ bool Emitter::Vector(UINT op)
         return valid;
     }
     if (kind==0x365 || kind==0x366) {
-        const UINT high=kind-0x365;
-        if (!(op&0xff00) && !(arg>>18) && a==193 && b!=255 && waveSize==64) {
-            // MBCNT of all ones counts preceding lanes, independent of EXEC.
-            Put(dst,Read(b,0)+(high ? "+((lane&63u)>32u?(lane&31u):0u)" : "+min(lane&63u,32u)"),true);
+        if ((op&0xff00) || (arg>>18) || b==255 || (a>=128 && a!=193)) return false;
+        const bool high=kind==0x366;
+        const auto addend=Read(b,0);
+        const auto bits=ScalarWord(a);
+        if (!valid) return false;
+        // MBCNT counts bits strictly below this guest lane. No wave32
+        // lane has predecessors in the high half, even in wave #2.
+        if (waveSize==32 && high) {
+            Put(dst,addend,true);
+            return true;
+        }
+        const auto pos=waveSize==32 ? "(lane&31u)" :
+                       high ? "((lane&63u)>32u?(lane&31u):0u)" : "min(lane&63u,32u)";
+        if (a==193) {
+            Put(dst,addend+"+"+pos,true);
             return valid;
         }
-        if ((op&0xff00) || (arg>>18) || a>=108 || a%2!=high || b==255) return false;
-        const auto counts=CountMask(a-high);
-        const auto pos=high ? "(lane&63u)>32u?(lane&31u):0u" : "min(lane&63u,32u)";
         // Avoid a shift of 32. Lane 32 includes all of the low half.
         const auto prefix="prefix"+to_string(temp++);
         body+="uint "+prefix+"="+pos+";\n";
-        Put(dst,Read(b,0)+"+countbits("+counts+(high ? ".y" : ".x")+
+        Put(dst,addend+"+countbits("+bits+
             "&("+prefix+"==32u?~0u:(1u<<("+prefix+"&31u))-1u))",true);
+        return valid;
+    }
+    if (kind==0x311) {
+        // V_PACK_B32_F16 selects the halves independently. ABS clears
+        // the half sign bit before NEG toggles it. Do not round the bits.
+        if ((op&0xe400) || c || (arg&0x98000000u)) return false;
+        const UINT literal=a==255 || b==255 ? Next() : 0;
+        const auto half=[&](UINT reg, UINT bit) {
+            auto word=HalfOperand(*this,reg,literal);
+            if (op&(bit<<11)) word="("+word+">>16)";
+            word="("+word+(absMask&bit ? "&32767u)" : "&65535u)");
+            return neg&bit ? "("+word+"^32768u)" : word;
+        };
+        Put(dst,half(a,1)+"|("+half(b,2)+"<<16)",true);
+        return valid;
+    }
+    if (kind>=0x2ff && kind<=0x301) {
+        if ((op&0xff00) || (arg>>18) || dst==255) return false;
+        const UINT literal=a==255 || b==255 ? Next() : 0;
+        const auto words=ReadPair(*this,b,literal);
+        // Capture the pair before either destination clobbers the
+        // source. Keep host shifts in range, including at 0 and 32.
+        body+="{uint n="+Read(a,literal)+"&63u,k=n&31u,r=(32u-k)&31u,"
+              "lo="+words.lo+",hi="+words.hi+";";
+        if (kind==0x2ff) {
+            Put(dst,"n>=32u?0u:lo<<k",true);
+            Put(dst+1,"n>=32u?lo<<k:(hi<<k)|(k?lo>>r:0u)",true);
+        } else {
+            const bool sign=kind==0x301;
+            const std::string high=sign ? "asuint(asint(hi)>>k)" : "hi>>k";
+            Put(dst,"n>=32u?"+high+":(lo>>k)|(k?hi<<r:0u)",true);
+            Put(dst+1,(sign ? "n>=32u?asuint(asint(hi)>>31):" : "n>=32u?0u:")+high,true);
+        }
+        body+="}\n";
+        return valid;
+    }
+    const bool carryIn=kind>=0x128 && kind<=0x12a;
+    if (carryIn || kind==0x30f || kind==0x310 || kind==0x319) {
+        // VOP3B uses bits 14:8 as a scalar carry destination, not
+        // ABS/OP_SEL. VOP2 implicitly reads and writes VCC.
+        const UINT target=extended ? (op>>8)&127 : 106;
+        const UINT mask=extended ? c : 106;
+        if (target>106 || (waveSize==64 && (target&1)) ||
+            (extended && (clamp || (arg>>27) || (!carryIn && c))) ||
+            (carryIn && !IsPredicate(mask))) return false;
+        const UINT rhs=extended ? b : 256+((op>>9)&255);
+        const UINT literal=a==255 || rhs==255 ? Next() : 0;
+        auto left=Read(a,literal), right=Read(rhs,literal);
+        if (kind==0x12a || kind==0x319) std::swap(left,right);
+        const bool add=kind==0x128 || kind==0x30f;
+        // Snapshot the incoming mask before replacing either target.
+        // When the result equals the left operand, only an incoming
+        // carry/borrow can have wrapped the full DWORD.
+        body+="{uint a="+left+",b="+right+",cin="+(carryIn ? "uint("+Mask(mask)+")" : "0u")+
+              ",r="+(add ? "a+b+cin" : "a-b-cin")+";"+Mask(target)+"=active&&("+
+              (add ? "r<a" : "r>a")+"||(r==a&&cin!=0u));";
+        DefinePredicate(target);
+        Put(dst,"r",true);
+        body+="}\n";
         return valid;
     }
     const UINT scale = extended ? (arg>>27)&3 : 0;
     if (extended && (op&0x7800)) return false;
     const bool single = unary || (kind>=0x180 && kind<0x200);
-    if (unary && a==249 && (kind==0x185 || kind==0x186)) {
+    if (unary && a==249 && (kind==0x185 || kind==0x186 || (kind>=0x191 && kind<=0x194))) {
         // SDWA selects a byte or halfword before the integer-to-float
         // conversion. Source extension and conversion signedness differ.
         const UINT extra=Next(), select=(extra>>16)&7;
         if ((extra&~0xf00ffu)!=0x600 || select>=6) return false;
         const auto word=SelectedWord(Read(256+(extra&255),0),extra>>16);
-        Put(dst,"asuint(float("+(kind==0x185 ? "asint("+word+")" : word)+"))");
+        const auto number=kind>=0x191 ? "(("+word+">>"+Bits((kind-0x191)*8)+")&255u)" :
+                          kind==0x185 ? "asint("+word+")" : word;
+        Put(dst,"asuint(float("+number+"))");
         return valid;
     }
     if (unary && a==249 && (kind==0x187 || kind==0x188)) {
@@ -322,36 +511,119 @@ bool Emitter::Vector(UINT op)
             Bits(byte ? select*8 : (select-4)*16),true);
         return valid;
     }
+    if (unary && a==249 && kind==0x18b) {
+        // SDWA WORD_1 commonly expands the upper half of a packed pair.
+        const UINT extra=Next(), select=(extra>>16)&7;
+        if ((extra&~0x700ffu)!=0x600 || (select!=4 && select!=5)) return false;
+        Put(dst,"asuint(f16tof32("+SelectedWord(Read(256+(extra&255),0),select)+"))");
+        return valid;
+    }
+    if (unary && a==249 && kind==0x18a) {
+        // SDWA WORD_0/1 selects which half is written. PAD zeroes the
+        // other half. PRESERVE requires the previous register contents.
+        const UINT extra=Next(), select=(extra>>8)&7, unused=(extra>>11)&3;
+        if ((extra&~0x1fffu)!=0x60000 || (select!=4 && select!=5) ||
+            (unused!=0 && unused!=2) || (unused && (!state.v[dst] || state.pendingBuffer[dst]))) return false;
+        auto result="halfNearestEven("+Read(256+(extra&255),0)+")";
+        if (select==5) result="("+result+"<<16)";
+        if (unused) result+="|("+V(dst)+(select==5 ? "&65535u)" : "&0xffff0000u)");
+        Put(dst,result,true);
+        return valid;
+    }
     if (extended && single && (b || c || (absMask&6) || (neg&6))) return false;
-    const UINT literal = (a==255 || (extended && (b==255 || c==255)) || kind==0x12d) ? Next() : 0;
+    // SDWA performs the source selections independently before running
+    // the ordinary integer ALU. The destination here must be a DWORD.
+    const bool selected=!extended && !compare && a==249;
+    UINT select0=6, select1=6, source0=a, source1=extended ? b : 256+((op>>9)&255);
+    if (selected) {
+        if (kind!=0x109 && kind!=0x10b && kind!=0x113 && kind!=0x114 &&
+            kind!=0x116 && kind!=0x118 && kind!=0x11a && kind!=0x11b && kind!=0x11c &&
+            kind!=0x11d && kind!=0x125 && kind!=0x126 && kind!=0x127 && kind!=0x1b7) return false;
+        const UINT extra=Next();
+        if ((extra&0x7070ff00u)!=0x600 || ((extra>>16)&7)==7 ||
+            ((extra>>24)&7)==7 || (single && (extra>>24))) return false;
+        source0=(extra&255)+((extra&0x800000) ? 0 : 256);
+        if (extra>>31) source1-=256;
+        if (source0==255 || (!single && source1==255)) return false;
+        select0=(extra>>16)&15;
+        select1=(extra>>24)&15;
+    }
+    const bool madLiteral=kind==0x120 || kind==0x121 || kind==0x12c || kind==0x12d;
+    if (madLiteral && (extended || a==255)) return false;
+    const UINT literal = (a==255 || (extended && (b==255 || c==255)) || madLiteral) ? Next() : 0;
     auto value = [&](UINT src, UINT bit) {
         std::string word = Read(src,literal);
         if (absMask&bit) word = "("+word+"&0x7fffffffu)";
         if (neg&bit) word = "("+word+"^0x80000000u)";
         return word;
     };
-    if (kind==0x1c3) {
-        // V_MOVRELS indexes the source register with M0. Only use a
-        // proven constant index and check the actual register read.
-        if (a<256 || !state.m0 || absMask || neg || clamp || scale) return false;
-        // As in LARP indexed_read, a proven out-of-range index
-        // produces zero. Unknown indices and uninitialized VGPRs fail.
-        if (*state.m0>=512-a) {
-            Put(dst,"0u",true);
+    if (kind>=0x1c2 && kind<=0x1c4) {
+        // M0 selects a source, a destination, or both. The FSSM record
+        // counts physical VGPRs, not the size of the host scratch array.
+        UINT regs=0;
+        if (!state.hasM0 || a<256 || absMask || neg || clamp || scale ||
+            !ReadPod(program.payload,program.record+0x50,regs)) return false;
+        regs&=1023u;
+        const UINT base=a-256;
+        if (regs>256 || base>=regs || dst>=regs) return false;
+        const bool read=kind!=0x1c2, write=kind!=0x1c3;
+        std::string input;
+        bool packed=true;
+        if (!read || state.m0) {
+            const UINT offset=read ? *state.m0 : 0;
+            // LARP indexed_read returns zero only for an out-of-file
+            // offset. An unavailable in-range operand still fails Read.
+            if (offset>=regs-base) input="0u";
+            else {
+                input=Read(a+offset,0);
+                packed=state.packed[base+offset];
+            }
+        } else {
+            // Keep ordinary VGPR accesses statically indexed. A balanced
+            // select tree avoids making every VGPR addressable in DXIL.
+            const auto select=[&](auto&& self,UINT lo,UINT hi)->std::string {
+                if (hi-lo==1) {
+                    packed&=state.packed[base+lo];
+                    return Read(a+lo,0);
+                }
+                const UINT mid=lo+(hi-lo)/2;
+                auto left=self(self,lo,mid),right=self(self,mid,hi);
+                return "(m0<"+Bits(mid)+"?"+left+":"+right+")";
+            };
+            input="(m0<"+Bits(regs-base)+"?"+select(select,0,regs-base)+":0u)";
+        }
+        if (!valid) return false;
+        if (!write || state.m0) {
+            const UINT offset=write ? *state.m0 : 0;
+            if (offset>=regs-dst || state.pendingBuffer[dst+offset]) return false;
+            Put(dst+offset,input,packed);
             return true;
         }
-        const UINT source=a-256+*state.m0;
-        if (!state.v[source]) return false;
-        Put(dst,V(source),state.packed[source]);
-        return valid;
+        // A relative write touches one word. Capture any overlapping
+        // source once and retain the old value on every unselected lane.
+        // It does not prove a previously undefined register initialized.
+        const auto savedWord="relative"+to_string(temp++);
+        body+="uint "+savedWord+"="+input+";\n";
+        for (UINT i=dst;i<regs;++i) {
+            if (state.pendingBuffer[i] || state.HasSpill(i)) return false;
+            snapshot[i]=0;
+            state.uniform.reset(i);
+            state.zero.reset(i);
+            if (!packed) state.packed.reset(i);
+            body+="if("+std::string(masked ? "active&&" : "")+"m0=="+Bits(i-dst)+")"+
+                  V(i)+"="+savedWord+";\n";
+        }
+        return true;
     }
     if (kind<0x100) {
         // CMPX updates EXEC directly on GFX10. The SDWA VOPC encoding
         // can name an explicit scalar destination and independently
         // select a scalar/inline source for either side.
         const bool update=kind&16, integer=kind>=0x80 && !(kind&8);
+        const bool class32=(kind&~16u)==0x88;
         const bool wide=integer && (kind&32), sign=integer && !(kind&64);
-        if ((kind>=32 && !integer) || clamp || scale ||
+        if ((kind>=32 && !integer && !class32) || clamp || scale ||
+            (class32 && ((absMask|neg)&2)) ||
             (extended && (c || (neg&4) || (absMask&4))) || (integer && (absMask || neg))) return false;
         const UINT rhs=extended ? b : 256+((op>>9)&255);
         UINT target=extended ? dst : update ? 126 : 106;
@@ -376,11 +648,20 @@ bool Emitter::Vector(UINT op)
         if (!valid || (update ? target!=126 : (target>106 || (waveSize==64 && (target&1)))))
             return false;
         const UINT codeBits=kind&15;
-        const bool invert=!integer && codeBits>=8;
+        const bool invert=!integer && !class32 && codeBits>=8;
         const UINT rel=invert ? 15-codeBits : codeBits;
         const char* tests[]{"","<","==","<=",">","!=",">=",""};
         std::string expr;
-        if (!rel) expr="false";
+        if (class32) {
+            // Inspect the original IEEE bits. Casting through float can
+            // quiet an sNaN or flush a denormal to signed zero. Classes
+            // 6..9 mirror to 5..2 for negative values. NaNs ignore sign.
+            const auto index="fpClass"+to_string(temp++);
+            body+="uint "+index+";{uint x="+left+",m=x&0x7fffffu,e=(x>>23)&255u;"
+                  "uint k=e==255u?9u:e?8u:m?7u:6u;"+index+
+                  "=e==255u&&m?m>>22:(x>>31)?11u-k:k;}\n";
+            expr="(("+right+">>"+index+")&1u)!=0u";
+        } else if (!rel) expr="false";
         else if (integer && rel==7) expr="true";
         else if (wide) expr=ComparePair(lhs64,rhs64,rel,sign);
         else if (integer) expr=sign ? "asint("+left+")"+tests[rel]+"asint("+right+")" : left+tests[rel]+right;
@@ -393,19 +674,35 @@ bool Emitter::Vector(UINT op)
             else expr=x+tests[rel]+y;
         }
         if (invert) expr="!("+expr+")";
-        if (update) masked=true;
+        if (update) WriteExec();
         else DefinePredicate(target);
         body+=(update ? std::string("active") : Mask(target))+"=active&&("+expr+");\n";
         return valid;
     }
-    const auto first = value(a,1);
-    if (kind==0x1c2) {
-        // V_MOVRELD only redirects the destination. An unknown M0
-        // cannot justify marking any particular register as written.
-        if (a<256 || !state.m0 || *state.m0>=256-dst || absMask || neg || clamp || scale) return false;
-        Put(dst+*state.m0,first,state.packed[a-256]);
+    if (kind==0x14e || kind==0x14f) {
+        if (clamp || absMask || neg || scale) return false;
+        // ALIGNBIT/BYTE extracts a 32-bit window from {src0,src1}.
+        // A known shift can expose just the defined dimension fields of
+        // two descriptor words. Dynamic shifts still require full words.
+        const bool bits=kind==0x14e;
+        UINT amount=0;
+        if (state.Constant(c,literal,amount)) {
+            amount=bits ? amount&31u : (amount&3u)*8u;
+            const auto low=Read(source1,literal,UINT_MAX<<amount);
+            if (!amount) Put(dst,low,true);
+            else {
+                const auto high=Read(source0,literal,UINT_MAX>>(32-amount));
+                Put(dst,"("+low+">>"+Bits(amount)+")|("+high+"<<"+Bits(32-amount)+")",true);
+            }
+        } else {
+            const auto shift="alignShift"+to_string(temp++);
+            body+="uint "+shift+"=("+Read(c,literal)+(bits ? "&31u);\n" : "&3u)*8u;\n");
+            Put(dst,"("+Read(source1,literal)+">>"+shift+")|("+shift+"==0u?0u:("+
+                Read(source0,literal)+"<<((32u-"+shift+")&31u)))",true);
+        }
         return valid;
     }
+    const auto first = SelectedWord(value(source0,1),select0);
     if (kind==0x1e5) {
         if (a<256 || !state.v[a-256] || !state.v[dst] || absMask || neg || clamp || scale) return false;
         const auto saved="swap"+to_string(temp++);
@@ -418,7 +715,8 @@ bool Emitter::Vector(UINT op)
     const auto uniform = [&](UINT reg) { return reg<256 || state.uniform[reg-256]; };
     const bool uniformInputs = !masked && uniform(a) &&
         (single || uniform(extended ? b : 256+((op>>9)&255))) &&
-        (kind!=0x140 && kind!=0x141 && kind!=0x14b && kind!=0x151 && kind!=0x154 && kind!=0x157 || uniform(c)) &&
+        (kind!=0x140 && kind!=0x141 && (kind<0x144 || kind>0x147) &&
+         kind!=0x14b && kind!=0x151 && kind!=0x154 && kind!=0x157 || uniform(c)) &&
         (kind!=0x11f && kind!=0x12b || state.uniform[dst]);
     if (kind==0x181) {
         if (clamp || scale || absMask || neg) return false;
@@ -450,18 +748,9 @@ bool Emitter::Vector(UINT op)
         return valid;
     }
     const std::string x = "asfloat("+first+")";
-    const auto second = single ? std::string{} : value(extended ? b : 256+((op>>9)&255),2);
+    const auto second = single ? std::string{} : SelectedWord(value(source1,2),select1);
     const std::string y = "asfloat("+second+")";
     std::string expr;
-    if (kind==0x14e || kind==0x14f) {
-        if (clamp || absMask || neg || scale) return false;
-        // ALIGNBIT and ALIGNBYTE shift the concatenation {src0,src1}.
-        // A zero shift takes only src1, even on hosts masking shifts by 31.
-        const auto shift="alignShift"+to_string(temp++);
-        body+="uint "+shift+"=("+Read(c,literal)+(kind==0x14e ? "&31u);\n" : "&3u)*8u;\n");
-        Put(dst,"("+second+">>"+shift+")|("+shift+"==0u?0u:("+first+"<<((32u-"+shift+")&31u)))",true);
-        return valid;
-    }
     if (kind==0x152 || kind==0x153 || kind==0x155 || kind==0x156 || kind==0x158 || kind==0x159) {
         if (clamp || absMask || neg || scale) return false;
         // Use integer min/max throughout. A float conversion loses the
@@ -476,7 +765,20 @@ bool Emitter::Vector(UINT op)
         Put(dst,sign ? "asuint("+expr+")" : expr,true);
         return valid;
     }
-    if (kind==0x344 || kind==0x346 || kind==0x347 || kind==0x36d || kind==0x36f ||
+    if (kind==0x109 || kind==0x10b || kind==0x142 || kind==0x143) {
+        if (clamp || absMask || neg || scale || (extended && kind<0x140 && c)) return false;
+        // Only the factors are truncated to 24 bits. Keep the full
+        // addend and wrap the multiply/add at the DWORD boundary.
+        const bool sign=kind==0x109 || kind==0x142;
+        const auto factor=[&](const std::string& v) {
+            return sign ? "asuint(asint("+v+"<<8)>>8)" : "("+v+"&0xffffffu)";
+        };
+        expr=factor(first)+"*"+factor(second);
+        if (kind>=0x140) expr+="+"+Read(c,literal);
+        Put(dst,expr,true);
+        return valid;
+    }
+    if (kind==0x344 || kind==0x345 || kind==0x346 || kind==0x347 || kind==0x36d || kind==0x36f ||
         kind==0x371 || kind==0x372 || kind==0x148 || kind==0x14a) {
         if (clamp || absMask || neg || scale) return false;
         const auto third=Read(c,literal);
@@ -484,6 +786,7 @@ bool Emitter::Vector(UINT op)
         case 0x148: expr="("+first+">>("+second+"&31u))&((1u<<("+third+"&31u))-1u)"; break;
         case 0x14a: expr="("+first+"&"+second+")|(~"+first+"&"+third+")"; break;
         case 0x344: expr="permute("+first+","+second+","+third+")"; break;
+        case 0x345: expr="("+first+"^"+second+")+"+third; break;
         case 0x346: expr="("+first+"<<("+second+"&31u))+"+third; break;
         case 0x347: expr="("+first+"+"+second+")<<("+third+"&31u)"; break;
         case 0x36d: expr=first+"+"+second+"+"+third; break;
@@ -495,6 +798,40 @@ bool Emitter::Vector(UINT op)
         return valid;
     }
     switch (kind) {
+    case 0x149: {
+        if (clamp || absMask || neg || scale) return false;
+        // Signed BFE first shifts arithmetically. A field extending
+        // beyond bit 31 is therefore filled with copies of the sign.
+        const auto width=Read(c,literal);
+        body+="{uint w="+width+"&31u,n=(32u-w)&31u;"
+              "int field=asint("+first+")>>("+second+"&31u);";
+        Put(dst,"w?asuint(asint(asuint(field)<<n)>>n):0u",true);
+        body+="}\n";
+        return valid;
+    }
+    case 0x15e: {
+        if (clamp || scale || ((neg|absMask)&6)) return false;
+        // CVT_PK_U8 rounds to nearest even and replaces only the
+        // selected byte. Snapshot the addend before an aliased write.
+        const auto base=Read(c,literal);
+        body+="{uint n=("+second+"&3u)*8u,u=uint(min(255.0,max(0.0,round("+x+"))));";
+        Put(dst,"("+base+"&~(255u<<n))|(u<<n)",true);
+        body+="}\n";
+        return valid;
+    }
+    case 0x364:
+        // BCNT counts the whole DWORD. The optional accumulator is
+        // independent of the guest lane, unlike the MBCNT operations.
+        if (absMask || neg || clamp || scale || c) return false;
+        Put(dst,"countbits("+first+")+"+second,true);
+        return valid;
+    case 0x16b: case 0x16c:
+        if (absMask || neg || clamp || scale || c) return false;
+        // Correct the unsigned high product for each negative operand.
+        expr=kind==0x16b ? first+"*"+second : "highProduct("+first+","+second+")-("+
+            first+">>31?"+second+":0u)-("+second+">>31?"+first+":0u)";
+        Put(dst,expr,true);
+        return valid;
     case 0x101: {
         const UINT mask = extended ? c : 106;
         if (!IsPredicate(mask) || clamp || (absMask&4) || (neg&4) || scale) return false;
@@ -553,25 +890,43 @@ bool Emitter::Vector(UINT op)
                           kind==0x125 ? "+" : kind==0x169 ? "*" : "-")+first;
         Put(dst,expr,true);
         return valid;
-    case 0x128: {
-        // V_ADD_CO_CI_U32 consumes VCC before writing it. Save both
-        // results before overwriting an aliased operand or carry bit.
-        if (extended || !IsPredicate(106)) return false;
-        const auto sum="add"+to_string(temp++);
-        body += "uint "+sum+"="+first+"+"+second+"+uint(mask[106]);\n";
-        body += "mask[106]=active&&("+sum+"<"+first+"||("+sum+"=="+first+"&&mask[106]));\n";
-        Put(dst,sum,true);
-        return valid;
-    }
     case 0x11f:
     case 0x12b:
         if (!state.v[dst]) return false;
         expr="mad("+x+","+y+",asfloat("+V(dst)+"))";
         break;
-    case 0x12d:
-        if (extended || a==255) return false;
-        expr="mad("+x+","+y+",asfloat("+Bits(literal)+"))";
+    case 0x120: case 0x121: case 0x12c: case 0x12d: {
+        // MK puts the literal in the product. AK uses it as the addend.
+        // MAD retains the intermediate rounding, FMA rounds only once.
+        const auto k="asfloat("+Bits(literal)+")";
+        const auto& factor=(kind&1) ? y : k;
+        const auto& addend=(kind&1) ? k : y;
+        if (kind>=0x12c) expr="mad("+x+","+factor+","+addend+")";
+        else {
+            const auto product="product"+to_string(temp++);
+            body+="precise float "+product+"="+x+"*"+factor+";\n";
+            expr=product+"+"+addend;
+        }
         break;
+    }
+    case 0x144: case 0x145: case 0x146: case 0x147: {
+        // GFX10 breaks ties Z, Y, X. As in LARP the major axis keeps
+        // its sign, and the minor axes depend on the selected face.
+        // Snapshot all three values before a destination aliases one.
+        const auto result="cube"+to_string(temp++);
+        body+="float "+result+";{float3 p=float3("+x+","+y+",asfloat("+value(c,4)+"));"
+              "bool mz=abs(p.z)>=abs(p.x)&&abs(p.z)>=abs(p.y),my=abs(p.y)>=abs(p.x);"+result+"=";
+        constexpr const char* values[] {
+            "mz?(p.z<0?5.0:4.0):my?(p.y<0?3.0:2.0):(p.x<0?1.0:0.0)",
+            "mz?(p.z<0?-p.x:p.x):my?p.x:(p.x<0?p.z:-p.z)",
+            "!mz&&my?(p.y<0?-p.z:p.z):-p.y",
+            "(mz?p.z:my?p.y:p.x)*2.0"
+        };
+        body+=values[kind-0x144];
+        body+=";}\n";
+        expr=result;
+        break;
+    }
     case 0x140: case 0x141: {
         // V_MAD rounds the product separately from the sum. Do not
         // let DXC fuse the two steps into a single V_FMA.
@@ -586,6 +941,17 @@ bool Emitter::Vector(UINT op)
     case 0x157: expr="median3("+x+","+y+",asfloat("+value(c,4)+"))"; break;
     case 0x185: expr="float(asint("+first+"))"; break;
     case 0x186: expr="float("+first+")"; break;
+    case 0x18a: {
+        // A half conversion preserves the upper word of the old VGPR,
+        // including when the input and result occupy the same register.
+        if (state.pendingBuffer[dst] || state.HasSpill(dst) || clamp || scale) return false;
+        Put(dst,"("+V(dst)+"&0xffff0000u)|halfNearestEven("+first+")",true);
+        return valid;
+    }
+    case 0x18b:
+        if (absMask || neg || (a>=240 && a<=248)) return false;
+        expr="f16tof32("+first+"&65535u)";
+        break;
     case 0x191: case 0x192: case 0x193: case 0x194:
         expr="float(("+first+">>"+Bits((kind-0x191)*8)+")&255u)";
         break;

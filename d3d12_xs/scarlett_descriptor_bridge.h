@@ -50,6 +50,8 @@
 
 namespace pc_compat {
 
+namespace translated_shader_cache { struct NativeSamplerUse; }
+
 namespace hwrt {
 struct NativeBlasGeometryView;
 }
@@ -840,6 +842,11 @@ public:
     static UINT ResolveDynamicSlotCount(UINT translatedCap, UINT titleCount) noexcept;
 
     static UINT EncodeBufferStride(DXGI_FORMAT format, UINT structuredStride, bool raw) noexcept;
+    static UINT EncodeBufferSrvStride(DXGI_FORMAT format, UINT structuredStride, bool raw) noexcept
+    {
+        const auto stride = EncodeBufferStride(format, structuredStride, raw);
+        return !raw && !structuredStride && stride ? stride | stride_layout::typedSrv : stride;
+    }
 
     struct Alias {
         UINT64 base = 0;
@@ -2775,6 +2782,8 @@ public:
                        bool requireInitialized = false) const;
 
     ID3D12Resource* AcquireLiveStrideBufferForNativeHeap(ID3D12DescriptorHeap* nativeVisibleHeap) const noexcept;
+    bool PrepareDirectSamplers(ID3D12DescriptorHeap* visible,
+        std::span<const translated_shader_cache::NativeSamplerUse> slots) const;
 
     // The HWRT snapshot owns the resources and proves the buffer extents.
     // Keep that snapshot alive along with the returned descriptor lease.
@@ -3191,11 +3200,13 @@ private:
 
     static UINT ViewStride(const D3D12_SHADER_RESOURCE_VIEW_DESC* desc) noexcept
     {
-        if (desc && desc->ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D &&
+        if (desc && (desc->ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D ||
+                     desc->ViewDimension == D3D12_SRV_DIMENSION_TEXTURE1D) &&
             desc->Format != DXGI_FORMAT_UNKNOWN && !srv_backing::IsIntegerUmaSrvFormat(desc->Format))
-            return stride_layout::texture2D;
+            return desc->ViewDimension == D3D12_SRV_DIMENSION_TEXTURE1D
+                ? stride_layout::texture1D : stride_layout::texture2D;
         return desc && desc->ViewDimension == D3D12_SRV_DIMENSION_BUFFER
-            ? EncodeBufferStride(desc->Format, desc->Buffer.StructureByteStride,
+            ? EncodeBufferSrvStride(desc->Format, desc->Buffer.StructureByteStride,
                                  (desc->Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW) != 0u) : 0u;
     }
 
