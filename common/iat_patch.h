@@ -104,12 +104,15 @@ inline HRESULT WalkModuleImports(HMODULE mod, DllFilter&& matchDll, ImportVisito
 
     const auto* descriptors = reinterpret_cast<const IMAGE_IMPORT_DESCRIPTOR*>(base + dir.VirtualAddress);
     const size_t descriptorCount = dir.Size / sizeof(*descriptors);
+    // Some linkers exclude the terminating descriptor from the declared
+    // directory size, so allow reading it at index == descriptorCount;
+    // the fits check below still bounds every read to the image.
     for (size_t i = 0; i <= descriptorCount; ++i) {
         const uint64_t descriptorRva = uint64_t(dir.VirtualAddress) + i * sizeof(*descriptors);
         if (!fits(descriptorRva, sizeof(*descriptors))) return E_INVALIDARG;
         const auto& descriptor = descriptors[i];
-        // Some linkers exclude the terminating descriptor from the directory size.
         if (!descriptor.Name) return S_OK;
+        // Only a terminator may lie outside the declared table.
         if (i == descriptorCount) return E_INVALIDARG;
         const auto* dllName = stringAt(descriptor.Name);
         if (!dllName) return E_INVALIDARG;

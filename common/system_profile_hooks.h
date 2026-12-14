@@ -200,7 +200,7 @@ inline void Install() noexcept
         if (!pinned) pinned = PinModuleContainingAddress(&g_hookedSlots);
         if (pinned) (void)g_hookedSlots.PatchSlot(slot, replacement, original);
     };
-    iat_patch::WalkModuleImports(
+    const HRESULT walk = iat_patch::WalkModuleImports(
         mod,
         [](const char* dllName) noexcept {
             return IsRegistryImportDll(dllName) || IsSysInfoImportDll(dllName);
@@ -229,6 +229,14 @@ inline void Install() noexcept
             }
             return S_OK;
         });
+    if (FAILED(walk)) {
+        // RestoreAll unwinds slots in reverse PatchSlot order. It runs
+        // before releasing the ownership claim so no other installer can
+        // claim the title IAT while this rollback is still in flight.
+        g_hookedSlots.RestoreAll();
+        CloseHandle(owner);
+        return;
+    }
     // Keep the ownership handle only when an IAT slot retains this module.
     if (g_hookedSlots.Empty()) CloseHandle(owner);
     else g_profileInstalled.store(true, std::memory_order_release);

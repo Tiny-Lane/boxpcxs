@@ -169,6 +169,10 @@ struct CallbackSet {
 };
 constinit CallbackSet callbacks{};
 constinit std::atomic<bool> attached{false};
+// Claims the single process-detach notification separately from `attached`:
+// clearing `attached` first would suppress THREAD_DETACH notices that are
+// concurrently in flight for threads attached before the detach began.
+constinit std::atomic<bool> processDetachClaimed{false};
 
 void NotifyTitle(DWORD reason, PVOID reserved) noexcept
 {
@@ -184,10 +188,22 @@ void NotifyTitle(DWORD reason, PVOID reserved) noexcept
 void NTAPI HostTlsNotice(PVOID, DWORD reason, PVOID reserved)
 {
     if (reason == DLL_PROCESS_DETACH) {
-        if (attached.exchange(false, std::memory_order_acq_rel))
+        if (!attached.load(std::memory_order_acquire) ||
+            processDetachClaimed.exchange(true, std::memory_order_acq_rel))
+            return;
+        NotifyTitle(reason, reserved);
+        // Clear only after the notification completes. A THREAD_DETACH that
+        // loads `attached` before this store still forwards; one that loads
+        // after it is linearized after process detach has completed.
+        attached.store(false, std::memory_order_release);
+    } else if (reason == DLL_THREAD_DETACH) {
+        if (attached.load(std::memory_order_acquire))
             NotifyTitle(reason, reserved);
-    } else if ((reason == DLL_THREAD_ATTACH || reason == DLL_THREAD_DETACH) &&
-               attached.load(std::memory_order_acquire)) {
+    } else if (reason == DLL_THREAD_ATTACH &&
+               attached.load(std::memory_order_acquire) &&
+               !processDetachClaimed.load(std::memory_order_acquire)) {
+        // No thread attaches to the title once process detach has claimed;
+        // thread-detach notices above are not gated on the claim.
         NotifyTitle(reason, reserved);
     }
 }
@@ -373,11 +389,14 @@ HRESULT AttachExecutableTls(HMODULE module, const DeferredTls& deferred) noexcep
     if (attached.load(std::memory_order_acquire) || callbacks.module)
         return E_UNEXPECTED;
     callbacks = {module, array, first, count};
+    // Publish before notifying: threads created by the PROCESS_ATTACH
+    // callbacks synchronize with this release store (through thread
+    // creation) and observe both `attached` and the callback set above.
+    attached.store(true, std::memory_order_release);
     // The mapped array stays terminated permanently. Restoring it after
     // mapping does not update all Windows loader bookkeeping and can lose
     // thread notices. Forward through the host's own OS TLS callback.
     NotifyTitle(DLL_PROCESS_ATTACH, nullptr);
-    attached.store(true, std::memory_order_release);
     std::printf("HOST_TLS_ATTACH callbacks=%zu\n", count);
     std::fflush(stdout);
     return S_OK;
