@@ -116,6 +116,7 @@ struct NativeRootInfo {
     UINT parameters = 0;
     bool missingSamplers = false;
     bool extendedSamplers = false;
+    bool requireCompact = false;
 };
 
 // A renamed static sampler must preserve even inactive fields. Only
@@ -605,11 +606,71 @@ static bool ProvesRenamedPrefix(const NativeRootLayout& layout,
 
 enum class EmbeddedMatch { Remap, ExactHeap, SamplerShift, ProjectedTables };
 
+// A creation root can reserve the entire output table as UAVs even when
+// its physical argument starts with SRVs. Never turn the public UAV into
+// an SRV. The SMEM offset selects the FSSM entry, and MatchesNativeViews
+// checks the live descriptor at that same ordinal before submission.
+// This proof requires the entire PRIV/FSSM/PSV dictionary, including
+// a renamed constants argument or an independent ordered sampler map.
+static bool ProvesMixedOutputSlots(const NativeRootLayout& layout, NativeRootInfo& native,
+    std::span<const ProvidedRootBinding> bindings, std::span<const NativeTableRange> ranges,
+    std::span<const uint8_t> records) noexcept
+{
+    if (layout.count>2 || !layout.count) return false;
+    const UINT slot=layout.params[0].descriptors ? 0u : 1u;
+    if (slot>=layout.count) return false;
+    const UINT count=layout.params[slot].descriptors;
+    if (count<2 || ranges.size()!=count+layout.count-1) return false;
+    UINT width=0, sampler=0;
+    for (size_t i=0;i<bindings.size();++i) {
+        const auto& b=bindings[i];
+        if (b.rangeType==D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER) {
+            if (b.isDescriptorTable || b.baseReg>=64 || b.space>=4 || sampler*9>=records.size() ||
+                records[9*sampler+8]!=b.space*64+b.baseReg) return false;
+            ++sampler;
+        } else if (b.slot==slot) {
+            if (!b.isDescriptorTable || b.rangeType!=D3D12_DESCRIPTOR_RANGE_TYPE_UAV) return false;
+            // HasPhysicalRemap proved a dense set of bounded offsets.
+            for (const auto& other:bindings.first(i))
+                if (other.slot==slot && (other.space!=b.space ||
+                    (other.baseReg<b.baseReg+b.numDescriptors &&
+                     b.baseReg<other.baseReg+other.numDescriptors))) return false;
+            width+=b.numDescriptors;
+        } else if (!b.constantCount || b.space || b.baseReg==UINT_MAX) return false;
+    }
+    if (width!=count) return false;
+    bool input=false, output=false, renamed=false;
+    for (const auto& v:ranges) {
+        if (v.slot!=slot) {
+            if (v.rootConstant==UINT_MAX || v.space || renamed) return false;
+            for (const auto& b:bindings)
+                if (b.slot==v.slot && b.constantCount==v.constantCount && b.baseReg!=v.rootConstant)
+                    renamed=true;
+            if (!renamed) return false;
+        } else if (v.type==D3D12_DESCRIPTOR_RANGE_TYPE_SRV) input=true;
+        else if (v.type==D3D12_DESCRIPTOR_RANGE_TYPE_UAV) {
+            for (const auto& b:bindings)
+                if (b.slot==slot && v.reflectedRegister>=b.baseReg &&
+                    v.reflectedRegister-b.baseReg<b.numDescriptors) return false;
+            output=true;
+        } else return false;
+    }
+    if (!input || !output) return false;
+    if (native.samplers.empty())
+        return sampler*9==records.size() && (renamed || (sampler && layout.heapFlags));
+    // No registered state can stand in for a missing sampler. Require
+    // exact compact states and let SelectSampler check each MIMG use.
+    if (!renamed || sampler || native.compact.empty()) return false;
+    native.requireCompact=true;
+    return true;
+}
+
 // PSV omits unused entries. FSSM carries their register and ordinal but
 // lacks type and space. Decode PRIV for a full physical comparison.
 static bool MatchEmbeddedTable(const NativeRootLayout& layout,
     std::span<const ProvidedRootBinding> bindings, std::span<const NativeTableRange> ranges,
-    EmbeddedMatch match, std::span<const uint8_t>* samplerRecords=nullptr) noexcept
+    EmbeddedMatch match, std::span<const uint8_t>* samplerRecords=nullptr,
+    NativeRootInfo* native=nullptr) noexcept
 {
     std::span<const uint8_t> priv;
     if (!translated_shader_cache::detail::FindDxbcChunk(layout.container,"PRIV",priv,true) ||
@@ -730,6 +791,7 @@ static bool MatchEmbeddedTable(const NativeRootLayout& layout,
             if (ordinal!=count || (projected && !sharedClass)) return false;
         }
     }
+    bool mixed=false;
     if (projected) {
         // Without a static output or an accessed class in one table,
         // a lone coincident register cannot prove the permutation. Both
@@ -742,7 +804,10 @@ static bool MatchEmbeddedTable(const NativeRootLayout& layout,
         if (declared!=total) return false;
     } else if (!shifted && !(tables==1 && constants && !srvs &&
         ((!layout.heapFlags && !priv[7] && ProvesOutputProjection(layout,bindings,ranges)) ||
-         (match==EmbeddedMatch::Remap && ProvesRenamedPrefix(layout,bindings,ranges))))) return false;
+         (match==EmbeddedMatch::Remap && ProvesRenamedPrefix(layout,bindings,ranges))))) {
+        if (!native || tables!=1 || srvs) return false;
+        mixed=true;
+    }
     if (tables!=(priv[5]&7u) || constants!=(UINT(priv[5])>>3) || srvs!=priv[6] ||
         9ull*priv[7]>priv.size()-pos) return false;
     // Static sampler state is separately checked by ResolveCompactSamplers.
@@ -764,6 +829,7 @@ static bool MatchEmbeddedTable(const NativeRootLayout& layout,
     for (;pos<priv.size();++pos) if (priv[pos]) return false;
     std::sort(keys.begin(),keys.begin()+total);
     if (std::adjacent_find(keys.begin(),keys.begin()+total)!=keys.begin()+total) return false;
+    if (mixed && !ProvesMixedOutputSlots(layout,*native,bindings,ranges,records)) return false;
     if (samplerRecords) *samplerRecords=records;
     return true;
 }
@@ -780,7 +846,7 @@ static bool HasResourceHeapFeature(const NativeRootLayout& layout) noexcept
 // part of a constant block. A shifted (type, space, register) in the same
 // table independently demonstrates that the public names have moved.
 // A different constant or sampler alone is never evidence for this path.
-static bool HasPhysicalRemap(const NativeRootLayout& layout, const NativeRootInfo& native, UINT flags,
+static bool HasPhysicalRemap(const NativeRootLayout& layout, NativeRootInfo& native, UINT flags,
     std::span<const ProvidedRootBinding> bindings, std::span<const NativeTableRange> ranges,
     bool heapOnly=false) noexcept
 {
@@ -865,7 +931,7 @@ static bool HasPhysicalRemap(const NativeRootLayout& layout, const NativeRootInf
         return MatchEmbeddedTable(layout,bindings,ranges,EmbeddedMatch::ProjectedTables);
     }
     return shifted || MatchEmbeddedTable(layout,bindings,ranges,
-        native.samplers.empty() ? EmbeddedMatch::Remap : EmbeddedMatch::SamplerShift);
+        native.samplers.empty() ? EmbeddedMatch::Remap : EmbeddedMatch::SamplerShift,nullptr,&native);
 }
 
 // A creation root can re-enumerate static samplers and drop a physical
@@ -1111,6 +1177,12 @@ bool HasComputeTableRanges(std::span<const uint8_t> root,
                 if (prior.rangeType==b.rangeType && prior.space==b.space && prior.baseReg==b.baseReg)
                     return false;
         }
+    }
+    if (native.requireCompact) {
+        // Missing public names leave the corresponding slots unpopulated.
+        // Never return them as valid, even when no state was renamed.
+        std::copy(compact.begin(),compact.end(),samplers.begin());
+        return true;
     }
     if (native.missingSamplers) {
         // Unknown names consume distinct inline descriptors, except when

@@ -6634,6 +6634,18 @@ bool RunWideTableGpuReadback(TestRunState& s)
         const UINT value=*static_cast<const UINT*>(mapped);
         readback->Unmap(0,nullptr);
         if (!check(value==canaries[3]+21,"compact output preserves physical SRV and UAV ordinals")) return false;
+        // The creation root reserves two UAVs. The shader still reads
+        // its physical SRV at zero. An invalid live slot must fail Close.
+        outputRange.NumDescriptors=2;
+        if (!check(makeRoot() && createStore(NativeProjectedOutput(true))==DXGI_ERROR_UNSUPPORTED && !pso &&
+                   createStore(NativeProjectedOutput(false,0xa0))==DXGI_ERROR_UNSUPPORTED && !pso &&
+                   SUCCEEDED(createStore(NativeProjectedOutput())) && pso &&
+                   recordMulti(23,true)==E_NOTIMPL && SUCCEEDED(recordMulti(23,false)) && submitAndWait() &&
+                   SUCCEEDED(readback->Map(0,nullptr,&mapped)),
+                   "equal-width UAV root requires a complete mixed physical table")) return false;
+        const UINT preserved=*static_cast<const UINT*>(mapped);
+        readback->Unmap(0,nullptr);
+        if (!check(preserved==canaries[3]+23,"mixed table under UAV-only root")) return false;
         root=savedRoot;
         rootDesc.Desc_1_0=original;
         std::puts("PASS: projected output, full physical table, wrong space and ambiguous output rejection");
