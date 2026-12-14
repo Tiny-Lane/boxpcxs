@@ -27,6 +27,50 @@ struct CodeIndexRange {
     std::map<UINT,Bounds> predicates;
     UINT result=UINT_MAX, mask=UINT_MAX;
 
+    // Track k * floor(x * m / 2^(32+s)) modulo 2^32. The dividend
+    // must still be the same VGPR definition on every incoming edge.
+    struct Product {
+        UINT input=UINT_MAX, m=0, s=0, k=1;
+        bool operator==(const Product&) const = default;
+
+        Product Shift(UINT n, bool right) const
+        {
+            auto p=*this;
+            n&=31;
+            if (right) {
+                // Shifting a previously scaled or wrapped product right
+                // does not in general commute with multiplication.
+                if (k!=1 || s+n>=32) return {};
+                p.s+=n;
+            } else p.k<<=n;
+            return p;
+        }
+        Product Add(const Product& other) const
+        {
+            if (input!=other.input || m!=other.m || s!=other.s) return {};
+            return {input,m,s,k+other.k};
+        }
+        UINT RemainderLimit(UINT source) const
+        {
+            if (source<256 || input!=source-256 || !k || !m) return UINT_MAX;
+            // D=2^(32+s). When 0 <= m*k-D <= 2^s, the excess
+            // x*(m*k-D) is strictly below D for every uint32 x.
+            // Thus floor(x*m/D)==floor(x/k) and x-q*k is in [0,k).
+            const UINT64 d=UINT64{1}<<(32+s), product=UINT64{m}*k;
+            return product>=d && product-d<=(UINT64{1}<<s) ? k-1 : UINT_MAX;
+        }
+    };
+    std::map<UINT,Product> products;
+    Product Term(UINT source) const
+    {
+        const auto it=products.find(source-256);
+        return it==products.end() ? Product{} : it->second;
+    }
+    void SaveProduct(UINT dst, Product term)
+    {
+        if (term.input<256 && term.input!=dst && term.m && term.k) products[dst]=term;
+    }
+
     void SetScale(Scale next)
     {
         scale=next;
@@ -35,6 +79,8 @@ struct CodeIndexRange {
     }
     void WriteVector(UINT dst, bool laneWrite)
     {
+        if (!products.empty())
+            std::erase_if(products,[&](const auto& p){ return p.first==dst || p.second.input==dst; });
         if (dst==scale.input || dst==scale.product) SetScale({});
         if (dst==result) result=UINT_MAX;
         // WRITELANE can modify a lane outside the current EXEC.
@@ -47,6 +93,7 @@ struct CodeIndexRange {
     }
     void Merge(const CodeIndexRange& other)
     {
+        std::erase_if(products,[&](const auto& p){return p.second!=other.Term(256+p.first);});
         if (scale!=other.scale) SetScale({});
         if (selected!=other.selected) selected={};
         if (predicates!=other.predicates) predicates.clear();

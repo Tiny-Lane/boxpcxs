@@ -218,6 +218,15 @@ struct State {
     bool hasM0=false;
     std::optional<UINT> m0;
     std::bitset<108> pendingScalar;
+    void WaitCounters(UINT op)
+    {
+        const UINT lgkm=(op>>8)&63;
+        // SMEM completes out of order. It shares LGKM with LDS, but
+        // only a full LGKM wait can retire the scalar scoreboard.
+        if (!lgkm) pendingScalar.reset();
+        Retire(pendingLocal,lgkm);
+        Retire(pendingBuffer,(op&15)|((op>>10)&48));
+    }
     State() { s.fill(Unknown); }
 
     bool HasSpill(UINT reg) const
@@ -629,6 +638,7 @@ struct Emitter {
     bool UniformScc();
     std::string CountMask(UINT src);
     std::string ScalarWord(UINT src, UINT literal=0);
+    std::string NumericWord(UINT src, UINT literal, UINT needed=UINT_MAX);
     bool CloseLoop(size_t target, UINT kind);
     bool FoldScalarLoop(size_t edge);
     bool OpenLoop(size_t target);

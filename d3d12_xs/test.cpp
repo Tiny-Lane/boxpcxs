@@ -6678,6 +6678,29 @@ bool RunWideTableGpuReadback(TestRunState& s)
         const UINT value=*static_cast<const UINT*>(mapped);
         readback->Unmap(0,nullptr);
         if (!check(value==canaries[3]+21,"compact output preserves physical SRV and UAV ordinals")) return false;
+        // The input SRV and trailing CBV delimit two physical UAVs.
+        // Changing the trailing descriptor to an SRV must fail Close,
+        // even though the public creation table mentions only a UAV.
+        auto secondOutput=uav;
+        secondOutput.Buffer.FirstElement=1;
+        titleDevice->CreateUnorderedAccessView(outBuffer.Get(),nullptr,&secondOutput,slotHandle(kRewriteSlot+2));
+        createSRV(titleDeviceVoid,pool.Get(),&inputDesc,slotHandle(kRewriteSlot+3));
+        if (!check(createStore(NativeProjectedOutput(true,0xa0,252))==DXGI_ERROR_UNSUPPORTED && !pso &&
+                   SUCCEEDED(createStore(NativeProjectedOutput(true,0x80,252))) && pso &&
+                   recordMulti(22,false)==E_NOTIMPL,
+                   "projected UAV interval requires the declared trailing CBV")) return false;
+        D3D12_CONSTANT_BUFFER_VIEW_DESC tailCbv{pool->GetGPUVirtualAddress(),256};
+        titleDevice->CreateConstantBufferView(&tailCbv,slotHandle(kRewriteSlot+3));
+        if (!check(SUCCEEDED(recordMulti(22,false)) && submitAndWait() &&
+                   SUCCEEDED(readback->Map(0,nullptr,&mapped)),
+                   "submit projected UAV interval with both input descriptors")) return false;
+        const UINT bounded=*static_cast<const UINT*>(mapped);
+        readback->Unmap(0,nullptr);
+        if (!check(bounded==canaries[3]+22+canaries[63],"projected table reads the last CBV word")) return false;
+        // The underlying allocation is larger than this direct GPU-VA
+        // descriptor. Its first out-of-view word must not be readable.
+        if (!check(SUCCEEDED(createStore(NativeProjectedOutput(true,0x80,256))) && pso &&
+                   recordMulti(22,false)==E_NOTIMPL,"reject a read past the direct CBV")) return false;
         // The creation root reserves two UAVs. The shader still reads
         // its physical SRV at zero. An invalid live slot must fail Close.
         outputRange.NumDescriptors=2;
@@ -7071,6 +7094,14 @@ bool RunWideTableGpuReadback(TestRunState& s)
                checkPair(NarrowCodeTable(),0x89abu,0xffff89abu) &&
                checkPair(NarrowCodeTable(true),0x89u,0xffffff89u),
                "scalar loop code address, signed and unsigned subwords, alignment, bounds and vmcnt")) return false;
+    if (!check(rejectNative(RemainderCodeTable(0xaaaaaaaau)) &&
+               rejectNative(RemainderCodeTable(0xaaaaaaacu)) &&
+               rejectNative(RemainderCodeTable(0xaaaaaaabu,0x7e020280)) &&
+               checkPair(RemainderCodeTable(),41u+canaries[0]%3u,canaries[0]),
+               "unsigned quotient bound, invalid reciprocal and clobbered dividend")) return false;
+    if (!check(rejectNative(SpilledCodeTable(1)) && rejectNative(SpilledCodeTable(0,1)) &&
+               checkPair(SpilledCodeTable(),0x12345678u,0x89abcdefu),
+               "wave64 split code pointer, mismatched definitions and unaligned pair")) return false;
     if (!check(rejectNative(FirstLaneCodeTable(0x01a81681)) &&
                rejectNative(FirstLaneCodeTable(0x01a81680,0xbf800000)) &&
                rejectNative(PrefixCodeTable(10)) && checkTable(FirstLaneCodeTable()) &&

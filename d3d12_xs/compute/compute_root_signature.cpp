@@ -504,20 +504,23 @@ namespace compute_detail {
 // A compact creation root may expose only the output of a mixed
 // input/output table. Never substitute a similarly typed descriptor:
 // the shader still uses the complete table at its original SGPR and
-// ordinals. Require a single write target, every input reflected, and
-// a distinct constants argument with the same slot, space and width.
+// ordinals. A single write target has a unique projection. Multiple
+// writes need a fully reflected internal UAV interval (see below).
 // Emitter::Run requires the actual store and use of every view. Close
 // validates the full leased span and each physical view at its ordinal.
 static bool ProvesOutputProjection(const NativeRootLayout& layout,
-    std::span<const ProvidedRootBinding> bindings, std::span<const NativeTableRange> ranges) noexcept
+    std::span<const ProvidedRootBinding> bindings, std::span<const NativeTableRange> ranges,
+    bool hasStaticSamplers) noexcept
 {
     const ProvidedRootBinding* output=nullptr;
+    const ProvidedRootBinding* constants=nullptr;
     for (const auto& b:bindings) {
         if (!b.isDescriptorTable) {
             if (b.rangeType==D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER) continue;
             // The compact PRIV constant format always names space zero.
             if (b.slot>=layout.count || b.space || !b.constantCount ||
                 b.constantCount!=layout.params[b.slot].constantCount) return false;
+            constants=&b;
             continue;
         }
         if (output || b.rangeType!=D3D12_DESCRIPTOR_RANGE_TYPE_UAV ||
@@ -527,19 +530,37 @@ static bool ProvesOutputProjection(const NativeRootLayout& layout,
     if (!output) return false;
     const auto count=layout.params[output->slot].descriptors;
     std::bitset<ImageProgram::maxViews> seen;
-    bool relocated=false;
+    UINT writes=0;
+    bool input=false, tail=false;
     for (const auto& v:ranges) {
         if (v.rootConstant!=UINT_MAX) continue;
         if (v.slot!=output->slot || v.space!=output->space || v.ordinal>=seen.size() ||
             seen[v.ordinal]) return false;
         seen.set(v.ordinal);
         if (v.type==D3D12_DESCRIPTOR_RANGE_TYPE_UAV) {
-            if (relocated || !v.ordinal) return false;
-            relocated=true;
-        } else if (v.type!=D3D12_DESCRIPTOR_RANGE_TYPE_SRV && v.type!=D3D12_DESCRIPTOR_RANGE_TYPE_CBV)
-            return false;
+            if (!v.ordinal) return false;
+            ++writes;
+        } else if (v.type==D3D12_DESCRIPTOR_RANGE_TYPE_SRV) input|=v.ordinal==0;
+        else if (v.type==D3D12_DESCRIPTOR_RANGE_TYPE_CBV) tail|=v.ordinal+1==count;
+        else return false;
     }
-    return relocated && seen.count()==count;
+    if (!writes || seen.count()!=count) return false;
+    if (writes==1) return !hasStaticSamplers;
+    // PRIV runs are ordered SRV, UAV, CBV. With both boundaries actually
+    // consumed the entire write interval is inside a proven table span.
+    // Do not guess which output the public register might refer to. Keep
+    // all physical ordinals and reject a partially reflected interval.
+    // The separate constants argument must independently attest a rename
+    // even when dead-code elimination removed its PSV record.
+    if (!input || !tail || layout.count!=2 || !constants || constants->baseReg==UINT_MAX)
+        return false;
+    for (size_t at=0;at<layout.declarations.size();at+=20) {
+        std::array<UINT,5> entry{};
+        if (!ReadPod(layout.declarations,at,entry)) return false;
+        if (entry[0]==0 && (entry[4]>>8)==constants->slot)
+            return entry[3]!=constants->baseReg && entry[2]==constants->constantCount;
+    }
+    return false;
 }
 
 // The public table can retain a prefix in physical order while both
@@ -803,7 +824,8 @@ static bool MatchEmbeddedTable(const NativeRootLayout& layout,
             if (b.rangeType!=D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER) declared+=b.numDescriptors;
         if (declared!=total) return false;
     } else if (!shifted && !(tables==1 && constants && !srvs &&
-        ((!layout.heapFlags && !priv[7] && ProvesOutputProjection(layout,bindings,ranges)) ||
+        ((!layout.heapFlags && (!priv[7] || match==EmbeddedMatch::Remap) &&
+          ProvesOutputProjection(layout,bindings,ranges,priv[7]!=0)) ||
          (match==EmbeddedMatch::Remap && ProvesRenamedPrefix(layout,bindings,ranges))))) {
         if (!native || tables!=1 || srvs) return false;
         mixed=true;

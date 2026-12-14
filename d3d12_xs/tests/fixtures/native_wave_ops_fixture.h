@@ -57,6 +57,18 @@ bool CheckNativeHalfAlu(const Reject& reject, const CheckPair& checkPair, UINT c
     };
     if (!checkPair(ballotMac(32),canary,0x40000000u) || !reject(ballotMac(31))) return false;
 
+    // VCC_LO and VCC_HI hold +1 and -2 as binary16. Preserve the
+    // second word when writing the first, then read both from lane 0.
+    const auto halfBallot=[](UINT threads) {
+        return TwoTableProgram({
+            0xf4200506,0xfa000000,0xbf8cc07f,0x7d840080,
+            0x886b80ff,0xc000,0x886a80ff,0x3c00,
+            0x7e04166a,0x7e06166b,0x7da40080,
+            0x7e000302,0x7e020303,0xe0740000,0x80040000
+        },9,threads,0,0,0,1,6,false);
+    };
+    if (!checkPair(halfBallot(64),0x3f800000u,0xc0000000u) || !reject(halfBallot(63))) return false;
+
     // VCC is both SRC0 and SDST. Select lane zero from the old VCC,
     // retain all bits of the pre-intersection EXEC (including wave64's
     // upper half) and test SCC from the nonempty result.

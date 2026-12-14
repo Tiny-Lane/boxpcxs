@@ -433,15 +433,21 @@ bool Emitter::SampleImage(UINT op, UINT arg, const ImageShape& shape,
         // contract with the heap handle instead of the table handle.
         if (!HeapImage(base)) return false;
     } else if (joined) {
-        // Only explicit LOD, explicit gradients or comparison at level
-        // zero can move into a divergent arm without implicit derivatives.
-        if (!zeroLod && opcode!=0xf0900000 && !gradient && opcode!=0xf0bc0000) return false;
+        // A joined handle may vary across a quad. Form color gradients
+        // once, before choosing the receiver. Comparison and LOD queries
+        // cannot use this path because they still need host derivatives.
+        if (!quadSample && !zeroLod && opcode!=0xf0900000 && !gradient && opcode!=0xf0bc0000)
+            return false;
         choices=TableImages(*this,base);
         if (choices.none()) return false;
         for (UINT i=0;i<choices.size();++i)
             if (choices[i] && !UseView(i,shape.srv)) return false;
     } else if (!Descriptor(base,8,shape.srv,index)) return false;
     const bool dynamicSampler=state.s[ss]==DynamicSampler;
+    // The new selector paths cannot rely on parked waves or a
+    // partially active compute quad for their spatial coordinates.
+    if ((joined || dynamicSampler) && quadSample && !pixelShader &&
+        (masked || guarded || earlyExit)) return false;
     const bool rootSampler=state.s[ss]>=RootSampler && state.s[ss]<DynamicSampler;
     const bool joinedSampler=state.s[ss]==JoinedSampler;
     const bool heapSampler=dynamicSampler || rootSampler || joinedSampler ||
@@ -480,10 +486,8 @@ bool Emitter::SampleImage(UINT op, UINT arg, const ImageShape& shape,
             return true;
         };
         if (dynamicSampler) {
-            // Derivative operations need all four lanes before a dynamic
-            // descriptor guard. Leave those to the converged quad path.
-            if ((graphicsStage && !pixelShader) || (quadSample && !pixelShader) ||
-                query || compareImplicit || out.directRegister!=UINT_MAX) return false;
+            if ((graphicsStage && !pixelShader) || query || compareImplicit ||
+                out.directRegister!=UINT_MAX) return false;
             RequireIdentity(ss,4);
             out.dynamicSampler=out.registerFaults=true;
             samplerIndex="NonUniformResourceIndex("+S(ss)+">>4)";
@@ -556,7 +560,8 @@ bool Emitter::SampleImage(UINT op, UINT arg, const ImageShape& shape,
     body+=graphicsStage && !pixelShader && masked ? "if(active){" : "{";
     // A direct heap access branches on the per-lane texture tag even
     // with a static sampler. Obtain gradients before that branch too.
-    const bool pixelGrad=pixelShader && quadSample && (quadInputs || dynamicSampler || direct);
+    const bool pixelGrad=pixelShader && quadSample && (quadInputs || dynamicSampler || direct || joined);
+    std::string computeGradients;
     if (pixelGrad) {
         // A narrowed EXEC still sees the other lanes' retained VGPR bits
         // for implicit derivatives. Read only proven whole-quad inputs
@@ -584,7 +589,20 @@ bool Emitter::SampleImage(UINT op, UINT arg, const ImageShape& shape,
         } else {
             body+=type+" spatial="+spatial+",gx=ddx_coarse(spatial),gy=ddy_coarse(spatial);\n";
         }
+    } else if (!pixelShader && quadSample) {
+        // GFX10 uses one spatial gradient pair per four consecutive
+        // lanes. Materialize it before any sampler, image or view guard:
+        // WaveReadLaneAt cannot read lanes excluded by those branches.
+        quadLanes=true;
+        const auto type=shape.coords==1 ? std::string("float") : "float"+to_string(shape.coords);
+        const auto spatial=array ? "coord.xy" : "coord";
+        computeGradients=type+" coord="+coords+";uint q=WaveGetLaneIndex()&~3u;";
+        computeGradients+=std::string(array ? "float2" : type)+" origin=WaveReadLaneAt("+spatial+",q),"
+              "gx=WaveReadLaneAt("+spatial+",q+1u)-origin,gy=WaveReadLaneAt("+spatial+",q+2u)-origin;";
     }
+    // Preserve the existing sampler declaration order (and compiler
+    // input identity) when no dynamic guard can split the quad.
+    if (dynamicSampler) body+=computeGradients;
     if (quadInputs || dynamicSampler) body+="if(active){";
     if (dynamicSampler) {
         const UINT required=(compare ? 2u : 1u)|(gather ? 4u : 0u);
@@ -596,6 +614,7 @@ bool Emitter::SampleImage(UINT op, UINT arg, const ImageShape& shape,
         body+=compare ? "SamplerComparisonState " : "SamplerState ";
         body+="liveSampler=SamplerDescriptorHeap["+samplerIndex+"];\n";
     }
+    if (!dynamicSampler) body+=computeGradients;
     const auto leadingFloat=[&]() {
         return packed ? "f16tof32("+operand(0)+"&65535u)" : "asfloat("+operand(0)+")";
     };
@@ -635,25 +654,11 @@ bool Emitter::SampleImage(UINT op, UINT arg, const ImageShape& shape,
         sample=texture+".SampleGrad("+sampler+","+coords+","+derivative(0)+","+derivative(components)+")";
     } else if (compareImplicit || (bias && pixelShader && !pixelGrad)) {
         sample=texture+(bias ? ".SampleBias(" : ".SampleCmp(")+sampler+","+coords+","+leadingFloat()+")";
-    } else if (quadSample && pixelShader) {
-        // Host pixel derivatives include helper invocations. Compute's
-        // linear lane indices do not describe the rasterizer's quads.
-        scaleGradients();
-        sample=pixelGrad ? texture+".SampleGrad("+sampler+","+coords+",gx,gy)" :
-                           texture+".Sample("+sampler+","+coords+")";
+    } else if (quadSample && pixelShader && !pixelGrad) {
+        sample=texture+".Sample("+sampler+","+coords+")";
     } else if (quadSample) {
-        // GFX10 computes one gradient pair per four consecutive lanes.
-        // SampleGrad uses the spatial part only, never the array slice.
-        // A complete wave32 on the host preserves each guest quad.
-        quadLanes=true;
-        const auto type=shape.coords==1 ? std::string("float") : "float"+to_string(shape.coords);
-        const auto spatial=array ? "coord.xy" : "coord";
-        body+=type+" coord="+coords+";uint q=WaveGetLaneIndex()&~3u;";
-        // Read all quad lanes before the heap guard can diverge.
-        body+=std::string(array ? "float2" : type)+" origin=WaveReadLaneAt("+spatial+",q),"
-              "gx=WaveReadLaneAt("+spatial+",q+1u)-origin,gy=WaveReadLaneAt("+spatial+",q+2u)-origin;";
         scaleGradients();
-        sample=texture+".SampleGrad("+sampler+",coord,gx,gy)";
+        sample=texture+".SampleGrad("+sampler+","+(pixelShader ? coords : "coord")+",gx,gy)";
     } else if (compare) {
         sample=texture+".SampleCmpLevelZero("+sampler+","+coords+",asfloat("+operand(0)+"))";
     } else if (!gather) {

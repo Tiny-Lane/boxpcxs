@@ -684,6 +684,19 @@ public:
             UnpackGen(tok.kindAndGen) == CbvTokenCheck(tok);
     }
 
+    // Direct Desktop CBVs carry only the GPU VA and descriptor extent.
+    // A staged UMA view has an additional, often shorter, title extent.
+    // Its alignment padding must never satisfy a native shader read.
+    static bool CbvMirrorCovers(const CpuMirrorToken& tok, UINT bytes) noexcept
+    {
+        if (!IsValidCbvMirrorToken(tok) ||
+            !IsValidCbvDesc({tok.cbv.gpuVa,tok.cbv.alignedSize}) ||
+            bytes>tok.cbv.alignedSize) return false;
+        if (!tok.cbv.titleAddr) return !tok.cbv.titleSize;
+        return tok.cbv.titleSize && bytes<=tok.cbv.titleSize &&
+               tok.cbv.titleAddr<=UINT64_MAX-tok.cbv.titleSize;
+    }
+
     void InspectCpuMirrorSrv(const CpuMirrorToken& token,
                              D3D12_SHADER_RESOURCE_VIEW_DESC& desc,
                              ComPtr<ID3D12Resource>& resource,

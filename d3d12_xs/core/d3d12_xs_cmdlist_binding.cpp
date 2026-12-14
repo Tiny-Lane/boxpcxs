@@ -359,8 +359,7 @@ bool binding_detail::MatchesNativeViews(
             !binding_detail::CopyTitleTableBytes(&token,reinterpret_cast<const void*>(address),sizeof(token)))
             return false;
         if (view.kind == Kind::Constants) {
-            if (!ScarlettDescriptorBridge::IsValidCbvMirrorToken(token) ||
-                token.cbv.titleSize < view.bytes) return false;
+            if (!ScarlettDescriptorBridge::CbvMirrorCovers(token,view.bytes)) return false;
         } else if (bufferSrv) {
             // Preserve the original element size even though the physical
             // SRV is raw. Lazy slots carry the stride on the resolved token.

@@ -19,18 +19,18 @@ std::string Emitter::ScalarWord(UINT src, UINT literal)
     return Read(src,literal);
 }
 
-namespace {
-// A numeric SALU operand consumes the complete ballot even with EXEC
-// narrowed. Preserve the ordinary descriptor bit checks for every other
-// source. A tail wave cannot recover bits held by absent invocations.
-std::string NumericWord(Emitter& e, UINT src, UINT literal, UINT needed=UINT_MAX)
+// SALU, VALU and packed operands all consume the original scalar bits.
+// Collect them before predicating the destination, even under narrowed
+// EXEC. A tail wave cannot supply the bits of absent invocations.
+std::string Emitter::NumericWord(UINT src, UINT literal, UINT needed)
 {
-    if (!e.graphicsStage && src<e.state.s.size() && e.state.s[src]==Predicate &&
-        e.waveSize && e.threads && !(e.threads%e.waveSize))
-        return e.ScalarWord(src,literal);
-    return e.Read(src,literal,needed);
+    if (!graphicsStage && src<state.s.size() && state.s[src]==Predicate &&
+        waveSize && threads && !(threads%waveSize) && !state.pendingScalar[src])
+        return ScalarWord(src,literal);
+    return Read(src,literal,needed);
 }
 
+namespace {
 // The B32/B64 SOP2 pairs share their truth tables. N2 complements
 // only SRC1. NAND, NOR and XNOR complement the combined result.
 std::string ScalarLogic(UINT kind, const std::string& left, const std::string& right, bool predicate)
@@ -246,8 +246,8 @@ bool Emitter::ScalarBinary(UINT op)
     // SCC reduction closes and reopens the jump guard. Complete it
     // before NumericWord declares wave32 ballots local to that guard.
     if ((kind==4 || kind==5 || kind==10) && !UniformScc()) return false;
-    const auto left=NumericWord(*this,a,literal,neededA);
-    const auto right=NumericWord(*this,b,literal,neededB);
+    const auto left=NumericWord(a,literal,neededA);
+    const auto right=NumericWord(b,literal,neededB);
     if (kind>=6 && kind<=9) {
         if (dst>=106) return false;
         // MIN/MAX publish whether SRC0 strictly won. Ties clear SCC,
@@ -312,7 +312,7 @@ bool Emitter::ScalarBinary(UINT op)
     }
     if (kind==31) {
         if (dst>=105 || a>=105 || ((dst|a)&1) || state.pendingScalar[dst+1]) return false;
-        const auto high=NumericWord(*this,a+1,0);
+        const auto high=NumericWord(a+1,0);
         // Snapshot both source words before an in-place shift.
         body+="{uint lo="+left+",hi="+high+",n="+right+"&63u;"+
             S(dst)+"=n<32u?lo<<(n&31u):0u;"+
@@ -444,12 +444,7 @@ bool Emitter::Instruction(UINT op)
         (op&0xfff0f000)!=0xe0700000 && op!=0xbf8cc07f && op>>16!=0xd580 &&
         op>>16!=0xbf80 && op>>16!=0xbfa0) return false;
     if ((op>>16)==0xbf8c) {
-        const UINT lgkm=(op>>8)&63;
-        // SMEM can complete out of order. It shares the LGKM counter
-        // but cannot contribute to the age of an ordered LDS operation.
-        if (!lgkm) state.pendingScalar.reset();
-        State::Retire(state.pendingLocal,lgkm);
-        State::Retire(state.pendingBuffer,(op&15)|((op>>10)&48));
+        state.WaitCounters(op);
         return true;
     }
     if (op==0xbf8a0000) {
@@ -1004,7 +999,7 @@ bool Emitter::Instruction(UINT op)
             UINT bits = src==255 ? Next() : 0;
             // S_MOV_B32 can copy one word of a ballot, including the
             // surviving half after its peer was overwritten.
-            const auto word=NumericWord(*this,src,bits);
+            const auto word=NumericWord(src,bits);
             if (state.Constant(src,bits,bits)) state.SetConstant(dst,bits);
             else if (src<106 && (state.s[src]==Aligned16 ||
                      (state.s[src]>=RootWord && state.s[src]<RootSampler)))
@@ -1056,7 +1051,7 @@ bool Emitter::Instruction(UINT op)
         };
         const bool matched=guardedWord(a) || guardedWord(b);
         const auto operand=[&](UINT src) {
-            const auto word=guardedWord(src) ? S(src) : NumericWord(*this,src,literal);
+            const auto word=guardedWord(src) ? S(src) : NumericWord(src,literal);
             return signedCompare ? "asint("+word+")" : word;
         };
         constexpr const char* tests[]{"==","!=",">",">=","<","<="};

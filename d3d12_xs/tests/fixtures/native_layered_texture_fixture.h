@@ -2,6 +2,7 @@
 
 #include "buffer_readback_fixture.h"
 #include "native_compute_fixture.h"
+#include "native_texture_fixture.h"
 #include <array>
 #include <bit>
 #include <cstdio>
@@ -67,7 +68,19 @@ bool CheckJoinedSamplers(const Create& create, const Readback& readback, const R
         !verify(3)) return false;
     sampler.AddressU=D3D12_TEXTURE_ADDRESS_MODE_WRAP;
     write(3,sampler);
-    return verify(1);
+    if (!verify(1)) return false;
+    // READFIRSTLANE provides a live byte offset. The implicit sample
+    // needs all quad corners before validating that sampler. Reject both
+    // a clobbered descriptor and an EXEC narrowed to the first column.
+    if (create(HeapSamplerShader(32,0xbe9b0380,0xf0800708,true))!=DXGI_ERROR_UNSUPPORTED ||
+        create(HeapSamplerShader(32,0x7da40080,0xf0800708,true))!=DXGI_ERROR_UNSUPPORTED ||
+        FAILED(create(HeapSamplerShader(32,0xbf800000,0xf0800708,true))) || !verify(1)) return false;
+    sampler.AddressU=D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+    write(2,sampler);
+    const bool clamped=verify(3);
+    sampler.AddressU=D3D12_TEXTURE_ADDRESS_MODE_WRAP;
+    write(2,sampler);
+    return clamped;
 }
 
 // The descriptors occupy ordinals 0 and 2. The single group is 4x4x4,

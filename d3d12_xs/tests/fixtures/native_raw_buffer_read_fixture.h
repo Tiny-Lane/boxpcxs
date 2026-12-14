@@ -23,6 +23,40 @@ inline std::vector<uint8_t> NarrowCodeTable(bool bytes=false, UINT extra=0, UINT
     return TwoTableProgram(words);
 }
 
+// Compute x % 3 via q=mulhi(x,m)>>1, then x-(2*q+q). The
+// multiplier and dividend definition both matter to the bound.
+inline std::vector<uint8_t> RemainderCodeTable(UINT multiplier=0xaaaaaaab, UINT update=0xbf800000)
+{
+    std::vector<UINT> words{
+        0xf4200606,0xfa000000,0xbf8cc07f,0xbe8a1f00,0x800aff0a,0,0x820b800b,
+        0x7e020218,0xd56a0003,0x000202ff,multiplier,0x2c060681,
+        0xd7460003,0x040d0303,update,0x4c060701,0x34060682,
+        0xd70f6a03,0x00001503,0xd5286a04,0x01a81680,
+        0xdc308000,0x007d0003,0xbf8c3f70,0xe0740000,0x80040000
+    };
+    words[5]=4u*(UINT(words.size())+3-4);
+    words.insert(words.end(),{0xbf810000,0xbf810000,3,41,42,43});
+    return TwoTableProgram(words);
+}
+
+// Save a GETPC pair across the v2:63 / v3:0 boundary, then change
+// the source and save its new high word. Even identical high bits
+// must not authorize a mixed pair from different address definitions.
+inline std::vector<uint8_t> SpilledCodeTable(UINT highLane=0, UINT lowDst=2)
+{
+    std::vector<UINT> words{
+        0xf4200606,0xfa000000,0xbf8cc07f,0xbe8a1f00,0x800aff0a,0,0x820b800b,
+        0xd7610002,0x00017e0a,0xd7610003,0x0001000b,
+        0x800a840a,0x820b800b,0xd7610003,0x0001020b,0xbe8a0380,0xbe8b0380,
+        0xd7600000u|lowDst,0x00017f02,0xd7600003,259u|((128u+highLane)<<9),
+        0xf4040601,0xfa000000,0xbf8cc07f,0x7da40080,
+        0x7e000218,0x7e020219,0xe0740000,0x80040000
+    };
+    words[5]=4u*(UINT(words.size())+3-4);
+    words.insert(words.end(),{0xbf810000,0xbf810000,3,0x12345678,0x89abcdef,0x31578423});
+    return TwoTableProgram(words,9,64);
+}
+
 // READFIRSTLANE broadcasts the two halves of the vector address to
 // s2:s3. Both the carry chain and the scalar wait must survive.
 inline std::vector<uint8_t> FirstLaneCodeTable(UINT high=0x01a81680, UINT wait=0xbf8cc07f)

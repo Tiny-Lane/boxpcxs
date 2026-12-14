@@ -429,18 +429,24 @@ inline std::vector<uint8_t> NativeUnusedAnchor(uint8_t packed=0x78, uint8_t head
 
 // The creation root declares a single UAV. The shader consumes a
 // structured SRV first and writes to the second physical descriptor.
-// A second independently used output makes the projection ambiguous.
-inline std::vector<uint8_t> NativeProjectedOutput(bool ambiguous=false, uint8_t packed=0xc0)
+// Two outputs with no trailing input leave the projection ambiguous.
+inline std::vector<uint8_t> NativeProjectedOutput(bool two=false, uint8_t packed=0xc0,
+                                                  UINT tailOffset=UINT_MAX)
 {
+    const bool cbvTail=tailOffset!=UINT_MAX;
+    if (cbvTail && (!two || tailOffset>65532 || tailOffset%4)) return {};
     std::vector<UINT> words{
         0xbe860305,0xbe850380,0xf4080302,0xfa000000,0xf4080402,0xfa000020
     };
-    if (ambiguous) words.insert(words.end(),{0xf4080602,0xfa000040});
+    if (two) words.insert(words.end(),{0xf4080602,0xfa000040});
+    if (cbvTail) words.insert(words.end(),{0xf4080702,0xfa000060,0xbf8cc07f,0xf420054e,0xfa000000u|tailOffset});
     words.insert(words.end(),{0xbf8cc07f,0xf4200506,0xfa00000c,0xbf8cc07f,
-                              0x7e000214,0x4a000006,0xe0700000,0x80040000});
-    if (ambiguous) words.insert(words.end(),{0xe0700004,0x80060000});
+                              0x7e000214,0x4a000006});
+    if (cbvTail) words.push_back(0x4a000015);
+    words.insert(words.end(),{0xe0700000,0x80040000});
+    if (two) words.insert(words.end(),{0xe0700004,0x80060000});
     words.push_back(0xbf810000);
-    constexpr UINT code=416;
+    constexpr UINT code=464;
     std::vector<UINT> raw((16+code)/4+words.size());
     raw[0]=0x4d535346; raw[1]=0x101; raw[2]=code+UINT(words.size()*4);
     auto* p=raw.data()+4;
@@ -449,11 +455,12 @@ inline std::vector<uint8_t> NativeProjectedOutput(bool ambiguous=false, uint8_t 
     p[24]=112;
     auto* r=p+28;
     r[0]=code; r[2]=UINT(words.size()*4);
-    r[10]=256; r[12]=336; r[14]=r[15]=ambiguous ? 4u : 3u;
+    r[10]=256; r[12]=356; r[14]=r[15]=3u+UINT(two)+UINT(cbvTail);
     r[20]=7; r[30]=6u<<1; r[31]=r[32]=r[33]=1;
     const UINT layout[]{
-        3,0,1,7,4, 3,8,1,6,4, 0,0,1,10,0x105, 3,16,1,5,4,
-        2,0,10,0,0x10504, 0x303,8,6,16,0x404, 0x300,0,7,16,0x404, 0x303,16,5,16,0x404
+        3,0,1,7,4, 3,8,1,6,4, 0,0,1,10,0x105, 3,16,1,5,4, 3,24,1,4,4,
+        2,0,10,0,0x10504, 0x303,8,6,16,0x404, 0x300,0,7,16,0x404,
+        0x303,16,5,16,0x404, 0x302,24,4,0,0x404
     };
     std::memcpy(p+64,layout,sizeof(layout));
     std::memcpy(p+code/4,words.data(),words.size()*4);
@@ -465,13 +472,24 @@ inline std::vector<uint8_t> NativeProjectedOutput(bool ambiguous=false, uint8_t 
     extra[1]=160; extra[16]=4;
     const UINT second[]{8,3,5,5,12,0};
     std::memcpy(extra+std::size(psv),second,sizeof(second));
+    if (cbvTail) {
+        UINT all[std::size(extra)+6]{};
+        std::memcpy(all,extra,sizeof(extra));
+        all[1]=184; all[16]=5;
+        const UINT tail[]{2,3,4,4,13,0};
+        std::memcpy(all+std::size(extra),tail,sizeof(tail));
+        const uint8_t enclosed[]{
+            0xdc,0xe2,2,0,0,9,0,0, 0x4c,0,0x10,0,0xe0,0x20,0,0xd4,0x10,0,packed,0,5,5,0,0
+        };
+        return AttachComputePriv(AttachComputePsv(base,all),enclosed);
+    }
     const uint8_t priv[]{
         0xdc,0xe2,2,0,0,9,0,0,
-        uint8_t(ambiguous ? 0x3c : 0x2c),0,0x10,0,0xe0,
-        uint8_t(ambiguous ? 0x20 : 0x10),0,uint8_t(ambiguous ? 0xd4 : packed),0,0,
+        uint8_t(two ? 0x3c : 0x2c),0,0x10,0,0xe0,
+        uint8_t(two ? 0x20 : 0x10),0,uint8_t(two ? 0xd4 : packed),0,0,
         5,5
     };
-    return AttachComputePriv(ambiguous ? AttachComputePsv(base,extra) : AttachComputePsv(base,psv),priv);
+    return AttachComputePriv(two ? AttachComputePsv(base,extra) : AttachComputePsv(base,psv),priv);
 }
 
 // Read s6-4 into s6, replacing the offset. Load two words from element

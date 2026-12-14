@@ -442,6 +442,12 @@ A compact root containing only one table output and matching constants
 can project the sole UAV of a mixed table. This requires full reflection
 of all physical ordinals in the same space, the same root slots and a
 relocated UAV. Dispatch still checks the entire table and write lease.
+An internal run of UAVs can also retain its physical ordinals when a
+reflected SRV and CBV bound the table at both ends, every entry matches
+the private dictionary and a separate renamed constants argument proves
+the same slot and width. The recorder checks the GPU descriptor size for
+direct CBVs and also checks the original byte extent for staged UMA CBVs.
+Alignment padding cannot extend a staged view.
 Ambiguous keys, unrelated tables and holes cannot establish that identity.
 On this path, missing static sampler keys require validated inline state.
 An equal-width UAV table may describe a mixed physical table when all
@@ -496,8 +502,10 @@ Image loads compact the selected channels only after evaluating
 the address. Both images and buffers participate in the ordered VM wait.
 When scalar branches select different table images, every incoming
 descriptor must be complete and every candidate must satisfy the same
-access contract. Loads, stores and explicit-level or gradient samples
-branch on the compact view index. Only the selected access executes.
+access contract. Loads, stores and samples branch on the compact view
+index. Implicit and biased samples form quad gradients before selecting a
+view or testing a dynamic sampler. Compute requires complete participating
+quads for these selectors. Only the selected access executes.
 Restoring the first descriptor word from a fixed lane restores this index.
 
 The [image shape table](../d3d12_xs/compute/native_image.h) relates PSV
@@ -624,10 +632,17 @@ inside the selected EXEC arm. The [interval check](../d3d12_xs/compute/native_co
 expands both endpoints for rounding and flush-to-zero. The final address
 proof includes the displacement, alignment and every loaded DWORD within
 the declared table. Masked lanes cannot issue table reads.
+Spilling both address words into fixed lanes preserves a scalar pointer
+only when the definition stamps match and the words return to an aligned
+pair in one block. For unsigned remainder indexing, the multiply-high
+reciprocal and shift must yield the exact quotient for all 32-bit inputs.
+The original dividend and all scaled terms must survive every incoming edge.
 
 On a complete compute wave, scalar operations can read a predicate as a
 DWORD and write a single VCC word. Wave64 requires a defined opposite
-half. Mesh READFIRSTLANE elects the lowest active guest lane, and BCNT
+half. Packed and half-precision VALU operands use the same ballot
+reconstruction before extracting a subword. Mesh READFIRSTLANE elects
+the lowest active guest lane, and BCNT
 requires proof that no unrepresented lane contributes a set bit. Both
 operations synchronize only after the workgroup has reconverged.
 
