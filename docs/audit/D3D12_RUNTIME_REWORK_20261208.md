@@ -4,7 +4,7 @@
 
 ## 1. 实机渲染与流式视觉故障
 
-**当前首要阻塞**　[原生计算转译](../../d3d12_xs/compute/native_compute.cpp)覆盖受限缓冲区写入及[跨表索引读写、32 位缓冲区原子加、连续多 DWORD 根常量、静态采样、纹理聚集读取、整数打包、部分 EXEC 掩码、线程组共享内存读写、标量倒计数与掩码循环](../../d3d12_xs/compute/native_image.cpp)。[图形转译](../../d3d12_xs/translated/native_graphics.cpp)只接受不访问资源的受限顶点和像素程序。直接资源堆的四字结构化缓冲区读取及八字浮点 Texture2D 读取以实际可见范围为界。仍需处理多静态采样器、更多类型化资源、访问资源的图形程序和网格阶段。[管线创建](../../d3d12_xs/core/device/device_pso_creation.cpp)对未覆盖指令返回 `DXGI_ERROR_UNSUPPORTED`。客机内联绑定会在调用命令列表前读取 PSO 的两个缓存块，空 PSO 可先于 Close 导致访问异常。先核对实际程序、绑定、提交和 GPU 输出，再验收以下画面问题。不要以仅清屏或空提交的 Present 计算 3D 帧率。
+**当前首要阻塞**　[原生计算转译](../../d3d12_xs/compute/native_compute.cpp)覆盖受限缓冲区写入及[跨表索引读写、32 位缓冲区原子加、连续多 DWORD 根常量、静态采样、纹理聚集读取、整数打包、部分 EXEC 掩码、线程组共享内存读写、标量倒计数与掩码循环](../../d3d12_xs/compute/native_image.cpp)。[图形转译](../../d3d12_xs/translated/native_graphics.cpp)只接受不访问资源的受限顶点和像素程序。直接资源堆的四字结构化缓冲区读取及八字浮点 Texture2D 读取以实际可见范围为界。仍需处理比较采样器、更多类型化资源、访问资源的图形程序和网格阶段。[管线创建](../../d3d12_xs/core/device/device_pso_creation.cpp)对未覆盖指令返回 `DXGI_ERROR_UNSUPPORTED`。客机内联绑定会在调用命令列表前读取 PSO 的两个缓存块，空 PSO 可先于 Close 导致访问异常。先核对实际程序、绑定、提交和 GPU 输出，再验收以下画面问题。不要以仅清屏或空提交的 Present 计算 3D 帧率。
 
 ### 1.1 手机屏幕/离屏 UI 内容无法渲染（P0）
 - **实机现象与遥测证据**：`play_performance_20261211_015652_130`（`577.78s`，`rec_fail=0, close_fail=0, gfxSkip=0, rtv_mismatch=0`）反馈游戏内手机屏幕内容无法正常显示；`alias_pool_telemetry` 记录 `pl=367(rt=178, nrt=189)`、**`vaRej=31`、`late=3/2`、`fb=33/35.7MB`**，且 `translated_3d_diag` 记录 **`aliasTwinCreated=0, aliasTwinCopied=0`**。

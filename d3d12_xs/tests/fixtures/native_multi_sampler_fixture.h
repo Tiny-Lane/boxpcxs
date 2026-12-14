@@ -1,0 +1,80 @@
+#pragma once
+
+#include "native_compute_fixture.h"
+#include <algorithm>
+
+namespace pc_compat::test_fixtures {
+
+// The registered root has s3/space4 (clamp), then s3/space3 (border).
+// PSV lists them in the opposite order. Neither the FSSM ordinals nor
+// the address of the scalar tuple identify a host sampler register.
+inline std::vector<uint8_t> MultiSamplerShader(uint32_t secondSpace=4, uint32_t lastAddress=0x92,
+                                               uint32_t secondOrdinal=1)
+{
+    const uint32_t words[]{
+        0xbe850380,0xf40c0202,0xfa000000,0xf40c0402,0xfa000020,
+        0xb0000092,0xbe8103ff,0x100000,0xbe8203ff,0x04000000,0xbe830380,
+        0x7e040d00,0x7e060d01,0x060404f0,0x060606f0,
+        0x0e0404ff,0x3e800000,0x0e0606ff,0x3e800000,0xbf8cc07f,
+        0xf09c0108,0x00020402,                 // clamp R
+        0xb00001b6,0xf09c0208,0x00020502,      // replace s0, border G
+        0xb0000000u|lastAddress,0xf09c0c08,0x00020602, // restore clamp BA
+        0xbf8c3f70,0xf0201f08,0x00040400,0xbf810000
+    };
+    constexpr uint32_t layout=256, used=layout+4*20, code=used+4*20;
+    std::vector<uint32_t> raw((16+code+sizeof(words))/4);
+    raw[0]=0x4d535346;
+    raw[1]=0x101;
+    raw[2]=code+sizeof(words);
+    auto* p=raw.data()+4;
+    p[0]=6;
+    for (UINT i=2;i<24;++i) p[i]=0xdeadbeef;
+    p[24]=112;
+    auto* r=p+28;
+    r[0]=code;
+    r[2]=sizeof(words);
+    r[10]=layout;
+    r[12]=used;
+    r[14]=r[15]=4;
+    r[20]=7;
+    r[30]=0x80a;
+    r[31]=r[32]=8;
+    r[33]=1;
+    const uint32_t tables[]{
+        3,0,1,7,4, 3,8,1,6,4, 4,0,0,3,5<<8, 4,0,0,3,secondOrdinal<<8,
+        0x300,0,7,4,0x408, 0x303,8,6,4,0x408, 0x401,0,3,0,(5<<16)|4,
+        0x401,0,3,0,(secondOrdinal<<16)|4
+    };
+    static_assert(sizeof(tables)==code-layout);
+    std::memcpy(p+layout/4,tables,sizeof(tables));
+    std::memcpy(p+code/4,words,sizeof(words));
+    const uint32_t reflection[]{
+        0x30565350,160,52,0,0,0,0,0,UINT32_MAX,5,0,0,8,8,1,0,
+        4,24, 1,3,3,3,14,0, 1,secondSpace,3,3,14,0, 3,3,7,7,2,0, 6,3,6,6,2,0
+    };
+    return AttachComputePsv(PackNativeShader(raw,5),reflection);
+}
+
+template<class Create, class Readback, class Pso>
+bool CheckNativeMultiSampler(const Create& create, const Readback& sampleReadback, const Pso& pso,
+                             ID3D12Resource* pixels, void*& mapped, const uint32_t* canaries)
+{
+    // Missing space, repeated PSV key, repeated FSSM ordinal and a final
+    // inline MIRROR sampler absent from the root must all fail creation.
+    if (create(MultiSamplerShader(5))!=DXGI_ERROR_UNSUPPORTED || pso ||
+        create(MultiSamplerShader(3))!=DXGI_ERROR_UNSUPPORTED || pso ||
+        create(MultiSamplerShader(4,0x92,5))!=DXGI_ERROR_UNSUPPORTED || pso ||
+        create(MultiSamplerShader(4,0x49))!=DXGI_ERROR_UNSUPPORTED || pso ||
+        FAILED(create(MultiSamplerShader())) || !pso || !sampleReadback(1)) return false;
+    bool exact=true;
+    for (UINT y=0;y<8;++y) for (UINT x=0;x<8;++x) {
+        const auto* clamped=canaries+64*(std::min)(y,3u)+4*(std::min)(x,3u);
+        const uint32_t expected[]{clamped[0],(x<4 && y<4) ? clamped[1] : 0u,clamped[2],clamped[3]};
+        const auto* observed=static_cast<const uint8_t*>(mapped)+256*y+16*x;
+        exact &= std::memcmp(observed,expected,sizeof(expected))==0;
+    }
+    pixels->Unmap(0,nullptr);
+    return exact;
+}
+
+} // namespace pc_compat::test_fixtures

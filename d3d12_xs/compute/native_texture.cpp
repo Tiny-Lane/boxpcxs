@@ -2,6 +2,45 @@
 
 namespace pc_compat::compute_detail::rdna {
 
+// LARP's immediate sampler key is the four SQ_IMG_SAMP words plus the
+// instruction's comparison mode. All operations accepted here are ordinary
+// samples or gathers. The unused comparison function in word 0 does not
+// turn one of these instructions into a comparison sample.
+static bool SelectSampler(ImageProgram& out, const std::array<UINT,4>& words, UINT& slot)
+{
+    const auto it=std::find(out.samplerWords.begin(),out.samplerWords.end(),words);
+    slot=static_cast<UINT>(it-out.samplerWords.begin());
+    if (it!=out.samplerWords.end()) return true;
+    if (slot>=64) return false;
+    const auto [a,lod,f,border]=words;
+    const UINT mag=(f>>20)&3, minFilter=(f>>22)&3, mip=(f>>26)&3;
+    if (mag>1 || minFilter>1 || !mip || mip>2 || (a&~0x71ffu) || lod>>24 ||
+        (f&~0x1cf00000u) || (border&0x3fffffff) || (border>>30)>2) return false;
+    constexpr UINT address[]{1,2,3,5,0,0,4,0};
+    const auto matches=[&](const translated_shader_cache::StaticSamplerSpec& spec) {
+        if (spec.filter!=((minFilter<<4)|(mag<<2)|(mip==2)) || spec.mipLodBias!=0 ||
+            spec.minLod!=(lod&4095)/256.f || spec.maxLod!=((lod>>12)&4095)/256.f ||
+            spec.maxAnisotropy!=1 || spec.border!=(border>>30)) return false;
+        for (UINT i=0;i<3;++i) {
+            const auto mode=address[(a>>(3*i))&7];
+            if (!mode || mode!=spec.address[i]) return false;
+        }
+        return true;
+    };
+    // Different registers may supply identical state. Account for each
+    // alias, but allocate only one slot for this instruction's tuple.
+    const translated_shader_cache::StaticSamplerSpec* matched=nullptr;
+    for (auto& binding:out.samplerBindings) {
+        if (!matches(binding.spec)) continue;
+        binding.referenced=true;
+        if (!matched) matched=&binding.spec;
+    }
+    if (!matched) return false;
+    out.samplerWords.push_back(words);
+    out.samplers.push_back(*matched);
+    return true;
+}
+
 // Desktop Gather has no explicit LOD. Reconstruct the four taps in the
 // selected mip's texel grid. Dimensions are relative to the leased SRV,
 // including views whose first visible mip is not the resource's mip 0.
@@ -48,23 +87,17 @@ bool Emitter::Sample2D(UINT op, UINT arg)
     UINT index = 0;
     if ((!zeroLod && !gather && opcode!=0xf0900008) || (arg&0xbc000000) ||
         (packed && (!zeroLod || separate)) || !channel || dst+width>256 ||
-        ss>102 || out.samplers.size()!=1 ||
+        ss>102 || out.samplerBindings.empty() ||
         !Descriptor(base,8,Kind::Texture2D,index)) return false;
     // The inline SQ_IMG_SAMP words and the registered root sampler
     // must describe the same ordinary, non-comparison filter.
     for (UINT i=ss;i<ss+4;++i)
         if (state.pendingScalar[i] || (state.s[i]!=Zero && state.s[i]!=Immediate)) return false;
-    const UINT a=state.literals[ss], lod=state.literals[ss+1];
-    const UINT f=state.literals[ss+2], border=state.literals[ss+3];
-    const auto& spec=out.samplers.front();
-    const UINT mag=(f>>20)&3, minFilter=(f>>22)&3, mip=(f>>26)&3;
-    if (mag>1 || minFilter>1 || !mip || mip>2 || (a&~0x71ffu) || lod>>24 ||
-        (f&~0x1cf00000u) || (border&0x3fffffff) || (border>>30)>2 ||
-        spec.filter!=((minFilter<<4)|(mag<<2)|(mip==2)) || spec.mipLodBias!=0 ||
-        spec.minLod!=(lod&4095)/256.f || spec.maxLod!=((lod>>12)&4095)/256.f ||
-        spec.maxAnisotropy!=1 || spec.border!=(border>>30)) return false;
-    constexpr UINT address[]{1,2,3,5,0,0,4,0};
-    for (UINT i=0;i<3;++i) if (address[(a>>(3*i))&7]!=spec.address[i]) return false;
+    UINT slot=0;
+    if (!SelectSampler(out,{state.literals[ss],state.literals[ss+1],
+                            state.literals[ss+2],state.literals[ss+3]},slot)) return false;
+    const auto& spec=out.samplers[slot];
+    const auto sampler="samp"+to_string(slot);
     const auto name="sampled"+to_string(temp++);
     const auto texture="r"+to_string(index);
     std::string sample;
@@ -83,7 +116,7 @@ bool Emitter::Sample2D(UINT op, UINT arg)
             xy="asfloat(uint2("+x+","+Read(256+y,0)+"))";
         }
         const auto level=zeroLod ? "0.0f" : "asfloat("+Read(256+(separate ? nsa>>8 : coord+2),0)+")";
-        sample=texture+".SampleLevel(samp,"+xy+","+level+")";
+        sample=texture+".SampleLevel("+sampler+","+xy+","+level+")";
     } else {
         const bool offset=(op&0x400000)!=0;
         if (!std::has_single_bit(channel) || spec.minLod!=0) return false;
@@ -111,7 +144,7 @@ bool Emitter::Sample2D(UINT op, UINT arg)
             sample=MipGather(texture,xy,operand(first+2),delta,component,spec,body);
         } else {
             constexpr const char* channels[]{"Red","Green","Blue","Alpha"};
-            sample=texture+".Gather"+channels[component]+"(samp,"+xy+(offset ? ","+delta : "")+")";
+            sample=texture+".Gather"+channels[component]+"("+sampler+","+xy+(offset ? ","+delta : "")+")";
         }
     }
     // Snapshot all coordinates before a possibly overlapping destination.

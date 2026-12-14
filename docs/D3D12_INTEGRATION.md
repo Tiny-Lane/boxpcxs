@@ -320,6 +320,9 @@ V_FLOOR_F32 applies source modifiers before rounding and output scaling afterwar
 For renamed root constants, require matching slot, space and word count,
 a unique type-correct range at every accessed table ordinal, and both
 an unchanged and a renamed register of the same class within one table.
+For a compact table, check that every declaration maps uniquely into
+the larger reflected set and that a register has actually moved. The
+shader still consumes the full FSSM span from the same root slot.
 Reject an isolated mismatch or a CBV already assigned elsewhere.
 Tests verify both
 words after an indexed store, a wrapping index, the old atomic value and
@@ -354,9 +357,12 @@ require a static sampler. Coordinates can occupy consecutive VGPRs or
 separately named VGPRs. A16 level-zero samples pack binary16 X and Y in
 one word. DMASK compacts the selected channels, and each sample advances
 the VM count once. The sampler ordinal is local to FSSM. The register and space in PSV0 must
-identify one compute-visible static sampler in the registered root. The
-four inline sampler words must agree with its filter, address modes, LOD
-and border. This sampler occupies no physical resource heap slot.
+identify a unique compute-visible static sampler for each reflected key.
+At each ordinary sample or gather, match the four inline sampler words
+against the filter, address modes, LOD and border. Reuse identical tuples
+and assign host registers in first-use order. Overwriting the same four
+SGPRs can select a different sampler. Static samplers occupy no physical
+resource heap slots.
 Gathers use a single selected channel and signed six-bit texel offsets.
 For explicit LOD, compute the level relative to the SRV, then read the
 four neighboring texels in GFX10 order. Each tap independently honors

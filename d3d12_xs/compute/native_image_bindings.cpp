@@ -41,8 +41,7 @@ bool ReadImageBindings(const native_shader::Program& program, Bytes psv, Bytes r
         (layout < used+count*20ull && used < layout+ranges*20ull)) return false;
     namespace cache = translated_shader_cache;
     std::array<NativeTableRange,ImageProgram::maxViews> required{};
-    NativeStaticSampler binding{};
-    bool hasSampler=false;
+    std::bitset<256> samplerSlots;
     UINT numRequired=0;
     std::bitset<ImageProgram::maxViews> matched;
     std::bitset<32> occupied;
@@ -51,7 +50,7 @@ bool ReadImageBindings(const native_shader::Program& program, Bytes psv, Bytes r
         if (!ReadPod(p,used+i*20ull,b) || b[1]%8 || b[1]/8>=1024 || b[4]>>24) return false;
         const bool sampler=b[0]==0x401, constant=b[0]==2;
         const UINT user=(b[4]>>8)&255, slot=b[4]>>16;
-        if (sampler && (hasSampler || b[1] || b[3] || (b[4]&65535)!=4)) return false;
+        if (sampler && (samplerSlots.test(slot) || b[1] || b[3] || (b[4]&65535)!=4)) return false;
         if (constant && (b[1] || b[2]==UINT_MAX || b[3] || (b[4]&255)!=4)) return false;
         if (!sampler && user>=occupied.size()) return false;
         const UINT rootType=sampler ? 4u : constant ? 0u : 3u;
@@ -92,8 +91,12 @@ bool ReadImageBindings(const native_shader::Program& program, Bytes psv, Bytes r
             if (lo!=b[2] || hi!=lo || flags || matched.test(j)) continue;
             if (sampler) {
                 if (type!=1 || shape!=14) continue;
-                binding={lo,space};
-                hasSampler=true;
+                // FSSM has its own ordinals. PSV maps each declaration to
+                // a unique (register, space) pair, independent of root order.
+                for (const auto& binding:out.samplerBindings)
+                    if (binding.reg==lo && binding.space==space) return false;
+                samplerSlots.set(slot);
+                out.samplerBindings.push_back({lo,space});
             } else {
                 const UINT width=b[4]&255;
                 const bool structured=b[3] && !(b[3]%4) &&
@@ -205,10 +208,7 @@ bool ReadImageBindings(const native_shader::Program& program, Bytes psv, Bytes r
         }
         if (declared.count()!=span.descriptors) return false;
     }
-    if (!(out.flags & (kShaderTableAccessTextureUav|kShaderTableAccessBufferUav)) ||
-        !HasComputeTableRanges(root,{required.data(),numRequired},
-                               hasSampler ? &binding : nullptr)) return false;
-    if (hasSampler) out.samplers.push_back(binding.spec);
-    return true;
+    return (out.flags & (kShaderTableAccessTextureUav|kShaderTableAccessBufferUav)) &&
+           HasComputeTableRanges(root,{required.data(),numRequired},out.samplerBindings);
 }
 } // namespace pc_compat::compute_detail

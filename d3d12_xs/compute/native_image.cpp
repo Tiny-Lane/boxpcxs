@@ -120,7 +120,9 @@ bool Emitter::Run(UINT config, UINT wave)
     }
     out.rejection={"finalize"};
     if (!ended || (program.resources && !hasStore) || accessed.count()!=out.views.size() ||
-        sampled!=!out.samplers.empty()) return false;
+        sampled!=!out.samplerBindings.empty() ||
+        std::any_of(out.samplerBindings.begin(),out.samplerBindings.end(),
+                    [](const auto& binding){return !binding.referenced;})) return false;
     // Each group-index range of 64 lanes has a separate vote. The
     // third barrier protects readers from resets by the next vote.
     const bool groupVote = reduces && wave==64 && x*y*z>32;
@@ -170,7 +172,9 @@ bool Emitter::Run(UINT config, UINT wave)
         }
         out.source+="};\n";
     }
-    if (sampled) out.source += "SamplerState samp:register(s0);\n";
+    // Root synthesis consumes this exact first-use order in register space 0.
+    for (size_t i=0;i<out.samplers.size();++i)
+        out.source+="SamplerState samp"+to_string(i)+":register(s"+to_string(i)+");\n";
     if (snapshots) out.source += "groupshared uint lanes["+to_string(snapshots)+"]["+
                                  to_string(threads)+"];\n";
     const bool direct=out.directRegister!=UINT_MAX;

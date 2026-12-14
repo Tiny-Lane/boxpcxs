@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <bitset>
 #include <cstdint>
 #include <cstring>
 #include <mutex>
@@ -120,7 +121,7 @@ bool ReadRts0Header(std::span<const unsigned char> rts, Rts0Header& out) noexcep
 bool ParseComputeRootSigProvided(
     std::span<const unsigned char> rawBlob,
     SmallBuf<ProvidedRootBinding, 128>& outProvided,
-    UINT& outFlags, compute_detail::NativeStaticSampler* sampler = nullptr) noexcept
+    UINT& outFlags, std::span<compute_detail::NativeStaticSampler> samplers = {}) noexcept
 {
     outFlags = 0u;
     const std::span<const unsigned char> rts = UnwrapRts0Payload(rawBlob);
@@ -242,7 +243,8 @@ bool ParseComputeRootSigProvided(
         }
     }
 
-    bool found = false;
+    std::bitset<128> found;
+    if (samplers.size()>hdr.numStaticSamplers) return false;
     for (UINT s = 0u; s < hdr.numStaticSamplers; ++s) {
         const size_t sOff = static_cast<size_t>(hdr.staticSamplersOffset) +
                             static_cast<size_t>(s) * static_cast<size_t>(samplerStride);
@@ -257,16 +259,19 @@ bool ParseComputeRootSigProvided(
         if (visibility == static_cast<UINT>(D3D12_SHADER_VISIBILITY_ALL)) {
             // FSSM numbers its own sampler records. The serialized root may
             // order them differently. PSV0 supplies the public binding key.
-            if (sampler && sampler->reg == shaderReg && sampler->space == regSpace) {
+            for (size_t i=0; i<samplers.size(); ++i) {
+                auto& sampler=samplers[i];
+                if (sampler.reg!=shaderReg || sampler.space!=regSpace) continue;
                 D3D12_STATIC_SAMPLER_DESC desc{};
                 static_assert(sizeof(desc) == 52);
                 UINT flags = 0;
-                if (found || !compute_detail::ReadPod(rts, sOff, desc) ||
+                if (found.test(i) || !compute_detail::ReadPod(rts, sOff, desc) ||
                     (version == 3 && (!compute_detail::ReadPod(rts, sOff+52, flags) || flags))) return false;
-                sampler->spec = {UINT(desc.Filter), {UINT(desc.AddressU), UINT(desc.AddressV), UINT(desc.AddressW)},
+                sampler.spec = {UINT(desc.Filter), {UINT(desc.AddressU), UINT(desc.AddressV), UINT(desc.AddressW)},
                     desc.MipLODBias, desc.MaxAnisotropy, UINT(desc.ComparisonFunc), UINT(desc.BorderColor),
                     desc.MinLOD, desc.MaxLOD};
-                found = true;
+                found.set(i);
+                break;
             }
             if (!outProvided.push_back(ProvidedRootBinding{
                     D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, shaderReg, 1u, regSpace, false})) {
@@ -274,7 +279,7 @@ bool ParseComputeRootSigProvided(
             }
         }
     }
-    return !sampler || found;
+    return found.count()==samplers.size();
 }
 
 bool ParsePsv0RequiredRanges(
@@ -449,12 +454,53 @@ bool ParseRdefRequiredRanges(
 namespace compute_detail {
 
 bool HasComputeTableRanges(std::span<const uint8_t> root,
-    std::span<const NativeTableRange> ranges, NativeStaticSampler* sampler) noexcept
+    std::span<const NativeTableRange> ranges, std::span<NativeStaticSampler> samplers) noexcept
 {
     SmallBuf<ProvidedRootBinding, 128> provided;
     UINT flags = 0;
-    if (ranges.empty() || !ParseComputeRootSigProvided(root, provided, flags, sampler)) return false;
+    if (ranges.empty() || !ParseComputeRootSigProvided(root, provided, flags, samplers)) return false;
     // LARP user() binds native arguments by physical slot and DWORD.
+    // A compact root can declare just a subset of a table's registers.
+    // Establish this from an injective mapping of *all* declared entries
+    // into the reflected table, including a register at a different offset.
+    // No sampler or root descriptor can substitute for a resource table.
+    // The recorder still requires the full FSSM span and every live view.
+    std::bitset<64> expanded, checked;
+    for (const auto& binding:ranges) {
+        const UINT slot=binding.slot;
+        if (slot>=64) return false;
+        if (binding.rootConstant!=UINT_MAX || binding.directRegister!=UINT_MAX || checked.test(slot))
+            continue;
+        checked.set(slot);
+        size_t count=0;
+        for (const auto& v:ranges)
+            if (v.slot==slot && v.rootConstant==UINT_MAX) ++count;
+        if (count<2 || count>128) continue;
+        size_t declared=0;
+        bool complete=true, shifted=false;
+        std::bitset<128> covered;
+        for (size_t j=0;j<provided.size() && complete;++j) {
+            const auto& b=provided.data()[j];
+            if (b.slot!=slot) continue;
+            if (!b.isDescriptorTable || !b.numDescriptors || b.numDescriptors>=count-declared ||
+                b.rangeType==D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER || b.tableOffset!=declared) {
+                complete=false;
+                break;
+            }
+            declared+=b.numDescriptors;
+            for (size_t k=0;k<ranges.size();++k) {
+                const auto& v=ranges[k];
+                if (v.slot!=slot || v.type!=b.rangeType || v.space!=b.space ||
+                    v.reflectedRegister<b.baseReg || v.reflectedRegister-b.baseReg>=b.numDescriptors)
+                    continue;
+                if (k>=covered.size() || covered.test(k)) { complete=false; break; }
+                covered.set(k);
+                shifted|=v.ordinal!=b.tableOffset+(v.reflectedRegister-b.baseReg);
+            }
+            if (covered.count()!=declared) complete=false;
+        }
+        if (complete && shifted) expanded.set(slot);
+    }
     // A renamed root layout must be evidenced independently by its tables.
     // Require a unique, type-correct range at every used physical ordinal.
     // A mismatched constant register alone never establishes a remap.
@@ -468,6 +514,10 @@ bool HasComputeTableRanges(std::span<const uint8_t> root,
         for (const auto& view:ranges) {
             if (view.rootConstant!=UINT_MAX) continue;
             if (view.ordinal==UINT_MAX || view.reflectedRegister==UINT_MAX) return false;
+            if (expanded.test(view.slot)) {
+                anchored=true;
+                continue;
+            }
             bool assigned=false;
             for (size_t j=0;j<provided.size();++j) {
                 const auto& table=provided.data()[j];
@@ -499,6 +549,8 @@ bool HasComputeTableRanges(std::span<const uint8_t> root,
         return true;
     };
     for (const auto& range : ranges) {
+        if (range.rootConstant==UINT_MAX && range.directRegister==UINT_MAX &&
+            expanded.test(range.slot)) continue;
         bool found = false;
         for (size_t i = 0; i < provided.size(); ++i) {
             const auto& b = provided.data()[i];

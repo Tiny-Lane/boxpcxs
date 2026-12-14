@@ -80,9 +80,10 @@ struct NativeTableRange {
 struct NativeStaticSampler {
     UINT reg = 0, space = 0;
     translated_shader_cache::StaticSamplerSpec spec{};
+    bool referenced = false;
 };
 bool HasComputeTableRanges(std::span<const uint8_t> root,
-    std::span<const NativeTableRange> ranges, NativeStaticSampler* sampler = nullptr) noexcept;
+    std::span<const NativeTableRange> ranges, std::span<NativeStaticSampler> samplers = {}) noexcept;
 
 bool ParseLlvm37Bitcode(
     std::span<const unsigned char> bitcode,

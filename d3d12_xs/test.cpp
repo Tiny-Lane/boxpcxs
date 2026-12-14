@@ -6,6 +6,7 @@
 #include "tests/fixtures/native_compute_fixture.h"
 #include "tests/fixtures/native_texture_fixture.h"
 #include "tests/fixtures/native_mip_gather_fixture.h"
+#include "tests/fixtures/native_multi_sampler_fixture.h"
 #include "tests/fixtures/native_raw_buffer_read_fixture.h"
 #include "tests/fixtures/native_vector_round_fixture.h"
 #include "tests/fixtures/native_wide_views_fixture.h"
@@ -6032,6 +6033,8 @@ bool RunWideTableGpuReadback(TestRunState& s)
                CheckNativeMipGather(createStore,sampleReadback,pixels.Get(),mapped,canaries.data(),true),
                "native explicit mip gathers, transparent border")) return false;
     std::puts("PASS: explicit mip, signed offset, NSA ordering, clamp and transparent border");
+    if (!check(CheckNativeMultiSampler(createStore,sampleReadback,pso,pixels.Get(),mapped,canaries.data()),
+               "native two static samplers, reversed reflection and SGPR reuse")) return false;
     D3D12_ROOT_PARAMETER multi[3]{};
     multi[0].DescriptorTable={1,&ranges[0]};
     multi[1].DescriptorTable={1,&ranges[1]};
@@ -6249,6 +6252,21 @@ bool RunWideTableGpuReadback(TestRunState& s)
                checkPair(NativeWideViews(32,31,42,10),32u*canaries[0],9u),
                "33 views, duplicate slot, isolated mismatch and physical root remap")) return false;
     std::puts("PASS: four root constants and 33 views with distinct table addresses");
+    // The serialized table names just t8. Its physical position in the
+    // full FSSM table is one. Require all 32 views at dispatch nonetheless.
+    D3D12_DESCRIPTOR_RANGE subset{D3D12_DESCRIPTOR_RANGE_TYPE_SRV,1,8,3,0};
+    multi[0].DescriptorTable={1,&subset};
+    if (!check(SUCCEEDED(s.api.serialize(&rootDesc,rootBlob.ReleaseAndGetAddressOf(),nullptr)) &&
+               SUCCEEDED(titleDevice->CreateRootSignature(0,rootBlob->GetBufferPointer(),
+                    rootBlob->GetBufferSize(),IID_PPV_ARGS(root.ReleaseAndGetAddressOf()))) &&
+               checkPair(NativeWideViews(32,31,38,10),32u*canaries[0],9u),
+               "compact registered root with full reflected table")) return false;
+    subset.BaseShaderRegister=80;
+    if (!check(SUCCEEDED(s.api.serialize(&rootDesc,rootBlob.ReleaseAndGetAddressOf(),nullptr)) &&
+               SUCCEEDED(titleDevice->CreateRootSignature(0,rootBlob->GetBufferPointer(),
+                    rootBlob->GetBufferSize(),IID_PPV_ARGS(root.ReleaseAndGetAddressOf()))) &&
+               createStore(NativeWideViews(32,31,38,10))==DXGI_ERROR_UNSUPPORTED && !pso,
+               "reject unrelated compact register")) return false;
     ranges[0].NumDescriptors=1;
     rootDesc.Desc_1_0={1,rootParams.data(),0,nullptr,D3D12_ROOT_SIGNATURE_FLAG_NONE};
     const UINT typedValue=0x81234abcu;

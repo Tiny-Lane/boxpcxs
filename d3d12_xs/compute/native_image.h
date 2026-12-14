@@ -24,6 +24,10 @@ struct ImageProgram {
     // Preserve their identity through register copies without publishing a VA.
     std::array<UINT,2> heapRegisters{UINT_MAX,UINT_MAX};
     std::vector<translated_shader_cache::StaticSamplerSpec> samplers;
+    // Root declarations can be reordered or aliased. Host sampler slots
+    // follow first use of a four-word inline descriptor in the program.
+    std::vector<NativeStaticSampler> samplerBindings;
+    std::vector<std::array<UINT,4>> samplerWords;
 };
 
 bool ReadImageBindings(const native_shader::Program& program, native_shader::Bytes psv,
