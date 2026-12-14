@@ -1,4 +1,5 @@
 #include "queue_async_sync.h"
+#include "../../../common/phase_profile_clock.h"
 #include "../../scarlett_command_submission.h"
 #include "../../scarlett_sync_diagnostics.h"
 #include "../../scarlett_command_allocator.h"
@@ -1564,7 +1565,7 @@ bool OrderedAsyncSubmitLane::TryEnqueueExec(
         return false;
     }
 
-    const bool phaseProfile = Enabled(L"PC_COMPAT_D3D12_PHASE_PROFILE");
+    const bool phaseProfile = PhaseProfileEnabled();
     const uint64_t enqueueStart = phaseProfile ? QueryTicks() : 0ull;
 
     for (UINT i = 0u; i < count; ++i) {
@@ -1732,7 +1733,7 @@ bool OrderedAsyncSubmitLane::TryEnqueueFenceOpIfQueueActive(
     if (!self || !fence || IsProcessShuttingDownForQueueWorkers() || IsDeviceRemovedObserved()) {
         return false;
     }
-    const bool phaseProfile = Enabled(L"PC_COMPAT_D3D12_PHASE_PROFILE");
+    const bool phaseProfile = PhaseProfileEnabled();
     const uint64_t startTicks = phaseProfile ? QueryTicks() : 0ull;
     bool enqueued = false;
     bool needFlushQueue = false;
@@ -1879,7 +1880,7 @@ HRESULT OrderedAsyncSubmitLane::DrainAll(DrainReason reason, DWORD timeoutMs) no
     if (IsOnWorkerThread() || !HasPendingOrInFlight()) {
         return S_OK;
     }
-    const bool phaseProfile = Enabled(L"PC_COMPAT_D3D12_PHASE_PROFILE");
+    const bool phaseProfile = PhaseProfileEnabled();
     std::unique_lock<std::mutex> lock(mutex_);
     if (ops_.empty() && inFlightSeq_ == 0ull) {
         return S_OK;
@@ -1911,7 +1912,7 @@ HRESULT OrderedAsyncSubmitLane::FlushQueue(const ScarlettCommandQueue* queue, bo
     if (!eraseAfter && !HasPendingOrInFlight()) {
         return S_OK;
     }
-    const bool phaseProfile = Enabled(L"PC_COMPAT_D3D12_PHASE_PROFILE");
+    const bool phaseProfile = PhaseProfileEnabled();
     std::unique_lock<std::mutex> lock(mutex_);
     uint64_t targetSeq = (inFlightQueue_ == queue) ? inFlightSeq_ : 0ull;
     for (const auto& op : ops_) {
@@ -1933,7 +1934,7 @@ HRESULT OrderedAsyncSubmitLane::FlushQueue(const ScarlettCommandQueue* queue, bo
 template <typename Object>
 HRESULT OrderedAsyncSubmitLane::FlushReferencing(const Object* object) noexcept
 {
-    const bool phaseProfile = Enabled(L"PC_COMPAT_D3D12_PHASE_PROFILE");
+    const bool phaseProfile = PhaseProfileEnabled();
     std::unique_lock<std::mutex> lock(mutex_);
     uint64_t targetSeq = inFlightPacket_ && inFlightPacket_->References(object) ? inFlightSeq_ : 0ull;
     for (const auto& op : ops_) {
@@ -2421,7 +2422,7 @@ void OrderedAsyncSubmitLane::WorkerLoop() noexcept
             opsSinceHeldPoll = 0u;
         }
 
-        const bool phaseProfile = Enabled(L"PC_COMPAT_D3D12_PHASE_PROFILE");
+        const bool phaseProfile = PhaseProfileEnabled();
         const uint64_t busyStart = phaseProfile ? QueryTicks() : 0ull;
         const uint64_t finishedSeq = op.seq;
         const bool wasPresent = op.isPresent;

@@ -1,4 +1,5 @@
 #include "uma_buffer_refresh_internal.h"
+#include "../../../common/phase_profile_clock.h"
 
 #include "../../scarlett_resource_registry.h"
 
@@ -836,7 +837,7 @@ HRESULT CollectTableUmaBufferSpans(
         return S_OK;
     }
     if (!sparse) EnsureDirectStorageNotifyConnected();
-    const bool profEnabled = IsUmaPhaseProfileEnabled();
+    const bool profEnabled = PhaseProfileEnabled();
     const UINT64 profTblStart = profEnabled ? UmaQpcNow() : 0ull;
     g_stats.tableScans.fetch_add(1ull, std::memory_order_relaxed);
 

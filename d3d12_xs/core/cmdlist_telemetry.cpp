@@ -15,6 +15,7 @@
 #include "../translated/translated_root_signature_cache.h"
 #include "uma/uma_buffer_refresh.h"
 #include "../../common/pc_compat_config.h"
+#include "../../common/phase_profile_clock.h"
 #include "../../common/sha256.h"
 #include "../../xmem/xmem_region_metadata.h"
 
@@ -67,8 +68,7 @@ OpenListOptTelemetry g_openListOptTelemetry{};
 
 bool IsPhaseProfileEnabledFast() noexcept
 {
-    // Enabled() already caches known env vars.
-    return Enabled(L"PC_COMPAT_D3D12_PHASE_PROFILE");
+    return PhaseProfileEnabled();
 }
 
 bool IsTraceListIdentityEnabledFast() noexcept

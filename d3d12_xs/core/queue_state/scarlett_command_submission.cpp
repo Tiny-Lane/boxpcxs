@@ -1,4 +1,5 @@
 #include "../../scarlett_command_submission.h"
+#include "../../../common/phase_profile_clock.h"
 #include "../../memory/scarlett_mapped_identity.h"
 #include "../../memory/scarlett_resource_pool_core.h"
 #include "../../memory/scarlett_writable_buffer_use.h"
@@ -1666,14 +1667,10 @@ void ScarlettCommandSubmission::AcquirePooledObjectVector(std::vector<Microsoft:
 
 bool ScarlettCommandSubmission::RetireProfileEnabled() noexcept
 {
-    static const bool enabled = [] {
-        const DWORD saved = ::GetLastError();
-        wchar_t value[2]{};
-        const bool result = ::GetEnvironmentVariableW(L"PC_COMPAT_D3D12_PHASE_PROFILE", value, 2) == 1 && value[0] == L'1';
-        ::SetLastError(saved);
-        return result;
-    }();
-    return enabled;
+    const DWORD saved = ::GetLastError();
+    const bool result = PhaseProfileEnabled();
+    ::SetLastError(saved);
+    return result;
 }
 
 void ScarlettCommandSubmission::RecycleObjectVectors(AsyncRetireState* st, std::vector<Batch>& chunk,

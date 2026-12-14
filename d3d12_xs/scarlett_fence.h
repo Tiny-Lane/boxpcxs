@@ -4,6 +4,8 @@
 #include <dxgi.h>
 #include <wrl/client.h>
 
+#include "../common/phase_profile_clock.h"
+
 #include <atomic>
 #include <bit>
 #include <limits>
@@ -189,10 +191,7 @@ public:
 
     HRESULT STDMETHODCALLTYPE SetEventOnCompletion(UINT64 value, HANDLE event) noexcept override
     {
-        static const bool profileEnabled = []() noexcept {
-            wchar_t v[2]{};
-            return GetEnvironmentVariableW(L"PC_COMPAT_D3D12_PHASE_PROFILE", v, 2u) == 1u && v[0] == L'1';
-        }();
+        const bool profileEnabled = PhaseProfileEnabled();
         LARGE_INTEGER startQpc{};
         if (profileEnabled) {
             QueryPerformanceCounter(&startQpc);

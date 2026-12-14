@@ -1,5 +1,6 @@
 #include "scarlett_texture_readback.h"
 #include "scarlett_mapped_identity.h"
+#include "../../common/phase_profile_clock.h"
 
 #include "scarlett_write_watch_journal.h"
 #include "../scarlett_gpu_written_tracker.h"
@@ -234,17 +235,6 @@ ReadbackTelemetryAtomics& GlobalReadbackTelemetry() noexcept
 {
     static ReadbackTelemetryAtomics s_stats{};
     return s_stats;
-}
-
-bool IsReadbackProfEnabled() noexcept
-{
-    static const bool s_enabled = []() noexcept -> bool {
-        char buf[16]{};
-        const DWORD len = ::GetEnvironmentVariableA(
-            "PC_COMPAT_D3D12_PHASE_PROFILE", buf, static_cast<DWORD>(sizeof(buf)));
-        return (len > 0u && buf[0] != '0');
-    }();
-    return s_enabled;
 }
 
 UINT64 ReadbackQpcNow() noexcept
@@ -1178,7 +1168,7 @@ PlacedBufferReadbackProfTicks SnapshotPlacedBufferReadbackProfTicks() noexcept
 
 bool PlacedBufferReadback::RevalidateTemplateForCurrentGeneration(UINT64 expectedMappingGen) noexcept
 {
-    const bool profEnabled = IsReadbackProfEnabled();
+    const bool profEnabled = PhaseProfileEnabled();
     if ((!hasCapturedSectionEpoch_ && !capturedAllPrivateMem_) ||
         !resolvedCpuPages_ || resolvedCpuPages_->empty() ||
         expectedMappingGen == 0ull || selectivePhysicalLayout_) {
@@ -1287,7 +1277,7 @@ try
     const size_t expectedPages = static_cast<size_t>(
         (((startVa + span - 1ull) >> 16u) - (startVa >> 16u)) + 1ull);
     const auto extraApi = ResolveReadbackXmemExtraApi();
-    const bool profEnabled = IsReadbackProfEnabled();
+    const bool profEnabled = PhaseProfileEnabled();
     CachedCpuAccessRegion accessCache{};
 
     // Fast path 0: lock-free 64 KiB page-identity cache for direct-mapped XMem physical pages.
@@ -2007,7 +1997,7 @@ HRESULT PlacedBufferReadback::Publish(
         return E_INVALIDARG;
     }
 
-    const bool profEnabled = IsReadbackProfEnabled();
+    const bool profEnabled = PhaseProfileEnabled();
     const std::byte* mappedBase = preMappedReadbackBase;
     bool mappedHere = false;
     if (!mappedBase) {

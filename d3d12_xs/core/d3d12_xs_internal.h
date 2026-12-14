@@ -13,6 +13,7 @@
 #include "../scarlett_vertex_binding.h"
 #include "../../common/scarlett_native_unwrap.h"
 #include "../../common/runtime_context.h"
+#include "../../common/phase_profile_clock.h"
 #include "../scarlett_pipeline_binding.h"
 #include "../scarlett_present.h"
 #include "../scarlett_resource_format_policy.h"
@@ -139,7 +140,6 @@ inline bool Enabled(const wchar_t* variable) noexcept
     PC_COMPAT_KNOWN_ENV_CASE(L"PC_COMPAT_D3D12_TRACE_ATTACHMENT_WRITES");
     PC_COMPAT_KNOWN_ENV_CASE(L"PC_COMPAT_D3D12_TRACE_LIST_IDENTITY");
     PC_COMPAT_KNOWN_ENV_CASE(L"PC_COMPAT_D3D12_DEBUG");
-    PC_COMPAT_KNOWN_ENV_CASE(L"PC_COMPAT_D3D12_PHASE_PROFILE");
     default:
         break;
     }
@@ -464,7 +464,7 @@ inline UINT64 QueryPerfFreqCached() noexcept
 class ScopedPhaseTimer {
 public:
     ScopedPhaseTimer(std::atomic<UINT64>& tickCounter, std::atomic<UINT64>* callCounter = nullptr) noexcept
-        : enabled_(Enabled(L"PC_COMPAT_D3D12_PHASE_PROFILE")),
+        : enabled_(PhaseProfileEnabled()),
           tickCounter_(&tickCounter),
           callCounter_(callCounter)
     {
@@ -476,7 +476,7 @@ public:
     }
 
     ScopedPhaseTimer(CacheLineAtomicU64& tickCounter, CacheLineAtomicU64* callCounter = nullptr) noexcept
-        : enabled_(Enabled(L"PC_COMPAT_D3D12_PHASE_PROFILE")),
+        : enabled_(PhaseProfileEnabled()),
           tickCounter_(&tickCounter.value),
           callCounter_(callCounter ? &callCounter->value : nullptr)
     {
@@ -490,7 +490,7 @@ public:
     template<size_t kStripes>
     ScopedPhaseTimer(StripedAtomicU64<kStripes>& tickCounter,
                      StripedAtomicU64<kStripes>* callCounter = nullptr) noexcept
-        : enabled_(Enabled(L"PC_COMPAT_D3D12_PHASE_PROFILE"))
+        : enabled_(PhaseProfileEnabled())
     {
         if (enabled_) {
             tickCounter_ = &tickCounter.LocalAtomic();

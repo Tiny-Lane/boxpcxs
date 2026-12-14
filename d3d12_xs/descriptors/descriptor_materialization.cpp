@@ -1,6 +1,7 @@
 #include "../scarlett_descriptor_bridge.h"
 #include "../view_reconcile/packed_hdr_backing.h"
 #include "../core/translated_gfx/direct_bindless_shadow_sync.h"
+#include "../../common/phase_profile_clock.h"
 #include "../../common/telemetry_file.h"
 
 namespace pc_compat {
@@ -1990,12 +1991,7 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
     if (tok.magic != kCpuMirrorTokenMagic) {
         return false;
     }
-    static const bool s_matProf = []() noexcept -> bool {
-        char buf[16]{};
-        const DWORD len = ::GetEnvironmentVariableA(
-            "PC_COMPAT_D3D12_PHASE_PROFILE", buf, static_cast<DWORD>(sizeof(buf)));
-        return (len > 0u && buf[0] != '0');
-    }();
+    const bool s_matProf = PhaseProfileEnabled();
     CpuMirrorToken effectiveTok = tok;
     std::shared_ptr<const MirrorViewRecord> preloadedRec;
     if (IsPendingRawToken(tok)) {
@@ -3044,12 +3040,7 @@ bool ScarlettDescriptorBridge::SyncDirectMirroredSlot(Heap& heap, UINT slot, con
     const uint64_t effectivePendingSeq =
         (pendingSeq != 0ull) ? pendingSeq : (IsPendingRawToken(tok) ? tok.view.reserved : 0ull);
     if (IsPendingRawToken(tok)) {
-        static const bool s_syncProf = []() noexcept -> bool {
-            char buf[16]{};
-            const DWORD len = ::GetEnvironmentVariableA(
-                "PC_COMPAT_D3D12_PHASE_PROFILE", buf, static_cast<DWORD>(sizeof(buf)));
-            return (len > 0u && buf[0] != '0');
-        }();
+        const bool s_syncProf = PhaseProfileEnabled();
         LARGE_INTEGER t0{};
         if (s_syncProf) {
             ::QueryPerformanceCounter(&t0);
@@ -3094,12 +3085,7 @@ bool ScarlettDescriptorBridge::SyncDirectMirroredSlot(Heap& heap, UINT slot, con
     bool preMatDeferredOk = false;
     uint64_t deferredEvictEpoch = 0ull;
     if (isDeferredUmaTex) {
-        static const bool s_defTexProf = []() noexcept -> bool {
-            char buf[16]{};
-            const DWORD len = ::GetEnvironmentVariableA(
-                "PC_COMPAT_D3D12_PHASE_PROFILE", buf, static_cast<DWORD>(sizeof(buf)));
-            return (len > 0u && buf[0] != '0');
-        }();
+        const bool s_defTexProf = PhaseProfileEnabled();
         LARGE_INTEGER tDef0{};
         if (s_defTexProf) {
             ::QueryPerformanceCounter(&tDef0);

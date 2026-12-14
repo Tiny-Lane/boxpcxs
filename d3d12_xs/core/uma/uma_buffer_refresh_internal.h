@@ -141,17 +141,6 @@ struct RefreshStatsAtomics {
     std::atomic<UINT64> deferredRegistryCollectMismatches{0ull};
 };
 
-[[nodiscard]] inline bool IsUmaPhaseProfileEnabled() noexcept
-{
-    static const bool s_enabled = []() noexcept -> bool {
-        char buf[16]{};
-        const DWORD len = ::GetEnvironmentVariableA(
-            "PC_COMPAT_D3D12_PHASE_PROFILE", buf, static_cast<DWORD>(sizeof(buf)));
-        return (len > 0u && buf[0] != '0');
-    }();
-    return s_enabled;
-}
-
 [[nodiscard]] inline UINT64 UmaQpcNow() noexcept
 {
     LARGE_INTEGER li{};
