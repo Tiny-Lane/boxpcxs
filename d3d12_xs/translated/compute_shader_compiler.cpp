@@ -26,7 +26,9 @@ namespace pc_compat::translated_shader_cache::owned_cpp_compute {
 namespace {
 
 using Microsoft::WRL::ComPtr;
-constexpr std::size_t kMaxDxilBytes = 1024u * 1024u;
+// Large register programs can produce more than 1 MiB of DXIL even
+// without debug data. Bound both SDK outputs before copying either one.
+constexpr std::size_t kMaxDxilBytes = 2u * 1024u * 1024u;
 constexpr LONGLONG kMaxSdkFileBytes = 32LL * 1024LL * 1024LL;
 // Keep trusted SDK pairs in descending preference order. Never select an
 // unregistered installation just because its directory sorts last.

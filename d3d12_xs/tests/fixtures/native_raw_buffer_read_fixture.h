@@ -1,6 +1,9 @@
 #pragma once
 
+#include "buffer_readback_fixture.h"
 #include "native_compute_fixture.h"
+#include <array>
+#include <bit>
 
 namespace pc_compat::test_fixtures {
 
@@ -151,8 +154,9 @@ inline std::vector<uint8_t> SpilledCodeTable(UINT highLane=0, UINT lowDst=2)
 
 // READFIRSTLANE broadcasts the two halves of the vector address to
 // s2:s3. Both the carry chain and the scalar wait must survive.
+enum class FirstLanePath { Saved, Loop, Survivors };
 inline std::vector<uint8_t> FirstLaneCodeTable(UINT high=0x01a81680, UINT wait=0xbf8cc07f,
-                                               UINT loopWrite=0)
+                                               UINT write=0, FirstLanePath path=FirstLanePath::Saved)
 {
     std::vector<UINT> words{
         0xf4200606,0xfa000000,0xbf8cc07f,0xbe8a1f00,0x800aff0a,0,0x820b800b,
@@ -161,15 +165,30 @@ inline std::vector<uint8_t> FirstLaneCodeTable(UINT high=0x01a81680, UINT wait=0
         0x7e040502,0x7e060503,0xf4040601,0xfa000000,wait,
         0x7e000218,0x7e020219,0xe0740000,0x80040000
     };
+    if (path==FirstLanePath::Loop) {
+        // Include both broadcasts and the load in the loop. Only the
+        // second pass observes an EXEC change on the returning edge.
+        words.insert(words.begin()+19,{0x81158115,0xbf068215,0xbf850002,write,0xbf82ffef});
+        words.insert(words.begin()+7,0xbe950380);
+    }
     words[5]=4u*(UINT(words.size())+3-4);
     words.insert(words.end(),{0xbf810000,0xbf810000,4,0x12345678,0x89abcdef,0x31578423,0xfcba8213});
     // Save EXEC in s[26:27], clear it and restore after two passes.
-    // Only the backedge runs loopWrite. The first possible exit alone
+    // Only the backedge runs write. The first possible exit alone
     // cannot prove the saved mask is still nonempty on a later exit.
-    if (loopWrite) words.insert(words.begin(),{
+    if (write && path==FirstLanePath::Saved) words.insert(words.begin(),{
         0xbe9a047e,0xbe950380,0xbefe0480,0x81158115,0xbf068215,
-        0xbf850002,loopWrite,0xbf82fffb,0xbefe041a
+        0xbf850002,write,0xbf82fffb,0xbefe041a
     });
+    if (path==FirstLanePath::Survivors) {
+        // s26 and s28 initially hold identical EXEC masks. Remove
+        // the selected lanes from s26, then intersect the nonempty
+        // remainder with s28. Clobbering either input loses the proof.
+        const UINT end=UINT(words.size())-7;
+        words.insert(words.begin(),{
+            0xbe9a047e,0xbe9c2480,0x8a9a7e1a,0xbf840000u|(end+2),write,0x87fe1a1c
+        });
+    }
     return TwoTableProgram(words);
 }
 
@@ -223,6 +242,122 @@ inline std::vector<uint8_t> PackNativeBufferPair(const UINT (&words)[N], UINT st
         2,24, type,3,7,7,shape,0, typedOutput ? 6u : 8u,3,6,6,typedOutput ? 10u : 12u,0
     };
     return AttachComputePsv(PackNativeShader(raw,5),psv);
+}
+
+// The output aliases the ray pointer and origin. NSA swaps the two
+// origin registers and carries the last two VGPRs in its third word.
+inline std::vector<uint8_t> NativeRayNode(UINT pointer, UINT op=0xf1989f07,
+                                         UINT vm=0xbf8c3f70, UINT lgkm=0xbf8cc07f,
+                                         UINT tail=0x0a09, UINT shape=16)
+{
+    const bool nsa=(op&6)!=0;
+    constexpr UINT nop=0xbf800000;
+    const UINT words[]{
+        0xbe880305,0xbe890380,0xbe850380,
+        0xf4080302,0xfa000000,0xf4080404,0xfa000000,lgkm,
+        0x7e0002ff,pointer,0x7e0202ff,0x40800000, // extent = 4
+        nsa ? 0x7e0402f0u : 0x7e0402f2u,nsa ? 0x7e0602f2u : 0x7e0602f0u,0x7e080280,
+        0x7e0a0280,0x7e0c0280,0x7e0e02f2, // direction (0,0,1)
+        0x7e1002ff,0x7f800000,0x7e120308,0x7e1402f2, // inverse (+inf,+inf,1)
+        op,0x00030000,nsa ? 0x04020301u : nop,nsa ? 0x08070605u : nop,nsa ? tail : nop,
+        // GFX10 opcode 30 stores XYZW. Opcode 31 stores only XYZ.
+        vm,0xe0780000,0x80040000,0xbf810000
+    };
+    return PackNativeBufferPair(words,4,4,shape);
+}
+
+template<class Create,class Bind,class Record,class Submit>
+bool CheckNativeRayNodes(ID3D12Device* device,ID3D12Resource* readback,
+                         const Create& create,const Bind& bind,const Record& record,const Submit& submit)
+{
+    using Result=std::array<UINT,4>;
+    constexpr auto bits=[](float x){return std::bit_cast<UINT>(x);};
+    // Skip a 64-byte prefix in the SRV to distinguish resource-relative
+    // pointers from absolute offsets in the allocation.
+    std::array<UINT,80> data{};
+    auto* wide=data.data()+16;
+    auto* half=wide+32;
+    auto* triangle=half+16;
+    constexpr float depths[]{3,1,4,-2};
+    constexpr UINT lo[]{0x4200,0x3c00,0x4000,0},hi[]{0x4400,0x4000,0x4200,0x3c00};
+    for (UINT i=0;i<4;++i) {
+        wide[i]=0x10u+i;
+        half[i]=0x20u+i;
+        // The ray starts at (1,.5,0). Child 2 begins exactly at the
+        // extent and child 3 lies behind the origin in the FP32 node.
+        const float box[]{0,0,depths[i],2,2,depths[i]+1};
+        std::memcpy(wide+4+6*i,box,sizeof(box));
+        // FP16 has four hits, in entry order 3,1,2,0.
+        half[4+3*i]=0;
+        half[5+3*i]=lo[i]|0x40000000u;
+        half[6+3*i]=0x4000u|(hi[i]<<16);
+    }
+    // The triangle lies beyond the box extent. Traversal compares the
+    // returned hit distance after the node instruction completes.
+    const float vertices[]{0,0,6, 4,0,6, 0,4,6, 4,4,6, 4,0,6};
+    std::memcpy(triangle,vertices,sizeof(vertices));
+    triangle[15]=0x02090909; // Triangle 3 selects vertices (4,0,2).
+    Microsoft::WRL::ComPtr<ID3D12Resource> nodes;
+    if (FAILED(CreateSeededUploadBuffer(device,data.data(),sizeof(data),nodes))) return false;
+    D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+    srv.ViewDimension=D3D12_SRV_DIMENSION_BUFFER;
+    srv.Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    srv.Format=DXGI_FORMAT_R32_TYPELESS;
+    srv.Buffer={16,64,0,D3D12_BUFFER_SRV_FLAG_RAW};
+    UINT rejection=0;
+    for (const auto& bad:{NativeRayNode(5,0xf1989f07,0xbf800000),
+                          NativeRayNode(5,0xf1989f07,0xbf8c3f70,0xbf800000),
+                          NativeRayNode(5,0xf1989f07,0xbf8c3f70,0xbf8cc07f,0x010a09),
+                          NativeRayNode(5,0xf1989f07,0xbf8c3f70,0xbf8cc07f,0x0a09,11),
+                          NativeRayNode(5,0xf1989707)}) {
+        if (const auto hr=create(bad);hr!=DXGI_ERROR_UNSUPPORTED) {
+            std::fprintf(stderr,"FAIL: BVH negative shader %u hr=%08lx\n",rejection,hr);
+            return false;
+        }
+        ++rejection;
+    }
+    if (const auto hr=create(NativeRayNode(5));FAILED(hr)) {
+        std::fprintf(stderr,"FAIL: BVH pipeline hr=%08lx\n",hr);
+        return false;
+    }
+    // A typed buffer, an unaligned base and a truncated final node
+    // must fail before the host queue sees a dispatch.
+    auto wrong=srv;
+    wrong.Format=DXGI_FORMAT_R32_UINT;
+    wrong.Buffer.Flags=D3D12_BUFFER_SRV_FLAG_NONE;
+    for (UINT mode=0;mode<3;++mode) {
+        if (mode==1) {wrong=srv; wrong.Buffer.FirstElement=4;}
+        if (mode==2) {wrong=srv; --wrong.Buffer.NumElements;}
+        bind(nodes.Get(),wrong);
+        if (const auto hr=record();hr!=E_NOTIMPL) {
+            std::fprintf(stderr,"FAIL: BVH negative binding %u hr=%08lx\n",mode,hr);
+            return false;
+        }
+    }
+    bind(nodes.Get(),srv);
+    const auto run=[&](UINT pointer,Result expected,UINT op=0xf1989f07) {
+        // Reuse the pipeline from the rejected bindings on the first dispatch.
+        auto hr=pointer==5 ? S_OK : create(NativeRayNode(pointer,op));
+        if (SUCCEEDED(hr)) hr=record();
+        if (FAILED(hr)) {
+            std::fprintf(stderr,"FAIL: BVH node %u create/close hr=%08lx\n",pointer,hr);
+            return false;
+        }
+        if (!submit()) return false;
+        void* mapped=nullptr;
+        if (FAILED(readback->Map(0,nullptr,&mapped))) return false;
+        Result actual{};
+        std::memcpy(actual.data(),mapped,sizeof(actual));
+        readback->Unmap(0,nullptr);
+        if (actual==expected) return true;
+        std::fprintf(stderr,"FAIL: BVH node %u returned %08x %08x %08x %08x\n",
+                     pointer,actual[0],actual[1],actual[2],actual[3]);
+        return false;
+    };
+    return run(5,{0x11,0x10,UINT_MAX,UINT_MAX}) && run(20,{0x23,0x21,0x22,0x20},0xf1989f01) &&
+           run(24,{bits(-96),bits(-16),bits(-4),bits(-2)}) &&
+           run(25,{0x7f800000,bits(1),0,0}) &&
+           run(27,{bits(96),bits(16),bits(10),bits(2)});
 }
 
 // Assemble a RAW descriptor from s4:s5, then read it through both

@@ -381,8 +381,9 @@ loads extract a little-endian field and extend its sign only for signed
 operations. Each load advances the VM counter once, including a load
 of up to four words.
 Graphics stages locate the counted trailer on instruction boundaries
-before arranging control flow. Only an original GETPC position can
-establish a base. Scalar reads through a masked index need a DWORD-aligned
+before arranging control flow. Each relocated or duplicated GETPC keeps
+the original next-word address. The emitter verifies the original opcode
+before using this address. Scalar reads through a masked index need a DWORD-aligned
 upper bound and a carry proof. The last data word is addressable, while
 the terminator and alignment padding cannot satisfy a graphics read.
 Integer CMP and CMPX read both halves of 64-bit operands through the same
@@ -477,7 +478,8 @@ single public name per resource run instead requires full reflection,
 matching class and space order, and independent evidence from the other
 sampler states. Sampling still validates every consumed physical state.
 Loop-carried sampler words must retain their literal value and identity
-at every intervening latch, including exits into sibling loops.
+at every intervening latch, including exits into sibling loops. Reloading
+the same literal on one arm retains the latch obligation.
 An equal-width UAV table may describe a mixed physical table when all
 PRIV, FSSM and PSV entries agree at their exact offsets and an independent
 constant or sampler mapping establishes the slot. With a validated compact
@@ -485,8 +487,21 @@ sampler and renamed constants declaration, an unused UAV suffix may be
 absent from PSV. The physical dictionary still covers all outputs and a
 load cannot use an omitted entry. The public root never
 changes the type of a physical view. A joined four-word buffer descriptor
-retains every candidate across scalar branches. DWORD stores check each
-candidate's class and extent and write only the selected UAV.
+retains every candidate across scalar branches. DWORD, FORMAT and D16
+stores check every candidate's class, format and extent and write only
+the selected UAV. A single physical table can use a different public
+register space only when its full PRIV dictionary and FSSM ordinals agree
+with every PSV key and the registered argument has an unambiguous
+projection. Root constants and sampler identity are checked separately.
+
+For compute, a reflected acceleration structure with a four-word FSSM
+descriptor has a distinct node view. The [node test](../d3d12_xs/compute/native_bvh.h)
+consumes a 32-bit resource-relative pointer and ten ray operands.
+The leased RAW buffer must expose whole 64-byte units at a 64-byte
+boundary. A host TLAS cannot supply guest node bytes. Bounds checks
+precede half- or full-precision box and triangle loads. Invalid nodes
+publish a register fault. Address-based traversal and BVH64 still require
+a separate guest memory lookup.
 
 The synthesized root belongs to the host PSO. A different guest root
 at dispatch must supply every consumed table and constant DWORD.
@@ -720,18 +735,29 @@ An overwritten half invalidates the previous ballot. A temporary word
 defined only under selected EXEC cannot escape an EXECZ bypass. Compute
 ADDK on a complete VCC half updates signed overflow. MULK leaves SCC
 unchanged. Both preserve the opposite half of a 64-lane ballot.
-Mesh READFIRSTLANE elects
-the lowest active guest lane, and BCNT
+Paired READFIRSTLANE broadcasts of a compute code address require a
+nonempty EXEC on both reads. A proof inherited from a loop must survive
+the merged latch and every saved-mask equality it uses. An empty-EXEC
+branch proven unreachable can be folded only when the join is not needed
+for LDS visibility between host waves. On an empty incoming edge,
+`saved & ~EXEC` equals the saved mask. A subsequent zero test can
+exclude that edge only if the saved mask was nonempty and both inputs
+still carry their original definitions. Pending loads remain pending.
+
+Mesh READFIRSTLANE elects the lowest active guest lane, and BCNT
 requires proof that no unrepresented lane contributes a set bit. Both
 operations synchronize only after the workgroup has reconverged.
+For a scaled lane comparison, the shift, count and result must keep
+their identities from the producer through the final consumer.
 
 The [native program reader](../d3d12_xs/translated/native_program.cpp)
 checks the compressed length, stage directory, executable bounds and
 resource tables for compute, vertex, pixel, amplification and mesh shaders. Both frontends
 and DXC share a 2 MiB generated source limit including declarations.
 Compute reports `source-size` separately from instruction failures.
-The compiler checks the independent 1 MiB DXIL limit and validates the
-complete signed container before publication. The signed DXIL
+The compiler bounds both DXC and validator output at 2 MiB each.
+The complete signed containers must match byte for byte before publication.
+The signed DXIL
 [compile cache](../d3d12_xs/translated/native_compile_cache.h) keys up to
 128 entries by full source, stage and heap indexing mode. A fixed-size
 key locates candidates under the map lock. Readers pin a generation and
@@ -960,14 +986,24 @@ consume a complete unsigned minimum, maximum or bitwise OR with the
 correct identity and a matching EXEC restore. Intermediate VGPRs cannot
 escape. READFIRSTLANE selects the lowest participating lane in each
 32-lane partition. Quad operations carry helper contributions into and
-out of the host wave reduction during whole-quad execution.
+out of the host wave reduction during whole-quad execution. A non-helper
+reduction may also run inside a scalar arm when the vote is uniform for
+the participating lanes and the arm restores EXEC before its own exit.
+In a selected Pixel Shader branch, a compact MAD or FMA with a literal
+factor or addend preserves agreement when both register inputs agree.
+GET_LOD in partial EXEC requires a static resource and sampler and
+defined spatial coordinates at all four corners. The query runs before
+the lane guard and only active lanes receive the result.
 Uniform VGPRs remain usable across independent scalar loads and ALU
 writes inside a selected branch. The proof expires at an alternate
 arm or join. It cannot justify a varying Wave64 vote on a Wave32 host.
 VS and MS keep scalar edges into shared tails separate from EXECZ
 bypasses until the join. Complementary partitions preserve parent
 uniformity only for unmodified words fully defined on both paths.
-A comparison in a pair of
+VCCZ and VCCNZ apply the matching conditional definitions independently
+to each successor, preserving pending loads and sparse register spills.
+Both stages capture address agreement before an image load overwrites
+its coordinate registers. A comparison in a pair of
 fall-through EXEC partitions cannot replace the saved parent mask or
 pass its predicate into the opposite arm. Branch targets must land on instruction
 boundaries. This includes two crossing conditional branches with no

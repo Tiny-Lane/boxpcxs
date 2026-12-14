@@ -10,12 +10,15 @@ namespace pc_compat::test_fixtures {
 
 enum class ImageJoinCase { Valid, MissingWait, WaitLeft, WaitRight, ClobberWord, MixedDimensions, MissingReadWait,
                            Atomic64, MissingFlag, MissingSfi, MissingVmcnt };
+enum class JoinView { Texture, Raw, Typed };
 
 // Root b9 supplies s6. Both arms replace s0:s7, including the original
 // table pointer and selector. Only the common epilogue consumes the UAV.
-inline std::vector<uint8_t> NativeImageJoin(ImageJoinCase mode=ImageJoinCase::Valid, bool rawBuffer=false)
+inline std::vector<uint8_t> NativeImageJoin(ImageJoinCase mode, JoinView view=JoinView::Texture)
 {
     using Case=ImageJoinCase;
+    const bool buffer=view!=JoinView::Texture, typed=view==JoinView::Typed;
+    const bool typedRight=typed && mode!=Case::MixedDimensions;
     constexpr UINT wait=0xbf8cc07f, nop=0xbf800000;
     const bool clobber=mode==Case::ClobberWord;
     const bool common=mode!=Case::MissingWait && mode!=Case::WaitLeft && mode!=Case::WaitRight;
@@ -29,7 +32,7 @@ inline std::vector<uint8_t> NativeImageJoin(ImageJoinCase mode=ImageJoinCase::Va
         mode==Case::WaitRight || clobber || restore ? wait : nop,
         clobber ? 0xbe830380u : nop,                 // s3=0 after the load retires
     };
-    if (rawBuffer) {
+    if (buffer) {
         // S_LOAD_DWORDX4 retains s4:s7. Both arms still replace s0:s3.
         joined[6]=joined[11]=0xf4080002;
     }
@@ -38,7 +41,12 @@ inline std::vector<uint8_t> NativeImageJoin(ImageJoinCase mode=ImageJoinCase::Va
     if (restore) joined.insert(joined.end(),{0xd7610007,0x00010000,0xbe800380,0xd7600000,0x00010107});
     // Read the selected red channel, add it to x, and write the joined
     // UAV. Different seeds detect a wrong read even with a correct store.
-    if (rawBuffer) {
+    if (typed) {
+        // FORMAT_XYZW IDXEN on R32_UINT writes just X (selector+x).
+        // All four source words are present, with distinct unused values.
+        joined.insert(joined.end(),{common ? wait : nop,0x4a060006,0x7e08028b,
+            0x7e0a028c,0x7e0c028d,0xe01c2000,0x80000300,0xbf810000});
+    } else if (buffer) {
         // BUFFER_STORE_DWORDX4 OFFEN at 16*x. Only lanes 0 and 1 fit
         // the selected 32-byte view. Every other store must be suppressed.
         joined.insert(joined.end(),{common ? wait : nop,0x34040084,0x7e060206,0x7e080300,
@@ -73,20 +81,21 @@ inline std::vector<uint8_t> NativeImageJoin(ImageJoinCase mode=ImageJoinCase::Va
     r[14]=r[15]=3;
     r[20]=7;
     r[30]=0x80e; // seven user SGPRs, local XY in v0:v1
-    r[31]=rawBuffer ? 32 : 8;
-    r[32]=rawBuffer ? 1 : 4;
+    r[31]=buffer ? 32 : 8;
+    r[32]=buffer ? 1 : 4;
     r[33]=1;
     const UINT tables[]{
         3,0,1,6,4, 3,8,1,7,4, 0,0,1,9,0x106,
-        0x303,0,6,rawBuffer ? 1u : 4u,rawBuffer ? 0x404u : 0x408u,
-        0x303,8,7,rawBuffer ? 1u : 4u,rawBuffer ? 0x404u : 0x408u, 2,0,9,0,0x10604
+        0x303,0,6,buffer && !typed ? 1u : 4u,buffer ? 0x404u : 0x408u,
+        0x303,8,7,buffer && !typedRight ? 1u : 4u,buffer ? 0x404u : 0x408u, 2,0,9,0,0x10604
     };
     static_assert(sizeof(tables)==code-layout);
     std::memcpy(p+layout/4,tables,sizeof(tables));
     std::memcpy(p+code/4,wide ? atomic : joined.data(),bytes);
-    if (rawBuffer) {
+    if (buffer) {
         const UINT psv[]{0x30565350,136,52,0,0,0,0,0,UINT32_MAX,5,0,0,32,1,1,0,
-            3,24, 2,0,9,9,13,0, 7,3,6,6,11,0, 7,3,7,7,11,0};
+            3,24, 2,0,9,9,13,0, typed ? 6u : 7u,3,6,6,typed ? 10u : 11u,0,
+            typedRight ? 6u : 7u,3,7,7,typedRight ? 10u : 11u,0};
         return AttachComputePsv(PackNativeShader(raw,5),psv);
     }
     // 3D descriptors have the same eight-word width as 2D descriptors.
@@ -100,15 +109,18 @@ inline std::vector<uint8_t> NativeImageJoin(ImageJoinCase mode=ImageJoinCase::Va
 
 template<class Create, class Reject, class Record, class Submit>
 bool CheckNativeBufferJoin(ID3D12Resource* readback, const Create& create, const Reject& reject,
-                           const Record& record, const Submit& submit)
+                           const Record& record, const Submit& submit, JoinView view)
 {
     using Case=ImageJoinCase;
+    // Both descriptors are individually well-formed, but the right RAW
+    // candidate cannot satisfy the FORMAT store at the common epilogue.
+    if (view==JoinView::Typed && !reject(NativeImageJoin(Case::MixedDimensions,view))) return false;
     for (const auto mode:{Case::MissingWait,Case::WaitLeft,Case::WaitRight,Case::ClobberWord})
-        if (!reject(NativeImageJoin(mode,true))) {
+        if (!reject(NativeImageJoin(mode,view))) {
             std::fprintf(stderr,"buffer join invalid=%u accepted\n",UINT(mode));
             return false;
         }
-    const auto hr=create(NativeImageJoin(Case::Valid,true));
+    const auto hr=create(NativeImageJoin(Case::Valid,view));
     if (FAILED(hr)) {
         std::fprintf(stderr,"buffer join create=0x%08lx\n",hr);
         return false;
@@ -126,7 +138,9 @@ bool CheckNativeBufferJoin(ID3D12Resource* readback, const Create& create, const
         last[value/2]=value;
         bool exact=true;
         for (UINT i=0;i<2;++i) if (last[i]!=UINT_MAX) {
-            const UINT expected[]{last[i],0,2,3,last[i],1,2,3};
+            UINT expected[]{last[i],0,2,3,last[i],1,2,3};
+            if (view==JoinView::Typed)
+                for (UINT x=0;x<8;++x) expected[x]=last[i]+x;
             const auto* got=static_cast<const UINT*>(bytes)+8*i;
             if (std::memcmp(got,expected,sizeof(expected))) {
                 std::fprintf(stderr,"buffer join selector=%u uav=%u got=%u,%u,%u,%u,%u,%u,%u,%u\n",

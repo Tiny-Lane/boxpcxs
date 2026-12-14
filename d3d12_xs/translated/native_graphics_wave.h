@@ -9,6 +9,7 @@ namespace pc_compat::native_shader {
 // their nearest common postdominator. Each copy then sees only its own
 // incoming definitions, and PixelFlow merges both states at the join.
 struct PixelRegion {
+    using Schedule=compute_detail::ComputeSchedule;
     struct Block {
         size_t end=0, next=0, taken=0, parent=SIZE_MAX;
         UINT branch=0;
@@ -18,6 +19,8 @@ struct PixelRegion {
     std::map<size_t,Block> blocks;
     std::vector<UINT> result;
     size_t limit;
+    bool trackPc;
+    std::vector<Schedule::GraphicsCopy> copies;
 
     bool Visit(size_t pc)
     {
@@ -50,6 +53,7 @@ struct PixelRegion {
         while (pc!=exit) {
             const auto& b=blocks.at(pc);
             if (result.size()+b.end-pc>limit || b.parent==pc) return false;
+            if (trackPc && b.end>pc) copies.push_back({pc,b.end,result.size()});
             result.insert(result.end(),words.begin()+pc,words.begin()+b.end);
             if (b.branch) {
                 // EXECZ must still bypass exactly its selected interval.
@@ -88,7 +92,7 @@ struct PixelRegion {
     // a fallthrough or a forward jump over the other arm. Do this before
     // discovering loop latches and EXECZ join offsets.
     static bool FoldColdArm(std::vector<UINT>& code,const Edges& edges,
-                            const std::vector<bool>& boundary,size_t firstEnd)
+                            const std::vector<bool>& boundary,size_t firstEnd,Schedule& schedule)
     {
         for (const auto& [split,start]:edges) {
             const UINT head=code[split]>>16;
@@ -130,6 +134,8 @@ struct PixelRegion {
                 code[from]=(code[from]&0xffff0000u)|static_cast<uint16_t>(delta);
             }
             code[split]=((head^1u)<<16)|UINT(count);
+            const Schedule::GraphicsCopy ranges[]{{start,last,0},{split+1,start,count}};
+            schedule.RelocateGraphics(split+1,after,count+(start-split-1),ranges);
             code.erase(code.begin()+start,code.begin()+after);
             code.insert(code.begin()+split+1,cold.begin(),cold.end());
             return true;
@@ -141,7 +147,7 @@ struct PixelRegion {
     // body so that its definitions reach the update on the back edge.
     // The inverted latch bypasses the entire natural loop on early exit.
     static bool PeelLoop(std::vector<UINT>& code,const Edges& edges,
-                         const std::vector<bool>& boundary,size_t firstEnd,size_t budget)
+                         const std::vector<bool>& boundary,size_t firstEnd,size_t budget,Schedule& schedule)
     {
         for (const auto& [at,body]:edges) {
             if (code[at]>>16!=0xbf82 || body<=at+1 || body>=firstEnd) continue;
@@ -177,6 +183,8 @@ struct PixelRegion {
                     const auto delta=int64_t(relocate(to))-int64_t(relocate(from))-1;
                     code[from]=(code[from]&0xffff0000u)|static_cast<uint16_t>(delta);
                 }
+                const Schedule::GraphicsCopy ranges[]{{body,last,0}};
+                schedule.RelocateGraphics(at,header,copy.size(),ranges);
                 code.erase(code.begin()+at,code.begin()+header);
                 code.insert(code.begin()+at,copy.begin(),copy.end());
                 return true;
@@ -194,7 +202,7 @@ struct PixelRegion {
     //
     // Without a bypass U is empty. T can itself contain a closed loop.
     static bool RotateTest(std::vector<UINT>& code,const Edges& edges,
-                           const std::vector<bool>& boundary,size_t firstEnd,size_t budget)
+                           const std::vector<bool>& boundary,size_t firstEnd,size_t budget,Schedule& schedule)
     {
         for (const auto& [check,exit]:edges) {
             const UINT head=code[check]>>16;
@@ -264,6 +272,8 @@ struct PixelRegion {
                     copy[length+from-body]=(code[from]&0xffff0000u)|UINT(latch-from-1);
                 }
             }
+            const Schedule::GraphicsCopy ranges[]{{test,latch,0},{update,check,latch-test}};
+            schedule.RelocateGraphics(start,exit,copy.size(),ranges);
             code.erase(code.begin()+start,code.begin()+exit);
             code.insert(code.begin()+start,copy.begin(),copy.end());
             return true;
@@ -328,6 +338,9 @@ struct PixelFlow {
         // the incoming helper-domain proof for the not-yet-emitted arm.
         bool restored=false, otherRestored=false, quadInputs=false;
         size_t split=std::string::npos;
+        // A nested uniform branch can leave an outer EXEC save live.
+        // Both edges must return the same pair before its owner narrows.
+        UINT inheritedSave=UINT_MAX;
     };
     std::vector<Arm> arms;
     std::map<size_t,size_t> latches;
@@ -384,8 +397,9 @@ struct PixelFlow {
 
     size_t scalarHeader=SIZE_MAX, scalarEdge=SIZE_MAX;
     std::vector<UINT> ordered;
-    bool Prepare(native_shader::Bytes& code, std::map<size_t,size_t>& partitions)
+    bool Prepare(Emitter& e, std::map<size_t,size_t>& partitions)
     {
+        auto& code=e.code;
         // Scan only instruction boundaries. An immediate may have the
         // exact bit pattern of a backwards VCC branch.
         std::vector<UINT> words(code.size()/4);
@@ -415,9 +429,9 @@ struct PixelFlow {
             }
             for (const auto& [at,target]:edges) if (!boundary[target]) return false;
             if (pass<maxPasses && edges.size()<=512 &&
-                (PixelRegion::FoldColdArm(words,edges,boundary,firstEnd) ||
-                 PixelRegion::PeelLoop(words,edges,boundary,firstEnd,budget) ||
-                 PixelRegion::RotateTest(words,edges,boundary,firstEnd,budget))) continue;
+                (PixelRegion::FoldColdArm(words,edges,boundary,firstEnd,e.schedule) ||
+                 PixelRegion::PeelLoop(words,edges,boundary,firstEnd,budget,e.schedule) ||
+                 PixelRegion::RotateTest(words,edges,boundary,firstEnd,budget,e.schedule))) continue;
             bool changed=false;
             // Only normalize crossing intervals. Straight diamonds and
             // natural loops retain their original offsets and lowering.
@@ -454,7 +468,8 @@ struct PixelFlow {
                     ++exit; // Include the restore in the single-entry region.
                 }
                 if (exit>firstEnd) continue;
-                PixelRegion region{words,{}, {},(std::min)(4*(exit-start),budget-words.size()+exit-start)};
+                PixelRegion region{words,{}, {},(std::min)(4*(exit-start),budget-words.size()+exit-start),
+                                   e.schedule.tableStart!=0,{}};
                 if (!region.Build(edges,start,exit)) continue;
                 const auto& copy=region.result;
                 if (words.size()-(exit-start)+copy.size()>budget) return false;
@@ -470,6 +485,7 @@ struct PixelFlow {
                     if (delta<-32768 || delta>32767) return false;
                     words[from]=(words[from]&0xffff0000u)|static_cast<uint16_t>(delta);
                 }
+                e.schedule.RelocateGraphics(start,exit,copy.size(),region.copies);
                 words.erase(words.begin()+start,words.begin()+exit);
                 words.insert(words.begin()+start,copy.begin(),copy.end());
                 changed=true;
@@ -511,7 +527,8 @@ struct PixelFlow {
     // possibilities. Keep the ordinary decoder on the loaded edge.
     bool ExtendGuard(const Emitter& e,Arm& arm)
     {
-        if (arm.selected || arm.alternate || !loops.empty() || arms.size()>=8) return false;
+        if (arm.selected || arm.alternate || arm.inheritedSave!=UINT_MAX ||
+            !loops.empty() || arms.size()>=8) return false;
         auto& bypass=arm.incoming;
         enum Truth { Either, Clear, Set };
         std::array<Truth,107> masks{};
@@ -676,28 +693,35 @@ struct PixelFlow {
         return true;
     }
 
-    void Compare(const Emitter& e, UINT op, UINT kind, UINT dst)
+    // VCMP and CMPX share operand encoding. Only the agreement domain
+    // differs: a wave vote needs every lane, derivatives need each quad.
+    template<class Same>
+    static bool CompareAgrees(const Emitter& e, UINT op, UINT kind, Same same)
     {
-        if (dst>=uniform.size()) return;
-        if (dst==106) execVote=false;
-        liveVotes.reset(dst);
-        uniform.reset(dst);
-        if (kind>=256 || (kind>=128 && (kind&32))) return; // pair operands
+        if (kind>=256 || (kind>=128 && (kind&32))) return false; // pair operands
         UINT arg=op;
         const bool extended=op>>26==0x35;
-        if (extended && !compute_detail::ReadPod(e.code,e.pc*4,arg)) return;
+        if (extended && !compute_detail::ReadPod(e.code,e.pc*4,arg)) return false;
         UINT left=arg&511, right=extended ? (arg>>9)&511 : 256+((arg>>9)&255);
         if (!extended && left==249) {
             // SDWA VOPC selects the register bank independently on each
             // side. Lane-invariant field extraction cannot change the
             // agreement of those inputs or an unrelated saved predicate.
             UINT extra=0;
-            if (!compute_detail::ReadPod(e.code,e.pc*4,extra)) return;
+            if (!compute_detail::ReadPod(e.code,e.pc*4,extra)) return false;
             left=(extra&255)+((extra&0x800000u) ? 0u : 256u);
             if (extra>>31) right-=256;
         }
+        return same(left) && same(right);
+    }
+
+    void Compare(const Emitter& e, UINT op, UINT kind, UINT dst)
+    {
+        if (dst>=uniform.size()) return;
+        if (dst==106) execVote=false;
+        liveVotes.reset(dst);
         const auto same=[&](UINT word){return word<256 || e.state.uniform[word-256];};
-        uniform.set(dst,same(left) && same(right));
+        uniform.set(dst,CompareAgrees(e,op,kind,same));
         // VOPC and VOP3 comparisons write EXEC & comparison. The shared
         // decoder emits that intersection even without a following SALU
         // AND. Only the stable live scope can reuse it as a nonempty vote.
@@ -997,6 +1021,31 @@ struct PixelExecution {
                !testSurvivors && !discarded && expanded==UINT_MAX && localSave==UINT_MAX;
     }
 
+    // An EXECZ arm can recycle the old survivor slot if its outermost
+    // join still restores the exact live EXEC from a different pair.
+    // Recheck the reaching definition on every instruction: a descriptor
+    // load or a child predication can clobber the restore mid-arm.
+    bool HasSurvivorRestore(const Emitter& e) const
+    {
+        if (scope!=Scope::Selected || beforeSelect!=Scope::Surviving || flow.Open() ||
+            excluded || discarded || savedSubset!=UINT_MAX || drain) return false;
+        size_t end=parents.empty() ? join : parents.front().join;
+        UINT op=0;
+        if (!end) {
+            // The first instruction after a new narrowing has not yet
+            // registered its bypass. BranchEmpty will validate the edge.
+            if (!compute_detail::ReadPod(e.code,e.pc*4,op) || op>>16!=0xbf88 ||
+                static_cast<int16_t>(op)<=0) return false;
+            end=e.pc+1+(op&65535);
+        }
+        if (end<e.pc || end>=emptyPath || !compute_detail::ReadPod(e.code,end*4,op) ||
+            op>>8!=(e.waveSize==64 ? 0xbefe04u : 0xbefe03u)) return false;
+        const UINT src=op&255;
+        return src<106 && src!=survivors && liveParents[src] &&
+               Mask(e,src)==Scope::Surviving && !e.state.pendingScalar[src] &&
+               (e.waveSize==32 || !e.state.pendingScalar[src+1]);
+    }
+
     // The PS primitive mask follows the FSSM user-data SGPRs. VINTRP
     // consumes it via M0, sometimes after the scheduler moves it through
     // a temporary. It is not a numeric root constant or a descriptor.
@@ -1019,6 +1068,8 @@ struct PixelExecution {
     // own EXEC after every nested restore on every pass.
     struct SelectedRepeat { size_t header, edge, exit, depth; };
     std::optional<SelectedRepeat> repeat;
+
+    bool SelectedCounter(Emitter& e,size_t edge) const;
 
     bool Begin(Emitter& e)
     {
@@ -1105,18 +1156,28 @@ struct PixelExecution {
         }
         // Swizzle ages are local to an arm. An outstanding read cannot
         // escape through a join whose bypass never issued it.
-        if (!flow.arms.empty() && e.pc==flow.arms.back().end &&
-            (outstanding.any() || localSave!=UINT_MAX)) return false;
+        if (!flow.arms.empty()) {
+            const auto& arm=flow.arms.back();
+            if (arm.inheritedSave!=UINT_MAX &&
+                (localSave!=arm.inheritedSave || e.masked || Mask(e,localSave)!=scope ||
+                 e.state.pendingScalar[localSave] || (e.waveSize==64 && e.state.pendingScalar[localSave+1]) ||
+                 flow.latches.contains(e.pc))) return false;
+            if (e.pc==arm.end && (outstanding.any() || localSave!=arm.inheritedSave)) return false;
+        }
         if (survivors!=UINT_MAX) {
             if (!e.masked) return false;
             if (retiredSurvivors || Mask(e,survivors)!=Scope::Surviving) {
-                // Only a stable EXEC can stand in for the dead SGPR. A
-                // selected arm, WQM or another kill would still need it.
-                if (scope!=Scope::Surviving || !emptyPath || testSurvivors || nullPath ||
-                    join || !parents.empty() || expanded!=UINT_MAX || localSave!=UINT_MAX ||
-                    !flow.loops.empty()) return false;
+                // A surviving EXEC or its still-live saved parent can
+                // stand in for the dead SGPR. Never use a helper mask.
+                const bool stable=scope==Scope::Surviving && !join && parents.empty();
+                if (!emptyPath || testSurvivors || nullPath || expanded!=UINT_MAX ||
+                    localSave!=UINT_MAX || !flow.loops.empty() ||
+                    (!stable && !HasSurvivorRestore(e))) return false;
                 retiredSurvivors=true;
-                saved[survivors]=Scope::Unknown;
+                // A new selected copy in the same slot is strictly local.
+                // It must never regain the old survivor identity.
+                if (saved[survivors]!=Scope::Selected || !selectedPredicates[survivors])
+                    saved[survivors]=Scope::Unknown;
                 liveParents.reset(survivors);
             }
         }
@@ -1210,10 +1271,18 @@ struct PixelExecution {
         if (const auto it=flow.latches.find(e.pc); it!=flow.latches.end() &&
             scope==Scope::Selected && join) {
             UINT latch=0;
-            if (drain || !e.masked || flow.Open() || it->second>=join ||
-                e.state.pendingScalar.any() ||
+            if (drain || !e.masked || it->second>=join || e.state.pendingScalar.any() ||
                 !compute_detail::ReadPod(e.code,it->second*4,latch) ||
                 (latch>>17)!=(0xbf84u>>1)) return false;
+            if (flow.Open()) {
+                // Keep EXEC fixed for the whole loop. Every retry starts
+                // with the intersection of the preheader and latch states.
+                if (repeat || !flow.Selected() || !flow.loops.empty() || latch>>16!=0xbf84 ||
+                    !flow.Contains(it->second+1) || !SelectedCounter(e,it->second)) return false;
+                selectedUniform.reset();
+                selectedVote=localCompare=false;
+                return flow.Begin(e,true);
+            }
             if (repeat && (repeat->header!=e.pc || repeat->depth!=parents.size() ||
                            repeat->exit!=join)) return false;
             repeat=SelectedRepeat{e.pc,it->second,join,parents.size()};
@@ -1225,10 +1294,11 @@ struct PixelExecution {
         const bool stableLive=Live() && !join && parents.empty() && !testSurvivors &&
                               !retiredSurvivors && localSave==UINT_MAX && expanded==UINT_MAX &&
                               outstanding.none() && !discarded && !nullExport;
-        // A masked latch can only re-enter its original live domain.
-        // In particular no temporary selection, pending swizzle, helper
-        // expansion or unconsumed EXEC save may cross the back edge.
-        if (MaskedLoop() && e.pc==flow.loops.back().end && !stableLive) return false;
+        // A masked latch must return to its original live domain or
+        // remain inside the same scalar arm as its selected counter.
+        if (MaskedLoop() && e.pc==flow.loops.back().end && !stableLive &&
+            !(flow.Selected() && scope==Scope::Selected && e.pc<join &&
+              e.pc<flow.arms.back().end)) return false;
         return (outstanding&e.state.v).none() && flow.Begin(e,stableLive);
     }
 
@@ -1253,8 +1323,8 @@ struct PixelExecution {
     {
         // A dead copy can be reused as long as it is not the restore
         // of a still-open region. Replacing it destroys the old scope.
-        if (dst>=106 || dst==survivors || dst==localSave || dst==expanded ||
-            dst==savedSubset || e.state.pendingScalar[dst] ||
+        if (dst>=106 || (dst==survivors && !HasSurvivorRestore(e)) ||
+            dst==localSave || dst==expanded || dst==savedSubset || e.state.pendingScalar[dst] ||
             (e.waveSize==64 && ((dst&1) || e.state.pendingScalar[dst+1]))) return false;
         for (const auto& parent:parents) if (parent.mask==dst) return false;
         return true;
@@ -1285,7 +1355,15 @@ struct PixelExecution {
             return Mask(e,src)==beforeSelect && (survivors==UINT_MAX ||
                    src==survivors || liveParents[src]);
         }
-        if (target==join || target==end) return false;
+        if (target==join) {
+            // Two nested EXECZ exits can share a restore *inside* the
+            // scalar arm. Only the immediate parent's save reaches both
+            // exits. Resume revalidates it before the scalar bypass joins.
+            return !parents.empty() && parents.back().join>=end &&
+                   parents.back().mask!=mask && op==(move|parents.back().mask) &&
+                   Mask(e,parents.back().mask)==Scope::Selected;
+        }
+        if (target==end) return false;
         if (op==(move|mask)) return true;
 
         // An EXECZ edge can enter the complement of precisely this
@@ -1329,13 +1407,20 @@ struct PixelExecution {
         // uniform inputs with the latch, before either partition writes.
         if (scope!=Scope::Selected && survivors==UINT_MAX)
             oppositeUniform=e.state.uniform & e.state.v;
-        // Compact CMPX with an inline value consults exactly one VGPR.
-        // SDWA and extended compares need separate operand proofs.
-        UINT literal=0;
+        // A uniform value also agrees within each quad. A comparison
+        // of two such words preserves whole quads even when its result
+        // differs between quads. Do not infer a wave vote from it.
         const bool complete=WholeQuads();
-        const bool keep=complete && !save && op>>25==62 &&
-            native_shader::InlineBits(op&511,literal) && e.state.quadUniform[(op>>9)&255];
-        selectedQuads=keep;
+        const auto sameQuad=[&](UINT word) {
+            if (word>=256) return e.state.v[word-256] &&
+                (e.state.uniform[word-256] || e.state.quadUniform[word-256]);
+            UINT bits=0;
+            return word==255 || native_shader::InlineBits(word,bits) ||
+                   (word<106 && (e.state.s[word]==compute_detail::rdna::Data ||
+                                 e.state.Constant(word,0,bits)));
+        };
+        const UINT kind=op>>26==0x35 ? (op>>16)&1023 : (op>>17)&255;
+        selectedQuads=complete && !save && PixelFlow::CompareAgrees(e,op,kind,sameQuad);
         const auto priorCopies=selectedCopies;
         narrowing=0;
         selectedCopies.reset();
@@ -1483,7 +1568,8 @@ struct PixelExecution {
         // restore protected, and kill the entire saved identity on a
         // partial overwrite. A later attempt to restore it must fail
         // even when the other half still holds a predicate.
-        if (pair==localSave || pair==survivors || pair==expanded) return false;
+        if (pair==localSave || pair==expanded ||
+            (pair==survivors && !HasSurvivorRestore(e))) return false;
         for (const auto& parent:parents) if (pair==parent.mask) return false;
         if (pair==subset) subset=UINT_MAX;
         selectedCopies.reset(pair);
@@ -1589,6 +1675,7 @@ struct PixelExecution {
 
     bool Move(Emitter& e, UINT op)
     {
+        if (!flow.arms.empty() && flow.arms.back().inheritedSave!=UINT_MAX) return false;
         const UINT src=op&255, dst=(op>>16)&127;
         if (MaskedLoop() && (Live() ? src!=126 || localSave!=UINT_MAX || !CanSave(e,dst) :
                              scope!=Scope::Selected || !LoopParent(e))) return false;
@@ -1753,7 +1840,19 @@ struct PixelExecution {
 
     bool UniformBranch(Emitter& e, UINT op)
     {
-        if (localSave!=UINT_MAX || outstanding.any()) return false;
+        if (outstanding.any()) return false;
+        if (localSave!=UINT_MAX) {
+            // The save dominates both edges. Contain this guard strictly
+            // inside the owning region so the outer bypass never needs it.
+            const auto offset=static_cast<int16_t>(op);
+            const auto target=e.pc+offset;
+            if (e.masked || join || op>>16==0xbf82 || offset<=0 || Mask(e,localSave)!=scope ||
+                (!flow.arms.empty() && target>=flow.arms.back().end) ||
+                (!flow.loops.empty() && target>=flow.loops.back().end) ||
+                !flow.Branch(e,op,false)) return false;
+            flow.arms.back().inheritedSave=localSave;
+            return true;
+        }
         if (!flow.Branch(e,op,Live())) return false;
         // Alternate has just swapped the two incoming states. Restore
         // the untouched edge's EXEC domain alongside its register file.
@@ -2270,14 +2369,15 @@ struct PixelExecution {
 
     // A lane counter exits by equality after a unit increment. Exactly
     // one operand advances modulo 2^32, the other must remain invariant.
-    // Only an unconditional body of local ALU and explicit reads can
-    // execute independently for the remaining pixels. The normal decoder
-    // still checks operands, resources, masks and waits on every operation.
+    // Forward votes can guard independent arithmetic and explicit reads,
+    // but not the increment, EXEC save or exit compare. SelectedBranch
+    // checks the vote and the regular decoder still verifies each access.
     bool CountedBody(Emitter& e, Drain& loop)
     {
         const UINT left=narrowing&255, right=(narrowing>>9)&255;
         if (left==right) return false;
         bool advanced=false, compared=false, savedExec=false;
+        size_t bypassEnd=0;
         for (size_t pc=e.pc;pc<loop.edge-1;) {
             UINT words[2]{};
             const auto count=(std::min)(size_t(2),loop.edge-1-pc);
@@ -2288,15 +2388,30 @@ struct PixelExecution {
             const UINT op=words[0], tag=op>>25, src=op&511;
             if (op>>16==0xbf80) continue;
             if (compared) return false;
+            const bool unconditional=pc-n>=bypassEnd;
             if (op==narrowing) {
-                if (!advanced || !savedExec) return false;
+                if (!advanced || !savedExec || !unconditional) return false;
                 compared=true;
                 continue;
             }
             if (op>>16==0xbf8c || op==0x7e000000) continue;
             const bool wide=e.waveSize==64;
+            if ((op>>17)==(0xbf86u>>1)) {
+                const auto delta=static_cast<int16_t>(op);
+                if (delta<=0 || pc+delta>=loop.edge-1) return false;
+                bypassEnd=(std::max)(bypassEnd,pc+static_cast<size_t>(delta));
+                continue;
+            }
+            if (op>>16==(wide ? 0x87eau : 0x876au) &&
+                ((op&255)==126 || ((op>>8)&255)==126)) {
+                loop.writes.set(106);
+                if (wide) loop.writes.set(107);
+                continue;
+            }
             const bool save=op==((wide ? 0xbe80047eu : 0xbe80037eu)|(loop.parent<<16));
-            if (save || op>>23==0x160 || (op&0xff80ff00u)==0xbe800300u) {
+            if (save || op>>23==0x160 || (op&0xff80ff00u)==0xbe800300u ||
+                (op&0xff80ff00u)==0xbe800b00u) {
+                if (save && !unconditional) return false;
                 const UINT dst=(op>>16)&127, pair=wide ? dst&~1u : dst;
                 if (dst>=106 || pair==loop.remaining || (savedExec && pair==loop.parent)) return false;
                 for (const auto& frame:parents) if (pair==frame.mask) return false;
@@ -2310,22 +2425,25 @@ struct PixelExecution {
             else if ((op&~0xf3eu)==0xf0900000u || (op&~0xf3eu)==0xf09c0000u) {
                 dst=(words[1]>>8)&255;
                 width=std::popcount((op>>8)&15u);
-            } else if (op>>16==0xd54b) dst=op&255;
+            } else if (op>>16==0xd54b || op>>16==0xd507) dst=op&255;
             else if ((tag!=3 && tag!=4 && tag!=5 && tag!=7 && tag!=8 && tag!=37 &&
-                      tag!=43 && (tag!=63 || ((op>>9)&255)!=1)) ||
+                      tag!=43 && (tag!=63 || (((op>>9)&255)!=1 && ((op>>9)&255)!=0x2a))) ||
                      src==249 || src==250 || src==233 || src==234) return false;
             if ((left>=dst && left<dst+width) || (right>=dst && right<dst+width)) {
-                if (advanced || tag!=37 || src!=129 || ((op>>9)&255)!=dst) return false;
+                if (!unconditional || advanced || tag!=37 || src!=129 || ((op>>9)&255)!=dst) return false;
                 advanced=true;
             }
         }
         if (!compared) return false;
         // No scalar value carried from the prologue can justify a
         // descriptor read on a later trip after its slot was recycled.
-        for (UINT i=0;i<106;++i) if (loop.writes[i]) {
+        flow.uniform.reset(loop.remaining);
+        for (UINT i=0;i<108;++i) if (loop.writes[i]) {
+            const UINT pair=e.waveSize==64 ? i&~1u : i;
             e.state.s[i]=compute_detail::rdna::Unknown;
             e.state.wordWhen[i]=e.state.wholeMask[i]=0;
-            saved[e.waveSize==64 ? i&~1u : i]=Scope::Unknown;
+            saved[pair]=Scope::Unknown;
+            flow.uniform.reset(pair);
         }
         return true;
     }
@@ -2411,9 +2529,9 @@ struct PixelExecution {
             drain->entry=e.state;
             drain->laneCounter=counted;
             if (!(counted ? CountedBody(e,*drain) : DrainBody(e,*drain))) return false;
-            // Forget loop-carried facts before the first read, including
-            // old literals and uniformity across lanes that already left.
-            flow.uniform.reset();
+            // CountedBody invalidated every written scalar pair. Only
+            // untouched parent predicates remain uniform on all subsets.
+            if (!counted) flow.uniform.reset();
             e.state.uniform.reset();
             e.state.zero.reset();
             e.state.packed.reset();
@@ -2684,6 +2802,13 @@ struct PixelExecution {
     {
         const auto distance=static_cast<int16_t>(op);
         const bool scalar=(op>>17)==(0xbf84u>>1);
+        if (scalar && distance<0 && flow.Selected() && MaskedLoop()) {
+            if (!SelectedScc(e) || e.pc-1!=flow.loops.back().end ||
+                outstanding.any() || e.state.pendingScalar.any()) return false;
+            for (UINT i=0;i<256;++i) if (e.state.PendingVector(i)) return false;
+            selectedUniform.reset();
+            return flow.Branch(e,op,true);
+        }
         if (repeat && scalar && distance<0) {
             // Use the same expansion and iteration limits as Compute.
             // A data-dependent or non-terminating latch is rejected.
@@ -2738,7 +2863,7 @@ struct PixelExecution {
         selectedSurvivors=false;
         selectedCopies.reset();
         const bool quad=beforeSelect==Scope::LiveQuad;
-        if ((!quad && beforeSelect!=Scope::Surviving) || !emptyPath) return false;
+        if ((!quad && beforeSelect!=Scope::Surviving) || !emptyPath || retiredSurvivors) return false;
         const bool wide=e.waveSize==64;
         enum class Step { Remove, Test, Expand, Intersect, Done };
         auto step=Step::Remove;
@@ -2866,15 +2991,17 @@ struct PixelExecution {
 
     const std::bitset<256>& QuadOperands() const
     {
-        // For nested selections only the outermost parent saw every
-        // corner. A coordinate defined in an inner arm cannot supply
-        // the value retained by lanes that bypassed that arm.
+        // Use the entry to the first partial selection. A parent
+        // containing complete quads can define fresh coordinates for
+        // every participating corner before the next narrowing.
         static constexpr std::bitset<256> none{};
         const auto parent=scope==Scope::Selected ? beforeSelect : scope;
         if (flow.Selected()) return none;
         if (parent==Scope::Surviving) return survivorInputs;
         if (!quadInputs || (parent!=Scope::Quad && parent!=Scope::LiveQuad)) return none;
-        return parents.empty() ? incoming : parents.front().incoming;
+        for (const auto& frame:parents)
+            if (!frame.wholeQuads) return frame.incoming;
+        return incoming;
     }
 
     // Snapshot inputs before a packed result can alias its source.
@@ -3012,10 +3139,15 @@ struct PixelExecution {
         // LiveQuad and selections proven to retain whole quads can form
         // derivatives from coordinates defined inside the active arm.
         // A partial selection needs derivatives before the guard.
-        // Only an incoming whole-quad definition proves that all lanes
-        // have coordinates, including those bypassing this selection.
+        // SelectedBranch requires an agreeing SCC or VCC on this EXEC.
+        // When CMPX retained complete quads, the scalar edge takes all
+        // four corners too. A nested EXEC change loses that proof.
         if (image && !(op&0x1000) && scope!=Scope::LiveQuad && !WholeQuads()) {
-            return e.out.directRegister==UINT_MAX && e.Image(op,&QuadOperands()) && !e.hasStore;
+            const bool local=flow.Selected() && selectedQuads && quadInputs && join &&
+                beforeSelect==Scope::Quad && parents.empty() && !excluded &&
+                survivors==UINT_MAX && !drain && flow.loops.empty();
+            const auto& sources=local ? e.state.v : QuadOperands();
+            return e.out.directRegister==UINT_MAX && e.Image(op,&sources) && !e.hasStore;
         }
         // Guard the whole access, including address formation. Stores
         // and atomics must descend from a helper-free EXEC. The shared

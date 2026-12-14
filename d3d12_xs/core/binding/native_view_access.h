@@ -31,7 +31,7 @@ constexpr NativeTableAccess ClassifyNativeTableView(translated_shader_cache::Nat
     switch (kind) {
     case Kind::Constants:
         return {D3D12_DESCRIPTOR_RANGE_TYPE_CBV,kShaderTableAccessCbv};
-    case Kind::Structured: case Kind::UintSrv:
+    case Kind::Structured: case Kind::UintSrv: case Kind::Bvh:
         return {D3D12_DESCRIPTOR_RANGE_TYPE_SRV,kShaderTableAccessBufferSrv};
     case Kind::Texture1D: case Kind::Texture2D: case Kind::Texture2DArray:
     case Kind::Texture3D: case Kind::TextureCube:

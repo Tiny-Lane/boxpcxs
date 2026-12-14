@@ -106,6 +106,19 @@ bool Emitter::OnlyTerminalTargets() const
     return true;
 }
 
+// A numeric overwrite can leave a prior mask name in the copy set.
+// Require both words to remain readable predicates on entry and return.
+static State::MaskCopies::Set ExecCopies(const Emitter& e)
+{
+    auto copies=e.state.copies.Copies(126);
+    if (copies.count()>1) {
+        for (UINT i=0;i<=106;++i)
+            if (copies[i] && (!e.IsPredicate(i) || e.state.pendingScalar[i] ||
+                (e.waveSize==64 && e.state.pendingScalar[i+1]))) copies.reset(i);
+    }
+    return copies;
+}
+
 bool Emitter::CloseLoop(size_t target, UINT kind)
 {
     if (kind!=2 || loops.empty() || loops.back().header!=target ||
@@ -155,8 +168,13 @@ bool Emitter::CloseLoop(size_t target, UINT kind)
     // The scheduler funnels every backedge through this latch. A
     // pending exit can depend on the loop's incoming EXEC only if
     // the latch preserves that fact on all paths, including aliases.
+    const bool keptCopies=(loop.execCopies & ~ExecCopies(*this)).none();
+    auto latch=state.nonemptyExec;
+    if (!loop.enteredNonempty || (loop.requiresCopies && !keptCopies)) latch=false;
+    if (loop.requiresNonempty && latch.depth>loops.size()) return false;
     for (auto& [exit,pending]:targets) {
-        pending.ResolveLoop(loops.size(),state.nonemptyExec);
+        if (!keptCopies) pending.copies={};
+        pending.ResolveLoop(loops.size(),latch);
         // An exit can carry a sampler word to a later sibling loop.
         // Even if this loop never sampled it, retain the literal proof
         // only when every backedge preserves the entry value. Leave
@@ -265,16 +283,23 @@ bool Emitter::OpenLoop(size_t target)
     auto invariant=state.nonemptyExec;
     if (invariant.depth<=loops.size()) invariant.depth=uint8_t(loops.size()+1);
     const auto written=schedule.WrittenScalars(target,waveSize);
+    // Retain only the header's exact EXEC copies. Any intersection
+    // relying on these equalities requires them at the merged latch.
+    const auto copies=ExecCopies(*this);
     WriteExec(false,invariant,written);
+    state.copies={};
+    if (copies.count()>1) state.copies.groups.push_back(copies);
     // A saved EXEC can predate a loop and be restored on every exit.
     // Preserve its proof only when neither half can change on any pass.
-    for (UINT i=0;i<108;++i)
-        if (!IsPredicate(i) || written[i] || (waveSize==64 && written[i+1]))
+    for (UINT i=0;i<108;++i) {
+        if (!IsPredicate(i) || written[i] || (waveSize==64 && written[i+1])) {
             state.nonemptyMasks[i]=false;
+            state.wholeMask[i]=0;
+        } else if (state.wholeMask[i]!=State::FullMask) state.wholeMask[i]=0;
+    }
     // A definition in a later dynamic iteration cannot prove which
     // scalar words a previous iteration supplied to the header.
     state.path=state.vccVote=0;
-    state.wholeMask.fill(0);
     state.wordWhen.fill(0);
     runtimeLoop=reduces=true;
     body+="bool repeat"+to_string(target)+";[loop] do{\n";
@@ -313,6 +338,8 @@ bool Emitter::OpenLoop(size_t target)
     }
     loops.push_back({target,state.s,state.literals,{},state.spills});
     loops.back().literalInputs=literalInputs;
+    loops.back().enteredNonempty=invariant.depth==loops.size();
+    loops.back().execCopies=copies;
     state.uniformScc=false;
     state.knownScc=-1;
     state.uniform.reset();
@@ -352,6 +379,9 @@ bool Emitter::Branch(UINT op)
     }
     const size_t target = schedule.ForwardTarget(pc-1,op);
     if (target>=code.size()/4) return false;
+    // An impossible EXECZ edge cannot supply a descriptor-free
+    // predecessor to a later join. Never fold a loop assumption.
+    if (kind==8 && !graphicsStage && state.nonemptyExec && !NeedsLdsJoin()) return true;
     if (!schedule.Active() && kind==2 && (targets.empty() || targets.begin()->first>target)) {
         // In an unrolled M0 cycle the initial edge skips the induction
         // block. Decode has already validated it and every entry into it.
@@ -363,9 +393,15 @@ bool Emitter::Branch(UINT op)
     // to a target already reached by another jump. Retain the original
     // representation on the fall-through path of a conditional branch.
     const auto propagate=[&](State& taken, State& fall) {
-        if (kind>=8) {
+        if ((kind==4 || kind==5) && fall.copies.testsChild && IsPredicate(fall.copies.child)) {
+            (kind==5 ? taken : fall).nonemptyMasks[fall.copies.child]=true;
+        } else if (kind>=8) {
             taken.nonemptyExec=kind==9;
             fall.nonemptyExec=kind==8;
+            taken.emptyExec=kind==8;
+            fall.emptyExec=kind==9;
+            auto& empty=kind==8 ? taken : fall;
+            empty.RecoverWords(empty.whenExecEmpty);
         } else if (kind==6 || kind==7) {
             const int condition=kind==7 ? fall.vccVote : -fall.vccVote;
             taken.Narrow(condition);
@@ -373,7 +409,8 @@ bool Emitter::Branch(UINT op)
             // A nonempty subset implies a nonempty EXEC, even when
             // the other branch can execute with no lanes selected.
             if (fall.vccSubset) (kind==7 ? taken : fall).nonemptyExec=true;
-            (kind==7 ? fall : taken).NarrowEmptyVcc();
+            auto& empty=kind==7 ? fall : taken;
+            empty.RecoverWords(empty.whenVccEmpty);
         }
     };
     const bool guardVote=!targets.empty() || !loops.empty() || earlyExit;

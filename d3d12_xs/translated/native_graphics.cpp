@@ -383,8 +383,8 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps,
         }
         return true;
     }
-    // An absolute guest VA is never available. Only preserve the
-    // code-relative pair while the original instruction positions survive.
+    // GETPC uses the original next-word address. PixelFlow carries its
+    // decoded site through each transformation, including tail copies.
     const bool getPc=(op&0xff80ffffu)==0xbe801f00u;
     const UINT salu=op>>23;
     if (ps && ((op>>16)&127)>=106 && ScalarWordEffect(op)!=ScalarEffect::None) {
@@ -412,8 +412,13 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps,
     if (!ps && add) return (salu!=0x104 || e.state.uniformScc) && e.Instruction(op) && !e.reduces;
     if (getPc || (add && (addressOperand(op&255) || addressOperand((op>>8)&255)))) {
         const UINT dst=(op>>16)&127;
-        if (!e.schedule.tableStart || e.code.data()!=e.program.code.data() || dst>=106 ||
+        if (!e.schedule.tableStart || dst>=106 ||
             (getPc && ((dst&1) || dst>=105)) || (salu==0x104 && !e.state.uniformScc)) return false;
+        if (getPc) {
+            const UINT next=e.schedule.CodeAddress(e.pc-1);
+            UINT original=0;
+            if (!next || !ReadPod(e.program.code,next-4,original) || original!=op) return false;
+        }
         if (ps) {
             if (ps->join || ps->flow.Open() || (e.masked && !ps->Live())) return false;
             for (UINT i=dst;i<=dst+UINT(getPc);++i) {
@@ -764,7 +769,7 @@ bool Lower(Program& program, Stage stage, Bytes container, Bytes psv, std::strin
     Emitter e{program,resources};
     if (!link.Read(program.io,stage,container) || (pixel && !outputs.Prepare(program,container)) ||
         !e.schedule.GraphicsTable(e.code) ||
-        (pixel && !execution.flow.Prepare(e.code,waveFlow.partitions))) return false;
+        (pixel && !execution.flow.Prepare(e,waveFlow.partitions))) return false;
     if (e.schedule.tableStart) e.state.codeFacts=std::make_shared<compute_detail::rdna::CodeFacts>();
     // Keep the producer's guest export mapping independent of the PS.
     // Only the host declaration uses the consumer interpolation mode.

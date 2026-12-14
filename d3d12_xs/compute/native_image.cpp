@@ -1,4 +1,5 @@
 #include "native_emitter.h"
+#include "native_bvh.h"
 
 namespace pc_compat::compute_detail::rdna {
 
@@ -227,7 +228,7 @@ bool Emitter::Run(UINT config, UINT wave)
             // A single guest wave can span two host waves. At a join,
             // complete the LDS writes of either predecessor before a
             // peer in the other half of the wave consumes those words.
-            if (waveLds && (!program.resources || threads>32))
+            if (NeedsLdsJoin())
                 body+="GroupMemoryBarrierWithGroupSync();\n";
             if (reachable) state.Merge(next->second);
             else state=next->second;
@@ -476,6 +477,8 @@ bool Emitter::AppendComputeSource(UINT x, UINT y, UINT z)
         out.source+="};\n";
     }
     out.source += native_shader::registerHelpers;
+    if (std::any_of(out.views.begin(),out.views.end(),[](const auto& view){ return view.kind==Kind::Bvh; }))
+        out.source+=kBvhSource;
     if (usesTruncation) out.source += native_shader::truncateHelper;
     const bool heapRead=out.directBufferRead || out.directTextureRead;
     AppendHeapHelpers(out,out.source,1);
@@ -521,7 +524,7 @@ bool Emitter::AppendComputeSource(UINT x, UINT y, UINT z)
             if (view.alternateUav) continue;
         }
         if (type==Kind::Constants) declarations+="ConstantBuffer<Constants> ";
-        else if (type==Kind::Structured) declarations+="ByteAddressBuffer ";
+        else if (type==Kind::Structured || type==Kind::Bvh) declarations+="ByteAddressBuffer ";
         else if (type==Kind::UintSrv) declarations+="Buffer<uint> ";
         else if (type==Kind::BufferUav) declarations+="RWByteAddressBuffer ";
         else if (type==Kind::UintUav) declarations+="RWBuffer<uint> ";
@@ -549,12 +552,16 @@ bool Emitter::AppendComputeSource(UINT x, UINT y, UINT z)
     // selector. An initially untyped X also needs a bit-preserving
     // conversion. Other views retain their original compiler input.
     constexpr std::string_view cast="asuint(";
-    const auto widened=[&](const TypedRead& load) {
-        return out.views[load.view].floatChannels>load.width;
+    const auto needed=[&](const TypedUse& use) {
+        return use.selector!=UINT_MAX ? joinedTyped.test(use.view) :
+               out.views[use.view].floatChannels>use.width;
+    };
+    const auto selector=[](const TypedUse& use) {
+        return S(use.selector)+"="+Bits(use.view)+";\n";
     };
     auto bytes=out.source.size()+declarations.size()+body.size()+1;
-    for (const auto& load:typedReads) if (widened(load))
-        bytes+=load.width ? load.width+1 : cast.size()+3;
+    for (const auto& use:typedUses) if (needed(use))
+        bytes+=use.selector!=UINT_MAX ? selector(use).size() : use.width ? use.width+1 : cast.size()+3;
     if (bytes>kMaxNativeSourceBytes) {
         out.rejection={"source-size"};
         return false;
@@ -562,16 +569,17 @@ bool Emitter::AppendComputeSource(UINT x, UINT y, UINT z)
     out.source.reserve(bytes);
     out.source += declarations;
     size_t cursor=0;
-    for (const auto& load:typedReads) {
-        if (!widened(load)) continue;
-        out.source.append(body,cursor,load.begin-cursor);
-        if (load.width) out.source.append(".xyzw",load.width+1);
+    for (const auto& use:typedUses) {
+        if (!needed(use)) continue;
+        out.source.append(body,cursor,use.begin-cursor);
+        if (use.selector!=UINT_MAX) out.source+=selector(use);
+        else if (use.width) out.source.append(".xyzw",use.width+1);
         else {
             out.source+=cast;
-            out.source.append(body,load.begin,load.end-load.begin);
+            out.source.append(body,use.begin,use.end-use.begin);
             out.source+=".x)";
         }
-        cursor=load.end;
+        cursor=use.end;
     }
     out.source.append(body,cursor);
     out.source += '}';

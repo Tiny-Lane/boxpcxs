@@ -330,6 +330,15 @@ bool ReadImageBindings(const native_shader::Program& program, Bytes psv, Bytes r
                     view.kind=Kind::Constants;
                     rangeType=D3D12_DESCRIPTOR_RANGE_TYPE_CBV;
                     access=kShaderTableAccessCbv;
+                } else if (b[0]==0x300 && width==4 && b[3]==4 && type==4 && shape==16) {
+                    // PSV identifies a raytracing structure. FSSM counts
+                    // DWORDs but the software traversal reads byte offsets.
+                    // An ordinary buffer load cannot consume this binding.
+                    view.kind=Kind::Bvh;
+                    view.stride=1;
+                    view.bytes=64;
+                    rangeType=D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+                    access=kShaderTableAccessBufferSrv;
                 } else if (b[0]==0x300 && width==4 &&
                            ((type==5 && structured) || (type==4 && raw) || dwordBuffer)) {
                     view.kind=dwordBuffer ? Kind::DwordSrv : Kind::Structured;

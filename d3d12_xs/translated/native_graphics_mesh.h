@@ -236,38 +236,6 @@ struct MeshExports {
         return e.valid;
     }
 
-    // VADDR may alias VDATA. Capture address agreement before the normal
-    // MIMG decoder overwrites it. Only a fixed, read-only SRV can prove
-    // that all selected invocations obtain the same texel.
-    struct UniformImage {
-        size_t next=0, domain=0, depth=0;
-        UINT data=0;
-    } image;
-    template<class Flow> void ObserveImage(const Emitter& e,const Flow& flow,UINT op,UINT arg)
-    {
-        if (e.waveSize!=64 || !flow.Selected() || !flow.loops.empty() || flow.partition ||
-            (op&~0x00040f3au)!=0xf0001000 || (arg&0x3fe00000)) return;
-        const UINT base=((arg>>16)&31)*4;
-        if (base+8>106 || e.state.s[base]<0 || e.state.s[base]%8) return;
-        const UINT view=static_cast<UINT>(e.state.s[base])/8;
-        if (view>=e.out.views.size()) return;
-        for (const auto& shape:compute_detail::imageShapes) {
-            if (shape.dim!=((op>>3)&7) || shape.srv!=e.out.views[view].kind) continue;
-            const UINT count=(arg&0x40000000) ? (shape.coords+1)/2 : shape.coords+((op>>18)&1);
-            const bool nsa=(op&2)!=0;
-            UINT extra=0;
-            if (nsa && !compute_detail::ReadPod(e.code,e.pc*4+8,extra)) return;
-            for (UINT i=0;i<count;++i) {
-                const UINT src=nsa && i ? (extra>>(8*(i-1)))&255 : (arg&255)+i;
-                if (src>=256 || !flow.UniformWord(e,256+src)) return;
-            }
-            const size_t next=e.pc+2+UINT(nsa);
-            for (const auto& arm:flow.arms) if (next>=arm.end) return;
-            image={next,flow.exec.definition,flow.arms.size(),(arg>>8)&255};
-            return;
-        }
-    }
-
     // A guarded primitive producer and its consumer use different bounds:
     // a lane's VGPR count need not equal its wave's first-lane SGPR count.
     // Guard the straight-line index unpack and its EXP together. A missing
@@ -321,17 +289,6 @@ struct MeshExports {
         if ((op&0xfffe8000u)==0xbf860000u && flow.masks[106].kind==Flow::Kind::Confined &&
             !Vote(e,flow,op)) return false;
         meshNextWords=flow.meshNextWords;
-        if (image.next) {
-            // Reaching the next instruction means Image validated the
-            // descriptor, address and format. PublishLoad gives age 1
-            // only to the actual DMASK/D16 output words. Their VM wait
-            // remains mandatory, and no proof may cross an EXEC join.
-            if (e.pc==image.next && flow.Selected() && flow.loops.empty() && !flow.partition &&
-                flow.arms.size()==image.depth && flow.exec.definition==image.domain)
-                for (UINT i=image.data;i<256 && e.state.pendingBuffer[i]==1;++i)
-                    flow.localUniform.set(i);
-            image={};
-        }
         if (!PrimitiveGuard(e,flow,op)) return false;
         const bool selected=e.waveSize==64 && ExchangeScope(flow);
         if (!selected || maskDomain!=flow.exec.definition) zeroOutside.reset();
@@ -454,7 +411,6 @@ struct MeshExports {
             for (UINT i=0;i<(1u<<(k&7)) && start+i<128;++i) scalar(start+i);
         } else if (family==0x38 || family==0x3a || family==0x3c) {
             if (!ReadPod(e.code,e.pc*4+4,arg)) return false;
-            if (family==0x3c) ObserveImage(e,flow,op,arg);
             const UINT start=(arg>>8)&255;
             const UINT base=((arg>>16)&31)*4,addr=arg&255,kind=(op>>18)&255;
             bool varies=family!=0x38 || (kind>3 && (kind<12 || kind>15)) ||
@@ -554,11 +510,15 @@ struct MeshExports {
                 // A comparison names the VGPR version at the compare,
                 // not a lane ID reconstructed later inside the branch.
                 const bool sdwa=!ext && (op&511)==249;
-                flow.laneCompare=!sdwa && vg[((ext ? arg : op)>>9)&255].tag==Lane;
-                const auto& scaled=vg[(op>>9)&255];
-                if (whole && !ext && !sdwa && scaled.tag==ScaledLane) {
-                    flow.shiftedLane=scaled.upper;
-                    flow.laneShift=scaled.v;
+                // VOP3 carries SRC1 in its extension, not in the opcode.
+                // Only an unmodified VGPR may identify the group lane or
+                // its scaled copy. A scalar with the same low byte cannot.
+                const bool vector=!sdwa && (!ext || (!(op&0xff00) && !(arg>>18) && (arg&0x20000)));
+                const auto& source=vg[((ext ? arg : op)>>9)&255];
+                flow.laneCompare=vector && source.tag==Lane;
+                if (whole && vector && source.tag==ScaledLane) {
+                    flow.shiftedLane=source.upper;
+                    flow.laneShift=source.v;
                 }
                 if (whole && !ext && (op&511)>=256 && vg[a].tag==Lane) {
                     const auto& bound=vg[(op>>9)&255];

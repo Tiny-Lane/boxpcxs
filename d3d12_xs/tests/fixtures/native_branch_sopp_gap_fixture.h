@@ -89,6 +89,32 @@ bool CheckNativeBranchSoppGap(const Reject& reject, const CheckPair& checkPair, 
     if (!checkPair(scalarPair(false),canary,22u) || !checkPair(scalarPair(true),canary,21u) ||
         !reject(scalarPair(false,0xbf800000)) || !reject(scalarPair(false,0xbe950395,0xbf800000)))
         return false;
+    // After CMPX selected lane zero, AND with a saved full entry
+    // mask cannot make EXEC empty. A tail wave or a changed saved
+    // mask must retain the edge bypassing the only load of s20.
+    const auto entryMask=[](UINT threads, UINT update=0xbf800000) {
+        return TwoTableProgram({
+            0xbe9a047e,0x7da40080,0xbf88000b,update,0xbe9c241a,0xbf880003,
+            0xf4200506,0xfa000000,0xbf8cc07f,0xbefe041c,
+            0x7e000214,0x7e020206,0xe0740000,0x80040000
+        },9,threads);
+    };
+    if (!checkPair(entryMask(64),canary,20u) || !reject(entryMask(63)) ||
+        !reject(entryMask(64,0xbe9a0480))) return false;
+    // The path skipping s20 has empty EXEC but saved a nonempty
+    // entry mask in s28. Its complement must take the fallback MOV.
+    // Overwriting either mask invalidates this conditional definition.
+    const auto complement=[](bool selected, UINT update=0xbf800000, UINT wait=0xbf8cc07f) {
+        return TwoTableProgram({
+            0xbe9a047e,selected ? 0xbe9c24c1u : 0xbe9c2480u,0xbf880003,
+            0xf4200506,0xfa000000,wait,update,0x8afe7e1c,0xbf880001,
+            0xbe940395,0xbefe041a,0x7da40080,
+            0x7e000214,0x7e020206,0xe0740000,0x80040000
+        },9,64);
+    };
+    if (!checkPair(complement(true),canary,20u) || !checkPair(complement(false),21u,20u) ||
+        !reject(complement(false,0xbe9c0480)) || !reject(complement(false,0xbefe04c1)) ||
+        !reject(complement(true,0xbf800000,0xbf800000))) return false;
     // ADDK changes VCC_HI from four to zero for an SMEM offset. Then
     // INT_MIN - 1 sets overflow and MULK by -1 must preserve that SCC.
     // VCC_LO retains lane zero throughout all the high-half updates.
@@ -137,6 +163,14 @@ bool CheckNativeBranchSoppGap(const Reject& reject, const CheckPair& checkPair, 
     if (!checkPair(savedExec(0xbf800000),canary&1 ? 0x31578423u : 0x12345678u,
                                         canary&1 ? 0xfcba8213u : 0x89abcdefu) ||
         !reject(savedExec(0xbe9a0480)) || !reject(savedExec(0xbe9b0380))) return false;
+    for (const auto path:{FirstLanePath::Loop,FirstLanePath::Survivors}) {
+        const auto read=[&](UINT op) { return FirstLaneCodeTable(0x01a81680,0xbf8cc07f,op,path); };
+        if (!checkPair(read(0xbf800000),canary&1 ? 0x31578423u : 0x12345678u,
+                                        canary&1 ? 0xfcba8213u : 0x89abcdefu)) return false;
+        if (path==FirstLanePath::Loop) {
+            if (!reject(read(0xbefe0480))) return false;
+        } else if (!reject(read(0xbe9c0480)) || !reject(read(0xbe9a0480))) return false;
+    }
     // Non-canonical immediates of the zero-only forms, a non-default
     // s_round_mode (round16 bits 3:2 = 3, the reference example
     // immediate 12), and s_denorm_mode (37), which stays rejected at

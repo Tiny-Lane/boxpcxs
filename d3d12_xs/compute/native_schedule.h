@@ -515,9 +515,8 @@ public:
         const auto& live=liveInputs.at(target).inputs;
         return live[reg] || (waveSize==64 && live[reg+1]);
     }
-    // Graphics keeps its original instruction order. Find a counted
-    // trailer only on decoded boundaries and retain the full storage in
-    // Program for loads. Pixel shaders may have several real exits.
+    // Find a counted trailer before graphics CFG normalization. Retain
+    // the original storage in Program for all table loads.
     bool GraphicsTable(native_shader::Bytes& code)
     {
         if (code.size()%4) return false;
@@ -550,6 +549,24 @@ public:
         tableStart=candidate+1;
         code=code.first((candidate-1)*4);
         return true;
+    }
+    // Replace [first,end) with length words. Only original GETPC sites
+    // carry a guest address. A duplicated range copies those identities
+    // too, while synthesized branches have no guest address of their own.
+    struct GraphicsCopy { Index begin, end, offset; };
+    void RelocateGraphics(Index first,Index end,Index length,std::span<const GraphicsCopy> copies)
+    {
+        if (!tableStart) return;
+        decltype(locations) moved;
+        for (const auto& [pc,value]:locations) {
+            if (pc<first) moved.emplace(pc,value);
+            else if (pc>=end) moved.emplace(pc-(end-first)+length,value);
+        }
+        for (const auto& range:copies) {
+            for (auto it=locations.lower_bound(range.begin);it!=locations.end() && it->first<range.end;++it)
+                moved.emplace(first+range.offset+(it->first-range.begin),it->second);
+        }
+        locations.swap(moved);
     }
     UINT CodeAddress(Index start) const
     {

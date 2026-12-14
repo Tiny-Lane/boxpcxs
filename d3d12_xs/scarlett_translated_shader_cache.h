@@ -670,7 +670,8 @@ struct NativeView {
     enum class Kind : uint8_t {
         None, Constants, Structured, Texture2D, Line, Surface, Volume, BufferUav, UintUav,
         DwordSrv, // Reflected buffer, specialized to RAW or UINT on first use.
-        UintSrv, Texture3D, Texture2DArray, SurfaceArray, Texture1D, TextureCube, RootSrv
+        UintSrv, Texture3D, Texture2DArray, SurfaceArray, Texture1D, TextureCube, RootSrv,
+        Bvh // Guest nodes in a bounded RAW table view, distinct from a host TLAS.
     };
     Kind kind = Kind::None;
     uint8_t table = 0;

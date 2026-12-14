@@ -2,6 +2,14 @@
 
 namespace pc_compat::compute_detail::rdna {
 
+void Emitter::BufferSelector(UINT dst, UINT index)
+{
+    if (graphicsStage) return;
+    const auto type=out.views[index].kind;
+    if (type==Kind::BufferUav) body+=S(dst)+"="+Bits(index)+";\n";
+    else if (type==Kind::UintUav) typedUses.push_back({body.size(),body.size(),index,0,dst});
+}
+
 bool Emitter::Descriptor(UINT first, UINT count, Kind expected, UINT& index)
 {
     if (first+count>106 || state.s[first]<0 || state.s[first]%8) return false;
@@ -201,15 +209,12 @@ bool Emitter::ScalarLoad(UINT op)
         const UINT index=static_cast<UINT>(it-out.views.begin());
         const auto type = out.views[index].kind;
         if (type==Kind::None || type==Kind::RootSrv) return false;
-        const bool buffer=type==Kind::Constants || type==Kind::Structured ||
-                          type==Kind::BufferUav || type==Kind::UintUav ||
-                          type==Kind::DwordSrv || type==Kind::UintSrv;
-        if (width != (buffer ? 4u : 8u)) return false;
+        if (width != (IsBufferDescriptor(type) ? 4u : 8u)) return false;
         // Preserve the selected compact view along the executed edge.
         // The descriptor tag still prevents scalar reads of guest VA
         // fields. DXC can discard the selector when there is no join.
-        if (width==8 || (!graphicsStage && type==Kind::BufferUav))
-            body+=S(dst)+"="+Bits(index)+";\n";
+        if (width==8) body+=S(dst)+"="+Bits(index)+";\n";
+        else BufferSelector(dst,index);
         for (UINT i=0; i<width; ++i) {
             state.s[dst+i]=static_cast<int>(8*index+i);
             state.descriptorDefined[dst+i]=pc;
@@ -463,13 +468,15 @@ bool Emitter::Buffer(UINT op)
 {
     const UINT arg=Next(), base=((arg>>16)&31)*4;
     if (base>=106 || state.s[base]!=JoinedBuffer) return BufferAccess(op,arg,UINT_MAX);
-    // Only unformatted DWORD stores can currently consume a joined
-    // buffer. Branch around the operation, never around the descriptor
-    // check. Each destination retains its own extent and stride.
+    // Stores don't publish a VGPR result across the join. Validate every
+    // arm through the ordinary store path, preserving its own format,
+    // extent and stride. Bit 7 selects packed D16 on FORMAT stores.
     const UINT opcode=(op>>18)&255;
-    if (graphicsStage || op>>26!=0x38 || opcode<28 || opcode>31) return false;
+    const bool formatStore=(opcode&0x7c)==4;
+    if (graphicsStage || op>>26!=0x38 || (!formatStore && (opcode<28 || opcode>31))) return false;
     const auto choices=state.TableChoices(base,4);
     if (choices.none()) return false;
+    if (formatStore) joinedTyped|=choices;
     for (UINT i=base;i<base+4;++i) {
         if (state.pendingScalar[i]) return false;
         // A loop-carried selector requires a fixed point over every
@@ -546,8 +553,11 @@ bool Emitter::BufferAccess(UINT op, UINT arg, UINT selected)
             if (uniform) for (UINT i=0;i<channels;++i) state.uniform.set(data+i);
             return valid;
         }
-        if (!(read && Descriptor(base,4,Kind::UintSrv,index)) &&
-            !Descriptor(base,4,Kind::UintUav,index)) return false;
+        if (selected!=UINT_MAX) {
+            index=selected;
+            if (read || !UseView(index,Kind::UintUav)) return false;
+        } else if (!(read && Descriptor(base,4,Kind::UintSrv,index)) &&
+                   !Descriptor(base,4,Kind::UintUav,index)) return false;
         auto& view=out.views[index];
         const auto r="r"+to_string(index), id=to_string(temp++);
         const auto element=indexEnabled ? Read(256+addr,0) : "0u";
@@ -603,7 +613,7 @@ bool Emitter::BufferAccess(UINT op, UINT arg, UINT selected)
             body+="uint"+suffix+" "+value+"=0u;"+guard+value+"=asuint("+r+"["+element+"]";
             if (prefix && channels<4) body.append(".xyzw",channels+1);
             else if (canWiden && channels<4)
-                typedReads.push_back({body.size(),body.size(),index,channels});
+                typedUses.push_back({body.size(),body.size(),index,channels});
             body+=");\n";
             if (d16) {
                 const auto packed="halfBits"+id;
@@ -645,7 +655,7 @@ bool Emitter::BufferAccess(UINT op, UINT arg, UINT selected)
             body+="uint "+word+"=0u;"+guard+word+"=";
             const auto begin=body.size();
             body+=r+"["+element+"]";
-            if (canWiden) typedReads.push_back({begin,body.size(),index,0});
+            if (canWiden) typedUses.push_back({begin,body.size(),index,0});
             body+=";\n";
             PublishLoad(data,1,word);
             return valid;

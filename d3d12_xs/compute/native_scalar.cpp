@@ -194,11 +194,35 @@ bool Emitter::ScalarBinary(UINT op)
             if ((kind|1u)==21 && b==126 && IsPredicate(a) && state.codeFacts &&
                 state.codeFacts->range.savedExec==a)
                 restore=state.codeFacts->range.inactive;
+            // For an incoming empty EXEC, saved & ~EXEC equals saved.
+            // A proven nonzero saved mask excludes that predecessor
+            // when a later branch observes an empty complement.
+            std::bitset<108> whenEmpty;
+            if (!graphicsStage && (kind|1u)==21 && b==126 && IsPredicate(a))
+                for (const auto& edge:state.edges)
+                    if (edge.savedWhenEmpty[a]) whenEmpty|=edge.words;
             State::Nonempty proof;
             if ((kind|1u)==17) proof=NonemptySource(a).Union(NonemptySource(b));
+            const UINT child=state.copies.child;
+            const UINT parent=a==child ? b : a;
+            const bool exact=(kind|1u)==15 && (a==child || b==child) &&
+                             IsPredicate(child) && IsPredicate(parent) && state.copies.parents[parent];
+            const bool inherited=exact && !state.copies.direct[parent];
+            if (exact) {
+                proof=NonemptySource(child);
+                // An alias inherited at a loop header is speculative
+                // until all backedges retain it. Like the incoming EXEC
+                // itself, discharge this only if a consumer needs it.
+                if (inherited && proof.depth<loops.size()) proof.depth=uint8_t(loops.size());
+            }
             if ((kind|1u)==15 || (kind|1u)==21)
                 WriteExec(false,proof,a,(kind|1u)==15 ? b : 128u);
             else WriteExec(false,proof);
+            state.whenExecEmpty=whenEmpty;
+            if (exact) {
+                state.copies.Copy(126,child);
+                if (inherited) for (auto& loop:loops) loop.requiresCopies=true;
+            }
             if (state.codeFacts) state.codeFacts->range.SetScale(restore);
         } else {
             CodeIndexRange::Bounds bounds;
@@ -504,6 +528,9 @@ bool Emitter::Instruction(UINT op)
         return true;
     }
     if ((op>>16)==0xbf80 || (op>>16)==0xbfa0) return true;
+    // Retain the SCC witness through waits, NOPs and branches only.
+    // A later ALU can publish a different SCC even if all masks survive.
+    if ((op>>23)!=0x17f) state.copies.testsChild=false;
     if ((op>>23)==0x175) { // SOPK S_SETREG_IMM32_B32
         constexpr UINT scratchLo=20, scratchHi=21;
         const UINT reg=op&63, offset=(op>>6)&31, width=1+((op>>11)&31);
@@ -660,14 +687,13 @@ bool Emitter::Instruction(UINT op)
             state.s[src]<HeapBuffer && UINT(state.s[src])/8<out.views.size()) {
             const int tag=state.s[src];
             const auto type=out.views[UINT(tag)/8].kind;
-            if (type==Kind::Constants || type==Kind::Structured || type==Kind::BufferUav ||
-                type==Kind::UintUav || type==Kind::DwordSrv || type==Kind::UintSrv) {
+            if (IsBufferDescriptor(type)) {
                 if (dst>=105 || (dst&1) || (tag%8!=0 && tag%8!=2) || state.s[src+1]!=tag+1 ||
                     state.pendingScalar[src] || state.pendingScalar[src+1] ||
                     state.pendingScalar[dst] || state.pendingScalar[dst+1]) return false;
                 RequireIdentity(src,2);
                 // A later branch join reads the selector at the relocated base.
-                if (type==Kind::BufferUav && !(tag%8)) body+=S(dst)+"="+Bits(UINT(tag)/8)+";\n";
+                if (!(tag%8)) BufferSelector(dst,UINT(tag)/8);
                 state.s[dst]=tag;
                 state.s[dst+1]=tag+1;
                 state.descriptorDefined[dst]=state.descriptorDefined[dst+1]=pc;
@@ -887,6 +913,8 @@ bool Emitter::Instruction(UINT op)
             bounds=state.codeFacts->range.Predicate(op&255);
         const auto oldExec=NonemptySource(126);
         State::Nonempty nextExec;
+        if (fn==0 && IsPredicate(op&255) && state.wholeMask[op&255]==State::FullMask)
+            nextExec=oldExec;
         if (fn==1) nextExec=oldExec.Union(NonemptySource(op&255));
         if (fn==9) nextExec=oldExec;
         DefinePredicate(dst,fn<10 ? oldExec : nextExec);

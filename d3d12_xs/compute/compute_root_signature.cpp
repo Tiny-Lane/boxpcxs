@@ -649,7 +649,97 @@ static bool ProvesRenamedPrefix(const NativeRootLayout& layout,
     return constant && output && seen.count()==count;
 }
 
-enum class EmbeddedMatch { Remap, ExactHeap, SamplerShift, ProjectedTables, CollapsedTable };
+enum class EmbeddedMatch { Remap, ExactHeap, SamplerShift, ProjectedTables, CollapsedTable, RebasedTable };
+
+// As in LARP user(), a table pointer occupies a specific root slot.
+// A public register namespace cannot change a byte offset in that table.
+// Only a single table can be rebased here: no second pointer or second
+// space can provide another candidate for the same physical argument.
+static bool ProvesRebasedTable(const NativeRootLayout& layout, NativeRootInfo& native,
+    std::span<const ProvidedRootBinding> bindings, std::span<const NativeTableRange> ranges,
+    std::span<const UINT> tableKeys, UINT samplerCount) noexcept
+{
+    if (layout.count>2 || tableKeys.empty()) return false;
+    const UINT slot=layout.params[0].descriptors ? 0u : 1u;
+    const UINT space=(tableKeys.front()>>2)&3;
+    UINT registeredSpace=UINT_MAX, width=0, classes=0;
+    bool constants=false;
+    for (size_t i=0;i<bindings.size();++i) {
+        const auto& b=bindings[i];
+        if (b.rangeType==D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER) {
+            if (b.isDescriptorTable || samplerCount) return false;
+            continue;
+        }
+        if (b.slot!=slot) {
+            if (constants || !RenamedConstants(layout,b)) return false;
+            constants=true;
+            continue;
+        }
+        if (registeredSpace==UINT_MAX) registeredSpace=b.space;
+        if (b.space!=registeredSpace || b.space==space || b.space>=4 || !b.isDescriptorTable) return false;
+        for (const auto& other:bindings.first(i))
+            if (other.slot==slot && other.rangeType==b.rangeType &&
+                b.baseReg<other.baseReg+other.numDescriptors && other.baseReg<b.baseReg+b.numDescriptors)
+                return false;
+        width+=b.numDescriptors;
+        classes|=1u<<b.rangeType;
+    }
+    if (!width || constants!=(layout.count==2)) return false;
+    // The full PRIV run order and every FSSM register were checked before
+    // this point, including all unused declarations. PSV cannot choose a
+    // different space or class for any ordinal.
+    UINT physical=0, writes=0, shifted=0;
+    for (UINT key:tableKeys) physical|=1u<<(key&3);
+    std::bitset<NativeRootLayout::maxDescriptors> used;
+    for (const auto& v:ranges) {
+        if (v.slot!=slot) {
+            if (!constants || v.rootConstant==UINT_MAX) return false;
+            continue;
+        }
+        if (v.ordinal>=tableKeys.size() || used[v.ordinal]) return false;
+        used.set(v.ordinal);
+        if (v.type==D3D12_DESCRIPTOR_RANGE_TYPE_UAV) ++writes;
+        if (v.type!=D3D12_DESCRIPTOR_RANGE_TYPE_SRV) continue;
+        for (const auto& b:bindings)
+            if (b.slot==slot && b.rangeType==v.type && v.reflectedRegister>=b.baseReg &&
+                v.reflectedRegister-b.baseReg<b.numDescriptors &&
+                b.tableOffset+(v.reflectedRegister-b.baseReg)!=v.ordinal) ++shifted;
+    }
+    if (!writes || used.count()+UINT(constants)!=ranges.size()) return false;
+    constexpr UINT srv=1u<<D3D12_DESCRIPTOR_RANGE_TYPE_SRV, uav=1u<<D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
+    constexpr UINT all=srv|uav|(1u<<D3D12_DESCRIPTOR_RANGE_TYPE_CBV);
+    if (!layout.heapFlags) {
+        // A sparse physical table can be represented by one public name
+        // per run. Require all three run boundaries in both signatures,
+        // with no accessed ordinal overlapping the public prefix.
+        if (samplerCount || !native.samplers.empty() || physical!=all || writes!=1 ||
+            width>=tableKeys.size()) return false;
+        for (UINT i=0;i<width;++i) if (used[i]) return false;
+        if (constants) {
+            // An output-only projection also needs an independently
+            // renamed and reflected constant block. The last UAV is
+            // pinned by the following CBV run, even when it is unused.
+            if (classes!=uav || width!=1 || used.count()!=1) return false;
+            for (size_t i=1;i<tableKeys.size();++i)
+                if (used[i-1] && (tableKeys[i]&3)==D3D12_DESCRIPTOR_RANGE_TYPE_CBV) return true;
+            return false;
+        }
+        if (width!=3 || classes!=all) return false;
+        for (const auto& b:bindings)
+            if (b.slot==slot && b.tableOffset!=UINT(b.rangeType)) return false;
+        return true;
+    }
+    // A wider public SRV-only table needs two distinct moved SRV names
+    // plus a renamed constants block. All physical views must be used.
+    // The host sampler comes from PRIV and still has to match the inline
+    // descriptor at its actual MIMG use.
+    if (!constants || classes!=srv || physical!=(srv|uav) || shifted<2 ||
+        width<=tableKeys.size() || used.count()!=tableKeys.size() ||
+        native.compact.empty() || !native.missingSamplers || !samplerCount) return false;
+    for (const auto& s:native.compact) if (s.space!=space) return false;
+    native.requireCompact=true;
+    return true;
+}
 
 // A creation root can reserve the entire output table as UAVs even when
 // its physical argument starts with SRVs. Never turn the public UAV into
@@ -861,6 +951,9 @@ static bool MatchEmbeddedTable(const NativeRootLayout& layout,
         // a lone coincident register cannot prove the permutation. Both
         // shifted keys must be unique in the full physical dictionary.
         if (shifted<2) return false;
+    } else if (match==EmbeddedMatch::RebasedTable) {
+        if (!native || tables!=1 || srvs ||
+            !ProvesRebasedTable(layout,*native,bindings,ranges,tableKeys,priv[7])) return false;
     } else if (match==EmbeddedMatch::CollapsedTable) {
         // A registered table can collapse each physical run to one
         // public name. Require one table, complete reflection and an
@@ -958,7 +1051,7 @@ static bool HasPhysicalRemap(const NativeRootLayout& layout, NativeRootInfo& nat
         for (size_t i=0;i<native.samplers.size();++i)
             for (const auto& other:native.samplers.first(i))
                 if (other.reg==native.samplers[i].reg) return false;
-    bool projected=heapOnly;
+    bool projected=heapOnly, rebased=false;
     bool shifted=false;
     for (UINT slot=0;slot<layout.count;++slot) {
         const auto& param=layout.params[slot];
@@ -1010,9 +1103,15 @@ static bool HasPhysicalRemap(const NativeRootLayout& layout, NativeRootInfo& nat
                 named=true;
                 if (b.slot==slot) shifted|=v.ordinal!=b.tableOffset+(v.reflectedRegister-b.baseReg);
             }
-            if (!space) return false;
+            if (!space) rebased=true;
         }
         if (accessed && !sharedClass) projected=true;
+    }
+    if (rebased) {
+        if (heapOnly || flags!=layout.heapFlags || (flags &&
+            (flags!=D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED ||
+             !HasResourceHeapFeature(layout)))) return false;
+        return MatchEmbeddedTable(layout,bindings,ranges,EmbeddedMatch::RebasedTable,nullptr,&native);
     }
     if (projected) {
         // The registered root may project a class out of the accessed

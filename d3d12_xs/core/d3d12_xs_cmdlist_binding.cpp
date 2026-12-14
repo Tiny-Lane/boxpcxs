@@ -352,7 +352,7 @@ bool binding_detail::MatchesNativeViews(
         const auto address=handle+i*sizeof(Token);
         ComPtr<ID3D12Resource> resource;
         Token token{};
-        const bool bufferSrv=view.kind==Kind::Structured || view.kind==Kind::UintSrv;
+        const bool bufferSrv=view.kind==Kind::Structured || view.kind==Kind::UintSrv || view.kind==Kind::Bvh;
         const auto texture=NativeSrvShape(view.kind);
         const bool textureSrv=texture.published!=TextureViewDimension::Unknown;
         if ((view.kind==Kind::Constants || bufferSrv || textureSrv) &&
@@ -370,6 +370,13 @@ bool binding_detail::MatchesNativeViews(
             if (bridge.InspectCpuMirrorBufferSrvEx(resolved, desc, resource) !=
                     ScarlettDescriptorBridge::BufferSrvInspectStatus::ResolvedBuffer ||
                 !resource || desc.ViewDimension != D3D12_SRV_DIMENSION_BUFFER) return false;
+            // A native TLAS has opaque contents. Software traversal can
+            // only consume guest nodes in complete 64-byte units. Keep
+            // GetDimensions and every byte offset representable in uint.
+            if (view.kind==Kind::Bvh &&
+                (view.stride!=1 || view.bytes<64 || (desc.Buffer.FirstElement&15) ||
+                 (desc.Buffer.NumElements&15) || desc.Buffer.NumElements>UINT_MAX/4 ||
+                 desc.Shader4ComponentMapping!=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING)) return false;
             // A DwordSrv slot consumed both ways carries one Structured
             // and one UintSrv entry for the same ordinal. The typed entry
             // is checked against the primary descriptor below; the RAW

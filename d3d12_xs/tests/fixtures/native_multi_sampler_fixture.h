@@ -5,16 +5,50 @@
 
 namespace pc_compat::test_fixtures {
 
+// The public SRV/UAV/CBV table has three entries in another space.
+// In the physical table t0,t1,t2,u6,b4 only u6 is used, at ordinal 3.
+inline std::vector<uint8_t> SparseTableImage(uint8_t names=5, UINT space=0, UINT offset=96)
+{
+    const UINT words[]{
+        0xbe850380,0xf40c0202,0xfa000000u|offset,0x7e040d00,0x7e060d01,
+        0x7e080280,0x7e0a02f2,0xbf8cc07f,0xf0201f08,0x00020200,0xbf810000
+    };
+    constexpr UINT code=376;
+    std::vector<UINT> raw((16+code+sizeof(words))/4);
+    raw[0]=0x4d535346; raw[1]=0x101; raw[2]=code+sizeof(words);
+    auto* p=raw.data()+4;
+    p[0]=6;
+    for (UINT i=2;i<24;++i) p[i]=0xdeadbeef;
+    p[24]=112;
+    auto* r=p+28;
+    r[0]=code; r[2]=sizeof(words); r[10]=256; r[12]=356; r[14]=5; r[15]=1;
+    r[20]=7; r[30]=0x80a; r[31]=r[32]=8; r[33]=1;
+    const UINT table[]{
+        3,0,1,0,4, 3,8,1,1,4, 3,16,1,2,4, 3,24,1,6,4, 3,32,1,4,4, 0x303,24,6,4,0x408
+    };
+    std::memcpy(p+64,table,sizeof(table));
+    std::memcpy(p+code/4,words,sizeof(words));
+    const UINT psv[]{0x30565350,88,52,0,0,0,0,0,UINT32_MAX,5,0,0,8,8,1,0,
+                     1,24, 6,space,6,6,2,0};
+    const uint8_t priv[]{
+        0xdc,0xe2,1,0,0,1,0,0, 0x50,0,0x30,0,names,0,0x10,0,0xc0,0x10,0,0x80,0,0,0,0
+    };
+    return AttachComputePriv(AttachComputePsv(PackNativeShader(raw,5),psv),priv);
+}
+
 // The registered root has s3/space4 (clamp), then s3/space3 (border).
 // PSV lists them in the opposite order. Neither the FSSM ordinals nor
 // the address of the scalar tuple identify a host sampler register.
-enum class SamplerLoop { None, Wave32, Wave64, Changed, Aliased, Reordered, Gather, Dictionary };
+enum class SamplerLoop { None, Wave32, Wave64, Changed, Rejoin, RejoinChanged,
+                         Aliased, Reordered, Gather, Dictionary, Rebased };
 inline std::vector<uint8_t> MultiSamplerShader(uint32_t secondSpace=4, uint32_t lastAddress=0x92,
                                                uint32_t secondOrdinal=1, SamplerLoop loop=SamplerLoop::None)
 {
     const bool aliases=loop==SamplerLoop::Aliased;
+    const bool rejoin=loop==SamplerLoop::Rejoin || loop==SamplerLoop::RejoinChanged;
     const bool gather=loop==SamplerLoop::Gather;
-    const bool dictionary=loop==SamplerLoop::Dictionary;
+    const bool rebased=loop==SamplerLoop::Rebased;
+    const bool dictionary=loop==SamplerLoop::Dictionary || rebased;
     const bool reordered=loop==SamplerLoop::Reordered || gather || dictionary;
     std::vector<uint32_t> words{
         0xbe850380,0xf40c0202,0xfa000000,0xf40c0402,0xfa000020,
@@ -47,14 +81,20 @@ inline std::vector<uint8_t> MultiSamplerShader(uint32_t secondSpace=4, uint32_t 
     } else if (loop!=SamplerLoop::None) {
         // The low wave sees y=1 on the first visit. The high wave waits
         // for y=4. Store the iteration count in A and keep sampled B.
-        words.insert(words.end(),{0xbe990380,0xf09c0c08,0x00020602,0xbf8c3f70,
+        words.push_back(0xbe990380);
+        // Reload the address and a zero word on the first pass only.
+        // A different address on just one predecessor invalidates the tuple.
+        if (rejoin) words.insert(words.end(),{0xbf068019,0xbf840002,
+            loop==SamplerLoop::RejoinChanged ? 0xb00001b6u : 0xb0000092u,0xbe830380});
+        words.insert(words.end(),{0xf09c0c08,0x00020602,0xbf8c3f70,
             loop==SamplerLoop::Changed ? 0xb00001b6u : 0xbf800000u,
-            0x81198119,0x7d840219,0xbf86fff9,0x7e0e0c19});
+            0x81198119,0x7d840219,rejoin ? 0xbf86fff5u : 0xbf86fff9u,0x7e0e0c19});
     } else words.insert(words.end(),{0xf09c0c08,0x00020602,0xbf8c3f70});
     words.insert(words.end(),{0xf0201f08,0x00040400,0xbf810000});
     const auto length=UINT(words.size()*sizeof(uint32_t));
     constexpr uint32_t layout=256;
-    const UINT used=layout+(dictionary ? 7u : 4u)*20, code=used+(dictionary ? 5u : 4u)*20;
+    const UINT used=layout+(rebased ? 9u : dictionary ? 7u : 4u)*20;
+    const UINT code=used+(rebased ? 6u : dictionary ? 5u : 4u)*20;
     std::vector<uint32_t> raw((16+code+length)/4);
     raw[0]=0x4d535346;
     raw[1]=0x101;
@@ -66,7 +106,7 @@ inline std::vector<uint8_t> MultiSamplerShader(uint32_t secondSpace=4, uint32_t 
     auto* r=p+28;
     r[0]=code;
     r[2]=length;
-    if (loop==SamplerLoop::Wave32 || loop==SamplerLoop::Changed) r[5]=32;
+    if (loop==SamplerLoop::Wave32 || loop==SamplerLoop::Changed || rejoin) r[5]=32;
     r[10]=layout;
     r[12]=used;
     r[14]=r[15]=4;
@@ -90,7 +130,22 @@ inline std::vector<uint8_t> MultiSamplerShader(uint32_t secondSpace=4, uint32_t 
             5,24, 1,3,3,3,14,0, 1,3,4,4,14,0,
             3,3,7,7,2,0, 3,3,5,5,2,0, 6,3,6,6,2,0
         };
-        return AttachComputePsv(PackNativeShader(raw,5),reflection);
+        if (!rebased) return AttachComputePsv(PackNativeShader(raw,5),reflection);
+        // b10 and the heap occupy s5 and s6. The sampler dictionary
+        // remains separate and has no corresponding public samplers.
+        r[14]=9; r[15]=6; r[30]=0x80e;
+        const UINT arguments[]{0,0,1,10,0x105, 5,0,1,0,6};
+        const UINT constant[]{2,0,10,0,0x10504};
+        std::memcpy(p+layout/4+35,arguments,sizeof(arguments));
+        std::memcpy(p+used/4,tables+35,25*4);
+        std::memcpy(p+used/4+25,constant,sizeof(constant));
+        UINT extended[std::size(reflection)+6]{};
+        std::memcpy(extended,reflection,sizeof(reflection));
+        extended[1]+=24;
+        ++extended[16];
+        const UINT extra[]{2,0,10,10,13,0};
+        std::memcpy(extended+std::size(reflection),extra,sizeof(extra));
+        return AttachNativeFeatures(PackNativeShader(raw,5),extended,0x02000000u);
     }
     const UINT firstOrdinal=aliases || reordered ? 1u : 5u, secondReg=aliases || reordered ? 4u : 3u;
     const uint32_t tables[]{
@@ -107,6 +162,16 @@ inline std::vector<uint8_t> MultiSamplerShader(uint32_t secondSpace=4, uint32_t 
         3,3,7,7,2,0, 6,3,6,6,2,0
     };
     return AttachComputePsv(PackNativeShader(raw,5),reflection);
+}
+
+inline std::vector<uint8_t> RebasedSamplerTable(UINT address=0x92)
+{
+    const uint8_t data[]{
+        0xdc,0xe2,2,0,4,9,0,4, 0x3c,0,0x20,0,0xf4,0x10,0,0xc0,0,0,5,5,
+        0,0,0x11,0x11,1,24,24,32,0xc4, 0,0,0x33,0x13,1,24,24,32,0xc3,
+        0,0,0x22,0x12,1,24,24,32,0xc5, 0,0,0x44,0x14,1,24,24,32,0xc6
+    };
+    return AttachComputePriv(MultiSamplerShader(3,address,0,SamplerLoop::Rebased),data);
 }
 
 template<class Create, class Readback, class Pso, class Stage>
@@ -236,13 +301,14 @@ bool CheckNativeMultiSampler(const Create& create, const Readback& sampleReadbac
         create(MultiSamplerShader(3))!=DXGI_ERROR_UNSUPPORTED || pso ||
         create(MultiSamplerShader(4,0x92,5))!=DXGI_ERROR_UNSUPPORTED || pso ||
         create(MultiSamplerShader(4,0x49))!=DXGI_ERROR_UNSUPPORTED || pso ||
+        create(MultiSamplerShader(4,0x92,1,SamplerLoop::RejoinChanged))!=DXGI_ERROR_UNSUPPORTED || pso ||
         create(MultiSamplerShader(4,0x92,1,SamplerLoop::Changed))!=DXGI_ERROR_UNSUPPORTED || pso) return false;
-    for (const auto loop:{SamplerLoop::None,SamplerLoop::Wave32,SamplerLoop::Wave64}) {
+    for (const auto loop:{SamplerLoop::None,SamplerLoop::Wave32,SamplerLoop::Wave64,SamplerLoop::Rejoin}) {
         if (FAILED(create(MultiSamplerShader(4,0x92,1,loop))) || !pso || !sampleReadback(1)) return false;
         bool exact=true;
         for (UINT y=0;y<8;++y) for (UINT x=0;x<8;++x) {
             const auto* clamped=canaries+64*(std::min)(y,3u)+4*(std::min)(x,3u);
-            const float count=loop==SamplerLoop::Wave32 && y>=4 ? 4.f : 1.f;
+            const float count=(loop==SamplerLoop::Wave32 || loop==SamplerLoop::Rejoin) && y>=4 ? 4.f : 1.f;
             const uint32_t expected[]{clamped[0],(x<4 && y<4) ? clamped[1] : 0u,clamped[2],
                 loop==SamplerLoop::None ? clamped[3] : std::bit_cast<uint32_t>(count)};
             const auto* observed=static_cast<const uint8_t*>(mapped)+256*y+16*x;

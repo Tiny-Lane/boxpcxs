@@ -151,6 +151,11 @@ struct GraphicsWaveFlow {
     // same upper bound (including a further whole-wave restriction).
     struct Definition { UINT lane, count; std::bitset<256> words,zeros; UINT shift=UINT_MAX; };
     std::vector<Definition> definitions;
+    // A saved predicate may guard a second producer after the scalar
+    // count has already been scaled. This is a bound on consumers only,
+    // never a reason to replace the predicate itself.
+    struct ScaledCount { UINT count, shift, result; };
+    std::vector<ScaledCount> scaledCounts;
     // A divergent vector bound and its READFIRSTLANE scalar need not
     // describe the same prefix. Keep those definitions separate: only
     // a checked mesh EXP can consume them under their original predicate.
@@ -171,7 +176,21 @@ struct GraphicsWaveFlow {
     // survives only until the next split or a write to either operand.
     using Words=std::bitset<106>;
     struct ConditionalWords {
-        struct Reaching { Words words; std::bitset<256> vectors; };
+        struct Reaching {
+            Words words;
+            std::bitset<256> vectors;
+
+            void Apply(State& state) const
+            {
+                // A flag proves a numeric definition, never a descriptor,
+                // a spilled word, or completion of a pending memory read.
+                if (vectors.any()) for (UINT i=0;i<256;++i)
+                    if (vectors[i] && !state.HasSpill(i)) state.v.set(i);
+                if (words.any()) for (UINT i=0;i<106;++i)
+                    if (words[i] && state.s[i]==compute_detail::rdna::Unknown)
+                        state.s[i]=compute_detail::rdna::Data;
+            }
+        };
         struct Fact { std::bitset<256> flags; Reaching valid; };
         std::array<Fact,2> facts;
         std::array<Reaching,2> vote;
@@ -250,7 +269,7 @@ struct GraphicsWaveFlow {
         size_t depth;
         int tag;
         Scope predicate;
-        bool incoming;
+        size_t entryDepth;
     };
     std::vector<Parked> parked;
     // A half-written pair is valid only within one basic block. The
@@ -896,9 +915,16 @@ struct GraphicsWaveFlow {
                 // inside the prefix. The single restore must now name
                 // the original full EXEC, not the intermediate prefix.
                 const Scope domain=restore.value_or(exec);
-                if (domain.kind==Kind::Prefix && domain.filter==UINT_MAX)
+                if (domain.kind==Kind::Prefix && domain.filter==UINT_MAX) {
                     definitions.push_back({domain.lane,domain.count,e.state.v & ~arm.incoming.v,
                                            e.state.v & e.state.zero,domain.shift});
+                    if (domain.shift!=UINT_MAX) for (const auto& scale:scaledCounts)
+                        if (domain.count==scale.count && domain.shift==scale.shift) {
+                            definitions.back().count=scale.result;
+                            definitions.back().shift=UINT_MAX;
+                            break;
+                        }
+                }
                 if (restore) restore=Scope{Kind::All};
             } else if (arm.sharedRestore) {
                 // The second arm must have closed its own EXECZ at this
@@ -950,24 +976,46 @@ struct GraphicsWaveFlow {
     // EXEC changes still have to reconverge within a single block.
     bool ForwardJump(Emitter& e,size_t target,const char* taken)
     {
-        auto& arm=arms.back();
-        if ((arm.branch!=Branch::Scalar && arm.branch!=Branch::Else) || arm.parent!=exec ||
-            (arms.size()>1 && target>arms[arms.size()-2].end)) return false;
+        // Several scalar tests can skip to the same block. When a
+        // deeper edge skips beyond that block, the enclosing tests
+        // must share its pending PC. Meet only their bypass states;
+        // reaching the deeper test does not imply any bypass ran.
+        size_t first=arms.size()-1;
+        while (first && target>arms[first-1].end) {
+            const auto& inner=arms[first];
+            const auto& outer=arms[first-1];
+            if ((!loops.empty() && first<=loops.back().depth) ||
+                inner.branch!=Branch::Scalar || outer.branch!=Branch::Scalar ||
+                inner.forward || outer.forward || inner.sharedRestore || outer.sharedRestore ||
+                inner.parent!=exec || outer.parent!=exec || inner.end!=outer.end) return false;
+            --first;
+        }
+        const size_t extra=arms.size()-first-1;
+        auto& arm=arms[first];
+        if ((arm.branch!=Branch::Scalar && arm.branch!=Branch::Else) || arm.parent!=exec)
+            return false;
         if (!arm.forward) {
             arm.forward=std::make_unique<Forward>();
             auto& flow=*arm.forward;
-            flow.name=arm.suspended ? MeshNext(arms.size()-1) : "nextBlock"+std::to_string(e.temp++);
+            flow.name=arm.suspended ? MeshNext(first) : "nextBlock"+std::to_string(e.temp++);
             e.body.insert(arm.opening,(arm.suspended ? "" : "uint ")+flow.name+"="+std::to_string(arm.end)+"u;\n");
             flow.pending.emplace(arm.end,Edge{std::move(arm.incoming),arm.masks,arm.uniformAtSplit,
                                               std::move(arm.copies)});
         }
         auto& flow=*arm.forward;
+        while (arms.size()>first+1) {
+            const auto& child=arms.back();
+            if (!flow.Add(child.end,child.incoming,child.masks,child.uniformAtSplit,child.copies))
+                return false;
+            arms.pop_back();
+        }
         if (!flow.Add(target,e.state,masks,localUniform,copied)) return false;
         arm.end=flow.pending.begin()->first;
         flow.fallthrough=taken!=nullptr;
         e.body+=flow.name+"=";
         if (taken) e.body+=std::string(taken)+"?";
         e.body+=std::to_string(target)+(taken ? "u:0u;\n}\n" : "u;\n}\n");
+        for (size_t i=0;i<extra;++i) e.body+="}\n";
         if (taken) e.body+="if("+flow.name+"<="+std::to_string(e.pc)+"u){\n";
         else {
             // An unconditional branch has no fallthrough state. Between
@@ -992,7 +1040,14 @@ struct GraphicsWaveFlow {
         arm.uniformAtSplit=localUniform;
         arm.copies=copied;
         if (arms.size()<2) return;
-        const auto& parent=arms[arms.size()-2];
+        // Plain scalar guards leave EXEC unchanged. An inner guard may
+        // therefore borrow a word from the same EXEC entry, provided no
+        // preceding path wrote it. Every write marks that enclosing arm
+        // even if it occurred under a different scalar test.
+        size_t owner=arms.size()-2;
+        while (owner && arms[owner].branch==Branch::Scalar && !arms[owner].forward &&
+               !arms[owner].sharedRestore && arms[owner].parent==exec) --owner;
+        const auto& parent=arms[owner];
         if (parent.branch!=Branch::Subset && parent.branch!=Branch::Exec) return;
         // A restore in the scalar arm also preserves the original EXEC
         // input on the bypass only if it was intact before the split.
@@ -1109,15 +1164,12 @@ struct GraphicsWaveFlow {
             // participating lane. Empty waves bypass the enclosing arm.
             if (inForward || crosses) return ForwardJump(e,target,kind==0xbf86 ? "!mask[106]" : "mask[106]");
             OpenScalarArm(e,target);
-            // The bypass keeps the original state. On fallthrough the
-            // proven flag supplies only numeric definitions. A sparse
-            // VGPR still needs a full write before ordinary vector use.
-            const auto& implied=vote[kind==0xbf86];
-            if (implied.vectors.any()) for (UINT i=0;i<256;++i)
-                if (implied.vectors[i] && !e.state.HasSpill(i)) e.state.v.set(i);
-            for (UINT i=0;i<106;++i)
-                if (implied.words[i] && e.state.s[i]==compute_detail::rdna::Unknown)
-                    e.state.s[i]=compute_detail::rdna::Data;
+            // The taken edge may skip a load precisely because a prior
+            // arm already populated its destination. Keep each proof on
+            // the corresponding edge until the ordinary join intersects
+            // it with definitions and pending loads from the other path.
+            vote[kind==0xbf87].Apply(arms.back().incoming);
+            vote[kind==0xbf86].Apply(e.state);
             e.body+=kind==0xbf86 ? "if(mask[106]){\n" : "if(!mask[106]){\n";
         } else if (kind==0xbf84 || kind==0xbf85) {
             if (!e.state.scc || !e.state.uniformScc || NullPath() ||
@@ -1312,6 +1364,9 @@ struct GraphicsWaveFlow {
         clobber(exec);
         for (auto& s:masks) clobber(s);
         std::erase_if(definitions,[&](const Definition& d){return hit(d.count) || hit(d.shift);});
+        std::erase_if(scaledCounts,[&](const ScaledCount& s){
+            return hit(s.count) || hit(s.shift) || hit(s.result);
+        });
         std::erase_if(guardedExports,[&](const GuardedExport& d){return hit(d.domain.count);});
     }
 
@@ -1406,15 +1461,49 @@ struct GraphicsWaveFlow {
         if (count) Invalidate(dst,count,false);
     }
 
+    // VADDR may alias VDATA. Capture address agreement before the normal
+    // MIMG decoder overwrites it. Only a fixed, read-only SRV can prove
+    // that all selected invocations obtain the same texel.
+    bool UniformImageLoad(const Emitter& e,UINT op,UINT arg) const
+    {
+        if (e.waveSize!=64 || (!Selected() && (!Full() || e.masked)) || !loops.empty() || partition ||
+            (op&~0x00040f3au)!=0xf0001000 || (arg&0x3fe00000)) return false;
+        const UINT base=((arg>>16)&31)*4;
+        if (base+8>106 || e.state.s[base]<0 || e.state.s[base]%8) return false;
+        const UINT view=static_cast<UINT>(e.state.s[base])/8;
+        if (view>=e.out.views.size()) return false;
+        for (const auto& shape:compute_detail::imageShapes) {
+            if (shape.dim!=((op>>3)&7) || shape.srv!=e.out.views[view].kind) continue;
+            const UINT count=(arg&0x40000000) ? (shape.coords+1)/2 : shape.coords+((op>>18)&1);
+            const bool nsa=(op&2)!=0;
+            UINT extra=0;
+            if (nsa && !compute_detail::ReadPod(e.code,e.pc*4+4,extra)) return false;
+            for (UINT i=0;i<count;++i) {
+                const UINT src=nsa && i ? (extra>>(8*(i-1)))&255 : (arg&255)+i;
+                if (src>=256 || !UniformWord(e,256+src)) return false;
+            }
+            return true;
+        }
+        return false;
+    }
+
     bool ImageInstruction(Emitter& e,UINT op)
     {
         // Capture VDATA before Image consumes any NSA words. A store
         // or non-returning atomic reads VDATA (requiring retirement)
         // and does not publish a new vector result.
         UINT arg=0;
-        if (!compute_detail::ReadPod(e.code,e.pc*4,arg) || !e.Instruction(op) || !e.valid)
-            return false;
-        InvalidatePublished(e.state,(arg>>8)&255);
+        if (!compute_detail::ReadPod(e.code,e.pc*4,arg)) return false;
+        const bool same=UniformImageLoad(e,op,arg);
+        if (!e.Instruction(op) || !e.valid) return false;
+        const UINT data=(arg>>8)&255;
+        InvalidatePublished(e.state,data);
+        // The checked decoder has now published the precise DMASK/D16
+        // span. Availability still requires the ordinary VM wait.
+        if (same) for (UINT i=data;i<256 && e.state.pendingBuffer[i]==1;++i) {
+            if (Full()) e.state.uniform.set(i);
+            else localUniform.set(i);
+        }
         return true;
     }
 
@@ -1761,6 +1850,10 @@ struct GraphicsWaveFlow {
             (kind>=0x1a0 && kind<=0x1a5) || kind==0x1a7 || kind==0x1aa || kind==0x1ab ||
             kind==0x1ae || kind==0x1b3 || (kind>=0x1b5 && kind<=0x1bb)) return true;
         if (!same(b)) return false;
+        // MAD/FMA MK and AK carry a literal factor or addend after the
+        // two register operands. Only the registers can vary by lane.
+        if (kind==0x120 || kind==0x121 || kind==0x12c || kind==0x12d)
+            return !ext && a!=255;
         if (kind==0x101) {
             const UINT pred=ext ? (arg>>18)&511 : 106;
             return e.IsPredicate(pred) && predicate(pred);
@@ -1783,6 +1876,48 @@ struct GraphicsWaveFlow {
         return Selected() && UniformAlu(e,op,
             [&](UINT src){return UniformWord(e,src);},
             [&](UINT pred){return masks[pred].Scalar() || ActiveUniform(masks[pred]);});
+    }
+
+    // A pair may be borrowed across several nested guards. Record the
+    // last guard whose entry already differs, considering both halves.
+    // A later restore must preserve that earlier write in its owner.
+    size_t PairEntryDepth(UINT reg) const
+    {
+        size_t depth=arms.size();
+        while (depth && !arms[depth-1].scalarWrites[reg] &&
+               !arms[depth-1].scalarWrites[reg+1]) --depth;
+        return depth;
+    }
+
+    void RestorePair(UINT reg,size_t depth)
+    {
+        for (size_t i=depth;i<arms.size();++i)
+            arms[i].scalarWrites.reset(reg).reset(reg+1);
+    }
+
+    // S_MOV_B64 can save a predicate around a loop that borrows its
+    // SGPRs for scalar memory. Only the identical unbroken pair may
+    // restore it. Invalidate kills either copied half on every write.
+    void TrackPredicateCopy(const Emitter& e,UINT dst,UINT src)
+    {
+        if (arms.empty() || !loops.empty() || dst>=106 || src>=106 || dst==src ||
+            !e.IsPredicate(src) || !e.IsPredicate(dst)) return;
+        auto& arm=arms.back();
+        const bool scalar=arm.branch==Branch::Scalar && !arm.forward && !arm.sharedRestore;
+        if (!scalar && arm.branch!=Branch::Subset && arm.branch!=Branch::Exec) return;
+        const bool alias=scalar || arm.scalarWrites[src] || arm.scalarWrites[src+1];
+        const UINT origin=alias ? arm.entryWord[src] : src+1;
+        if (!origin || !(origin&1) || origin>=106 ||
+            arm.incoming.s[origin-1]!=compute_detail::rdna::Predicate ||
+            arm.incoming.s[origin]!=compute_detail::rdna::Predicate ||
+            (alias && (arm.entryWord[src+1]!=origin+1 ||
+                       arm.entryDepth[src]!=arm.entryDepth[src+1]))) return;
+        const auto depth=origin==src+1 ? PairEntryDepth(src) : arm.entryDepth[src];
+        for (UINT i=0;i<2;++i) {
+            arm.entryWord[dst+i]=uint8_t(origin+i);
+            arm.entryDepth[dst+i]=uint8_t(depth);
+        }
+        if (origin==dst+1) RestorePair(dst,depth);
     }
 
     // Scalar moves in an EXECZ region can temporarily reuse a parent
@@ -1859,9 +1994,8 @@ struct GraphicsWaveFlow {
             // neither SGPR was overwritten. Never synthesize a ballot.
             UINT id=predicate ? saving[pair] : 0;
             if (!id) {
-                const bool incoming=predicate && !arms.empty() &&
-                    !arms.back().scalarWrites[pair] && !arms.back().scalarWrites[pair+1];
-                parked.push_back({predicate ? pair : reg,exec,arms.size(),tag,masks[pair],incoming});
+                parked.push_back({predicate ? pair : reg,exec,arms.size(),tag,masks[pair],
+                                  predicate ? PairEntryDepth(pair) : arms.size()});
                 id=static_cast<UINT>(parked.size());
                 if (predicate) saving[pair]=id;
                 if (!descriptor) {
@@ -1902,11 +2036,7 @@ struct GraphicsWaveFlow {
             // provenance cannot follow an arbitrary spill interval.
             if (value.predicate.count==UINT_MAX && value.predicate.filter==UINT_MAX)
                 masks[pair]=value.predicate;
-            if (value.incoming && value.source==pair) {
-                // Both the bypass and restored arm retain the entry pair.
-                arms.back().scalarWrites.reset(pair);
-                arms.back().scalarWrites.reset(pair+1);
-            }
+            if (value.source==pair) RestorePair(pair,value.entryDepth);
         } else if (value.tag>=0) {
             e.state.s[reg]=value.tag;
             e.state.descriptorDefined[reg]=e.pc;
@@ -2006,11 +2136,15 @@ struct GraphicsWaveFlow {
         // even if the left shift wrapped. A later regular prefix can
         // therefore consume every word defined by this wider producer.
         // Both operands still name the versions used by the comparison.
-        if (!vertex && Full() && !Open() && tag==0x11e && dst<106 && a<106 && b<106)
+        if (!vertex && Full() && !Open() && tag==0x11e && dst<106 && a<106 && b<106) {
             for (auto& def:definitions) if (def.count==a && def.shift==b) {
                 def.count=dst;
                 def.shift=UINT_MAX;
             }
+            if (dst!=a && dst!=b && std::any_of(masks.begin(),masks.end(),[&](const Scope& mask) {
+                    return mask.kind==Kind::Prefix && mask.count==a && mask.shift==b;
+                })) scaledCounts.push_back({a,b,dst});
+        }
         if (head==0xd761 || head==0xd760) return ParkLane(e,op);
         if ((op&0xfe01ff00)==0x7e000200 && a<106 &&
             e.state.s[a]>=compute_detail::rdna::HeapSampler &&
@@ -2071,6 +2205,7 @@ struct GraphicsWaveFlow {
             }
             if (dst>106 || !e.Instruction(op)) return false;
             masks[dst]=src;
+            TrackPredicateCopy(e,dst,a);
             return true;
         }
         if (!Full() && arms.empty() && head!=0xbf8c && head!=0xbf80 && op!=0xbf810000 &&
@@ -2198,18 +2333,20 @@ struct GraphicsWaveFlow {
                 // Let Vector validate the extension and apply selectors.
                 // No plain lane or whole-word proof survives a selector.
                 Scope scope=(sdwa || (kind&16)) ? Scope{} : CompareScope(e,kind,arg,ext);
-                if (!sdwa && !ext && !vertex && Full() && !Open() && kind==0xd4 &&
-                    shiftedLane<256 && laneShift<106 && (arg&511)<106)
+                // CMP into a saved predicate and CMPX directly into EXEC
+                // have the same unsigned prefix. The former still needs a
+                // validated EXEC intersection before it guards any work.
+                if (!vertex && Full() && !Open() && (kind==0xc4 || kind==0xd4) &&
+                    shiftedLane<256 && laneShift<106 && (arg&511)<106 &&
+                    (kind==0xd4 || (pred!=(laneShift&~1u) && pred!=(arg&510))))
                     scope={Kind::Prefix,shiftedLane,arg&511,UINT_MAX,e.pc,laneShift};
-                if (!sdwa && !vertex && Full() && laneCompare) {
+                if (!vertex && Full() && laneCompare) {
                     const UINT lane=(arg>>9)&255, count=arg&511;
-                    if (!ext || (!(op&0xff00) && !(arg>>18) && (arg&0x20000))) {
-                        if ((kind==0xd2 || kind==0xc2) && count==128)
-                            scope={Kind::First,lane};
-                        if ((kind==0xd4 || kind==0xc4) &&
-                            (count<106 || (count>=129 && count<=192)))
-                            scope={Kind::Prefix,lane,count,UINT_MAX,e.pc};
-                    }
+                    if ((kind==0xd2 || kind==0xc2) && count==128)
+                        scope={Kind::First,lane};
+                    if ((kind==0xd4 || kind==0xc4) &&
+                        (count<106 || (count>=129 && count<=192)))
+                        scope={Kind::Prefix,lane,count,UINT_MAX,e.pc};
                 }
                 // The lane may be the left operand of an unsigned LT.
                 // MeshExports proves that the right-hand VGPR still

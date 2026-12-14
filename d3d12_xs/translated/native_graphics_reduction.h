@@ -1,5 +1,6 @@
 #pragma once
 
+#include "native_graphics_flow.h"
 #include "native_graphics_wave.h"
 
 #include <array>
@@ -7,6 +8,73 @@
 #include <map>
 
 namespace pc_compat::native_shader {
+
+// Prove progress independently of scheduling. An unsigned induction
+// variable, incremented exactly once per trip, reaches even a changing
+// limit if that limit has a proven small upper bound. The scalar compare
+// must survive to CBRANCH_SCC0. The normal decoder checks every operand,
+// descriptor and wait, and PixelFlow meets loop-carried definitions.
+inline bool PixelExecution::SelectedCounter(Emitter& e,size_t edge) const
+{
+    if (e.waveSize!=32 || beforeSelect!=Scope::Covered || armPartition!=UINT_MAX ||
+        armSaveEnd || e.state.spills || e.pixelPaths.size()!=flow.arms.size()) return false;
+    for (const auto& arm:flow.arms) if (!arm.selected) return false;
+    for (UINT i=0;i<256;++i) if (e.state.PendingVector(i)) return false;
+    std::bitset<106> written,increment,bounded;
+    bool compared=false;
+    for (size_t pc=e.pc;pc<edge;) {
+        UINT words[2]{};
+        const size_t count=(std::min)(edge-pc,size_t(2));
+        std::memcpy(words,e.code.data()+pc*4,count*4);
+        const auto n=compute_detail::InstructionLength({words,count},0);
+        if (!n || n>count) return false;
+        const UINT op=words[0],a=op&255,b=(op>>8)&255;
+        pc+=n;
+        if (op>>16==0xbf80 || op>>16==0xbf8c || op==0x7e000000) continue;
+        if (!(op>>31) || op>>26==0x35) {
+            // Only single-result VALU operations preserve all SGPRs,
+            // EXEC and SCC. Use the ordinary operand walk to exclude
+            // compares, carry outputs and cross-lane operations.
+            const auto savedPc=e.pc;
+            e.pc=pc-n+1;
+            const auto any=[](UINT){return true;};
+            const bool ok=GraphicsWaveFlow::UniformAlu(e,op,any,any);
+            e.pc=savedPc;
+            if (!ok) return false;
+            continue;
+        }
+        if (op>>16==0xbf09) {
+            UINT limit=0;
+            if (compared || a>=106 || !increment[a] ||
+                !(b<106 ? bounded[b] : InlineBits(b,limit) && limit<=65535)) return false;
+            compared=true;
+            continue;
+        }
+        if (compared) return false;
+        if (op>>26==0x3d) {
+            const UINT kind=(op>>18)&255, dst=(op>>6)&127;
+            if (kind!=2 && kind!=3 && (kind<8 || kind>12)) return false;
+            const UINT width=1u<<(kind>=8 ? kind-8 : kind);
+            if (dst+width>106) return false;
+            for (UINT i=dst;i<dst+width;++i) {
+                if (!CanSave(e,i) || Mask(e,i)!=Scope::Unknown) return false;
+                written.set(i);
+                increment.reset(i);
+                bounded.reset(i);
+            }
+            continue;
+        }
+        const UINT dst=(op>>16)&127, kind=op>>23;
+        if (dst>=106 || (kind!=0x100 && kind!=0x102 && kind!=0x10e && kind!=0x110 &&
+            kind!=0x11e && kind!=0x120 && kind!=0x16f)) return false;
+        UINT shift=0;
+        increment.set(dst,!written[dst] && (kind==0x16f ? (op&65535)==1 :
+            (kind==0x100 || kind==0x102) && ((a==dst && b==129) || (b==dst && a==129))));
+        bounded.set(dst,kind==0x120 && InlineBits(b,shift) && (shift&31)>=16);
+        written.set(dst);
+    }
+    return compared;
+}
 
 // Within a full-EXEC Wave32 interval, each bit denotes one lane of
 // CNDMASK's input. Unsigned min, max and OR are all idempotent, so a
@@ -179,14 +247,30 @@ inline void EmitPixelCollective(PixelExecution::Emitter& e,PixelCollective kind,
     e.body+="if(active)"+e.S(dest)+"=total;}\n";
 }
 
+// SelectedBranch only admits a scalar condition proven uniform on the
+// selected EXEC. Within such an arm WaveActive sees all the contributors
+// of each participating guest wave. QuadRead cannot see a helper on a
+// different edge, so keep WQM collectives in converged code.
+inline bool PixelCollectiveRegion(const PixelExecution::Emitter& e,const PixelExecution& ps,bool quad)
+{
+    if (!ps.flow.Open()) return true;
+    if (quad || !ps.flow.Selected() || !ps.flow.loops.empty() || ps.repeat ||
+        !ps.parents.empty() || ps.armSaveEnd || ps.armPartition!=UINT_MAX ||
+        e.pixelPaths.size()!=ps.flow.arms.size()) return false;
+    for (const auto& arm:ps.flow.arms)
+        if (!arm.selected || e.pc>arm.end || arm.end>ps.join) return false;
+    return true;
+}
+
 inline bool PixelFirstLane(PixelExecution::Emitter& e,PixelExecution& ps,UINT op,UINT src,UINT dst)
 {
     using Scope=PixelExecution::Scope;
     const bool quad=ps.beforeSelect==Scope::Quad || ps.beforeSelect==Scope::LiveQuad;
-    if (e.waveSize!=32 || ps.flow.Open() || ps.drain ||
+    if (e.waveSize!=32 || ps.drain || !PixelCollectiveRegion(e,ps,quad) ||
         (!quad && ps.beforeSelect!=Scope::Covered && ps.beforeSelect!=Scope::Surviving) ||
         !ps.CanSave(e,dst) || !ps.TemporaryWord(e,dst)) return false;
-    if (op>>26==0x35 && ((op&0xff00) || e.Next()!=src)) return false;
+    const auto end=ps.flow.Selected() ? ps.flow.arms.back().end : ps.join;
+    if (op>>26==0x35 && ((op&0xff00) || e.pc>=end || e.Next()!=src)) return false;
     EmitPixelCollective(e,PixelCollective::First,quad,src-256,dst,"active");
     e.state.s[dst]=compute_detail::rdna::Data;
     e.pixelParentPredicates.reset(dst);
@@ -204,7 +288,7 @@ inline bool LowerPixelReduction(PixelExecution::Emitter& e,PixelExecution& ps,UI
     using Scope=PixelExecution::Scope;
     const bool quad=ps.beforeSelect==Scope::Quad || ps.beforeSelect==Scope::LiveQuad;
     if (e.waveSize!=32 || !e.masked || ps.scope!=Scope::Selected || !ps.join ||
-        ps.flow.Open() || ps.drain || !ps.parents.empty() ||
+        ps.drain || !ps.parents.empty() || !PixelCollectiveRegion(e,ps,quad) ||
         (!quad && ps.beforeSelect!=Scope::Covered && ps.beforeSelect!=Scope::Surviving) ||
         !ps.CanSave(e,save) || !ps.TemporaryWord(e,save)) return false;
     const auto start=e.pc;
@@ -218,7 +302,9 @@ inline bool LowerPixelReduction(PixelExecution::Emitter& e,PixelExecution& ps,UI
     bool read=false;
     // Static SCC loops replay each trip through the ordinary decoder.
     // Their latch must stay outside this straight-line region.
-    const auto end=ps.repeat ? (std::min)(ps.join,ps.repeat->edge) : ps.join;
+    auto end=ps.repeat ? (std::min)(ps.join,ps.repeat->edge) : ps.join;
+    // The matching restore must execute on this same scalar edge.
+    if (ps.flow.Selected()) end=(std::min)(end,ps.flow.arms.back().end);
     while (e.pc<end && e.pc<e.code.size()/4) {
         const UINT op=e.Next();
         if (op==(0xbefe0300u|save)) {
@@ -277,7 +363,9 @@ inline bool LowerPixelReduction(PixelExecution::Emitter& e,PixelExecution& ps,UI
                     e.state.HasSpill(i)) return false;
                 e.DefineVector(i,false);
                 e.state.v.reset(i);
+                e.quadSources.reset(i);
                 ps.selectedUniform.reset(i);
+                ps.oppositeUniform.reset(i);
                 ps.incoming.reset(i);
                 ps.firstArm.reset(i);
                 ps.survivorInputs.reset(i);

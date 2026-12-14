@@ -808,10 +808,10 @@ bool Emitter::Vector(UINT op)
                     const UINT index=UINT(it->second)/8;
                     if (index>=out.views.size()) return false;
                     const auto type=out.views[index].kind;
-                    if ((!graphicsStage && type==Kind::BufferUav) ||
-                        (type!=Kind::None && std::any_of(imageShapes.begin(),imageShapes.end(),
-                        [type](const auto& image){return type==image.srv || type==image.uav;})))
+                    if (type!=Kind::None && std::any_of(imageShapes.begin(),imageShapes.end(),
+                        [type](const auto& image){return type==image.srv || type==image.uav;}))
                         body+=S(dst)+"="+Bits(index)+";\n";
+                    else BufferSelector(dst,index);
                 }
                 return true;
             }
@@ -1494,15 +1494,17 @@ bool Emitter::Vector(UINT op)
         // A pair of first-active broadcasts reinstates a code-relative
         // address only when both halves came from the same carry chain.
         // Do not promote its numeric offset into a GLOBAL_LOAD bound.
-        if (codeFacts && !selected && state.nonemptyExec) {
+        if (codeFacts && !selected && state.nonemptyExec.depth<=loops.size()) {
             const int id=codeFacts->v[a-256].address;
             if (id>0 && !(dst&1)) {
+                RequireNonempty(state.nonemptyExec);
                 state.s[dst]=FirstCodeLow;
                 state.literals[dst]=UINT(id);
                 state.EditCodeFacts().firstAddress=id;
             } else if (id<0 && (dst&1) && state.s[dst-1]==FirstCodeLow &&
                        !state.pendingScalar[dst-1] && state.literals[dst-1]==UINT(-id) &&
                        codeFacts->firstAddress==-id) {
+                RequireNonempty(state.nonemptyExec);
                 state.s[dst-1]=CodeLow;
                 state.s[dst]=CodeHigh;
                 state.literals[dst-1]=state.literals[dst]=UINT_MAX;

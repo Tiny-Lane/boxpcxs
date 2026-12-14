@@ -20,6 +20,14 @@ using translated_shader_cache::owned_cpp_compute::kMaxNativeSourceBytes;
 using std::to_string;
 using View = translated_shader_cache::NativeView;
 using Kind = View::Kind;
+// Only table descriptors are moved as opaque four-word values. A root
+// SRV instead carries a VA pair and an independently validated control.
+constexpr bool IsBufferDescriptor(Kind type)
+{
+    return type==Kind::Constants || type==Kind::Structured || type==Kind::BufferUav ||
+           type==Kind::UintUav || type==Kind::DwordSrv || type==Kind::UintSrv || type==Kind::Bvh;
+}
+
 // SGPRs can hold a scalar word, a lane predicate, or part of a descriptor. Keep
 // these distinct and intersect definite assignments at each join.
 enum Value : int {
@@ -155,6 +163,9 @@ struct State {
     // Its unique definition, not the current register number, identifies
     // a predicate across reconvergence and later narrowing of EXEC.
     std::array<int,108> wholeMask{}, wordWhen{};
+    // Definition IDs are positive. A saved, complete entry wave is
+    // unconditionally full and must never act as a branch identity.
+    static constexpr int FullMask=-1;
     int vccVote=0, path=0;
     // Nonempty EXEC can be saved in an SGPR and restored later. Depth
     // zero is unconditional. A loop invariant cannot justify a read
@@ -167,7 +178,58 @@ struct State {
         Nonempty Union(Nonempty other) const { return depth<=other.depth ? *this : other; }
     };
     Nonempty nonemptyExec=true;
+    // Unknown EXEC is distinct from a zero mask proven by EXECZ/NZ.
+    bool emptyExec=false;
     std::array<Nonempty,108> nonemptyMasks{};
+    // Exact copies of EXEC can outlive further changes to EXEC. Track
+    // equivalence classes only for code-table shaders. A mask result
+    // A&B or A&~B is contained in every surviving copy of A. If SCC
+    // proves that result nonempty, intersecting it with such a copy
+    // recovers the very same lanes, even when the result overwrote A.
+    struct MaskCopies {
+        using Set=std::bitset<127>;
+        std::vector<Set> groups;
+        Set parents, direct;
+        UINT child=UINT_MAX;
+        bool testsChild=false;
+
+        Set Copies(UINT reg) const
+        {
+            for (const auto& group:groups) if (group[reg]) return group;
+            return Set{}.set(reg);
+        }
+        void Forget(UINT reg)
+        {
+            parents.reset(reg);
+            direct.reset(reg);
+            if (child==reg) { child=UINT_MAX; testsChild=false; }
+            for (auto& group:groups) if (group[reg]) {
+                group.reset(reg);
+                if (group.count()<2) { group=groups.back(); groups.pop_back(); }
+                break;
+            }
+        }
+        // Called after Forget(dst). Copies of a source that is not
+        // already shared form a new two-element class.
+        void Copy(UINT dst, UINT src)
+        {
+            if (dst==src) return;
+            for (auto& group:groups) if (group[src]) { group.set(dst); return; }
+            groups.push_back(Set{}.set(src).set(dst));
+        }
+        void Merge(const MaskCopies& other)
+        {
+            if (child!=other.child) child=UINT_MAX;
+            testsChild=testsChild && other.testsChild && child!=UINT_MAX;
+            parents&=other.parents;
+            direct&=other.direct;
+            if (groups==other.groups) return;
+            std::vector<Set> common;
+            for (const auto& a:groups) for (const auto& b:other.groups)
+                if ((a&b).count()>1) common.push_back(a&b);
+            groups=std::move(common);
+        }
+    } copies;
     void ResolveLoop(size_t depth, Nonempty latch)
     {
         const auto resolve=[&](Nonempty& proof) {
@@ -183,10 +245,13 @@ struct State {
     struct EdgeWords {
         std::bitset<256> zeros;
         std::bitset<108> words;
+        // On this predecessor, EXEC is empty and each marked
+        // predicate has at least one bit set in the guest wave.
+        std::bitset<108> savedWhenEmpty;
     };
     std::array<EdgeWords,2> edges{};
     std::bitset<256> activeZero;
-    std::bitset<108> whenVccFull, whenVccEmpty;
+    std::bitset<108> whenVccFull, whenVccEmpty, whenExecEmpty;
     // A marked SGPR predicate contains every active lane that failed
     // the current VCC comparison. Its other bits can be arbitrary.
     std::bitset<108> coversUnmatched;
@@ -209,13 +274,13 @@ struct State {
         activeZero.reset(dst);
         for (auto& edge:edges) edge.zeros.reset(dst);
     }
-    void NarrowEmptyVcc()
+    void RecoverWords(const std::bitset<108>& available)
     {
-        if (whenVccEmpty.none()) return;
+        if (available.none()) return;
         // Recover only the word's type. A load still in flight keeps
         // its pendingScalar bit until an actual LGKM wait retires it.
         for (UINT i=0;i<106;++i)
-            if (whenVccEmpty[i] && s[i]==Unknown) s[i]=Data;
+            if (available[i] && s[i]==Unknown) s[i]=Data;
     }
     // A live M0 may be a different scalar on different incoming edges.
     // Keep validity separate from a proven compile-time index.
@@ -318,6 +383,7 @@ struct State {
 
     void Merge(const State& other)
     {
+        if (codeFacts) copies.Merge(other.copies);
         if (codeFacts!=other.codeFacts) {
             if (!other.codeFacts) codeFacts.reset();
             else if (codeFacts) EditCodeFacts().Merge(*other.codeFacts);
@@ -330,11 +396,16 @@ struct State {
         // either the zero on one path or the definition on the other.
         ResetVote();
         edges={};
+        whenExecEmpty.reset();
         if (nonemptyExec) edges[0].zeros=activeZero;
         if (other.nonemptyExec) edges[1].zeros=other.activeZero;
         activeZero&=other.activeZero;
         for (size_t i=0;i<s.size();++i) {
             if (wholeMask[i]!=other.wholeMask[i]) wholeMask[i]=0;
+            if (emptyExec && s[i]==Predicate && nonemptyMasks[i])
+                edges[0].savedWhenEmpty.set(i);
+            if (other.emptyExec && other.s[i]==Predicate && other.nonemptyMasks[i])
+                edges[1].savedWhenEmpty.set(i);
             nonemptyMasks[i].Merge(other.nonemptyMasks[i]);
             const int a=s[i]==Unknown ? wordWhen[i] : 0;
             const int b=other.s[i]==Unknown ? other.wordWhen[i] : 0;
@@ -352,6 +423,7 @@ struct State {
         if (path!=other.path) path=0;
         if (vccVote!=other.vccVote) vccVote=0;
         nonemptyExec.Merge(other.nonemptyExec);
+        emptyExec&=other.emptyExec;
         for (size_t i=0; i<s.size(); ++i) {
             // Both edges must supply a whole sampler load. Preserve pending
             // flags until a common wait or matching waits on both paths.
@@ -395,6 +467,16 @@ struct State {
                 literals[i]=(std::max)(literals[i],other.literals[i]);
             if (s[i] == other.s[i] && ((s[i]!=Immediate && s[i]!=LoopInput && s[i]!=FirstCodeLow) ||
                                        literals[i]==other.literals[i])) continue;
+            // A conditional reload of the same literal preserves the
+            // weaker loop proof. Keep arithmetic dynamic and still
+            // require every backedge at a static sampler use. Data
+            // and pending loads never establish a literal identity.
+            if (((s[i]==LoopInput && (other.s[i]==Immediate || other.s[i]==Zero)) ||
+                 (other.s[i]==LoopInput && (s[i]==Immediate || s[i]==Zero))) &&
+                !pendingScalar[i] && !other.pendingScalar[i] && literals[i]==other.literals[i]) {
+                s[i]=LoopInput;
+                continue;
+            }
             s[i] = word(s[i]) && word(other.s[i]) ? Data : Unknown;
         }
         // A lane can leave a masked retry loop with a value that the
@@ -451,10 +533,13 @@ struct Emitter {
     // An existing write fixes the UAV's type and arity. Until then,
     // the widest typed read determines the final buffer declaration.
     ViewSet typedWrites;
-    // Record expression bounds in the append-only body. A zero width
-    // denotes an unresolved FORMAT_X that still uses the uint path.
-    struct TypedRead { size_t begin, end; UINT view, width; };
-    std::vector<TypedRead> typedReads;
+    // Defer typed reads and descriptor selectors in source order. Read
+    // width zero is a FORMAT_X that still uses the uint path. A selector
+    // is a zero-length insertion at the defining edge, never at the join.
+    struct TypedUse { size_t begin, end; UINT view, width, selector=UINT_MAX; };
+    std::vector<TypedUse> typedUses;
+    ViewSet joinedTyped;
+    void BufferSelector(UINT dst, UINT index);
     std::string body;
     size_t pc = 0;
     bool valid = true, reachable = true, guarded = false, hasStore = false, reduces = false;
@@ -537,6 +622,9 @@ struct Emitter {
         // Newly promoted constants, distinct from LoopInput words
         // inherited through an enclosing loop or an earlier sibling.
         std::bitset<108> literalInputs;
+        bool enteredNonempty=false, requiresNonempty=false;
+        State::MaskCopies::Set execCopies;
+        bool requiresCopies=false;
     };
     std::vector<Loop> loops;
     bool runtimeLoop = false, firstActive = false;
@@ -675,6 +763,20 @@ struct Emitter {
     std::string ScalarWord(UINT src, UINT literal=0);
     std::string NumericWord(UINT src, UINT literal, UINT needed=UINT_MAX);
     bool OnlyTerminalTargets() const;
+    // A complete address broadcast can depend on the active loop's
+    // EXEC invariant. A join retains the maximum dependency depth, so
+    // require every enclosing invariant through that depth as well.
+    void RequireNonempty(State::Nonempty proof)
+    {
+        if (proof.depth>loops.size()) { valid=false; return; }
+        for (size_t i=0;i<proof.depth;++i) loops[i].requiresNonempty=true;
+    }
+    // An LDS producer and consumer in opposite halves of the same
+    // guest wave need the join rendezvous even on a uniform branch.
+    bool NeedsLdsJoin() const
+    {
+        return localWords && threads<=waveSize && (!program.resources || threads>32);
+    }
     bool CloseLoop(size_t target, UINT kind);
     bool FoldScalarLoop(size_t edge);
     bool OpenLoop(size_t target);
@@ -717,10 +819,12 @@ struct Emitter {
             return;
         }
         state.nonemptyMasks[reg]=proof;
+        for (auto& edge:state.edges) edge.savedWhenEmpty.reset(reg);
         state.coversUnmatched.reset(reg);
         state.matchedMasks.reset(reg);
         if (pixelShader && reg<pixelParentPredicates.size()) pixelParentPredicates.reset(reg);
         if (state.codeFacts) {
+            state.copies.Forget(reg);
             auto& facts=state.EditCodeFacts();
             facts.noCarry.reset(reg);
             facts.carries[reg]={};
@@ -737,11 +841,21 @@ struct Emitter {
     }
     void SaveExecIndexBounds(UINT reg)
     {
-        if (!graphicsStage && state.codeFacts) state.EditCodeFacts().indices.CopyExec(reg);
+        // A tail wave has absent bits. Subsequent scalar mask logic
+        // could set those bits, so it does not prove an identity for AND.
+        if (!graphicsStage && !masked && threads && waveSize && !(threads%waveSize))
+            state.wholeMask[reg]=State::FullMask;
+        if (!graphicsStage && state.codeFacts) {
+            state.EditCodeFacts().indices.CopyExec(reg);
+            state.copies.Copy(reg,126);
+        }
     }
     void WriteExec(bool subset=false, State::Nonempty proof=false,
                    UINT source=UINT_MAX, UINT intersect=UINT_MAX)
     {
+        if (state.codeFacts) state.copies.Forget(126);
+        if (!graphicsStage && state.codeFacts && intersect==UINT_MAX && IsPredicate(source))
+            state.copies.Copy(126,source);
         // Never recover an index using a numeric or partial SGPR in
         // place of the original mask. Either operand can bound AND.
         if (!subset && state.codeFacts && !state.codeFacts->indices.splits.empty() &&
@@ -766,6 +880,8 @@ struct Emitter {
         }
         masked=true;
         state.nonemptyExec=proof;
+        state.emptyExec=false;
+        state.whenExecEmpty.reset();
         state.activeZero.reset();
         state.edges={};
         state.ResetVote();
@@ -786,7 +902,9 @@ struct Emitter {
     void DefineMaskOperation(UINT dst, UINT kind, UINT a, UINT b)
     {
         const auto full=[&](UINT src) { return src==193 || (src==126 && !masked); };
-        const auto identity=[&](UINT src) { return IsPredicate(src) ? state.wholeMask[src] : 0; };
+        const auto identity=[&](UINT src) {
+            return IsPredicate(src) && state.wholeMask[src]>0 ? state.wholeMask[src] : 0;
+        };
         int mask=0, vote=0;
         if ((kind|1u)==11 && ((full(a) && b==128) || (full(b) && a==128))) {
             mask=vote=static_cast<int>(++temp);
@@ -818,7 +936,22 @@ struct Emitter {
         }
         State::Nonempty proof;
         if ((kind|1u)==17) proof=NonemptySource(a).Union(NonemptySource(b));
+        State::MaskCopies::Set parents;
+        if (!graphicsStage && state.codeFacts && ((kind|1u)==15 || (kind|1u)==21)) {
+            if (a==126 || IsPredicate(a)) parents=state.copies.Copies(a);
+            if ((kind|1u)==15 && (b==126 || IsPredicate(b))) parents|=state.copies.Copies(b);
+        }
         DefinePredicate(dst,proof);
+        if (parents.reset(dst).any()) {
+            state.copies.child=dst;
+            state.copies.parents=parents;
+            // A direct operand is a parent by construction on this
+            // iteration, independent of any saved EXEC equality.
+            state.copies.direct.reset();
+            if (a<127 && parents[a]) state.copies.direct.set(a);
+            if ((kind|1u)==15 && b<127 && parents[b]) state.copies.direct.set(b);
+            state.copies.testsChild=true;
+        }
         state.wholeMask[dst]=mask;
         if (dst==106) {
             state.vccVote=vote;

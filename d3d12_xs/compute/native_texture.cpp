@@ -296,8 +296,9 @@ static std::string MipGather(const std::string& texture, const std::string& xy,
     return "float4("+tap(0,1)+","+tap(1,1)+","+tap(1,0)+","+tap(0,0)+")";
 }
 
-// A 3D gradient pair plus XYZ and a LOD clamp takes ten addresses. NSA
-// keeps the first VGPR in VADDR and packs the rest low byte first.
+// A 3D gradient pair plus XYZ and a LOD clamp takes ten addresses,
+// a resource-relative BVH test eleven. NSA keeps the first VGPR in
+// VADDR and packs the rest low byte first.
 struct ImageAddress {
     UINT first, nsa;
     std::array<UINT,3> extra{};
@@ -312,7 +313,7 @@ struct ImageAddress {
         if (!nsa) return first+count<=256;
         // Do not eat an instruction as an extra address word, or accept
         // a nonzero padding byte as part of a shorter operand list.
-        if (count<2 || count>10 || nsa!=(count+2)/4) return false;
+        if (count<2 || count>11 || nsa!=(count+2)/4) return false;
         const UINT tail=(count-1)%4;
         return !tail || !(extra[nsa-1]>>(8*tail));
     }
@@ -441,7 +442,7 @@ bool Emitter::SampleImage(UINT op, UINT arg, const ImageShape& shape,
         (quadSample && threads%4) || (compare && ((!flat && !array) || channel!=1)) ||
         (gather && !flat && (!array || explicitGather)) ||
         (packed && !query && ((!flat && !array && !cube) || compare || explicitGather)) ||
-        (quadInputs && (!pixelShader || query || compareImplicit)) ||
+        (quadInputs && (!pixelShader || compareImplicit)) ||
         ss>102) return false;
     if (direct) {
         // Validate all eight words, including any clobber after SMEM.
@@ -470,6 +471,11 @@ bool Emitter::SampleImage(UINT op, UINT arg, const ImageShape& shape,
     const bool joinedSampler=state.s[ss]==JoinedSampler;
     const bool heapSampler=dynamicSampler || rootSampler || joinedSampler ||
         (state.s[ss]>=HeapSampler && state.s[ss]<RootWord);
+    // GET_LOD has no explicit-gradient form. A partial quad can evaluate
+    // the query before EXEC only with a static SRV and sampler. Descriptor
+    // and SelectSampler still validate every word and the root contract.
+    const bool quadQuery=query && quadInputs;
+    if (quadQuery && (direct || joined || heapSampler)) return false;
     if (heapSampler && (explicitGather || (state.s[ss]-HeapSampler)%4)) return false;
     // All four words must name the same live slot or prove an inline
     // state on every path. Mixed or partly overwritten tuples are invalid.
@@ -591,17 +597,26 @@ bool Emitter::SampleImage(UINT op, UINT arg, const ImageShape& shape,
     // A direct heap access branches on the per-lane texture tag even
     // with a static sampler. Obtain gradients before that branch too.
     const bool pixelGrad=pixelShader && quadSample && (quadInputs || dynamicSampler || direct || joined);
+    // All spatial components must be available in one execution domain.
+    // A scalar arm retaining whole quads can use its own definitions.
+    // Otherwise gradients need all corners at the enclosing split.
+    const auto defined=[&](const std::bitset<256>& sources) {
+        for (UINT i=0;i<components;++i) {
+            // A16 still reserves a complete word for the leading bias.
+            const UINT reg=address.Source(first+(packed ? i/2 : i))-256;
+            if (!sources[reg]) return false;
+        }
+        return true;
+    };
+    if (quadQuery && !defined(*quadInputs)) return false;
     std::string computeGradients;
     if (pixelGrad) {
         // A narrowed EXEC still sees the other lanes' retained VGPR bits
         // for implicit derivatives. Read only proven whole-quad inputs
         // before the active branch. No helper forms an inactive handle.
-        const bool split=quadSplit!=std::string::npos;
-        if (quadInputs || split) for (UINT i=0;i<components;++i) {
-            // A16 still reserves a complete word for the leading bias.
-            const UINT reg=address.Source(first+(packed ? i/2 : i))-256;
-            if (!(split ? quadSources : *quadInputs)[reg]) return false;
-        }
+        const bool local=quadInputs && defined(*quadInputs);
+        const bool split=!local && quadSplit!=std::string::npos;
+        if (split ? !defined(quadSources) : (quadInputs && !local)) return false;
         const auto type=components==1 ? std::string("float") : "float"+to_string(components);
         const auto spatial=array ? "float2("+component(0)+","+component(1)+")" : coords;
         if (split) {
@@ -630,7 +645,10 @@ bool Emitter::SampleImage(UINT op, UINT arg, const ImageShape& shape,
     // Preserve the existing sampler declaration order (and compiler
     // input identity) when no dynamic guard can split the quad.
     if (dynamicSampler) body+=computeGradients;
-    if (quadInputs || dynamicSampler) body+="if(active){";
+    // CalculateLevelOfDetail needs every corner. PublishImage uses Put
+    // to preserve the old destination on lanes outside the guest EXEC.
+    const bool guard=(quadInputs && !quadQuery) || dynamicSampler;
+    if (guard) body+="if(active){";
     if (dynamicSampler) {
         const UINT required=(compare ? 2u : 1u)|(gather ? 4u : 0u);
         // Inactive lanes must not form a handle, including on a
@@ -730,7 +748,7 @@ bool Emitter::SampleImage(UINT op, UINT arg, const ImageShape& shape,
               "0xf3000000u|(("+S(ss)+">>4)&0xffffffu),prev);";
         body+=pixelShader ? "}discard;}" : "jump=~0u;}";
     }
-    if (quadInputs || dynamicSampler) body+="}";
+    if (guard) body+="}";
     body+="}\n";
     if ((dynamicSampler || direct) && !graphicsStage) {
         // Park a faulting lane without returning before any LDS barriers.
@@ -865,9 +883,49 @@ static bool AtomicSurface(Emitter& e, UINT op, UINT arg, const ImageAddress& add
     return e.valid;
 }
 
+// Resource-relative IMAGE_BVH_INTERSECT_RAY. As in LARP intersect,
+// the pointer carries a node kind and a 64-byte record index. A guest
+// VA or a 64-bit node reference needs a different address space.
+static bool IntersectNode(Emitter& e, UINT op, UINT arg)
+{
+    // Require R128, UNORM, all four return words and full-width inputs.
+    // Only NSA changes the encoding of this operation.
+    const UINT dst=(arg>>8)&255, base=((arg>>16)&31)*4;
+    if (e.graphicsStage || (op&~6u)!=0xf1989f01u || arg>>21 || dst>252) return false;
+    const ImageAddress address{e,op,arg&255};
+    if (!e.valid || !address.Valid(11)) return false;
+    for (UINT i=0;i<4;++i) if (e.state.PendingVector(dst+i)) return false;
+    UINT index=0;
+    if (!e.Descriptor(base,4,Kind::Bvh,index)) return false;
+    std::array<std::string,11> words;
+    for (UINT i=0;i<words.size();++i) words[i]=e.Read(address.Source(i),0);
+    if (!e.valid) return false;
+    const auto triple=[&](UINT i) {
+        return "asfloat(uint3("+words[i]+","+words[i+1]+","+words[i+2]+"))";
+    };
+    e.out.views[index].variableAddress=true;
+    e.out.registerFaults=true;
+    // Snapshot the entire result before VDATA overwrites any input.
+    // A failed access publishes no VGPRs. Park the offending lane
+    // without returning early across group barriers.
+    e.body+="[branch]if(active){uint4 nodeResult;[branch]if(guestNodeChecked(r"+
+        to_string(index)+","+words[0]+",asfloat("+words[1]+"),"+triple(2)+","+
+        triple(5)+","+triple(8)+",nodeResult)){\n";
+    e.PublishLoad(dst,4,"nodeResult",true);
+    e.body+="}else{uint prev;registerFaults.InterlockedCompareExchange(0u,0u,"
+        "0xf7000000u|("+words[0]+"&0xffffffu),prev);jump=~0u;}}\n";
+    e.earlyExit=true;
+    e.EndBlock();
+    return e.valid;
+}
+
 bool Emitter::Image(UINT op, const std::bitset<256>* quadInputs)
 {
     const UINT arg = Next(), data = (arg>>8)&255, addr = arg&255, base = ((arg>>16)&31)*4;
+    // The opcode's high bit lives in bit 0. Neither BVH form has a
+    // texture dimension, so decode before any descriptor or shape test.
+    const UINT mimg=((op>>18)&127)|((op&1)<<7);
+    if (mimg==0xe6 || mimg==0xe7) return IntersectNode(*this,op,arg);
     const auto shape=std::find_if(imageShapes.begin(),imageShapes.end(),
         [op](const auto& image) { return image.dim==((op>>3)&7); });
     if (shape==imageShapes.end()) return false;
