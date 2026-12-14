@@ -28,7 +28,7 @@ enum class PackedCase { Gradient, Clipped, WidthMismatch, ReadPadding, BadClipMa
                         InnerNarrow, InnerNarrowMissing, VoteCmp, VoteCmpOutside,
                         VotePartition, VotePartitionStale, SelectedMode, EscapedMode, ResetMode,
                         ParentVote, ParentVarying, InlineVote, EscapedInlineVote,
-                        GuardLoad, GuardBypass, GuardUnknown, GuardEscape,
+                        UniformPack, VaryingPack, GuardLoad, GuardBypass, GuardUnknown, GuardEscape,
                         ColdTaken, ColdBypass, ColdSecondEntry, ColdLiteral,
                         ArmPartition, ArmPartitionStale, ArmParent, ArmWrongParent,
                         RotatedLoop, RotatedLiteral, SharedElseFirst, SharedElseSecond, SharedElseMissing,
@@ -462,6 +462,12 @@ inline std::vector<uint8_t> PackedVaryingShader(bool vertex,PackedCase mode)
             ps.insert(at,{0xbf068080,0xbf840002});
         }
     }
+    if (!vertex && (mode==PackedCase::UniformPack || mode==PackedCase::VaryingPack)) {
+        // Both halves must agree before the packed word can drive VCC.
+        ps.insert(ps.end()-3,{0xbe940381,0xd711000c,
+                              20u|((mode==PackedCase::UniformPack ? 128u : 260u)<<9),
+                              0x7d841881,0xbf870001,0x7e080280});
+    }
     if (!vertex && mode>=PackedCase::GuardLoad && mode<=PackedCase::GuardEscape) {
         // Only the loaded side defines s20. On the bypass v12==0
         // forces the OR vote regardless of SCC. If the guard is
@@ -651,7 +657,7 @@ inline bool CheckPackedVaryings(void* device,auto create,ID3D12RootSignature* ro
                    Case::VoteCmp,Case::VoteCmpOutside,Case::VotePartition,Case::VotePartitionStale,
                    Case::SelectedMode,Case::EscapedMode,Case::ResetMode,Case::ParentVote,Case::ParentVarying,
                    Case::InlineVote,Case::EscapedInlineVote,
-                   Case::GuardLoad,Case::GuardBypass,Case::GuardUnknown,Case::GuardEscape,
+                   Case::UniformPack,Case::VaryingPack,Case::GuardLoad,Case::GuardBypass,Case::GuardUnknown,Case::GuardEscape,
                    Case::ColdTaken,Case::ColdBypass,Case::ColdSecondEntry,Case::ColdLiteral,
                    Case::ArmPartition,Case::ArmPartitionStale,Case::ArmParent,Case::ArmWrongParent,
                    Case::RotatedLoop,Case::RotatedLiteral,Case::SharedElseFirst,Case::SharedElseSecond,
@@ -671,7 +677,7 @@ inline bool CheckPackedVaryings(void* device,auto create,ID3D12RootSignature* ro
         const bool valid=mode==Case::Gradient || mode==Case::PixelSpill || mode==Case::ModeAgree ||
                          mode==Case::Clipped || mode==Case::InlineVote || kill ||
                          mode==Case::SharedElseFirst || mode==Case::SharedElseSecond ||
-                         mode==Case::GuardLoad || mode==Case::GuardBypass ||
+                         mode==Case::UniformPack || mode==Case::GuardLoad || mode==Case::GuardBypass ||
                          mode==Case::ColdTaken || mode==Case::ColdBypass || mode==Case::ArmPartition || mode==Case::ArmParent ||
                          mode==Case::RotatedLoop || mode==Case::SelectedMode || mode==Case::ResetMode || mode==Case::ParentVote ||
                          mode==Case::Coverage || mode==Case::Complement || mode==Case::DirectArm ||

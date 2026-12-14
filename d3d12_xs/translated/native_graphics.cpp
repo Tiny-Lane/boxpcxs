@@ -881,8 +881,10 @@ bool Lower(Program& program, Stage stage, Bytes container, Bytes psv, std::strin
                     quadLoad=(arg>>8)&255;
             }
         }
+        const UINT uniformWrite=pixel ? execution.UniformWrite(e,op) : UINT_MAX;
         if (!link.AllowsRounding(op) ||
             !RegisterInstruction(e,op,pixel ? &execution : nullptr,partial)) return false;
+        if (uniformWrite!=UINT_MAX) e.state.uniform.set(uniformWrite);
         if (quadLoad!=UINT_MAX) e.state.quadUniform.set(quadLoad);
         if (!e.valid) return false;
         // P1 values are deliberately absent from the definite-assignment

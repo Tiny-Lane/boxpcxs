@@ -12,12 +12,13 @@ bool CheckNativeScalarGap(const Reject& reject, const CheckPair& checkPair, UINT
     // Only the empty vote may read s20. A destructive intersection or
     // a replacement predicate breaks that implication.
     const auto guardedWord=[](bool wave32, bool bypass, UINT combine=0x88080908,
-                              UINT change=0xbf800000) {
+                              UINT change=0xbf800000, UINT condition=0xbf068106,
+                              UINT select=0x8508807e, UINT wait=0xbf8cc07f) {
         const UINT wide=wave32 ? 0u : 0x00800000u;
         return TwoTableProgram({
             0x7e040280,0x7e020285,bypass ? 0xbf069406u : 0xbf068106u,0xbf850004,
-            0xf4200506,0xfa000000,0xbf8cc07f,0x7e0402c1,
-            0x7d8404c1,0xbf068106,0x8508807eu|wide,
+            0xf4200506,0xfa000000,wait,0x7e0402c1,
+            0x7d8404c1,condition,select|wide,
             wave32 ? 0x8909c16au : 0x898ac16au,change,
             wave32 ? combine : 0x88880a08u,0x876a087eu|wide,
             0xbf870002,0x7e000214,0x7e020286,0xe0740000,0x80040000
@@ -28,6 +29,29 @@ bool CheckNativeScalarGap(const Reject& reject, const CheckPair& checkPair, UINT
         !reject(guardedWord(true,true,0x87080908)) ||
         !reject(guardedWord(true,true,0x88080908,0x8709807e)) ||
         !reject(guardedWord(true,true,0x88080908,0x7d840480))) return false;
+
+    // The comparison itself now consumes the conditional word. Its
+    // result is only observable where VCC matched. Test both outcomes
+    // and the bypass, then reject a scalar escape, stale VCC, a missing
+    // wait, or an operation that depends on the missing mask bits.
+    if (!checkPair(guardedWord(true,false,0x88080908,0xbf800000,0xbf071414),canary,6) ||
+        !checkPair(guardedWord(true,false,0x88080809,0xbf800000,0xbf061414),0,5) ||
+        // Test the actual loaded value and swap EXEC/zero on the select.
+        // Equality to zero is false for the table canary, even in wave64.
+        !checkPair(guardedWord(false,false,0x88080908,0xbf800000,0xbf068014),canary,6) ||
+        !checkPair(guardedWord(true,false,0x88080908,0xbf800000,0xbf068014,0x85087e80),0,5) ||
+        !checkPair(guardedWord(false,true,0x88080908,0xbf800000,0xbf068014),0,5) ||
+        // An inline all-ones peer covers the missing bits in both operand orders.
+        !checkPair(guardedWord(true,true,0x8808c108,0xbf800000,0xbf068014),0,5) ||
+        !checkPair(guardedWord(true,false,0x880808c1,0xbf800000,0xbf068014),0,5) ||
+        !reject(guardedWord(true,true,0x88088008,0xbf800000,0xbf068014)) ||
+        // Losing a high word or restoring EXEC invalidates the proof.
+        !reject(guardedWord(false,false,0x88080908,0xbe890380,0xbf068014)) ||
+        !reject(guardedWord(true,false,0x88080908,0xbefe037e,0xbf068014)) ||
+        !reject(guardedWord(true,true,0x88080908,0xbf800000,0xbf068014,0xbf840000)) ||
+        !reject(guardedWord(true,true,0x88080908,0x7d840480,0xbf068014)) ||
+        !reject(guardedWord(true,false,0x88080908,0xbf800000,0xbf068014,0x8508807e,0xbf800000)) ||
+        !reject(guardedWord(true,true,0x87080908,0xbf800000,0xbf068014))) return false;
 
     // S_SUB_U32 is SOP2 kind 1 and S_SUBB_U32 is kind 5, the subtract
     // counterparts of the handled S_ADD_U32/S_ADDC_U32 kinds 0/4. Both

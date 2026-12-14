@@ -18,6 +18,7 @@ struct GraphicsWaveFlow {
         Kind kind=Kind::Unknown;
         UINT lane=UINT_MAX, count=UINT_MAX, filter=UINT_MAX;
         size_t definition=0;
+        UINT shift=UINT_MAX;
         bool operator==(const Scope&) const = default;
         bool Scalar() const { return kind==Kind::All || kind==Kind::Uniform; }
     };
@@ -61,8 +62,8 @@ struct GraphicsWaveFlow {
         // same restore with the identical parent mask.
         bool sharedRestore=false;
         std::unique_ptr<SharedTail> tail;
-        // One-based SGPR at the entry of this predicated arm. A copy
-        // made by a nested arm cannot define an alias in its parent.
+        // One-based SGPR at the entry of this predicated arm. A nested
+        // scalar arm can borrow untouched input identities only locally.
         std::array<uint8_t,106> entryWord{};
     };
     Scope exec{Kind::All};
@@ -72,7 +73,7 @@ struct GraphicsWaveFlow {
     std::unique_ptr<Arm> alternate;
     // A narrowed vertex/primitive producer can be consumed under the
     // same upper bound (including a further whole-wave restriction).
-    struct Definition { UINT lane, count; std::bitset<256> words,zeros; };
+    struct Definition { UINT lane, count; std::bitset<256> words,zeros; UINT shift=UINT_MAX; };
     std::vector<Definition> definitions;
     // A divergent vector bound and its READFIRSTLANE scalar need not
     // describe the same prefix. Keep those definitions separate: only
@@ -84,6 +85,7 @@ struct GraphicsWaveFlow {
     // MeshExports supplies the source version before each instruction.
     // A generic compare with an immediate need not compare a lane ID.
     bool laneCompare=false, firstLaneCompare=false, varyingBound=false;
+    UINT shiftedLane=UINT_MAX, laneShift=UINT_MAX;
     UINT vectorPrefix=UINT_MAX;
     // Full-wave facts live on State. These facts hold on this EXEC
     // only, and intersect across edges selected by a uniform vote.
@@ -193,14 +195,30 @@ struct GraphicsWaveFlow {
 
     // Detect natural SCC/VCC loops at instruction boundaries. An inline
     // literal or NSA extension can have the bit pattern of a back edge.
-    bool LocateLoops(Bytes code)
+    bool LocateLoops(Bytes& code)
     {
         std::vector<UINT> words(code.size()/4);
         if (words.empty() || code.size()%4) return false;
         std::memcpy(words.data(),code.data(),code.size());
+        size_t lastTarget=0;
         for (size_t i=0;i<words.size();) {
             const auto length=compute_detail::InstructionLength(words,i);
             if (!length || length>words.size()-i) return false;
+            // ENDPGM has no fallthrough. The record may include a data
+            // section after it, which must never supply loop latches or
+            // instructions. A jump beyond this exit would instead be a
+            // reachable second region, unsupported by this linear walk.
+            // Keep program.code intact for PC-relative constant reads.
+            if (words[i]==0xbf810000) {
+                if (lastTarget>i) return false;
+                code=code.first((i+length)*4);
+                return true;
+            }
+            const UINT head=words[i]>>16;
+            if (head==0xbf82 || (head>=0xbf84 && head<=0xbf89)) {
+                const auto delta=static_cast<int16_t>(words[i]);
+                if (delta>=0) lastTarget=(std::max)(lastTarget,i+length+size_t(delta));
+            }
             if ((words[i]&0xfffe8000u)==0xbf848000u ||
                 (words[i]&0xfffe8000u)==0xbf868000u) {
                 const size_t back=65536u-(words[i]&65535u);
@@ -314,7 +332,7 @@ struct GraphicsWaveFlow {
     }
     bool Prefix(UINT lane, UINT count) const
     {
-        return exec.kind==Kind::Prefix && exec.lane==lane && exec.count==count;
+        return exec.kind==Kind::Prefix && exec.shift==UINT_MAX && exec.lane==lane && exec.count==count;
     }
     UINT Filter() const { return exec.filter; }
     UINT NullMask() const { return nullMask; }
@@ -404,6 +422,7 @@ struct GraphicsWaveFlow {
     {
         if (narrowing || (!arms.empty() && e.pc>=arms.back().end)) SplitParkedPairs();
         laneCompare=firstLaneCompare=varyingBound=false;
+        shiftedLane=laneShift=UINT_MAX;
         vectorPrefix=UINT_MAX;
         // CMPX alone predicates straight-line vector work, even when no
         // EXECZ skips the empty wave. A matching restore closes this arm.
@@ -534,7 +553,7 @@ struct GraphicsWaveFlow {
                 const Scope domain=restore.value_or(exec);
                 if (domain.kind==Kind::Prefix && domain.filter==UINT_MAX)
                     definitions.push_back({domain.lane,domain.count,e.state.v & ~arm.incoming.v,
-                                           e.state.v & e.state.zero});
+                                           e.state.v & e.state.zero,domain.shift});
                 if (restore) restore=Scope{Kind::All};
             } else if (arm.sharedRestore) {
                 // The second arm must have closed its own EXECZ at this
@@ -602,6 +621,21 @@ struct GraphicsWaveFlow {
                ((Full() && masks[106].Scalar()) || (Selected() && ActiveUniform(masks[106])));
     }
 
+    void OpenScalarArm(Emitter& e,size_t target)
+    {
+        arms.push_back({target,Branch::Scalar,e.state,masks,exec});
+        auto& arm=arms.back();
+        arm.opening=e.body.size();
+        arm.uniformAtSplit=localUniform;
+        if (arms.size()<2) return;
+        const auto& parent=arms[arms.size()-2];
+        if (parent.branch!=Branch::Subset && parent.branch!=Branch::Exec) return;
+        // A restore in the scalar arm also preserves the original EXEC
+        // input on the bypass only if it was intact before the split.
+        for (UINT i=0;i<106;++i)
+            if (!parent.scalarWrites[i]) arm.entryWord[i]=uint8_t(i+1);
+    }
+
     bool Jump(Emitter& e, UINT op)
     {
         SplitParkedPairs();
@@ -664,9 +698,7 @@ struct GraphicsWaveFlow {
             // with this exact EXEC, gives the whole-wave vote to every
             // participating lane. Empty waves bypass the enclosing arm.
             if (inForward || crosses) return ForwardJump(e,target,kind==0xbf86 ? "!mask[106]" : "mask[106]");
-            arms.push_back({target,Branch::Scalar,e.state,masks,exec});
-            arms.back().opening=e.body.size();
-            arms.back().uniformAtSplit=localUniform;
+            OpenScalarArm(e,target);
             // The bypass keeps the original state. On fallthrough the
             // proven flag supplies only numeric definitions. A sparse
             // VGPR still needs a full write before ordinary vector use.
@@ -681,9 +713,7 @@ struct GraphicsWaveFlow {
             if (!e.state.scc || !e.state.uniformScc || NullPath() ||
                 exec.kind==Kind::First || Filter()!=UINT_MAX) return false;
             if (inForward || crosses) return ForwardJump(e,target,kind==0xbf84 ? "!scc" : "scc");
-            arms.push_back({target,Branch::Scalar,e.state,masks,exec});
-            arms.back().opening=e.body.size();
-            arms.back().uniformAtSplit=localUniform;
+            OpenScalarArm(e,target);
             e.body+=kind==0xbf84 ? "if(scc){\n" : "if(!scc){\n";
         } else if (kind==0xbf88) {
             if (crosses) {
@@ -715,7 +745,7 @@ struct GraphicsWaveFlow {
             }
             if (exec.kind==Kind::Prefix)
                 for (const auto& d:definitions)
-                    if (Prefix(d.lane,d.count)) {
+                    if (d.shift==UINT_MAX && Prefix(d.lane,d.count)) {
                         e.state.v|=d.words;
                         e.state.zero|=d.zeros;
                     }
@@ -794,6 +824,8 @@ struct GraphicsWaveFlow {
                 restoring[i]=0;
             }
             for (auto& arm:arms) {
+                if (arm.branch==Branch::Scalar)
+                    for (UINT i=first;i<first+width && i<106;++i) arm.entryWord[i]=0;
                 if (arm.branch==Branch::Exec || arm.branch==Branch::Subset ||
                     arm.branch==Branch::Complement || arm.branch==Branch::Predicated) {
                     if (first==124) arm.writesM0=true;
@@ -837,11 +869,11 @@ struct GraphicsWaveFlow {
         }
         const auto hit=[&](UINT word){return word>=first && word-first<width;};
         const auto clobber=[&](Scope& s) {
-            if (s.kind==Kind::Prefix && s.count<106 && hit(s.count)) s={};
+            if (s.kind==Kind::Prefix && (hit(s.count) || hit(s.shift))) s={};
         };
         clobber(exec);
         for (auto& s:masks) clobber(s);
-        std::erase_if(definitions,[&](const Definition& d){return d.count<106 && hit(d.count);});
+        std::erase_if(definitions,[&](const Definition& d){return hit(d.count) || hit(d.shift);});
         std::erase_if(guardedExports,[&](const GuardedExport& d){return hit(d.domain.count);});
     }
 
@@ -1138,17 +1170,28 @@ struct GraphicsWaveFlow {
         if (arms.empty() || src>=106 || dst>=106 || dst==src ||
             e.state.pendingScalar[src] || e.state.pendingScalar[dst]) return;
         auto& arm=arms.back();
+        const bool scalar=arm.branch==Branch::Scalar && !arm.forward && !arm.sharedRestore &&
+                          arms.size()>=2;
         // Never let a preheader alias certify a different loop trip.
-        if ((arm.branch!=Branch::Subset && arm.branch!=Branch::Exec) ||
+        if ((!scalar && arm.branch!=Branch::Subset && arm.branch!=Branch::Exec) ||
             (!loops.empty() && arms.size()<=loops.back().depth)) return;
         using namespace compute_detail::rdna;
         const int tag=e.state.s[src];
         if (tag!=Data && tag!=Zero && tag!=Immediate && tag!=Aligned16) return;
-        const auto origin=arm.scalarWrites[src] ? arm.entryWord[src] : uint8_t(src+1);
+        const auto origin=scalar || arm.scalarWrites[src] ? arm.entryWord[src] : uint8_t(src+1);
         if (!origin || arm.incoming.s[origin-1]!=tag ||
             (tag==Immediate && arm.incoming.literals[origin-1]!=e.state.literals[src])) return;
         arm.entryWord[dst]=origin;
-        if (origin==dst+1) arm.scalarWrites.reset(dst);
+        if (origin==dst+1) {
+            auto& owner=scalar ? arms[arms.size()-2] : arm;
+            owner.scalarWrites.reset(dst);
+            // The scalar arm borrowed the prefix count, not EXEC itself.
+            // Its exact entry word is now back on both paths. Never
+            // resurrect a filtered or shifted domain from count alone.
+            if (scalar && exec.kind==Kind::Unknown && arm.parent.kind==Kind::Prefix &&
+                arm.parent.count==dst && arm.parent.shift==UINT_MAX &&
+                arm.parent.filter==UINT_MAX) exec=arm.parent;
+        }
     }
 
     bool ParkLane(Emitter& e, UINT op)
@@ -1297,6 +1340,15 @@ struct GraphicsWaveFlow {
         const bool uniformResult=UniformAlu(e,op);
         const auto previousVote=conditional.vote;
         if (!ObserveWrites(e,op)) return false;
+        // lane < (count << shift) implies (lane >> shift) < count,
+        // even if the left shift wrapped. A later regular prefix can
+        // therefore consume every word defined by this wider producer.
+        // Both operands still name the versions used by the comparison.
+        if (!vertex && Full() && !Open() && tag==0x11e && dst<106 && a<106 && b<106)
+            for (auto& def:definitions) if (def.count==a && def.shift==b) {
+                def.count=dst;
+                def.shift=UINT_MAX;
+            }
         if (head==0xd761 || head==0xd760) return ParkLane(e,op);
         if ((op&0xff80ff00)==0xbe800300) TrackScalarCopy(e,dst,a);
         if (uniformResult) localUniform.set(family==0x35 ? op&255 : (op>>17)&255);
@@ -1367,7 +1419,7 @@ struct GraphicsWaveFlow {
                     result={Kind::LocalFlag,UINT_MAX,UINT_MAX,UINT_MAX,exec.definition};
             }
             if (tag==0x10f && Full() && x.kind==Kind::Prefix && y.Scalar() && b<106)
-                result={Kind::Prefix,x.lane,x.count,b,e.pc};
+                result={Kind::Prefix,x.lane,x.count,b,e.pc,x.shift};
             if (tag==0x10f && Full() && x.kind==Kind::First && y.Scalar() && b<106)
                 result={Kind::Prefix,x.lane,129,b,e.pc}; // lane == 0 iff lane < inline 1
             if (tag==0x115 && a==126 && exec.kind==Kind::First && b<106 && y.Scalar())
@@ -1453,6 +1505,9 @@ struct GraphicsWaveFlow {
                 // Let Vector validate the extension and apply selectors.
                 // No plain lane or whole-word proof survives a selector.
                 Scope scope=(sdwa || (kind&16)) ? Scope{} : CompareScope(e,kind,arg,ext);
+                if (!sdwa && !ext && !vertex && Full() && !Open() && kind==0xd4 &&
+                    shiftedLane<256 && laneShift<106 && (arg&511)<106)
+                    scope={Kind::Prefix,shiftedLane,arg&511,UINT_MAX,e.pc,laneShift};
                 if (!sdwa && !vertex && Full() && laneCompare) {
                     const UINT lane=(arg>>9)&255, count=arg&511;
                     if (!ext || (!(op&0xff00) && !(arg>>18) && (arg&0x20000))) {

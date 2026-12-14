@@ -2117,6 +2117,59 @@ struct PixelExecution {
         return parents.empty() ? incoming : parents.front().incoming;
     }
 
+    // Snapshot inputs before a packed result can alias its source.
+    // The caller publishes the fact only after normal decoding succeeds.
+    UINT UniformWrite(const Emitter& e,UINT op) const
+    {
+        const bool load=(op&0xffffc000u)==0xe0300000u;
+        if (!load && (op>>16)!=0xd711 && (op&0xfffff0ffu)!=0xf0800008u) return UINT_MAX;
+        if (join || !parents.empty() || flow.Selected() || !flow.loops.empty() ||
+            scope==Scope::Selected || (e.masked && !Live())) return UINT_MAX;
+        UINT arg=0;
+        if (!compute_detail::ReadPod(e.code,e.pc*4,arg)) return UINT_MAX;
+        if (load) {
+            // A table SRV has one identity for the wave. With no
+            // varying index, offset or scalar bias each lane reads the
+            // same DWORD. UAV loads cannot make this guarantee.
+            const UINT base=((arg>>16)&31)*4, addr=arg&255;
+            if (base>102 || (arg>>24!=128 && arg>>24!=125)) return UINT_MAX;
+            const auto view=UINT(e.state.s[base])/8;
+            if (view>=e.out.views.size() ||
+                e.out.views[view].kind!=compute_detail::rdna::Kind::Structured) return UINT_MAX;
+            const UINT count=std::popcount(op&0x3000u);
+            if (addr+count>256) return UINT_MAX;
+            for (UINT i=0;i<count;++i)
+                if (!e.state.uniform[addr+i]) return UINT_MAX;
+            return (arg>>8)&255;
+        }
+        if (op>>16==0xd711) {
+            const auto same=[&](UINT src) {
+                UINT bits=0;
+                if (src>=256) return e.state.uniform[src-256];
+                return src==255 || InlineBits(src,bits) ||
+                       (src<106 && (e.state.s[src]==compute_detail::rdna::Data ||
+                                    e.state.Constant(src,0,bits)));
+            };
+            return same(arg&511) && same((arg>>9)&511) ? op&255 : UINT_MAX;
+        }
+        // A16 2D implicit sampling consumes exactly one packed UV.
+        // Identical coordinates across complete quads give identical
+        // derivatives. Exclude NSA, TFE, dynamic views and sampler heaps.
+        if ((arg&0xfc000000u)!=0x40000000u || !std::has_single_bit((op>>8)&15u) ||
+            !e.state.uniform[arg&255] || (scope!=Scope::Quad && scope!=Scope::LiveQuad) ||
+            !quadInputs || e.quadSplit!=std::string::npos) return UINT_MAX;
+        const UINT base=((arg>>16)&31)*4, ss=((arg>>21)&31)*4;
+        if (base>98 || ss>102) return UINT_MAX;
+        const UINT index=UINT(e.state.s[base])/8;
+        if (index>=e.out.views.size() ||
+            e.out.views[index].kind!=compute_detail::rdna::Kind::Texture2D) return UINT_MAX;
+        for (UINT i=0;i<4;++i) {
+            UINT bits=0;
+            if (!e.state.Constant(ss+i,0,bits)) return UINT_MAX;
+        }
+        return (arg>>8)&255;
+    }
+
     bool SelectedLoad(Emitter& e, UINT op)
     {
         // Vector image operands and results are EXEC-predicated even
@@ -2165,15 +2218,14 @@ struct PixelExecution {
         }
         // Guard the whole access, including address formation. Stores
         // and atomics must descend from a helper-free EXEC. The shared
-        // image decoder validates the opcode, type and GLC destination.
+        // image and buffer decoders validate the opcode, type and GLC destination.
         const bool buffer=op>>26==0x38 || op>>26==0x3a;
         if (!buffer && !image) return false;
         const auto parent=scope==Scope::Selected ? beforeSelect : scope;
         const bool survivorSubset=scope==Scope::Selected && parent==Scope::LiveQuad &&
             selectedSurvivors && survivors<106 && Mask(e,survivors)==Scope::Surviving &&
             !testSurvivors && !nullPath && !excluded && expanded==UINT_MAX;
-        const bool writable=image &&
-            (parent==Scope::Covered || parent==Scope::Surviving || survivorSubset);
+        const bool writable=parent==Scope::Covered || parent==Scope::Surviving || survivorSubset;
         e.body+="if(active){\n";
         if (!e.Instruction(op) || (e.hasStore && !writable)) return false;
         e.body+="}\n";

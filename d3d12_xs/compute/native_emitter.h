@@ -31,6 +31,9 @@ enum Value : int {
     PayloadLow = -13, PayloadHigh = -14, Table = -64,
     // A numeric SGPR with known zero low nibble, never a descriptor.
     Aligned16 = -15,
+    // Valid on matched VCC lanes only. Never a numeric SGPR or a
+    // whole-wave predicate until a Boolean operation proves every bit.
+    GuardedPredicate = -16,
     HeapBuffer = ImageProgram::maxViews*8, HeapTexture = HeapBuffer+108,
     HeapTextureTail = HeapTexture+108, CodeLow=HeapTextureTail+108, CodeHigh,
     // A numeric low word awaiting a matching READFIRSTLANE of the high
@@ -181,11 +184,17 @@ struct State {
     // A marked SGPR predicate contains every active lane that failed
     // the current VCC comparison. Its other bits can be arbitrary.
     std::bitset<108> coversUnmatched;
+    // A failed match can bypass a scalar load. In that case SCC and
+    // predicates derived from it are valid only on VCC's matching lanes.
+    bool matchedScc=false;
+    std::bitset<108> matchedMasks;
     bool vccSubset=false;
     void ResetVote()
     {
         vccSubset=false;
         coversUnmatched.reset();
+        matchedScc=false;
+        matchedMasks.reset();
         whenVccFull.reset();
         whenVccEmpty.reset();
     }
@@ -618,6 +627,14 @@ struct Emitter {
         return reg<=106 && state.s[reg]==Predicate &&
                (waveSize==32 || (!(reg&1) && state.s[reg+1]==Predicate));
     }
+    // A conditional mask stays tied to the defining VCC comparison.
+    // Its tag alone can survive a join or a write to the other half.
+    bool IsMatchedPredicate(UINT reg) const
+    {
+        return reg<106 && state.s[reg]==GuardedPredicate && state.matchedMasks[reg] &&
+               !state.pendingScalar[reg] && (waveSize==32 || (!(reg&1) &&
+               state.s[reg+1]==GuardedPredicate && !state.pendingScalar[reg+1]));
+    }
     State::Nonempty NonemptySource(UINT src) const
     {
         if (graphicsStage) return false;
@@ -637,6 +654,7 @@ struct Emitter {
         }
         state.nonemptyMasks[reg]=proof;
         state.coversUnmatched.reset(reg);
+        state.matchedMasks.reset(reg);
         if (pixelShader && reg<pixelParentPredicates.size()) pixelParentPredicates.reset(reg);
         if (state.codeFacts) {
             auto& facts=state.EditCodeFacts();

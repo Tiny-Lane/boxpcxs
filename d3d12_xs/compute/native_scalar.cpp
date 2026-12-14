@@ -76,10 +76,37 @@ bool Emitter::ScalarBinary(UINT op)
         (kind==2 || kind==3 || preservesScc || ((a==255 || b==255) &&
             (kind==14 || kind==16 || kind==18 || kind==20)));
     const bool mask32=!numericVcc && waveSize==32 && (kind==10 || kind==14 || kind==16 || kind==18 || kind==20) &&
-        (dst==126 || dst==106 || a==126 || b==126 || IsPredicate(a) || IsPredicate(b));
+        (dst==126 || dst==106 || a==126 || b==126 || IsPredicate(a) || IsPredicate(b) ||
+         // OR with inline -1 has no ordinary mask operand to select the
+         // predicate path, but it covers every undefined bit just as EXEC does.
+         (kind==16 && (IsMatchedPredicate(a) || IsMatchedPredicate(b))));
     if (mask32 || kind==11 || kind==15 || kind==17 || kind==19 || kind==21) {
         if ((dst>106 && dst!=126) || (!mask32 && ((dst&1) || waveSize!=64))) return false;
-        const auto left=PredicateSource(a), right=PredicateSource(b);
+        // A CSELECT on a conditionally defined SCC cannot publish
+        // a complete mask. Both alternatives are clear off EXEC. On
+        // the remaining unmatched lanes the value stays unavailable.
+        if ((kind|1u)==11 && !state.scc && state.matchedScc) {
+            if (dst>=106 || !((a==126 && b==128) || (b==126 && a==128))) return false;
+            DefinePredicate(dst);
+            if (!valid) return false;
+            state.s[dst]=GuardedPredicate;
+            if (waveSize==64) state.s[dst+1]=GuardedPredicate;
+            state.matchedMasks.set(dst);
+            body+="if(mask[106])"+Mask(dst)+"="+(a==126 ? "scc" : "!scc")+";\n";
+            return true;
+        }
+        // OR is independent of the partial operand on every unmatched
+        // active lane iff the peer already covers those lanes. Off EXEC
+        // the CSELECT contributes nothing. Snapshot before aliasing dst.
+        const bool useLeft=IsMatchedPredicate(a), useRight=IsMatchedPredicate(b);
+        const bool partial=useLeft || useRight;
+        if (partial) {
+            const UINT peer=useLeft ? b : a;
+            if ((kind|1u)!=17 || (peer!=126 && peer!=193 &&
+                !(IsPredicate(peer) && state.coversUnmatched[peer]))) return false;
+        }
+        const auto left=useLeft ? Mask(a) : PredicateSource(a);
+        const auto right=useRight ? Mask(b) : PredicateSource(b);
         std::string result;
         if (kind==10 || kind==11) {
             if (!UniformScc()) return false;
@@ -110,7 +137,9 @@ bool Emitter::ScalarBinary(UINT op)
             if (state.codeFacts && bounds!=CodeIndexRange::Bounds{})
                 state.codeFacts->range.predicates[dst]=bounds;
         }
-        body += target+"="+result+";\n";
+        if (partial)
+            body+="if(mask[106])"+target+"="+result+";else "+target+"="+(useLeft ? right : left)+";\n";
+        else body+=target+"="+result+";\n";
         if (kind!=10 && kind!=11) {
             body += "scc="+target+";\n";
             state.scc=true;
@@ -871,7 +900,8 @@ bool Emitter::Instruction(UINT op)
             RequireIdentity(src,1);
             state.s[dst]=state.s[src];
             state.descriptorDefined[dst]=pc;
-        } else if (src<106 && state.s[src]<=ResourceHeap && state.s[src]!=Aligned16)
+        } else if (src<106 && state.s[src]<=ResourceHeap && state.s[src]!=Aligned16 &&
+                   state.s[src]!=GuardedPredicate)
             state.s[dst]=state.s[src];
         else {
             UINT bits = src==255 ? Next() : 0;
@@ -917,13 +947,24 @@ bool Emitter::Instruction(UINT op)
         if (cmpk && a>=106) return false;
         const UINT literal=cmpk ? (signedCompare ? static_cast<UINT>(static_cast<int16_t>(op)) : op&65535)
                                 : (a==255 || b==255 ? Next() : 0);
+        // The zero-edge proof originates in a full-width comparison:
+        // all bits of VCC are clear on the edge missing the word.
+        // Thus any set lane proves the incoming numeric definition.
+        // Do not expose this SCC to a scalar branch or arithmetic.
+        const auto guardedWord=[&](UINT src) {
+            return !graphicsStage && src<106 && state.s[src]==Unknown && state.vccSubset &&
+                   state.whenVccFull[src] && !state.pendingScalar[src];
+        };
+        const bool matched=guardedWord(a) || guardedWord(b);
         const auto operand=[&](UINT src) {
-            const auto word=Read(src,literal);
+            const auto word=guardedWord(src) ? S(src) : Read(src,literal);
             return signedCompare ? "asint("+word+")" : word;
         };
         constexpr const char* tests[]{"==","!=",">",">=","<","<="};
+        if (matched) body+="if(mask[106])";
         body+="scc="+operand(a)+tests[kind%6]+operand(b)+";\n";
-        state.scc=state.uniformScc=true;
+        state.matchedScc=matched;
+        state.scc=state.uniformScc=!matched;
         state.knownScc=-1;
         UINT x=0,y=0;
         if (state.Constant(a,literal,x) && state.Constant(b,literal,y)) {

@@ -1588,7 +1588,7 @@ bool TestScarlettPipelineStream(void* device, const FARPROC* vtable, ID3DBlob* r
         for (auto mode:{MeshCase::Static,MeshCase::Dynamic,MeshCase::Duplicate,MeshCase::NoM0,
                        MeshCase::NoIndices,MeshCase::NoPosition,MeshCase::NullOnly,MeshCase::Unbounded,
                        MeshCase::GuardedCounts,MeshCase::EarlyOverwrite,MeshCase::LooseCounts,MeshCase::VaryingCounts,
-                       MeshCase::ExtraGuard,MeshCase::LooseExtraGuard,
+                       MeshCase::ExtraGuard,MeshCase::LooseExtraGuard,MeshCase::StaleGuard,
                        MeshCase::WaveTailCounts,MeshCase::WaveTailMismatch,MeshCase::PositionOnlyPS,
                        MeshCase::CheckedTail,MeshCase::MissingTail,MeshCase::Bitset,MeshCase::BitsetMask,
                        MeshCase::GuardedPrimitive,MeshCase::WrongPrimitiveGuard,MeshCase::EscapedPrimitive}) {

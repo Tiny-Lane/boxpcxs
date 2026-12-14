@@ -49,7 +49,7 @@ struct MeshExports {
     // depended on its previous contents, even when the number is reused.
     using Emitter=compute_detail::rdna::Emitter;
     enum Tag { None, Wave, Low, Local, Lane, Selected, Shifted, Counts, Complement, Cull,
-               Masked, Positive, FirstWord, RejectMask, RejectFlag, LanePlus, VaryingWord };
+               Masked, Positive, FirstWord, RejectMask, RejectFlag, LanePlus, VaryingWord, ScaledLane };
     struct Fact {
         Tag tag=None;
         UINT v=UINT_MAX,p=UINT_MAX,mask=UINT_MAX;
@@ -249,6 +249,16 @@ struct MeshExports {
             if (tag!=0x160 && tag!=0x10a && tag!=0x10b &&
                 !(tag==0x17d && (b==3 || b==4)) && head!=0xbf80 && head!=0xbf8c)
                 sccLimits={};
+            // SOPK comparisons read the field named SDST and write SCC
+            // only. On the non-rejecting edge an unsigned GT comparison
+            // bounds a count even when the limit exceeds inline literals.
+            if (whole && dst<106 && tag>=0x169 && tag<=0x16e) {
+                const UINT limit=op&65535;
+                if (tag==0x16b) sccLimits.limits[0]={dst,limit,false};
+                if (tag==0x16c && limit) sccLimits.limits[0]={dst,limit-1,false};
+                if ((tag==0x169 && !limit) || (tag==0x16d && limit==1) ||
+                    (tag==0x16e && !limit)) sccLimits.limits[0]={dst,UINT_MAX,true};
+            }
             if (whole && (head==0xbf06 || head==0xbf08 || head==0xbf0a)) {
                 // For "x == 0" and "x > n", a false comparison proves
                 // x is positive and x <= n respectively. Accept swapped
@@ -327,6 +337,9 @@ struct MeshExports {
             const UINT width=varies ? 4u : kind<4 ? kind+1 : widths[kind&3];
             group.Vector(start,varies,width);
             for (UINT i=start;i<start+4 && i<256;++i) vg[i]={};
+        } else if (op>>30==2 && (op>>23)>=0x163 && (op>>23)<=0x16e) {
+            // Do not invalidate the source or its bounds as a write.
+            return true;
         } else if (op>>30==2 && (op>>23)<0x17e) {
             const auto left=a<128 ? sg[a] : Fact{}, right=b<128 ? sg[b] : Fact{};
             Fact result;
@@ -408,6 +421,11 @@ struct MeshExports {
                 // not a lane ID reconstructed later inside the branch.
                 const bool sdwa=!ext && (op&511)==249;
                 flow.laneCompare=!sdwa && vg[((ext ? arg : op)>>9)&255].tag==Lane;
+                const auto& scaled=vg[(op>>9)&255];
+                if (whole && !ext && !sdwa && scaled.tag==ScaledLane) {
+                    flow.shiftedLane=scaled.upper;
+                    flow.laneShift=scaled.v;
+                }
                 if (whole && !ext && (op&511)>=256 && vg[a].tag==Lane) {
                     const auto& bound=vg[(op>>9)&255];
                     flow.firstLaneCompare=bound.tag==FirstWord;
@@ -479,6 +497,10 @@ struct MeshExports {
                 // separate from Lane, which authorizes export prefixes.
                 if ((op&0xfe01ff00)==0x7e000300 && vg[a].tag==Lane)
                     result={LanePlus,UINT_MAX,UINT_MAX,UINT_MAX,0};
+                // Preserve both register identities. A subsequent SGPR
+                // overwrite kills the shift before a prefix can use it.
+                if (op>>25==0x16 && (op&511)<106 && vg[(op>>9)&255].tag==Lane)
+                    result={ScaledLane,a,UINT_MAX,UINT_MAX,(op>>9)&255};
                 if (op>>25==0x25 && (op&511)<255 && e.state.Constant(op&511,0,bits)) {
                     const auto& src=vg[(op>>9)&255];
                     if (src.tag==Lane || src.tag==LanePlus)
