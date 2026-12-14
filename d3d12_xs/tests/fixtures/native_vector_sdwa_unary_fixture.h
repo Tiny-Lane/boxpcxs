@@ -19,6 +19,18 @@ bool CheckNativeSdwaUnary(const Reject& reject, const CheckPair& checkPair, UINT
     };
     if (!checkPair(tableSpill(5),canary,20) || !reject(tableSpill(6))) return false;
 
+    // Overwrite one half of a wave64 predicate. MOV must broadcast
+    // the intact half even after CMPX leaves only lane zero active.
+    const auto splitBroadcast=[](UINT overwrite, UINT lanes=64) {
+        return TwoTableProgram({
+            0xf4200506,0xfa000000,0xbf8cc07f,0xd4c10016,256u|(162u<<9),
+            overwrite,0x7da40080,0x7e000216,0x7e020217,0xe0740000,0x80040000
+        },9,lanes);
+    };
+    if (!checkPair(splitBroadcast(0xbe960306),20,3) ||
+        !checkPair(splitBroadcast(0xbe970306),UINT_MAX,20) ||
+        !reject(splitBroadcast(0xbe960306,32))) return false;
+
     // 1.0 + 2^-52 cannot survive a float intermediate. The literal
     // occupies the high half and the result aliases the paired source.
     const auto doubleAdd=[](UINT src) {

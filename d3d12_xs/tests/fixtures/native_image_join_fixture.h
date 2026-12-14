@@ -8,7 +8,7 @@
 
 namespace pc_compat::test_fixtures {
 
-enum class ImageJoinCase { Valid, MissingWait, WaitLeft, WaitRight, ClobberWord, MixedDimensions,
+enum class ImageJoinCase { Valid, MissingWait, WaitLeft, WaitRight, ClobberWord, MixedDimensions, MissingReadWait,
                            Atomic64, MissingFlag, MissingSfi, MissingVmcnt };
 
 // Root b9 supplies s6. Both arms replace s0:s7, including the original
@@ -19,16 +19,23 @@ inline std::vector<uint8_t> NativeImageJoin(ImageJoinCase mode=ImageJoinCase::Va
     constexpr UINT wait=0xbf8cc07f, nop=0xbf800000;
     const bool clobber=mode==Case::ClobberWord;
     const bool common=mode!=Case::MissingWait && mode!=Case::WaitLeft && mode!=Case::WaitRight;
-    const UINT joined[]{
+    const bool restore=mode==Case::Valid || mode==Case::MissingReadWait;
+    std::vector<UINT> joined{
         0xbe850380,0x7e040d00,0x7e060d01,0x7e080c06, // s5=0, v2:v4=float(x,y,selector)
         0xbf0a8206,0xbf840005,                       // s_cmp_lt_u32 s6,2; branch to u7 if false
         0xf40c0002,0xfa000000,0x7e0a02f2,            // u6, alpha=1
-        mode==Case::WaitLeft ? wait : nop,0xbf820005,
+        mode==Case::WaitLeft ? wait : nop,restore ? 0xbf82000au : 0xbf820005u,
         0xf40c0002,0xfa000020,0x7e0a02f4,            // u7, alpha=2
-        mode==Case::WaitRight || clobber ? wait : nop,
+        mode==Case::WaitRight || clobber || restore ? wait : nop,
         clobber ? 0xbe830380u : nop,                 // s3=0 after the load retires
-        common ? wait : nop,0xf0201f08,0x00000200,0xbf810000
     };
+    // The right arm spills and restores u7's first word through v7[0].
+    // Overwriting s0 with zero would select u6 if only its tag survived.
+    if (restore) joined.insert(joined.end(),{0xd7610007,0x00010000,0xbe800380,0xd7600000,0x00010107});
+    // Read the selected red channel, add it to x, and write the joined
+    // UAV. Different seeds detect a wrong read even with a correct store.
+    joined.insert(joined.end(),{common ? wait : nop,0xf0001108,0x00000600,
+        mode==Case::MissingReadWait ? nop : 0xbf8c3f70u,0x06040506,0xf0201f08,0x00000200,0xbf810000});
     // Load u6 into v4:v5 and read its pre-UMAX value through GLC into
     // v2:v3. Add corresponding DWORDs and issue a second maximum on u7.
     const UINT atomic[]{
@@ -38,7 +45,7 @@ inline std::vector<uint8_t> NativeImageJoin(ImageJoinCase mode=ImageJoinCase::Va
         0x4a040504,0x4a060705,0xf05c1308,0x00040200,0xbf810000
     };
     const bool wide=mode>=Case::Atomic64;
-    const UINT bytes=wide ? sizeof(atomic) : sizeof(joined);
+    const UINT bytes=wide ? sizeof(atomic) : UINT(joined.size()*sizeof(UINT));
     constexpr UINT layout=256, used=layout+60, code=used+60;
     std::vector<uint32_t> raw((16+code+bytes)/4);
     raw[0]=0x4d535346;
@@ -66,7 +73,7 @@ inline std::vector<uint8_t> NativeImageJoin(ImageJoinCase mode=ImageJoinCase::Va
     };
     static_assert(sizeof(tables)==code-layout);
     std::memcpy(p+layout/4,tables,sizeof(tables));
-    std::memcpy(p+code/4,wide ? atomic : joined,bytes);
+    std::memcpy(p+code/4,wide ? atomic : joined.data(),bytes);
     // 3D descriptors have the same eight-word width as 2D descriptors.
     const UINT psv[]{
         0x30565350,136,52,0,0,0,0,0,UINT32_MAX,5,0,0,8,4,1,0,
@@ -83,7 +90,7 @@ bool CheckNativeImageJoin(ID3D12Device* device, CommandQueueFixture& copy, ID3D1
 {
     using Case=ImageJoinCase;
     for (const auto mode:{Case::MissingWait,Case::WaitLeft,Case::WaitRight,
-                         Case::ClobberWord,Case::MixedDimensions,Case::MissingFlag,
+                         Case::ClobberWord,Case::MixedDimensions,Case::MissingReadWait,Case::MissingFlag,
                          Case::MissingSfi,Case::MissingVmcnt}) {
         if ((mode>=Case::Atomic64)!=wide) continue;
         if (reject(NativeImageJoin(mode))) continue;
@@ -153,7 +160,6 @@ bool CheckNativeImageJoin(ID3D12Device* device, CommandQueueFixture& copy, ID3D1
         bool exact=true;
         for (UINT i=0;i<2;++i) for (UINT y=0;y<4;++y) for (UINT x=0;x<8;++x) {
             const UINT offset=256*i+64*y+(wide ? 2 : 4)*x;
-            const float rgba[]{float(x),float(y),float(selector),float(i+1)};
             if (wide && !i) {
                 const UINT64 value=(2ull<<32)|selector;
                 UINT64 before=0,previous=0;
@@ -162,9 +168,14 @@ bool CheckNativeImageJoin(ID3D12Device* device, CommandQueueFixture& copy, ID3D1
                 if (value>before) std::memcpy(&expected[offset],&value,8);
                 const UINT64 combined=(before<<1)&~(1ull<<32);
                 if (combined>previous) std::memcpy(&expected[offset+256],&combined,8);
-            } else if (!wide && i==selected) std::memcpy(expected.data()+offset,rgba,sizeof(rgba));
+            } else if (!wide && i==selected) {
+                float oldRed;
+                std::memcpy(&oldRed,expected.data()+offset,sizeof(oldRed));
+                const float rgba[]{oldRed+float(x),float(y),float(selector),float(i+1)};
+                std::memcpy(expected.data()+offset,rgba,sizeof(rgba));
+            }
             if (std::memcmp(static_cast<const uint8_t*>(mapped)+4*offset,
-                            expected.data()+offset,wide ? 8 : sizeof(rgba))!=0 && exact) {
+                            expected.data()+offset,wide ? sizeof(uint64_t) : 4*sizeof(float))!=0 && exact) {
                 std::fprintf(stderr,"image join selector=%u uav=%u x=%u y=%u mismatch\n",selector,i,x,y);
                 exact=false;
             }

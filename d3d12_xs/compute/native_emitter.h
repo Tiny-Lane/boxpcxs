@@ -178,10 +178,14 @@ struct State {
     std::array<EdgeWords,2> edges{};
     std::bitset<256> activeZero;
     std::bitset<108> whenVccFull, whenVccEmpty;
+    // A marked SGPR predicate contains every active lane that failed
+    // the current VCC comparison. Its other bits can be arbitrary.
+    std::bitset<108> coversUnmatched;
     bool vccSubset=false;
     void ResetVote()
     {
         vccSubset=false;
+        coversUnmatched.reset();
         whenVccFull.reset();
         whenVccEmpty.reset();
     }
@@ -628,6 +632,7 @@ struct Emitter {
             return;
         }
         state.nonemptyMasks[reg]=proof;
+        state.coversUnmatched.reset(reg);
         if (pixelShader && reg<pixelParentPredicates.size()) pixelParentPredicates.reset(reg);
         if (state.codeFacts) {
             auto& facts=state.EditCodeFacts();
@@ -675,10 +680,25 @@ struct Emitter {
             else if (full(b)) mask=vote=identity(a);
             else if (state.nonemptyExec && (a==126 || b==126)) vote=identity(a==126 ? b : a);
         }
-        // EXEC & ~VCC is empty exactly when the incoming VCC covers
-        // EXEC. Save this fact before overwriting an aliased VCC.
+        // A zero result proves VCC covered EXEC whenever the output
+        // contains EXEC & ~VCC. OR can only add bits. AND preserves
+        // the implication if both inputs include every unmatched lane.
+        // Take both facts before an aliased destination is overwritten.
         const bool subtract=(kind|1u)==21 && a==126;
         const auto fullWords=state.whenVccFull;
+        bool covers=false;
+        if (fullWords.any()) {
+            const auto includes=[&](UINT src) {
+                return src==126 || src==193 || (IsPredicate(src) && state.coversUnmatched[src]);
+            };
+            const bool left=includes(a), right=includes(b);
+            switch (kind|1u) {
+            case 11: case 15: covers=left && right; break;
+            case 17: covers=left || right; break;
+            case 19: covers=(left && b==106) || (right && a==106); break;
+            case 21: covers=left && b==106; break;
+            }
+        }
         State::Nonempty proof;
         if ((kind|1u)==17) proof=NonemptySource(a).Union(NonemptySource(b));
         DefinePredicate(dst,proof);
@@ -686,8 +706,8 @@ struct Emitter {
         if (dst==106) {
             state.vccVote=vote;
             state.vccSubset=subtract || ((kind|1u)==15 && (a==126 || b==126));
-            if (subtract && b==106) state.whenVccEmpty=fullWords;
-        }
+            if (covers) state.whenVccEmpty=fullWords;
+        } else if (covers) state.coversUnmatched.set(dst);
     }
     std::string PredicateSource(UINT src);
     bool ScalarBinary(UINT op);

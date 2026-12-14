@@ -747,11 +747,21 @@ bool Emitter::Vector(UINT op)
                 if (!symbolic(it->second)) return false;
                 state.s[dst]=it->second;
                 state.descriptorDefined[dst]=pc;
+                // A static image can be restored on either side of a
+                // branch. Recreate the same compact selector as SMEM,
+                // even if this SGPR last held another descriptor.
+                if (it->second>=0 && !(it->second%8)) {
+                    const UINT index=UINT(it->second)/8;
+                    if (index>=out.views.size()) return false;
+                    const auto type=out.views[index].kind;
+                    if (type!=Kind::None && std::any_of(imageShapes.begin(),imageShapes.end(),
+                        [type](const auto& image){return type==image.srv || type==image.uav;}))
+                        body+=S(dst)+"="+Bits(index)+";\n";
+                }
                 return true;
             }
         }
-        // In graphics only the symbolic restore above is independent of
-        // rasterizer occupancy and guest-to-host wave packing.
+        // Other graphics reads depend on rasterizer occupancy.
         if (graphicsStage) return false;
         // Only the selected lane has been proven numeric for a sparse
         // VGPR. Never expose the whole register through Read or Lanes.
@@ -1028,7 +1038,10 @@ bool Emitter::Vector(UINT op)
         // selects. Reassemble all bits before predicating the destination:
         // lanes outside EXEC still supply their scalar bits. ScalarWord
         // synchronizes both halves of a guest wave64 when necessary.
-        const bool ballot=!graphicsStage && IsPredicate(waveSize==32 ? src : src&~1u) &&
+        // ScalarWord also reconstructs one surviving half after a
+        // DWORD write to its wave64 peer. Require a full guest wave
+        // here: VALU can consume arbitrary bits of either scalar word.
+        const bool ballot=!graphicsStage && src<state.s.size() && state.s[src]==Predicate &&
             threads && waveSize && !(threads%waveSize);
         std::string word = ballot ? ScalarWord(src,literal) : Read(src,literal);
         if (absMask&bit) word = "("+word+"&0x7fffffffu)";

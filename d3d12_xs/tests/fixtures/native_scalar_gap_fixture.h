@@ -7,6 +7,28 @@ namespace pc_compat::test_fixtures {
 template<class Reject, class CheckPair>
 bool CheckNativeScalarGap(const Reject& reject, const CheckPair& checkPair, UINT canary)
 {
+    // The bypass leaves v2 at zero and s20 undefined. Every lane
+    // failing the compare survives XOR, OR and intersection with EXEC.
+    // Only the empty vote may read s20. A destructive intersection or
+    // a replacement predicate breaks that implication.
+    const auto guardedWord=[](bool wave32, bool bypass, UINT combine=0x88080908,
+                              UINT change=0xbf800000) {
+        const UINT wide=wave32 ? 0u : 0x00800000u;
+        return TwoTableProgram({
+            0x7e040280,0x7e020285,bypass ? 0xbf069406u : 0xbf068106u,0xbf850004,
+            0xf4200506,0xfa000000,0xbf8cc07f,0x7e0402c1,
+            0x7d8404c1,0xbf068106,0x8508807eu|wide,
+            wave32 ? 0x8909c16au : 0x898ac16au,change,
+            wave32 ? combine : 0x88880a08u,0x876a087eu|wide,
+            0xbf870002,0x7e000214,0x7e020286,0xe0740000,0x80040000
+        },9,1,0,0,0,1,6,wave32);
+    };
+    if (!checkPair(guardedWord(true,false),canary,6) ||
+        !checkPair(guardedWord(false,true),0,5) ||
+        !reject(guardedWord(true,true,0x87080908)) ||
+        !reject(guardedWord(true,true,0x88080908,0x8709807e)) ||
+        !reject(guardedWord(true,true,0x88080908,0x7d840480))) return false;
+
     // S_SUB_U32 is SOP2 kind 1 and S_SUBB_U32 is kind 5, the subtract
     // counterparts of the handled S_ADD_U32/S_ADDC_U32 kinds 0/4. Both
     // publish the unsigned borrow in SCC; the kind 5 form consumes the

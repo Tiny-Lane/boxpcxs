@@ -389,7 +389,10 @@ Mask pairs saved this way are reconstructed from the two membership
 words before a join with a path that retained the predicate. CNDMASK
 can also select a bit directly from restored numeric words. Wave64
 requires an aligned pair with both halves ready. Replacing one half with
-a numeric DWORD preserves the other half for individual scalar reads.
+a numeric DWORD preserves the other half for individual SALU and VALU
+reads on complete guest waves. A zero mask can prove a prior comparison
+covered EXEC when its bitwise derivation preserves every unmatched lane.
+Replacing the vote or changing EXEC invalidates that implication.
 Reusing a saved EXEC as evidence of active lanes requires agreement on
 every incoming edge, including the loop latch. Masked compute register
 updates use HLSL select to retain inactive lane values without adding
@@ -468,6 +471,11 @@ exposed. A constant ALIGNBIT or ALIGNBYTE shift can read the known
 dimension bits across two words. A dynamic shift requires all input bits.
 Image loads compact the selected channels only after evaluating
 the address. Both images and buffers participate in the ordered VM wait.
+When scalar branches select different table images, every incoming
+descriptor must be complete and every candidate must satisfy the same
+access contract. Loads, stores and explicit-level or gradient samples
+branch on the compact view index. Only the selected access executes.
+Restoring the first descriptor word from a fixed lane restores this index.
 
 The [image shape table](../d3d12_xs/compute/native_image.h) relates PSV
 resource kind to MIMG dimension and coordinate count for 1D, 2D, 3D,

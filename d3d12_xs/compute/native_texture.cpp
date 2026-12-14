@@ -361,6 +361,37 @@ static std::string DirectRead(const ImageShape& shape, const std::string& offset
     return DirectReadBegin(shape,offset)+result+"=asuint("+expression+");}\n";
 }
 
+// All predecessors must supply a complete, retired tuple. A joined tag
+// alone cannot prove a loop-carried choice set, so require a fresh tuple
+// on every path inside the loop. Use the same proof for reads and writes.
+static ViewSet TableImages(Emitter& e, UINT base)
+{
+    const auto choices=e.state.ImageChoices(base);
+    if (choices.none()) return {};
+    for (UINT i=base;i<base+8;++i) if (e.state.pendingScalar[i]) return {};
+    if (e.state.s[base]!=JoinedImage) e.RequireIdentity(base,8);
+    else for (const auto& loop:e.loops)
+        for (UINT i=base;i<base+8;++i) if (e.state.descriptorDefined[i]<=loop.header) return {};
+    return choices;
+}
+
+// Branch around the actual operation, never merge resource handles.
+// The alternatives are exhaustive by State::Merge, so the final arm
+// always reads a proven view. Publish one VMEM result at the join.
+template<class Read>
+static void JoinedRead(Emitter& e, UINT base, const ViewSet& choices,
+                       const std::string& result, const Read& read)
+{
+    e.body+="uint4 "+result+";\n";
+    size_t remaining=choices.count();
+    for (UINT i=0;i<choices.size() && remaining;++i) {
+        if (!choices[i]) continue;
+        if (--remaining) e.body+="[branch]if("+e.S(base)+"=="+e.Bits(i)+")";
+        e.body+="{"+result+"="+read(i)+";}";
+        e.body+=remaining ? "else " : "\n";
+    }
+}
+
 bool Emitter::SampleImage(UINT op, UINT arg, const ImageShape& shape,
                           const std::bitset<256>* quadInputs)
 {
@@ -375,6 +406,8 @@ bool Emitter::SampleImage(UINT op, UINT arg, const ImageShape& shape,
     const bool packed=(arg&0x40000000)!=0, d16=(arg>>31)!=0;
     const bool array=shape.srv==Kind::Texture2DArray, flat=shape.srv==Kind::Texture2D;
     const bool direct=base<106 && state.s[base]==HeapWord(base,0,true);
+    const bool joined=base<106 && state.s[base]==JoinedImage;
+    ViewSet choices;
     // Gather selects one component of four taps. Comparison only reads
     // the first component, with an extra reference VGPR before the UVs.
     const UINT result=gather ? 15u : channel;
@@ -398,6 +431,14 @@ bool Emitter::SampleImage(UINT op, UINT arg, const ImageShape& shape,
         // a static sampler and CLAMP/BORDER addressing. Reuse that
         // contract with the heap handle instead of the table handle.
         if (!HeapImage(base)) return false;
+    } else if (joined) {
+        // Only explicit LOD, explicit gradients or comparison at level
+        // zero can move into a divergent arm without implicit derivatives.
+        if (!zeroLod && opcode!=0xf0900000 && !gradient && opcode!=0xf0bc0000) return false;
+        choices=TableImages(*this,base);
+        if (choices.none()) return false;
+        for (UINT i=0;i<choices.size();++i)
+            if (choices[i] && !UseView(i,shape.srv)) return false;
     } else if (!Descriptor(base,8,shape.srv,index)) return false;
     const bool dynamicSampler=state.s[ss]==DynamicSampler;
     const bool rootSampler=state.s[ss]>=RootSampler && state.s[ss]<DynamicSampler;
@@ -474,7 +515,8 @@ bool Emitter::SampleImage(UINT op, UINT arg, const ImageShape& shape,
                               compare,gather && !explicitGather,slot)) return false;
     const auto sampler=heapSampler ? std::string("liveSampler") : "samp"+to_string(slot);
     const auto name="sampled"+to_string(temp++);
-    const auto texture=direct ? std::string("directImage") : "r"+to_string(index);
+    // Joined reads supply the receiver separately in each arm.
+    const auto texture=direct ? std::string("directImage") : joined ? "" : "r"+to_string(index);
     const ImageAddress address{*this,op,coord};
     const auto operand=[&](UINT i) { return Read(address.Source(i),0); };
     // Offset or depth reference come before the coordinates as a full
@@ -617,6 +659,8 @@ bool Emitter::SampleImage(UINT op, UINT arg, const ImageShape& shape,
             body+="uint4 "+name+"=0u;"+DirectReadBegin(shape,heapAddress)+gatherPrefix+
                   name+"=asuint("+sample+");}\n";
         else body+="uint4 "+name+"=0u;"+DirectRead(shape,heapAddress,name,sample);
+    } else if (joined) {
+        JoinedRead(*this,base,choices,name,[&](UINT i){return "asuint(r"+to_string(i)+sample+")";});
     } else body+="uint4 "+name+"=asuint("+sample+");\n";
     PublishImage(*this,dst,result,d16,name);
     if (dynamicSampler) {
@@ -770,7 +814,6 @@ bool Emitter::Image(UINT op, const std::bitset<256>* quadInputs)
     // VGPR and the array slice in the low half of the second.
     const bool packedArray=packed && shape->srv==Kind::Texture2DArray;
     if (shape->srv==Kind::TextureCube || (packed && shape->coords!=2 && !packedArray)) return false;
-    UINT index = 0;
     const bool mip = (op&0x40000)!=0;
     const ImageAddress address{*this,op,addr};
     const auto operand=[&](UINT i) { return Read(address.Source(i),0); };
@@ -784,16 +827,29 @@ bool Emitter::Image(UINT op, const std::bitset<256>* quadInputs)
     };
     if ((op&~0x00040f3au)==0xf0001000 && !(arg&0x3fe00000)) {
         const UINT mask = (op>>8)&15;
-        const bool srv = shape->srv!=Kind::None && Descriptor(base,8,shape->srv,index);
-        if (!mask || data+ImageWords(mask,d16)>256 ||
-            (!srv && (mip || packedArray || !Descriptor(base,8,shape->uav,index))) || (packed && mip) ||
+        const auto candidates=TableImages(*this,base);
+        if (candidates.none() || !mask || data+ImageWords(mask,d16)>256 || (packed && mip) ||
             !address.Valid(packed ? (shape->coords+1)/2 : shape->coords+mip)) return false;
-        if (!srv) {
+        // A single MIMG load has one address convention. Do not mix
+        // view-relative SRV mip coordinates with a UAV's selected mip.
+        bool srv=false;
+        UINT selected=UINT_MAX;
+        size_t remaining=candidates.count();
+        for (UINT index=0;index<out.views.size() && remaining;++index) {
+            if (!candidates[index]) continue;
+            if (selected==UINT_MAX) {
+                selected=index;
+                srv=out.views[index].kind==shape->srv;
+                if (!srv && (mip || packedArray)) return false;
+            }
+            if (!UseView(index,srv ? shape->srv : shape->uav)) return false;
+            --remaining;
+            if (srv) continue;
             auto& view=out.views[index];
             if (view.atomic64) {
                 // Preserve both DWORDs from a single UAV access. A pair of
                 // independent loads could tear across another lane's UMAX.
-                if (view.kind!=Kind::Surface || mask!=3 || d16) return false;
+                if (view.kind!=Kind::Surface || mask!=3 || d16 || candidates.count()!=1) return false;
                 view.alternateUav=false;
                 imageReads.set(index);
                 const auto name="pair"+to_string(temp++);
@@ -810,6 +866,7 @@ bool Emitter::Image(UINT op, const std::bitset<256>* quadInputs)
             if (d16) halfAccess.set(index);
             view.alternateUav=view.uint4 && !wideReads[index];
         }
+        if (remaining) return false;
         auto coords=position();
         // Load is view-relative. SRVs append a mip (zero for IMAGE_LOAD),
         // while the UAV descriptor already names a single mip.
@@ -818,9 +875,12 @@ bool Emitter::Image(UINT op, const std::bitset<256>* quadInputs)
         const auto name = "texel"+to_string(temp++);
         // Address VGPRs may alias the data destination. Evaluate the
         // complete load once before publishing its packed components.
-        const auto read=srv ? "asuint(r"+to_string(index)+".Load("+coords+"))" :
-                              "readView"+to_string(index)+"("+coords+")";
-        body += "uint4 "+name+"="+read+";\n";
+        const auto read=[&](UINT index) {
+            return srv ? "asuint(r"+to_string(index)+".Load("+coords+"))" :
+                         "readView"+to_string(index)+"("+coords+")";
+        };
+        if (candidates.count()==1) body+="uint4 "+name+"="+read(selected)+";\n";
+        else JoinedRead(*this,base,candidates,name,read);
         PublishImage(*this,data,mask,d16,name);
         return valid;
     }
@@ -830,16 +890,8 @@ bool Emitter::Image(UINT op, const std::bitset<256>* quadInputs)
     const Kind target=shape->uav;
     if ((op&~0x3au)!=0xf0201f00 || (arg&0x3fe00000) || data>(d16 ? 254u : 252u) ||
         !address.Valid(packed ? 1u : shape->coords)) return false;
-    const auto choices=state.ImageChoices(base);
+    const auto choices=TableImages(*this,base);
     if (choices.none()) return false;
-    for (UINT i=base;i<base+8;++i) if (state.pendingScalar[i]) return false;
-    if (choices.count()==1) RequireIdentity(base,8);
-    else {
-        // A carried join would also need a fixed point for the choice
-        // set. Inside loops accept only tuples reloaded on every path.
-        for (const auto& loop:loops)
-            for (UINT i=base;i<base+8;++i) if (state.descriptorDefined[i]<=loop.header) return false;
-    }
     const auto coords=position();
     // A full integer pack is meaningful only through a matching UINT
     // view. The command recorder checks the actual leased UAV format.
