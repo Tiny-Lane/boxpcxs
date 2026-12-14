@@ -203,6 +203,18 @@ struct Emitter {
     bool Preheader(size_t target);
     bool OpenLoop(size_t update, size_t target, UINT instruction, bool induction);
     bool Branch(UINT op);
+    // GFX10 wave32 predicates occupy one SGPR, including odd SGPRs.
+    // Never clobber the independent word next to a saved EXEC mask.
+    bool IsPredicate(UINT reg) const
+    {
+        return reg<=106 && state.s[reg]==Predicate &&
+               (waveSize==32 || (!(reg&1) && state.s[reg+1]==Predicate));
+    }
+    void DefinePredicate(UINT reg)
+    {
+        state.s[reg]=Predicate;
+        if (waveSize==64) state.s[reg+1]=Predicate;
+    }
     std::string PredicateSource(UINT src);
     bool ScalarBinary(UINT op);
     bool Instruction(UINT op);

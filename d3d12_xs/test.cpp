@@ -5834,6 +5834,36 @@ bool RunWideTableGpuReadback(TestRunState& s)
     if (!check(rejectView(storeBufferBytes, 1) && rejectView(0, 1) && rejectView(0, 8),
                "reject wrong stride and truncated raw UAV before submission")) return false;
     std::puts("PASS: physical table remap with raw and structured UAV GPU writes");
+    // The host root remains the PSO's synthesized root. Rebind a separate
+    // guest root at the same physical slot and reject an SRV-only version.
+    {
+        auto original=root;
+        D3D12_DESCRIPTOR_RANGE replacement{D3D12_DESCRIPTOR_RANGE_TYPE_UAV,1,15,3,0};
+        rootParams[0].DescriptorTable={1,&replacement};
+        const auto changeRoot=[&]() {
+            return SUCCEEDED(s.api.serialize(&rootDesc,rootBlob.ReleaseAndGetAddressOf(),nullptr)) &&
+                   SUCCEEDED(titleDevice->CreateRootSignature(0,rootBlob->GetBufferPointer(),
+                       rootBlob->GetBufferSize(),IID_PPV_ARGS(root.ReleaseAndGetAddressOf()))) &&
+                   root.Get()!=original.Get();
+        };
+        if (!check(SUCCEEDED(createStore(ReflectedStore(0x29bc5403,6,3,1,0,6))) && pso && changeRoot(),
+                   "stage a different compatible guest root")) return false;
+        uav.Buffer.NumElements=storeBufferBytes/4;
+        titleDevice->CreateUnorderedAccessView(outBuffer.Get(),nullptr,&uav,slotHandle(kRewriteSlot));
+        if (!runDispatch(kRewriteSlot,0x29bc5403,false)) return false;
+        replacement.RangeType=D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+        if (!check(changeRoot() && SUCCEEDED(allocator->Reset()) &&
+                   SUCCEEDED(list->Reset(allocator.Get(),pso.Get())),"stage incompatible guest root")) return false;
+        setRoot(list.Get(),root.Get());
+        void* heaps[]{heap.Get()};
+        setHeaps(list.Get(),1,heaps);
+        setTable(list.Get(),0,gpuStart+UINT64{kRewriteSlot}*increment);
+        list->Dispatch(1,1,1);
+        if (!check(list->Close()==E_FAIL,"reject an SRV slot supplying a UAV")) return false;
+        root=original;
+        rootParams[0].DescriptorTable={2,ranges};
+    }
+    std::puts("PASS: physical argument validation across guest roots");
     using namespace pc_compat::test_fixtures;
     if (!check(createStore(VolumeShader(2)) == DXGI_ERROR_UNSUPPORTED && !pso &&
                createStore(VolumeShader(4)) == DXGI_ERROR_UNSUPPORTED && !pso &&
@@ -6158,6 +6188,14 @@ bool RunWideTableGpuReadback(TestRunState& s)
         return ok;
     };
     if (!check(CheckNativeVectorRound(createStore,checkPair),"native vector floor and modifiers")) return false;
+    if (!check(createStore(Wave32Predicates(false))==DXGI_ERROR_UNSUPPORTED && !pso &&
+               checkPair(Wave32Predicates(),canaries[0],20),
+               "single-word wave32 predicates and adjacent SGPR preservation")) return false;
+    if (!check(checkPair(BitScanLoop(0x7e027500,0x7e000300),0xc0000000u,30) &&
+               checkPair(BitScanLoop(0x7e027700,0x7e007300),0,2) &&
+               checkPair(BitScanLoop(0x7e027280,0x7e0076c1),UINT_MAX,UINT_MAX) &&
+               createStore(BitScanLoop(0x7e027500,0x7e000300,0x91028002))==DXGI_ERROR_UNSUPPORTED && !pso,
+               "reverse bits, high and low scans, bounded scalar reduction")) return false;
     if (!check(createStore(NativeRawBufferRead(8))==DXGI_ERROR_UNSUPPORTED && !pso &&
                createStore(NativeRawBufferRead(4,0xe0102000u))==DXGI_ERROR_UNSUPPORTED && !pso &&
                SUCCEEDED(createStore(NativeRawBufferRead())) && pso && recordMulti(20,false)==E_NOTIMPL,

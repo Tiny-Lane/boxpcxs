@@ -286,7 +286,7 @@ inline std::vector<uint8_t> TwoTableProgram(std::initializer_list<uint32_t> inst
                                             uint32_t reg=9, uint32_t threads=1,
                                             uint32_t localBytes=0, uint32_t granules=0,
                                             uint32_t heapKind=0, uint32_t rootWords=1,
-                                            uint32_t firstConstant=6)
+                                            uint32_t firstConstant=6, bool wave32=false)
 {
     std::vector<uint32_t> words{
         0xbe880305,0xbe890380,0xbe850380,
@@ -311,6 +311,7 @@ inline std::vector<uint8_t> TwoTableProgram(std::initializer_list<uint32_t> inst
     r[12]=336;
     r[14]=heapKind ? 4 : 3;
     r[15]=3;
+    r[5]=wave32 ? 32u : 0u;
     r[19]=localBytes;
     r[20]=7;
     // COMPUTE_PGM_RSRC2 encodes the user SGPR count in bits 1..5.
@@ -476,6 +477,29 @@ inline std::vector<uint8_t> DirectScalarLoad(UINT setup=0xba80f814, UINT wait=0x
         0xf42c050a,0x0c000000,wait,0x7e000216,0x4a00001c,0x7e020217,
         0xe0740000,0x80040000
     },9,1,0,0,5);
+}
+
+// A wave32 comparison can target s21 without modifying s22. Select the
+// complement twice to isolate lane zero, then restore EXEC from s23.
+inline std::vector<uint8_t> Wave32Predicates(bool wave32=true)
+{
+    return TwoTableProgram({
+        0xf4200506,0xfa000000,0xbf8cc07f,0xbe960306,0xbe97037e,
+        0xd4c20015,0x00020080,0x8a7e157e,0x8a7e7e17,
+        0x7e000214,0x7e020216,0xe0740000,0x80040000,0xbefe0317
+    },9,32,0,0,0,1,6,wave32);
+}
+
+// Halve a scalar from 24 until it is less than 6. The loop runs three
+// times. Reverse the bits of the final value and count from both ends.
+inline std::vector<uint8_t> BitScanLoop(UINT first, UINT second, UINT step=0x91028102)
+{
+    return TwoTableProgram({
+        0xf4200506,0xfa000000,0xbf8cc07f,0xb0020018,
+        step,0xbf048602,0xbf84fffd,
+        0x7e000202,0x7e007100,first,second,
+        0xe0740000,0x80040000
+    });
 }
 
 // A heap-selected Texture2D reports its width both as a descriptor

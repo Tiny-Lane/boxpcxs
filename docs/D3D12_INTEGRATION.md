@@ -311,6 +311,11 @@ counted data, malformed trailers and graphs exceeding these limits. The
 emitter cross-checks how many words it consumed for each instruction.
 DPP8, row shifts, row reversal and 16-lane selection use 32-lane host waves.
 The two halves of a guest wave still exchange through group memory.
+Guest wave32 stores EXEC, VCC and compare results in a single DWORD.
+Odd SGPRs can hold predicates without overwriting adjacent scalar data.
+The scalar evaluator retains constant arithmetic shifts through bounded
+reduction loops. V_BFREV reverses all bits, FFBH counts from the high
+end and FFBL counts from the low end. Empty scans return all ones.
 WRITELANE can save an SGPR in an inactive lane. READLANE reads the
 updated value even if an earlier read cached a snapshot of the VGPR.
 Mask pairs saved this way are reconstructed from the two membership
@@ -324,6 +329,15 @@ For a compact table, check that every declaration maps uniquely into
 the larger reflected set and that a register has actually moved. The
 shader still consumes the full FSSM span from the same root slot.
 Reject an isolated mismatch or a CBV already assigned elsewhere.
+
+The synthesized root belongs to the host PSO. A different guest root
+at dispatch must supply every consumed table and constant DWORD.
+The [recorder](../d3d12_xs/core/d3d12_xs_cmdlist_binding.cpp) checks the
+range type at every used ordinal and the live view on the GPU lease.
+Untranslated PSOs still require matching roots. The failure log identifies
+the compute PSO, bound root and failed slot. The native UAV trace includes
+the actual format, dimension and encoded stride.
+
 Tests verify both
 words after an indexed store, a wrapping index, the old atomic value and
 64 additions with a lane-zero broadcast across two host waves. A resource heap pointer is distinct from a table or sampler pointer.

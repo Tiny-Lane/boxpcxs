@@ -341,7 +341,7 @@ bool Emitter::Vector(UINT op)
         const bool integer = signedInt || (kind&0xe0)==0xc0;
         if ((kind>=32 && !integer) || clamp || scale || (extended && (c || (neg&4) || (absMask&4))) ||
             (integer && (absMask || neg)) ||
-            (update ? (extended && dst!=126) : (dst>106 || (dst&1)))) return false;
+            (update ? (extended && dst!=126) : (dst>106 || (waveSize==64 && (dst&1))))) return false;
         // Float predicates 8..15 are the complements of 7..0,
         // including unordered NaN cases. Negate the ordered test.
         const UINT codeBits=kind&15;
@@ -361,7 +361,7 @@ bool Emitter::Vector(UINT op)
             masked = true;
             body += "active=active&&("+expr+");\n";
         } else {
-            state.s[dst] = state.s[dst+1] = Predicate;
+            DefinePredicate(dst);
             body += Mask(dst)+"=active&&("+expr+");\n";
         }
         return valid;
@@ -387,8 +387,7 @@ bool Emitter::Vector(UINT op)
     switch (kind) {
     case 0x101: {
         const UINT mask = extended ? c : 106;
-        if (mask>106 || (mask&1) || state.s[mask]!=Predicate || state.s[mask+1]!=Predicate ||
-            clamp || (absMask&4) || (neg&4) || scale) return false;
+        if (!IsPredicate(mask) || clamp || (absMask&4) || (neg&4) || scale) return false;
         const auto packed = [&](UINT reg) {
             return reg>=256 ? state.packed[reg-256] : reg==255 || (reg>=128 && reg<=208);
         };
@@ -410,9 +409,23 @@ bool Emitter::Vector(UINT op)
                   "(asint("+first+"),asint("+second+")))";
         Put(dst,expr,true);
         return valid;
-    case 0x1b7:
+    case 0x1b7: case 0x1b8:
         if (absMask || neg || clamp || scale) return false;
-        Put(dst,"~"+first,true);
+        // V_BFREV reverses all 32 bits, including the sign bit. Keep the
+        // operand in integer form when input and destination alias.
+        Put(dst,kind==0x1b8 ? "reversebits("+first+")" : "~"+first,true);
+        return valid;
+    case 0x1b9: case 0x1ba: case 0x1bb:
+        if (absMask || neg || clamp || scale) return false;
+        // FFBH counts from the MSB. firstbithigh returns a bit index
+        // from the LSB and -1 for an empty mask (or all sign bits).
+        if (kind==0x1ba) Put(dst,"asuint(firstbitlow("+first+"))",true);
+        else {
+            const auto index="msb"+to_string(temp++);
+            const auto input=kind==0x1bb ? "asint("+first+")" : first;
+            body+="int "+index+"=firstbithigh("+input+");\n";
+            Put(dst,index+"<0?~0u:31u-uint("+index+")",true);
+        }
         return valid;
     case 0x118:
         if (absMask || neg || clamp || scale || (extended && c)) return false;
@@ -433,7 +446,7 @@ bool Emitter::Vector(UINT op)
     case 0x128: {
         // V_ADD_CO_CI_U32 consumes VCC before writing it. Save both
         // results before overwriting an aliased operand or carry bit.
-        if (extended || state.s[106]!=Predicate || state.s[107]!=Predicate) return false;
+        if (extended || !IsPredicate(106)) return false;
         const auto sum="add"+to_string(temp++);
         body += "uint "+sum+"="+first+"+"+second+"+uint(mask[106]);\n";
         body += "mask[106]=active&&("+sum+"<"+first+"||("+sum+"=="+first+"&&mask[106]));\n";

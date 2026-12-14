@@ -44,7 +44,7 @@ bool Emitter::CloseLoop(size_t target, UINT kind)
         return true;
     }
     if (loops.empty() || target!=loops.back().updatePc ||
-        (vcc ? state.s[106]!=Predicate || state.s[107]!=Predicate : !state.scc)) return false;
+        (vcc ? !IsPredicate(106) : !state.scc)) return false;
     const Loop edge=loops.back();
     const bool predicate=(edge.update>>16)==0x87fe;
     // The loop either removes completed lanes from a saved EXEC or
@@ -174,7 +174,7 @@ bool Emitter::Branch(UINT op)
     std::string test;
     if (kind>=4 && kind<=9) {
         if (kind<6 && !state.scc) return false;
-        if ((kind==6 || kind==7) && (state.s[106]!=Predicate || state.s[107]!=Predicate)) return false;
+        if ((kind==6 || kind==7) && !IsPredicate(106)) return false;
         // Votes must run outside skipped blocks. A group contains
         // independently branching guest waves, but all host lanes must
         // still encounter the same sequence of group barriers.

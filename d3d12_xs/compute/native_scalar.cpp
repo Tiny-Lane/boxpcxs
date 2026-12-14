@@ -7,8 +7,9 @@ std::string Emitter::PredicateSource(UINT src)
     if (src==126) return "active";
     if (src==128) return "false";
     if (src==193) return "true";
-    if (src<=106 && !(src&1) && state.s[src]==Predicate && state.s[src+1]==Predicate)
-        return Mask(src);
+    if (IsPredicate(src)) return Mask(src);
+    if (waveSize==32 && src<106)
+        return "((("+Read(src,0)+">>(lane&31u))&1u)!=0u)";
     if (src<105 && !(src&1) && waveSize==64) {
         // A mask restored by two READLANEs is two scalar DWORDs again.
         // Select its half by guest lane, independent of the host wave size.
@@ -22,19 +23,22 @@ std::string Emitter::PredicateSource(UINT src)
 bool Emitter::ScalarBinary(UINT op)
 {
     const UINT kind=(op>>23)&127, dst=(op>>16)&127, a=op&255, b=(op>>8)&255;
-    if (kind==11 || kind==15 || kind==17 || kind==19 || kind==21) {
-        if ((dst>106 && dst!=126) || (dst&1)) return false;
+    const bool mask32=waveSize==32 && (kind==14 || kind==16 || kind==18 || kind==20) &&
+        (dst==126 || dst==106 || a==126 || b==126 || IsPredicate(a) || IsPredicate(b));
+    if (mask32 || kind==11 || kind==15 || kind==17 || kind==19 || kind==21) {
+        if ((dst>106 && dst!=126) || (!mask32 && ((dst&1) || waveSize!=64))) return false;
         const auto left=PredicateSource(a), right=PredicateSource(b);
         std::string result;
         if (kind==11) {
             if (!state.scc || !state.uniformScc) return false;
             result="scc?"+left+":"+right;
         } else {
-            result=left+(kind==15 ? "&&" : kind==17 ? "||" : kind==19 ? "!=" : "&&!")+right;
+            const UINT op64=kind|1;
+            result=left+(op64==15 ? "&&" : op64==17 ? "||" : op64==19 ? "!=" : "&&!")+right;
         }
         const auto target=dst==126 ? std::string("active") : Mask(dst);
         if (dst==126) masked=true;
-        else state.s[dst]=state.s[dst+1]=Predicate;
+        else DefinePredicate(dst);
         body += target+"="+result+";\n";
         if (kind!=11) {
             body += "scc="+target+";\n";
@@ -74,10 +78,16 @@ bool Emitter::ScalarBinary(UINT op)
     }
     if (kind==34) {
         if (dst>=106) return false;
+        // A reduction halves its active width between group barriers.
+        // Preserve a proven immediate through S_ASHR so the bounded SCC
+        // loop can re-evaluate its comparison on every iteration.
+        UINT input=0, shift=0;
+        const bool known=state.Constant(a,literal,input) && state.Constant(b,literal,shift);
         body+=S(dst)+"=asuint(asint("+left+")>>("+right+"&31u));scc="+S(dst)+"!=0;\n";
-        state.s[dst]=Data;
+        if (known) state.SetConstant(dst,static_cast<UINT>(static_cast<int32_t>(input)>>(shift&31u)));
+        else state.s[dst]=Data;
         state.scc=state.uniformScc=true;
-        state.knownScc=-1;
+        state.knownScc=known ? int(state.literals[dst]!=0) : -1;
         return valid;
     }
     if (kind==10) {
@@ -299,6 +309,19 @@ bool Emitter::Instruction(UINT op)
     }
     if ((op&0xff80ff00)==0xbe800300) {
         const UINT dst = (op>>16)&127, src = op&255;
+        if (waveSize==32 && (src==126 || IsPredicate(src) || dst==106 || dst==126)) {
+            if (dst>106 && dst!=126) return false;
+            const auto value=PredicateSource(src);
+            if (!valid) return false;
+            if (dst==126) {
+                masked=true;
+                body+="active="+value+";\n";
+            } else {
+                DefinePredicate(dst);
+                body+=Mask(dst)+"="+value+";\n";
+            }
+            return true;
+        }
         if (dst==124) {
             UINT bits=0;
             if (!state.Constant(src,src==255 ? Next() : 0,bits)) return false;
