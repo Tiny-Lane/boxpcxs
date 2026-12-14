@@ -6,6 +6,7 @@
 #include "core/translated_gfx/translated_gfx_internal.h"
 #include "core/uma/uma_buffer_refresh.h"
 #include "hwrt/scarlett_hwrt.h"
+#include "hwrt/scarlett_hwrt_test_access.h"
 #include "memory/resource_alias_manager.h"
 #include "memory/scarlett_alias_pool_heap.h"
 #include "memory/scarlett_texture_readback.h"
@@ -8217,14 +8218,16 @@ bool RunMixedUmaTextureAliasOracle(ID3D12Device& device, const char* xmemPath)
     return true;
 }
 
-enum class SharedTextureRebindMode { Initial, Upgrade, UpgradeKept };
+enum class SharedTextureRebindMode { Initial, Upgrade, UpgradeKept, UpgradeThenShare };
 
 bool RunSharedTextureDescriptorRebindOracle(ID3D12Device& device, bool remap = false,
     const char* xmemPath = nullptr, SharedTextureRebindMode mode = SharedTextureRebindMode::Initial)
 {
     const bool upgrade = mode != SharedTextureRebindMode::Initial;
     const bool keptUpgrade = mode == SharedTextureRebindMode::UpgradeKept;
+    const bool upgradeThenShare = mode == SharedTextureRebindMode::UpgradeThenShare;
     CHECK(!keptUpgrade || !remap);
+    CHECK(!upgradeThenShare || remap);
     using Bridge = ScarlettDescriptorBridge;
     auto registry = ScarlettResourceAddressRegistry::Create();
     auto resolver = ScarlettSrvBackingResolver::Create(&device, registry);
@@ -8269,7 +8272,8 @@ bool RunSharedTextureDescriptorRebindOracle(ID3D12Device& device, bool remap = f
     std::memset(bBytes, 0x27, layout.totalSizeBytes);
 
     if (upgrade) {
-        // B matches live A only after a mip upgrade, not at initial insertion.
+        // The clamped B texture is not the full-range candidate; only the
+        // upgraded texture is (A first in existing modes, B first here).
         ScarlettSrvBackingResolver::DeferredUmaTextureDesc view{};
         view.isDeferred = true;
         view.backingBytes = layout.totalSizeBytes;
@@ -8291,8 +8295,10 @@ bool RunSharedTextureDescriptorRebindOracle(ID3D12Device& device, bool remap = f
         ComPtr<ID3D12Resource> full, coarse, upgraded;
         auto& recency = srv_backing::UmaTextureRecencyTracker::Instance();
         recency.UpdateCurrentFrame(recency.CurrentFrame() + 8ull);
-        view.titleAddr = aVa;
-        CHECK(resolver->MaterializeDeferredUmaTextureAndUpload(view, full) == S_OK && full);
+        if (!upgradeThenShare) {
+            view.titleAddr = aVa;
+            CHECK(resolver->MaterializeDeferredUmaTextureAndUpload(view, full) == S_OK && full);
+        }
         view.titleAddr = bVa;
         const auto& fine = layout.mips[0];
         std::memset(static_cast<std::byte*>(bBytes) + fine.offsetBytes, 0, layout.SubresourceBytes(fine));
@@ -8323,6 +8329,12 @@ bool RunSharedTextureDescriptorRebindOracle(ID3D12Device& device, bool remap = f
                   resolver->ResolveUmaTextureByTitleVa(upgraded.Get(), bVa, binding));
             return test_fixtures::VerifyTextureSubresourceU32(queue, upgraded.Get(), 0u, 0x27272727u, "kept fine mip") &&
                    test_fixtures::VerifyTextureSubresourceU32(queue, upgraded.Get(), 1u, 0x4D4D4D4Du, "kept tail mip");
+        }
+        if (upgradeThenShare) {
+            // B upgraded first; A now joins the same indexed full texture by content.
+            view.titleAddr = aVa;
+            CHECK(resolver->MaterializeDeferredUmaTextureAndUpload(view, full) == S_OK && full &&
+                  full.Get() == upgraded.Get());
         }
     }
 
@@ -8415,6 +8427,30 @@ bool RunSharedTextureDescriptorRebindOracle(ID3D12Device& device, bool remap = f
     CHECK(oldResource && oldB && (shared || upgrade));
     if (upgrade) {
         CHECK(test_fixtures::VerifyTextureSubresourceU32(queue, oldB, 1u, 0x27272727u, "B before mutation"));
+    }
+    // Capture B's shared watch before the remap below: the due recheck erases
+    // this binding when it detaches B, and the remap advances the mapping
+    // generation, so neither the entry nor its sampled generation survives
+    // for a later collection. The snapshot is asserted at the end, after the
+    // rebind result, so a missing sampled mapping fails there first.
+    srv_backing::StreamingRecheckEntry bWatchBeforeRemap{};
+    bool haveBWatchBeforeRemap = false;
+    UINT64 bGenerationBeforeRemap = 0ull;
+    if (upgradeThenShare) {
+        auto& watches = srv_backing::UmaStreamingRecheckRegistry::Instance();
+        using Watch = srv_backing::StreamingRecheckEntry;
+        std::vector<Watch> entries;
+        constexpr size_t fullRing = (std::numeric_limits<size_t>::max)();
+        watches.CollectBatch(resolver.get(), fullRing, entries);
+        const auto bWatch = std::find_if(entries.begin(), entries.end(), [&](const Watch& e) {
+            return e.resource == oldB && e.titleAddr == bVa;
+        });
+        if (bWatch != entries.end()) {
+            bWatchBeforeRemap = *bWatch;
+            haveBWatchBeforeRemap = true;
+            bGenerationBeforeRemap =
+                mapped_identity::QueryDirectPhysicalSpan(bVa, layout.totalSizeBytes).mappingGeneration;
+        }
     }
 
     ComPtr<ID3D12Fence> readGate, readDone;
@@ -8553,6 +8589,11 @@ bool RunSharedTextureDescriptorRebindOracle(ID3D12Device& device, bool remap = f
     }
     CHECK(test_fixtures::VerifyTextureSubresourceU32(queue, updated, 0u,
         upgrade && !remap ? 0x27272727u : 0x63636363u, "B mip 0 follows its own written range"));
+    if (upgradeThenShare) {
+        CHECK(shared && haveBWatchBeforeRemap && bWatchBeforeRemap.sharedWriteWatch &&
+              bWatchBeforeRemap.lastProbedXmemGen != 0ull &&
+              bWatchBeforeRemap.lastProbedXmemGen == bGenerationBeforeRemap);
+    }
     return true;
 }
 
@@ -9667,6 +9708,12 @@ std::vector<CaseSpec> BuildCaseRegistry()
         [](SuiteFixtureState& state) {
             return RunSharedTextureDescriptorRebindOracle(*state.device.Get(), true,
                 state.xmemPath.empty() ? nullptr : state.xmemPath.c_str(), SharedTextureRebindMode::Upgrade);
+        }));
+    cases.push_back(makeAlias("shared-texture-upgrade-then-share-remap",
+        "A texture upgraded from a clamped B source is shared by A, then only B follows its own PFN remap",
+        [](SuiteFixtureState& state) {
+            return RunSharedTextureDescriptorRebindOracle(*state.device.Get(), true,
+                state.xmemPath.empty() ? nullptr : state.xmemPath.c_str(), SharedTextureRebindMode::UpgradeThenShare);
         }));
     cases.push_back(makeAlias("mixed-uma-texture-alias", "A peer window with a different tail keeps its own UMA pixels",
         [](SuiteFixtureState& state) {

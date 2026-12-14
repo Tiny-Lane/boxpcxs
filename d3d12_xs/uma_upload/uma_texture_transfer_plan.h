@@ -162,8 +162,8 @@ struct TextureTransferValidation {
         scarlettDesc.SampleDesc.Count > 1u ||
         (nativeDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0u ||
         (scarlettDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0u ||
-        IsDepthOrMultiPlaneFormat(nativeDesc.Format) ||
-        IsDepthOrMultiPlaneFormat(scarlettDesc.Format) ||
+        rdna2::isDepthOrMultiPlaneFormat(nativeDesc.Format) ||
+        rdna2::isDepthOrMultiPlaneFormat(scarlettDesc.Format) ||
         !IsUploadableTextureDestinationHeap(destTexture, requireStrictDeviceHeap)) {
         return DXGI_ERROR_UNSUPPORTED;
     }

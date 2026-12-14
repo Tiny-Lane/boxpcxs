@@ -434,11 +434,6 @@ public:
 
     bool ResolveByNative(ID3D12Resource* native, ResolvedEntry& out, const ResolveOptions& options) noexcept;
 
-    bool LookupByNative(ID3D12Resource* native, ResolvedEntry& out) noexcept
-    {
-        return ResolveByNative(native, out);
-    }
-
     // Cache identity remains unique across registry object address reuse.
     [[nodiscard]] UINT64 RegistryId() const noexcept { return registryId_; }
 

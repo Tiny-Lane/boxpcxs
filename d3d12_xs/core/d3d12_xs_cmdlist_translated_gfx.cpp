@@ -2237,7 +2237,7 @@ try
                         pc_compat::ScarlettResourceAddressRegistry::ResolvedEntry entry{};
                         std::array<uint32_t, 4u> titleData{};
                         if (state.list.resourceRegistry &&
-                            state.list.resourceRegistry->LookupByNative(res.Get(), entry) &&
+                            state.list.resourceRegistry->ResolveByNative(res.Get(), entry) &&
                             entry.baseAddress && off <= entry.backingBytes &&
                             sizeof(titleData) <= entry.backingBytes - off &&
                             entry.baseAddress <= UINT64_MAX - off &&

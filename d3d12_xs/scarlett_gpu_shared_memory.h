@@ -1347,10 +1347,6 @@ public:
     {
         return lastDiagnostics_;
     }
-    [[nodiscard]] bool IsWriteCombined() const noexcept { return lastDiagnostics_.heapIsWriteCombined; }
-    [[nodiscard]] bool IsCpuReadbackSafe() const noexcept { return lastDiagnostics_.cpuReadbackSafe; }
-    [[nodiscard]] bool HasUav() const noexcept { return lastDiagnostics_.hasUav; }
-
     [[nodiscard]] std::array<IUnknown*, 2> SubmissionObjects() const noexcept
     {
         return {heap_.Get(), buffer_.Get()};

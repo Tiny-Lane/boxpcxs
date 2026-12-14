@@ -1,4 +1,5 @@
 #include "scarlett_hwrt.h"
+#include "scarlett_hwrt_test_access.h"
 #include "scarlett_hwrt_triangle_snapshot.h"
 
 #include "../core/binding/root_buffer_range.h"

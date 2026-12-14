@@ -37,17 +37,9 @@ inline constexpr UINT kXboxPrimitiveTopologyLineLoop  = 18u;
 inline constexpr UINT kXboxPrimitiveTopologyQuadList  = 19u;
 inline constexpr UINT kXboxPrimitiveTopologyQuadStrip = 20u;
 
-inline constexpr UINT kXboxPrimitiveTopologyTypeRect  = 19u;
-
 [[nodiscard]] inline constexpr bool IsXboxRectListTopology(D3D_PRIMITIVE_TOPOLOGY topology) noexcept
 {
     return static_cast<UINT>(topology) == kXboxPrimitiveTopologyRectList;
-}
-
-[[nodiscard]] inline constexpr bool IsXboxRectListTopologyType(
-    D3D12_PRIMITIVE_TOPOLOGY_TYPE topologyType) noexcept
-{
-    return static_cast<UINT>(topologyType) == kXboxPrimitiveTopologyTypeRect;
 }
 
 // Translates an Xbox IA runtime topology to Desktop D3D12 when a RECTLIST
@@ -181,10 +173,6 @@ struct StencilFaceMasks {
 struct GraphicsDepthStencilState {
     bool depthBounds = false;
     std::optional<StencilFaceMasks> backFaceMasks;
-
-    [[nodiscard]] bool RequiresStream() const noexcept {
-        return depthBounds || backFaceMasks.has_value();
-    }
 
     [[nodiscard]] D3D12_DEPTH_STENCIL_DESC1 ToDesc1(
         const D3D12_DEPTH_STENCIL_DESC& desc) const noexcept

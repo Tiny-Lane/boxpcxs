@@ -911,11 +911,6 @@ inline void PopulatePlanInputElements(
     }
 }
 
-inline bool IsIntegerDxgiFormat(DXGI_FORMAT fmt) noexcept
-{
-    return pc_compat::srv_backing::IsIntegerUmaSrvFormat(fmt);
-}
-
 // Console hardware ignores blend state on integer render targets, while Desktop D3D12
 // rejects pipelines that leave BlendEnable=TRUE on integer RTV formats.
 inline bool SanitizeIntegerRtBlend(D3D12_BLEND_DESC& blend,
@@ -925,7 +920,7 @@ inline bool SanitizeIntegerRtBlend(D3D12_BLEND_DESC& blend,
     if (!blend.IndependentBlendEnable && !blend.RenderTarget[0].BlendEnable) return false;
     bool changed = false;
     for (UINT i = 0; i < count; ++i) {
-        if (!IsIntegerDxgiFormat(formats[i])) continue;
+        if (!pc_compat::srv_backing::IsIntegerUmaSrvFormat(formats[i])) continue;
         // Expand shared state once, before changing even RT0. A later float
         // attachment must keep the original blend factors and write mask.
         if (!blend.IndependentBlendEnable) {

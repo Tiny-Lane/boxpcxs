@@ -233,31 +233,9 @@ struct ResolvedHostBuffer {
     uint64_t remainingBytes = 0ull;
 };
 
-// Reusable production HWRT helpers (meshlet index decoding, instance remap shader/hash,
-// console buffer resolution, and postbuild info emission).
-[[nodiscard]] bool DecodeMeshletIndexBuffer(
-    uint64_t ibVa,
-    uint32_t indexCount,
-    uint32_t vertexCount,
-    uint64_t rawVertexStride,
-    uint16_t* outIndices,
-    uint32_t maxIndices,
-    uint32_t& outIndexCount) noexcept;
-[[nodiscard]] std::string_view RemapInstancesShaderHlsl() noexcept;
-[[nodiscard]] uint32_t HashConsoleAsVa(uint64_t consoleVa) noexcept;
-[[nodiscard]] bool ResolveConsoleBuffer(
-    ID3D12Device* device,
-    void* scarlettCmdList,
-    uint64_t consoleVa,
-    uint64_t requiredBytes,
-    ResolvedHostBuffer& out) noexcept;
-void EmitPostbuildInfos(
-    ID3D12Device* device,
-    void* scarlettCmdList,
-    D3D12_GPU_VIRTUAL_ADDRESS asGpuVa,
-    uint64_t resultMaxSize,
-    const XboxPostbuildDesc* descs,
-    uint32_t numDescs) noexcept;
+// The test-only HWRT helpers formerly declared here (meshlet index decoding, instance
+// remap shader/hash, console buffer resolution, and postbuild info emission) are
+// declared in scarlett_hwrt_test_access.h.
 
 } // namespace pc_compat::hwrt
 

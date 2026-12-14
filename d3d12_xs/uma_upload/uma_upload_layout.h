@@ -77,11 +77,6 @@ inline constexpr XG_SWIZZLE_MODE ResolveScarlettSwizzleMode(
 
 namespace uma_upload_detail {
 
-inline constexpr bool IsDepthOrMultiPlaneFormat(DXGI_FORMAT format) noexcept
-{
-    return rdna2::isDepthOrMultiPlaneFormat(format);
-}
-
 inline constexpr D3D12_HEAP_PROPERTIES UploadHeapProperties() noexcept
 {
     return {D3D12_HEAP_TYPE_UPLOAD, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
@@ -101,7 +96,7 @@ inline rdna2::LayoutStatus ResolveTexturePlan(
 {
     const XG_RESOURCE_DIMENSION xgDim = ToXgResourceDimension(scarlettDesc.Dimension);
     if ((scarlettDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0u ||
-        IsDepthOrMultiPlaneFormat(scarlettDesc.Format)) {
+        rdna2::isDepthOrMultiPlaneFormat(scarlettDesc.Format)) {
         return rdna2::LayoutStatus::UnsupportedDepthOrMultiPlane;
     }
 
