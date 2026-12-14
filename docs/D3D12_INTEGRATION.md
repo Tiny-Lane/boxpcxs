@@ -1678,7 +1678,8 @@ subsets of submission preparation time.
   Publish`). Once DXC supplies the canonical Compute key, lookup, creation
   and storage use the same host descriptor and fingerprint. A cache hit or
   a store attempt suppresses a second store under the transient submission
-  key. Non-default flags or node masks go directly to the driver.
+  key. Non-default flags or node masks go directly to the driver. The
+  scheduler lifts background throttling when the library serves warm hits.
 - **Unified resource pools & lifetime**: `memory/scarlett_resource_pool_core.h`
   provides shared process-shutdown guards, COM sole-ownership checks,
   fence-and-keepAlive `ResourcePoolLeaseToken`, `PooledBufferRecycler`, and

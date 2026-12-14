@@ -352,30 +352,6 @@ PrimaryTelemetryRegistry& GlobalPrimaryTelemetryRegistry() noexcept
     return reg;
 }
 
-enum class SlowThrottleOverride : uint8_t {
-    Auto = 0u,
-    ForceOff = 1u,
-    ForceOn = 2u,
-};
-
-SlowThrottleOverride ReadSlowThrottleOverride() noexcept
-{
-    auto read = []() noexcept -> SlowThrottleOverride {
-        wchar_t buf[16]{};
-        const DWORD len = GetEnvironmentVariableW(
-            L"PC_COMPAT_D3D12_SLOW_PSO_THROTTLE", buf, static_cast<DWORD>(std::size(buf)));
-        if (len == 1u && buf[0] == L'0') {
-            return SlowThrottleOverride::ForceOff;
-        }
-        if (len == 1u && buf[0] == L'1') {
-            return SlowThrottleOverride::ForceOn;
-        }
-        return SlowThrottleOverride::Auto;
-    };
-    static const SlowThrottleOverride cached = read();
-    return cached;
-}
-
 struct WorkerAllocation {
     unsigned coldWorkers = 2u;
     unsigned screenWorkers = 0u;
@@ -991,17 +967,8 @@ struct AsyncPsoCompiler::Impl {
 
     [[nodiscard]] bool ShouldThrottleSlowLocked() const noexcept
     {
-        switch (ReadSlowThrottleOverride()) {
-        case SlowThrottleOverride::ForceOff:
-            return false;
-        case SlowThrottleOverride::ForceOn:
-            return true;
-        case SlowThrottleOverride::Auto:
-        default:
-            // Warm cache serving lifts historical slow PSO throttling once the
-            // pack cache is actively serving pipelines.
-            return !(library && library->IsWarmCacheServing());
-        }
+        // Lift background throttling only once the library serves warm hits.
+        return !(library && library->IsWarmCacheServing());
     }
 
     void RefreshMemoryPressureLocked(Clock::time_point now) noexcept
