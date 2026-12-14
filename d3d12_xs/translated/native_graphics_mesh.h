@@ -66,11 +66,51 @@ struct MeshExports {
     size_t clipPc=0;
     UINT clipWords=0;
 
+    // A guarded primitive producer and its consumer use different bounds:
+    // a lane's VGPR count need not equal its wave's first-lane SGPR count.
+    // Guard the straight-line index unpack and its EXP together. A missing
+    // producer leaves meshPrimReady false for the existing group check.
+    size_t primitiveEnd=0;
+    template<class Flow> bool PrimitiveGuard(Emitter& e,Flow& flow,UINT op)
+    {
+        if (!primitiveEnd) {
+            if (!checkExports || !nullPrim || allocation.tag!=Counts ||
+                flow.arms.size()!=1 || flow.arms.back().branch!=Flow::Branch::Exec ||
+                !flow.Prefix(flow.exec.lane,allocation.p) || flow.Filter()!=allocation.mask ||
+                op>>16!=0xd548) return true;
+            UINT arg=0;
+            if (!compute_detail::ReadPod(e.code,e.pc*4+4,arg)) return false;
+            const UINT src=arg&511;
+            if (src<256 || e.state.v[src-256]) return true;
+            for (const auto& def:flow.guardedExports) {
+                if (!flow.Prefix(def.domain.lane,def.domain.count) || !def.words[src-256]) continue;
+                if (!e.masked || e.state.conditional.any()) return false;
+                primitiveEnd=flow.arms.back().end;
+                e.state.conditional.set(src-256);
+                e.body+="if(meshGuard"+std::to_string(def.domain.definition)+"){\n";
+                break;
+            }
+            if (!primitiveEnd) return false;
+        }
+        if (e.pc+2==primitiveEnd) return op==0xf8000941;
+        if (e.pc+2>primitiveEnd) return false;
+        // Only bit extraction, masking, compare, predicate OR and select.
+        // The normal decoders still validate every operand and wait. A
+        // temporary skipped by this guard must not survive the EXEC join.
+        if ((op>>16)==0xd548 || (op>>16)==0xd501)
+            flow.arms.back().incoming.v.reset(op&255);
+        else if (op>>25==0x1b)
+            flow.arms.back().incoming.v.reset((op>>17)&255);
+        else if (op>>17!=0x3ec3 && op>>16!=0xd4c3 && op>>23!=0x111) return false;
+        return true;
+    }
+
     template<class Flow> bool Observe(Emitter& e,Flow& flow)
     {
         using compute_detail::ReadPod;
         UINT op=0,arg=0;
         if (!ReadPod(e.code,e.pc*4,op)) return false;
+        if (!PrimitiveGuard(e,flow,op)) return false;
         // An incoming value remains valid through a split only if neither
         // path writes it. Never publish one arm's definition at the join.
         // Packing within the proven singleton is local to that same arm.
@@ -521,6 +561,11 @@ struct MeshExports {
         if (!guard.empty()) e.body+="if("+guard+"){\n";
         const bool ok=WriteExport(e,link,slot,mask,extra);
         if (!guard.empty()) e.body+="}else if(active){meshAttrMissing=true;}\n";
+        if (primitiveEnd) {
+            if (!prim || e.pc!=primitiveEnd) return false;
+            primitiveEnd=0;
+            e.body+="}\n";
+        }
         e.state.conditional=saved;
         return ok;
     }
@@ -547,7 +592,7 @@ struct MeshExports {
 
     bool Finish(Emitter& e,const GraphicsLinkage& link)
     {
-        if (!allocated || !position || !indices || written!=link.slots || e.guarded ||
+        if (primitiveEnd || !allocated || !position || !indices || written!=link.slots || e.guarded ||
             pendingLocal.any() || localWords+firstLaneWords+UINT(broadcast)+UINT(checkExports)>28672/4 ||
             distance!=bool(link.clipMask) ||
             !e.targets.empty() || !e.loops.empty() || (broadcast && (!nullPrim || !nullPos))) return false;

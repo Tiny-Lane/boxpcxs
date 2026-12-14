@@ -683,13 +683,17 @@ bool Emitter::Image(UINT op, const std::bitset<256>* quadInputs)
     // Cubes have no integer texel Load or UAV form. In a load/store,
     // A16 packs two unsigned coordinates while D16 packs data separately.
     const bool packed=(arg&0x40000000)!=0, d16=(arg>>31)!=0;
-    if (shape->srv==Kind::TextureCube || (packed && shape->coords!=2)) return false;
+    // A16 non-mip 2D-array loads pack unsigned X/Y in the first
+    // VGPR and the array slice in the low half of the second.
+    const bool packedArray=packed && shape->srv==Kind::Texture2DArray;
+    if (shape->srv==Kind::TextureCube || (packed && shape->coords!=2 && !packedArray)) return false;
     UINT index = 0;
     const bool mip = (op&0x40000)!=0;
     const ImageAddress address{*this,op,addr};
     const auto operand=[&](UINT i) { return Read(address.Source(i),0); };
     const auto position=[&]() {
         const auto x=operand(0);
+        if (packedArray) return "uint3("+x+"&65535u,"+x+">>16,"+operand(1)+"&65535u)";
         if (packed) return "uint2("+x+"&65535u,"+x+">>16)";
         if (shape->coords==1) return x;
         if (shape->coords==2) return "uint2("+x+","+operand(1)+")";
@@ -699,8 +703,8 @@ bool Emitter::Image(UINT op, const std::bitset<256>* quadInputs)
         const UINT mask = (op>>8)&15;
         const bool srv = shape->srv!=Kind::None && Descriptor(base,8,shape->srv,index);
         if (!mask || data+ImageWords(mask,d16)>256 ||
-            (!srv && (mip || !Descriptor(base,8,shape->uav,index))) || (packed && mip) ||
-            !address.Valid(packed ? 1u : shape->coords+mip)) return false;
+            (!srv && (mip || packedArray || !Descriptor(base,8,shape->uav,index))) || (packed && mip) ||
+            !address.Valid(packed ? (shape->coords+1)/2 : shape->coords+mip)) return false;
         if (!srv) {
             auto& view=out.views[index];
             if (view.atomic64) {
@@ -737,6 +741,7 @@ bool Emitter::Image(UINT op, const std::bitset<256>* quadInputs)
         PublishImage(*this,data,mask,d16,name);
         return valid;
     }
+    if (packedArray) return false;
     const UINT opcode=(op>>18)&127;
     if (opcode>=0x0f && opcode<=0x1f) return AtomicSurface(*this,op,arg,address);
     const Kind target=shape->uav;

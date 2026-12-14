@@ -391,6 +391,19 @@ bool CheckNativeWaveOps(const Reject& reject, const CheckPair& checkPair, UINT c
         !reject(scalarPair(0xbf800000,0xbf138014)) ||
         !reject(scalarPair(0xbf8cc07f,0xbf12800c))) return false;
 
+    // Wave 1 has empty EXEC. It may skip the NOP, not the group
+    // barrier. Synchronization alone cannot retire a pending SMEM load.
+    const auto uavBarrier=[](UINT branch, UINT wait=0xbf8cc07f, UINT gap=0xbf800000) {
+        return TwoTableProgram({
+            0xf4200506,0xfa000000,wait,0x7da40080,branch,gap,
+            0xbbfd0000,0xbf8a0000,0x7e000214,0x7e020286,0xe0740000,0x80040000
+        },9,64,0,0,0,1,6,true);
+    };
+    if (!checkPair(uavBarrier(0xbf880001),canary,6) ||
+        !reject(uavBarrier(0xbf880003)) ||
+        !reject(uavBarrier(0xbf880001,0xbf800000)) ||
+        !reject(uavBarrier(0xbf880001,0xbf8cc07f,0xbf810000))) return false;
+
     // Only one arm loads s20. On the bypass v2 stays zero, so an
     // all-lane match to -1 proves the load ran before reading s20.
     // A replacement VGPR, a different comparison or a pending load

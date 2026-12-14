@@ -143,11 +143,13 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps)
     // Uniformity belongs to the whole live parent, including helpers
     // in WQM. Selected writes can never claim that wider fact.
     e.pixelUniformScope=ps && ps->Live();
+    const bool vector=!(op>>31) || family==0x35;
     // A relative zero S_BRANCH falls through, preserving VCC and EXEC.
     if (ps && op==0xbf820000) return true;
     // A child EXECZ target still belongs to its enclosing selection.
     // Its ANDN2 selects sibling lanes and must never discard coverage.
-    if (ps && ps->survivors!=UINT_MAX && !ps->Live() && !ps->join && ps->parents.empty()) {
+    if (ps && ps->survivors!=UINT_MAX && !ps->Live() && !ps->join && ps->parents.empty() &&
+        !(vector && ps->LiveSelection())) {
         const bool wide=e.waveSize==64;
         if ((op>>16)==0xbf80) return true;
         if ((op>>16)==(wide ? 0x87feu : 0x877eu)) return ps->Intersect(e,op);
@@ -160,6 +162,8 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps)
         if ((op&0xff80ff00)==(wide ? 0xbe800a00u : 0xbe800900u))
             return ps->ExpandSurvivors(e,op);
         if ((op>>16)==0xbf88 && !ps->testSurvivors) return ps->BranchEmpty(e,op);
+        if ((op>>8)==(wide ? 0x8afe7eu : 0x8a7e7eu) && ps->LiveSelection())
+            return ps->Complement(e,op);
         if (ps->scope==PixelExecution::Scope::Selected && !ps->testSurvivors &&
             (op>>23)==(wide ? 0x115u : 0x114u)) return ps->Exclude(e,op);
         if ((op>>16)==0xbf84) return ps->BranchNoSurvivors(e,op);
@@ -169,7 +173,7 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps)
     // VOP3P encodes operand selectors across both words. Its low bits
     // are the destination and modifiers, never a compact source code.
     if (family==0x33) return e.Vector(op);
-    if (!(op>>31) || family==0x35) {
+    if (vector) {
         const UINT tag=op>>25;
         const UINT kind=family==0x35 ? (op>>16)&1023 : tag==63 ? 384+((op>>9)&255) :
                         tag==62 ? (op>>17)&255 : 256+tag;
@@ -249,7 +253,17 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps)
             if (src>=256) return e.state.uniform[src-256] || ps->selectedUniform[src-256];
             return numeric(src);
         },[](UINT){return false;});
+        // CNDMASK needs both uniform data words and a uniform selector.
+        // Read facts before the destination aliases a source. Expanding
+        // covered-only writes into helper lanes loses this proof.
+        const bool uniformSelect=ps && !e.masked && kind==0x101 &&
+            (ps->scope==PixelExecution::Scope::Covered ||
+             (ps->scope==PixelExecution::Scope::Quad && ps->quadInputs)) &&
+            GraphicsWaveFlow::UniformAlu(e,op,[&](UINT src) {
+                return src>=256 ? e.state.uniform[src-256] : numeric(src);
+            },[&](UINT pred){return ps->flow.uniform[pred];});
         if (!e.Vector(op) || e.exchange || e.firstActive || e.snapshots) return false;
+        if (uniformSelect) e.state.uniform.set(family==0x35 ? op&255 : (op>>17)&255);
         if (same) {
             ps->selectedUniform.set(family==0x35 ? op&255 : (op>>17)&255);
             ps->uniformEnd=e.pc;
@@ -296,7 +310,8 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps)
             return ps->flow.MoveVcc(e,op&255);
         }
         if (ps->join && (op>>18)==(0xbf84u>>2)) return ps->SelectedBranch(e,op);
-        if (ps->join && (op>>16)==0xbf82) return ps->SelectedAlternate(e,op);
+        if ((op>>16)==0xbf82 && (ps->join || (ps->Live() && e.pc==ps->emptyPath)))
+            return ps->Alternate(e,op);
         if ((op>>16)==0xbf82 || (op>>18)==(0xbf84u>>2))
             return ps->localSave==UINT_MAX && !ps->outstanding.any() && ps->flow.Branch(e,op,ps->Live());
         // The latch checks the identity of every incoming SGPR. Keep

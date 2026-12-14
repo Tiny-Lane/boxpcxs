@@ -147,6 +147,7 @@ struct PixelFlow {
                (loops.empty() || target<=loops.back().end);
     }
 
+    size_t scalarHeader=SIZE_MAX, scalarEdge=SIZE_MAX;
     std::vector<UINT> ordered;
     bool Prepare(native_shader::Bytes& code, std::map<size_t,size_t>& partitions)
     {
@@ -221,6 +222,13 @@ struct PixelFlow {
             }
             if (changed) continue;
             for (const auto& [at,target]:edges) {
+                // One straight-line SCC0 cycle has no alternate entry.
+                // Its induction and memory operands are re-read on each
+                // trip; never synthesize a host loop for an unknown vote.
+                if (edges.size()==1 && words[at]>>16==0xbf84 && target<at && at<firstEnd) {
+                    scalarHeader=target;
+                    scalarEdge=at;
+                }
                 if ((words[at]&0xfffe8000u)==0xbf868000u && !latches.emplace(target,at).second)
                     return false;
                 // Only a decoded backward EXECNZ can delimit a descriptor
@@ -365,7 +373,13 @@ struct PixelFlow {
         execVote=false;
         if (kind==0xbf82) return !(op&0x8000) && Alternate(e,e.pc+(op&65535));
         if (scalar) {
-            if (!loops.empty() || !e.state.scc || !e.state.uniformScc || (op&0x8000)) return false;
+            if (!loops.empty() || !e.state.scc || !e.state.uniformScc) return false;
+            if (op&0x8000) {
+                // Branch already limits both trips and total emitted words.
+                if (e.pc-1!=scalarEdge || e.state.knownScc<0 || e.state.pendingScalar.any()) return false;
+                for (UINT i=0;i<256;++i) if (e.state.PendingVector(i)) return false;
+                return e.Branch(op);
+            }
         } else if (!uniform[106] || !e.IsPredicate(106)) return false;
         if (!(op&0x8000)) {
             const auto target=e.pc+(op&65535);
@@ -384,12 +398,22 @@ struct PixelFlow {
         // SMEM can retire an earlier load or refresh a sampler. No
         // scalar identity relied on at entry may change on a later trip.
         if ((e.state.pendingScalar&~entry.pendingScalar).any()) return false;
-        for (UINT i=0;i<106;++i)
-            if (entry.s[i]!=compute_detail::rdna::Unknown && entry.s[i]!=e.state.s[i]) return false;
+        // A descriptor may be refreshed only on the taken arm. Lose
+        // changing bindings at the header so that every subsequent use
+        // must be dominated by a fresh load, including the skipped arm.
+        bool lostBinding=false;
+        for (UINT i=0;i<106;++i) {
+            if (entry.s[i]==compute_detail::rdna::Unknown || entry.s[i]==e.state.s[i]) continue;
+            if (entry.s[i]<0 || entry.s[i]>=compute_detail::rdna::HeapBuffer ||
+                e.state.s[i]!=compute_detail::rdna::Unknown || entry.pendingScalar[i]) return false;
+            entry.s[i]=compute_detail::rdna::Unknown;
+            entry.descriptorDefined[i]=0;
+            lostBinding=true;
+        }
         // An accumulator can start uniform and become varying on the
         // first iteration. Re-lower with the intersection until every
         // assumption at the header also holds at the back edge.
-        if ((entry.uniform&~e.state.uniform).any() || (loop.conditions&~uniform).any()) {
+        if (lostBinding || (entry.uniform&~e.state.uniform).any() || (loop.conditions&~uniform).any()) {
             if (++retries>32) return false;
             entry.uniform&=e.state.uniform;
             e.state=entry;
@@ -490,6 +514,14 @@ struct PixelExecution {
 
     bool Begin(Emitter& e)
     {
+        if (e.pc>=flow.scalarHeader && e.pc<=flow.scalarEdge) {
+            if (scope!=Scope::Covered || e.masked || e.hasStore || outstanding.any()) return false;
+            // The latch must not inherit a known SCC from the preheader.
+            if (e.pc==flow.scalarHeader) {
+                e.state.scc=e.state.uniformScc=false;
+                e.state.knownScc=-1;
+            }
+        }
         if (e.pc!=uniformEnd || e.pc==join || flow.Selected()) selectedUniform.reset();
         // A local EXEC copy must be consumed and paired before its
         // scalar arm ends. The bypass never ran the corresponding MOV.
@@ -1156,6 +1188,16 @@ struct PixelExecution {
         return true;
     }
 
+    // An ordinary selection inside a live quad has not discarded
+    // another lane. Its vector writes stay predicated until the
+    // matching restore; a helper is still not allowed to store.
+    bool LiveSelection() const
+    {
+        return scope==Scope::Selected && beforeSelect==Scope::LiveQuad && quadInputs && emptyPath &&
+               !excluded && !testSurvivors && !nullPath && !discarded && !flow.Open() &&
+               expanded==UINT_MAX && savedSubset==UINT_MAX;
+    }
+
     bool Complement(Emitter& e, UINT op)
     {
         selectedCopies.reset();
@@ -1226,7 +1268,8 @@ struct PixelExecution {
             flow.uniform.reset();
             return true;
         }
-        if (scope!=Scope::Selected || join || (flow.Open() && src!=localSave) || survivors!=UINT_MAX ||
+        if (scope!=Scope::Selected || join || (flow.Open() && src!=localSave) ||
+            (survivors!=UINT_MAX && (!LiveSelection() || src>=106 || !liveParents[src])) ||
             outstanding.any() || Mask(e,src)!=beforeSelect || !e.Instruction(op)) return false;
         firstArm=e.state.v;
         FinishSelection(e,true);
@@ -1408,13 +1451,19 @@ struct PixelExecution {
         return false;
     }
 
-    bool SelectedAlternate(Emitter& e, UINT op)
+    bool Alternate(Emitter& e, UINT op)
     {
         const auto distance=static_cast<int16_t>(op);
-        if (!flow.Selected() || scope!=Scope::Selected || distance<=0 ||
-            outstanding.any() || flow.arms.back().alternate) return false;
+        if (distance<=0 || outstanding.any() || flow.arms.empty() || flow.arms.back().alternate) return false;
+        if (join) {
+            if (!flow.Selected() || scope!=Scope::Selected) return false;
+        } else if (!Live() || flow.Selected() || !flow.loops.empty() ||
+                   localSave!=UINT_MAX || !parents.empty() || e.pc!=emptyPath) return false;
+        // The fallthrough can be a shared empty-wave terminal rather
+        // than the ELSE entry. Resolve the jump before consuming it;
+        // Alternate still checks containment in the enclosing arm.
         const size_t target=e.pc+static_cast<UINT>(distance), entry=flow.arms.back().end;
-        if (target>join || target<=entry || entry<e.pc) return false;
+        if ((join && target>join) || target<=entry || entry<e.pc || (!join && entry==e.pc)) return false;
         if (entry!=e.pc) {
             if (!EmptyTerminal(e,entry)) return false;
             nullExport=true;

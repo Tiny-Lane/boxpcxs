@@ -327,11 +327,12 @@ bool Emitter::Instruction(UINT op)
         return true;
     }
     if (op==0xbf8a0000) {
-        // A shader barrier belongs to the entire group, even after
-        // a guest wave has taken an EXEC-zero edge around its work.
-        // A skipped body has no memory operations. It must still
-        // rendezvous here, just like a wave parked at a loop exit.
-        if (!localWords) return false;
+        // Reflected compute shaders may synchronize UAV traffic without
+        // LDS. In that case require a common point: BeginBlock guards
+        // bypassed arms, runtime loop iterations and early exits.
+        if (!localWords && (guarded || graphicsStage || !program.resources || out.directRegister!=UINT_MAX))
+            return false;
+        // All waves, including those parked after an LDS branch, rendezvous.
         EndBlock();
         body+="AllMemoryBarrierWithGroupSync();\n";
         return true;

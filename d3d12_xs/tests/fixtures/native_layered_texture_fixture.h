@@ -82,6 +82,21 @@ inline std::vector<uint8_t> VolumeLoadShader(UINT shape=4, UINT load=0xf0001f10,
     return TwoViewShader(words,4,true,false,true,shape);
 }
 
+// The integer load aliases VDATA and VADDR. Put a nonzero high half
+// above the slice, and exercise both v4:v5 and the NSA pair v4,v6.
+inline std::vector<uint8_t> ArrayA16LoadShader(UINT load=0xf0001f2a, UINT tail=6)
+{
+    const bool nsa=(load&2)!=0;
+    const uint32_t words[]{
+        0xbe850380,0xf40c0202,0xfa000000,0xf40c0402,0xfa000040,
+        0x34080290,0x38080900, // v4 = (y << 16) | x
+        nsa ? 0x380c04ffu : 0x380a04ffu,0xabcd0000, // slice in low 16 bits
+        0xbf8cc07f,load,0x40020404,nsa ? tail : 0xbf800000u,
+        0xbf8c3f70,0xf0201f28,0x00040400,0xbf810000
+    };
+    return TwoViewShader(words,4,true,false,true,7);
+}
+
 // v4:v7 = ((x+.5)/4, (y+.5)/4, float(z), 1.0). Sample back into
 // v4:v7. Untouched destination words must keep the original operands.
 // The NSA form exchanges X and Y, keeping slice and LOD independent.
@@ -231,6 +246,10 @@ bool CheckNativeLayeredTexture(ID3D12Device* device, CommandQueueFixture& copy,
     // undefined LOD registers, multi-channel gathers and excess A16 addresses.
     if (create(VolumeLoadShader(7))!=DXGI_ERROR_UNSUPPORTED ||
         create(VolumeLoadShader(4,0xf0001f12,0x010201))!=DXGI_ERROR_UNSUPPORTED ||
+        create(ArrayA16LoadShader(0xf0001f2a,0x106))!=DXGI_ERROR_UNSUPPORTED || // NSA padding
+        create(ArrayA16LoadShader(0xf0001f2a,7))!=DXGI_ERROR_UNSUPPORTED || // missing slice
+        create(ArrayA16LoadShader(0xf0041f2a))!=DXGI_ERROR_UNSUPPORTED || // packed mip
+        create(ArrayA16LoadShader(0xf0001f12))!=DXGI_ERROR_UNSUPPORTED || // volume
         create(ArraySampleShader(0xf0900f10))!=DXGI_ERROR_UNSUPPORTED ||
         create(ArraySampleShader(0xf0900f28,0x7e000000,0xf0201f10))!=DXGI_ERROR_UNSUPPORTED ||
         create(ArraySampleShader(0xf0900f2a,0x01070604))!=DXGI_ERROR_UNSUPPORTED ||
@@ -397,7 +416,9 @@ bool CheckNativeLayeredTexture(ID3D12Device* device, CommandQueueFixture& copy,
         record(integerArray.Get(),intSrv,arrayOut.Get(),au)!=E_NOTIMPL ||
         record(arrayIn.Get(),as,integerArray.Get(),intUav)!=E_NOTIMPL ||
         record(arrayIn.Get(),as,volumeOut.Get(),vu)!=E_NOTIMPL || !verify(15)) return false;
-    return SUCCEEDED(create(DirectVolumeShader(slot))) && verify(0) &&
+    return SUCCEEDED(create(ArrayA16LoadShader())) && verify(15,false,0) &&
+           SUCCEEDED(create(ArrayA16LoadShader(0xf0001f28))) && verify(15,false,0) &&
+           SUCCEEDED(create(DirectVolumeShader(slot))) && verify(0) &&
            SUCCEEDED(create(DirectLayerShader(slot,0xf09c0728))) && verify(15,false,0) &&
            SUCCEEDED(create(DirectLayerShader(slot,0xf0900728))) && verify(15) &&
            SUCCEEDED(create(DirectLayerShader(slot,0xf0800728))) && verify(15) &&

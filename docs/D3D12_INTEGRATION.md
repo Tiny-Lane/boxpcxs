@@ -464,8 +464,10 @@ can use rasterizer derivatives for bias and LOD queries. Cube coordinates
 use the same face-to-direction conversion across stages. Implicit compute samples
 compute gradients from neighboring guest lanes within a quad and exclude
 the array slice. Coordinates can occupy consecutive VGPRs or separately
-named VGPRs. A16 packs binary16 X and Y in one word. DMASK compacts
-the selected channels, and each sample advances
+named VGPRs. A16 samples pack binary16 X and Y in one word. A table-backed,
+non-mip 2D-array SRV load instead takes unsigned 16-bit X/Y from one word
+and the slice from the low half of the next address operand. The upper
+half is ignored. DMASK compacts the selected channels, and each sample advances
 the VM count once. The sampler ordinal is local to FSSM. Normally the
 register and space in PSV0 identify a unique compute-visible sampler.
 When a table shift independently proves a physical remap, a surviving
@@ -522,6 +524,11 @@ An active tail access parks the guest wave before the read and records
 the first scheduled PC and VGPR in a private root UAV at `u255, space1`.
 Parked waves still participate in group barriers. Interior holes, pending
 loads and later writes to the guarded tail remain translation errors.
+
+A reflected compute shader can issue `S_BARRIER` for UAV traffic without
+allocating LDS. In this case only a common point outside guarded arms,
+runtime loops and early exits is translated. The group rendezvous does
+not retire pending scalar or vector loads.
 
 The queue snapshots and clears the private UAV outside guest predication.
 The completion callback checks the snapshot before publishing guest
@@ -630,7 +637,9 @@ share the scalar memory scoreboard. A read-only descriptor loop can use
 the per-lane heap index when equality on one unchanged VGPR partitions
 the active lanes and the latch removes precisely the selected lanes.
 The load's actual VM write set must preserve that key. Private scalar
-definitions expire at loop exit. At a converged mesh read of the first
+definitions expire at loop exit. Wave64 mesh BITSET reads a ready numeric
+SGPR, uses the low five bits of the bit index and preserves SCC. It cannot
+use a saved lane mask as a numeric word. At a converged mesh read of the first
 lane, each guest wave publishes one DWORD per instruction site before a
 group barrier. These words and mesh allocation scratch share the 28 KiB
 budget with guest LDS. Mesh exports snapshot
@@ -674,9 +683,14 @@ at each vertex before interpolation and preserves raw bits for flat inputs.
 The primitive mask
 follows the pixel user SGPRs and keeps its identity through scalar moves.
 Pixel paths that re-enter whole-quad mode require a proven helper-lane
-state and restore live coverage before export.
+state and restore live coverage before export. Between kills, a live quad
+may split into opposite predicated ALU arms using a fresh copy of its
+parent EXEC. Only words defined on both arms survive the restore.
 Vertex and pixel programs can read the first active lane when the source
-VGPR is provably uniform. For descriptor partitions, the compiler checks
+VGPR is provably uniform. A pixel CNDMASK retains uniformity only when both
+data operands and the selector are uniform in that EXEC domain. The proof
+does not cover helper lanes added after a covered write.
+For descriptor partitions, the compiler checks
 the key, remaining mask and final EXEC restore. Per-lane descriptor
 selection requires the same key for each resource in the partition.
 SDWA integer-to-float conversion selects and
@@ -690,9 +704,13 @@ boundaries. This includes two crossing conditional branches with no
 unconditional jump. A selected scalar branch restores the incoming state
 on the second arm and predicates both arms on active lanes. A shared
 empty-wave exit requires a proven empty survivor mask and a null export.
+An IF arm may jump over that block into the join only when the decoded
+null terminal ends exactly at the ELSE entry.
 Nested loop headers retain only uniform values that stay
-uniform on the back edge. A changed assumption requires another lowering
-pass. An EXECZ arm can load an image under its lane mask, but a descriptor
+uniform on the back edge. If a table descriptor word loses its identity
+at the latch, the compiler discards that fact at the header and lowers
+the loop again. A use before a fresh definition on every path is rejected.
+An EXECZ arm can load an image under its lane mask, but a descriptor
 defined only inside the arm cannot be used after the join. Guarded
 scalar loads and comparisons track the selected arm and its waits. Image
 atomics (typed 32-bit and paired 64-bit maximum) also execute in a
@@ -770,7 +788,8 @@ the graphics proxy. The dynamic sampler case submits Draw and ExecuteIndirect
 through the Scarlett command list and queue against the same PSO, then
 checks 32 clamp and 32 wrap pixels. It rejects missing constant words
 and unwritten samplers. The same draws check nested wave32 and wave64
-loops, a bypassed load and a selected texel. The guest gradient runs
+loops, a bypassed load, descriptor reloads and a selected texel. Stale
+loop-carried bindings are rejected. The guest gradient runs
 both without a descriptor heap and with indexed structured positions.
 An incompatible stride must fail even when the RAW byte range is identical.
 The suite also checks invalid export offsets,

@@ -1549,7 +1549,8 @@ bool TestScarlettPipelineStream(void* device, const FARPROC* vtable, ID3DBlob* r
                        MeshCase::NoIndices,MeshCase::NoPosition,MeshCase::NullOnly,MeshCase::Unbounded,
                        MeshCase::GuardedCounts,MeshCase::LooseCounts,MeshCase::VaryingCounts,
                        MeshCase::WaveTailCounts,MeshCase::WaveTailMismatch,MeshCase::PositionOnlyPS,
-                       MeshCase::CheckedTail,MeshCase::MissingTail}) {
+                       MeshCase::CheckedTail,MeshCase::MissingTail,MeshCase::Bitset,MeshCase::BitsetMask,
+                       MeshCase::GuardedPrimitive,MeshCase::WrongPrimitiveGuard,MeshCase::EscapedPrimitive}) {
             const bool gradient=mode==MeshCase::PositionOnlyPS;
             const D3D12_SHADER_BYTECODE selected=gradient ?
                 D3D12_SHADER_BYTECODE{positionPS.data(),positionPS.size()} : ps;
@@ -1564,7 +1565,8 @@ bool TestScarlettPipelineStream(void* device, const FARPROC* vtable, ID3DBlob* r
             const auto status=create(device,&meshStream,IID_PPV_ARGS(&pipeline));
             const bool fault=mode==MeshCase::MissingTail;
             const bool valid=mode==MeshCase::Static || mode==MeshCase::Dynamic || fault || mode==MeshCase::CheckedTail ||
-                             mode==MeshCase::GuardedCounts || mode==MeshCase::WaveTailCounts || gradient;
+                             mode==MeshCase::GuardedCounts || mode==MeshCase::WaveTailCounts ||
+                             mode==MeshCase::Bitset || mode==MeshCase::GuardedPrimitive || gradient;
             if (valid ? (FAILED(status) || !pipeline || !CheckNativeColor(pipeline.Get(),root.Get(),
                            gradient ? 0u : fault ? 0xffff0000u : 0xff00ff00u,
                            NativeLinkCase::Single,device,true,0,fault)) :
@@ -6701,6 +6703,23 @@ bool RunWideTableGpuReadback(TestRunState& s)
                checkPair(AtomicBufferShader(false),added+64u*canaries[1],sum),
                "indexed loads, stores, signed scalar offset, atomic add and wave64 broadcast")) return false;
     std::puts("PASS: native indexed buffers, overflowing index, atomic return and 64-lane accumulation");
+    // s6 holds +20; s20 reads the negative canary. GLC replaces v1
+    // with the old bits; without GLC it remains the signed operand.
+    const auto extrema=[](UINT op, UINT source, UINT wait=0xbf8c3f70) {
+        return TwoTableProgram({
+            0xf4200506,0xfa000000,0xbf8cc07f,0x7e000280,source,
+            op,0x80040100,wait,0xe0700004,0x80040100
+        });
+    };
+    if (!check(rejectNative(extrema(0xe0d42001,0x7e020214)) &&
+               rejectNative(extrema(0xe0dc2010,0x7e020206)) &&
+               rejectNative(extrema(0xe0d46000,0x7e020214,0xbf800000)) &&
+               checkPair(readPair(0xe0340000,0x80030000),canaries[0],canaries[1]) &&
+               checkPair(extrema(0xe0dc6000,0x7e020206),20,canaries[0]) &&
+               checkPair(extrema(0xe0d46000,0x7e020214),canaries[0],20) &&
+               checkPair(extrema(0xe0dc2000,0x7e020206),20,20) &&
+               checkPair(extrema(0xe0d42000,0x7e020214),canaries[0],canaries[0]),
+               "signed structured min/max, return bits, wait and field bounds")) return false;
     if (!check(createStore(LocalPairShader(23))==DXGI_ERROR_UNSUPPORTED && !pso &&
                createStore(LocalPairShader(24,0xd8e22000))==DXGI_ERROR_UNSUPPORTED && !pso &&
                createStore(LocalPairShader(24,0xd8e03000))==DXGI_ERROR_UNSUPPORTED && !pso &&

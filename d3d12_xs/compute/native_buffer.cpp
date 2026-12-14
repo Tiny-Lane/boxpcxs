@@ -402,7 +402,8 @@ bool Emitter::Buffer(UINT op)
                  format!=50 && format!=56 && format!=60 && format!=69))) return false;
     const bool load=mtbuf || (opcode>=12 && opcode<=15);
     const bool compareSwap=opcode==0x31;
-    const bool atomic=(opcode>=48 && opcode<=51) || opcode==54 || (opcode>=56 && opcode<=59);
+    const bool signedExtrema=opcode==53 || opcode==55;
+    const bool atomic=(opcode>=48 && opcode<=51) || (opcode>=53 && opcode<=59);
     const bool store=opcode>=28 && opcode<=31;
     const bool indexEnabled=(op&0x2000)!=0, offsetEnabled=(op&0x1000)!=0;
     const bool returns=atomic && (op&0x4000);
@@ -549,11 +550,13 @@ bool Emitter::Buffer(UINT op)
         const auto operand=Read(256+data,0);
         if (compareSwap) return Read(257+data,0)+","+operand;
         if (opcode==51) return "(0u-"+operand+")";
+        if (signedExtrema) return "asint("+operand+")";
         return operand;
     };
     const std::string_view method=opcode==48 ? "InterlockedExchange" : compareSwap ? "InterlockedCompareExchange" :
         opcode==57 ? "InterlockedAnd" : opcode==58 ? "InterlockedOr" : opcode==59 ? "InterlockedXor" :
-        opcode==56 ? "InterlockedMax" : opcode==54 ? "InterlockedMin" : "InterlockedAdd";
+        (opcode==55 || opcode==56) ? "InterlockedMax" :
+        (opcode==53 || opcode==54) ? "InterlockedMin" : "InterlockedAdd";
     const bool needOld=returns || compareSwap || opcode==48;
     const bool noScalar=scalar==125 || scalar==128;
     if (load && !mtbuf && !offsetEnabled && Descriptor(base,4,Kind::Constants,index)) {
@@ -582,7 +585,9 @@ bool Emitter::Buffer(UINT op)
         PublishLoad(data,width,value);
         return valid;
     }
-    if (atomic && !offsetEnabled && !offset && noScalar &&
+    // RWByteAddressBuffer selects signed extrema by operand type.
+    // RWBuffer<uint> selects by destination type and would emit UMin/UMax.
+    if (atomic && !signedExtrema && !offsetEnabled && !offset && noScalar &&
         Descriptor(base,4,Kind::UintUav,index)) {
         auto& view=out.views[index];
         if (view.floatChannels) return false;
@@ -651,14 +656,14 @@ bool Emitter::Buffer(UINT op)
         PublishBuffer(data,width,value,format,channels);
         return valid;
     }
-    if (needOld) body+="uint old"+id+"=0u;\n";
+    if (needOld) body+=(signedExtrema ? "int old" : "uint old")+id+"=0u;\n";
     if (masked) condition=condition.empty() ? "active" : "active&&"+condition;
     if (!condition.empty()) body+="if("+condition+") ";
     if (atomic) {
         body+=resource+"."+std::string(method)+"("+address+","+atomicArgs();
         if (needOld) body+=",old"+id;
         body+=");\n";
-        if (returns) PublishLoad(data,1,"old"+id);
+        if (returns) PublishLoad(data,1,signedExtrema ? "asuint(old"+id+")" : "old"+id);
     } else {
         body+=resource+".Store"+suffix+"("+address+",uint"+suffix+"(";
         for (UINT i=0;i<width;++i) body+=(i ? "," : "")+Read(256+data+i,0);

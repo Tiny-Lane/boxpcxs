@@ -1114,6 +1114,15 @@ struct GraphicsWaveFlow {
                 e.IsPredicate(a&~1u)) return false;
             return e.Instruction(op) && !e.ballots;
         }
+        if (!vertex && tag==0x17d && (b==0x1b || b==0x1d) && dst<106) {
+            // BITSET reads its old destination and preserves SCC. Only
+            // ordinary numeric words belong here, never a saved wave
+            // mask or a descriptor (root strides use their own path).
+            using namespace compute_detail::rdna;
+            const auto word=e.state.s[dst];
+            if (word==Data || word==Zero || word==Immediate)
+                return e.Instruction(op) && e.valid;
+        }
         if (tag==0x112 || tag==0x114 || tag==0x122) {
             // Numeric XOR, ANDN2 and ASHR read individual scalar words.
             // An EXEC/VCC half or saved ballot would require materializing
