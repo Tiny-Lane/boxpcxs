@@ -8,7 +8,8 @@
 
 namespace pc_compat::test_fixtures {
 
-enum class ImageJoinCase { Valid, MissingWait, WaitLeft, WaitRight, ClobberWord, MixedDimensions };
+enum class ImageJoinCase { Valid, MissingWait, WaitLeft, WaitRight, ClobberWord, MixedDimensions,
+                           Atomic64, MissingFlag, MissingSfi, MissingVmcnt };
 
 // Root b9 supplies s6. Both arms replace s0:s7, including the original
 // table pointer and selector. Only the common epilogue consumes the UAV.
@@ -18,7 +19,7 @@ inline std::vector<uint8_t> NativeImageJoin(ImageJoinCase mode=ImageJoinCase::Va
     constexpr UINT wait=0xbf8cc07f, nop=0xbf800000;
     const bool clobber=mode==Case::ClobberWord;
     const bool common=mode!=Case::MissingWait && mode!=Case::WaitLeft && mode!=Case::WaitRight;
-    const UINT words[]{
+    const UINT joined[]{
         0xbe850380,0x7e040d00,0x7e060d01,0x7e080c06, // s5=0, v2:v4=float(x,y,selector)
         0xbf0a8206,0xbf840005,                       // s_cmp_lt_u32 s6,2; branch to u7 if false
         0xf40c0002,0xfa000000,0x7e0a02f2,            // u6, alpha=1
@@ -28,18 +29,28 @@ inline std::vector<uint8_t> NativeImageJoin(ImageJoinCase mode=ImageJoinCase::Va
         clobber ? 0xbe830380u : nop,                 // s3=0 after the load retires
         common ? wait : nop,0xf0201f08,0x00000200,0xbf810000
     };
+    // Load u6 into v4:v5 and read its pre-UMAX value through GLC into
+    // v2:v3. Add corresponding DWORDs and issue a second maximum on u7.
+    const UINT atomic[]{
+        0xbe850380,0xf40c0202,0xfa000000,0xf40c0402,0xfa000020,
+        0x7e040206,0x7e060282,wait,0xf0001308,0x00020400,0xbf8c3f70,
+        0xf05c3308,0x00020200,mode==Case::MissingVmcnt ? nop : 0xbf8c3f70u,
+        0x4a040504,0x4a060705,0xf05c1308,0x00040200,0xbf810000
+    };
+    const bool wide=mode>=Case::Atomic64;
+    const UINT bytes=wide ? sizeof(atomic) : sizeof(joined);
     constexpr UINT layout=256, used=layout+60, code=used+60;
-    std::vector<uint32_t> raw((16+code+sizeof(words))/4);
+    std::vector<uint32_t> raw((16+code+bytes)/4);
     raw[0]=0x4d535346;
     raw[1]=0x101;
-    raw[2]=code+sizeof(words);
+    raw[2]=code+bytes;
     auto* p=raw.data()+4;
     p[0]=6;
     for (UINT i=2;i<24;++i) p[i]=0xdeadbeef;
     p[24]=112;
     auto* r=p+28;
     r[0]=code;
-    r[2]=sizeof(words);
+    r[2]=bytes;
     r[5]=32; // One guest wave32.
     r[10]=layout;
     r[12]=used;
@@ -55,37 +66,57 @@ inline std::vector<uint8_t> NativeImageJoin(ImageJoinCase mode=ImageJoinCase::Va
     };
     static_assert(sizeof(tables)==code-layout);
     std::memcpy(p+layout/4,tables,sizeof(tables));
-    std::memcpy(p+code/4,words,sizeof(words));
+    std::memcpy(p+code/4,wide ? atomic : joined,bytes);
     // 3D descriptors have the same eight-word width as 2D descriptors.
     const UINT psv[]{
         0x30565350,136,52,0,0,0,0,0,UINT32_MAX,5,0,0,8,4,1,0,
-        3,24, 2,0,9,9,13,0, 6,3,6,6,2,0, 6,3,7,7,mode==Case::MixedDimensions ? 4u : 2u,0
+        3,24, 2,0,9,9,13,0, 6,3,6,6,2,UINT(wide && mode!=Case::MissingFlag),
+        6,3,7,7,mode==Case::MixedDimensions ? 4u : 2u,UINT(wide)
     };
-    return AttachComputePsv(PackNativeShader(raw,5),psv);
+    return AttachNativeFeatures(PackNativeShader(raw,5),psv,wide && mode!=Case::MissingSfi ? 0x00408000u : 0u);
 }
 
 template<class Create, class Reject, class Bind, class Record, class Submit>
 bool CheckNativeImageJoin(ID3D12Device* device, CommandQueueFixture& copy, ID3D12Resource* pixels,
                           const Create& create, const Reject& reject, const Bind& bind,
-                          const Record& record, const Submit& submit)
+                          const Record& record, const Submit& submit, bool wide=false)
 {
     using Case=ImageJoinCase;
     for (const auto mode:{Case::MissingWait,Case::WaitLeft,Case::WaitRight,
-                         Case::ClobberWord,Case::MixedDimensions}) {
+                         Case::ClobberWord,Case::MixedDimensions,Case::MissingFlag,
+                         Case::MissingSfi,Case::MissingVmcnt}) {
+        if ((mode>=Case::Atomic64)!=wide) continue;
         if (reject(NativeImageJoin(mode))) continue;
         std::fprintf(stderr,"image join accepted invalid case %u\n",UINT(mode));
         return false;
     }
-    if (FAILED(create(NativeImageJoin()))) return false;
+    if (wide) {
+        D3D12_FEATURE_DATA_D3D12_OPTIONS9 typed{};
+        D3D12_FEATURE_DATA_D3D12_OPTIONS11 heap{};
+        D3D12_FEATURE_DATA_D3D12_OPTIONS1 integer{};
+        if (FAILED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1,&integer,sizeof(integer))) ||
+            !integer.Int64ShaderOps ||
+            FAILED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS9,&typed,sizeof(typed))) ||
+            !typed.AtomicInt64OnTypedResourceSupported ||
+            FAILED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS11,&heap,sizeof(heap))) ||
+            !heap.AtomicInt64OnDescriptorHeapResourceSupported)
+            return reject(NativeImageJoin(Case::Atomic64));
+    }
+    if (FAILED(create(NativeImageJoin(wide ? Case::Atomic64 : Case::Valid)))) return false;
 
-    constexpr auto format=DXGI_FORMAT_R32G32B32A32_FLOAT;
+    const auto format=wide ? DXGI_FORMAT_R32G32_UINT : DXGI_FORMAT_R32G32B32A32_FLOAT;
     const auto props=HeapProps(D3D12_HEAP_TYPE_DEFAULT);
     const auto desc=Texture2DDesc(8,4,format,1,1,D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
     Microsoft::WRL::ComPtr<ID3D12Resource> images[2], upload;
     // The same table and PSO survive all four dispatches. Check untouched
     // texels against explicit seeds first, then against the last writer.
-    std::array<float,2*4*64> expected{};
-    for (UINT i=0;i<expected.size();++i) expected[i]=-float(i+1);
+    std::array<UINT,2*4*64> expected{};
+    for (UINT i=0;i<expected.size();++i) {
+        const float seed=-float(i+1);
+        if (!wide) std::memcpy(&expected[i],&seed,sizeof(seed));
+        // High word wins over a larger low word. Each texel starts distinct.
+        else if (i<256) expected[i]=(i&1) ? 1u : UINT_MAX-i;
+    }
     if (FAILED(CreateSeededUploadBuffer(device,expected.data(),sizeof(expected),upload)) ||
         FAILED(copy.BeginRecording())) return false;
     D3D12_TEXTURE_COPY_LOCATION texture[2]{}, buffer[2]{};
@@ -103,7 +134,7 @@ bool CheckNativeImageJoin(ID3D12Device* device, CommandQueueFixture& copy, ID3D1
                                             D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         copy.List()->ResourceBarrier(1,&ready);
         buffer[i].pResource=pixels;
-        bind(i,images[i].Get());
+        bind(i,images[i].Get(),format);
     }
     if (FAILED(copy.SubmitAndWait())) return false;
     for (UINT selector:{0u,3u,1u,2u}) {
@@ -121,11 +152,19 @@ bool CheckNativeImageJoin(ID3D12Device* device, CommandQueueFixture& copy, ID3D1
         const UINT selected=selector<2 ? 0u : 1u;
         bool exact=true;
         for (UINT i=0;i<2;++i) for (UINT y=0;y<4;++y) for (UINT x=0;x<8;++x) {
-            const UINT offset=256*i+64*y+4*x;
+            const UINT offset=256*i+64*y+(wide ? 2 : 4)*x;
             const float rgba[]{float(x),float(y),float(selector),float(i+1)};
-            if (i==selected) std::memcpy(expected.data()+offset,rgba,sizeof(rgba));
+            if (wide && !i) {
+                const UINT64 value=(2ull<<32)|selector;
+                UINT64 before=0,previous=0;
+                std::memcpy(&before,&expected[offset],8);
+                std::memcpy(&previous,&expected[offset+256],8);
+                if (value>before) std::memcpy(&expected[offset],&value,8);
+                const UINT64 combined=(before<<1)&~(1ull<<32);
+                if (combined>previous) std::memcpy(&expected[offset+256],&combined,8);
+            } else if (!wide && i==selected) std::memcpy(expected.data()+offset,rgba,sizeof(rgba));
             if (std::memcmp(static_cast<const uint8_t*>(mapped)+4*offset,
-                            expected.data()+offset,sizeof(rgba))!=0 && exact) {
+                            expected.data()+offset,wide ? 8 : sizeof(rgba))!=0 && exact) {
                 std::fprintf(stderr,"image join selector=%u uav=%u x=%u y=%u mismatch\n",selector,i,x,y);
                 exact=false;
             }
@@ -133,6 +172,7 @@ bool CheckNativeImageJoin(ID3D12Device* device, CommandQueueFixture& copy, ID3D1
         pixels->Unmap(0,nullptr);
         if (!exact) return false;
     }
+    if (wide) std::puts("PASS: heap CS image UMAX64, both GLC words and non-returning interlock");
     return true;
 }
 

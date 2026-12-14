@@ -1,4 +1,6 @@
 #include "core/d3d12_xs_internal.h"
+#include "core/binding/binding_internal.h"
+#include "descriptors/descriptor_test_access.h"
 #include "core/cmdlist/cmdlist_barriers_state.h"
 #include "core/cmdlist/cmdlist_core_internal.h"
 #include "core/device/device_internal.h"
@@ -5426,6 +5428,25 @@ bool RunHwRtGpuOracle(ID3D12Device& device) noexcept {
             tlasTitle, ownerDesc.Width, titleOwner.Get(), &scarlettOwnerDesc);
         CHECK(titleRegistration.Valid());
 
+        // A buffer alias has the same registered VA as the acceleration
+        // structure. Only the latter may select this exact TLAS version.
+        auto tlasBridge = std::make_shared<ScarlettDescriptorBridge>(&hwrtDevice, fixture.registry);
+        tlasBridge->SetCpuCopyMirrorEnabled(true);
+        std::array<ScarlettDescriptorBridge::CpuMirrorToken, 3> tlasTable{};
+        const auto tableHandle = reinterpret_cast<UINT64>(tlasTable.data());
+        D3D12_SHADER_RESOURCE_VIEW_DESC tableView{};
+        tableView.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        tableView.ViewDimension = D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE;
+        tableView.RaytracingAccelerationStructure.Location = tlasTitle;
+        CHECK(DescriptorBridgeTestAccess::InternTitleSrvToken(
+            *tlasBridge, nullptr, &tableView, 0u, tlasTable[1]));
+        tableView.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+        tableView.Format = DXGI_FORMAT_R32_UINT;
+        tableView.Buffer = {};
+        tableView.Buffer.NumElements = 64u;
+        CHECK(DescriptorBridgeTestAccess::InternTitleSrvToken(
+            *tlasBridge, titleOwner.Get(), &tableView, 4u, tlasTable[2]));
+
         auto submit = [](Recording& r, Queue& q, UINT64& value) {
             bool executed = false;
             ID3D12CommandList* const native[]{r.list->desktop.Get()};
@@ -5451,8 +5472,16 @@ bool RunHwRtGpuOracle(ID3D12Device& device) noexcept {
             ComPtr<ID3D12Resource> output;
             D3D12_GPU_VIRTUAL_ADDRESS host = 0ull;
             const UINT64 copy = measure ? sizeof(Info) : prefixBytes;
+            r.list->descriptors = tlasBridge;
+            UINT64 resolved = UINT64_MAX;
+            using binding_detail::ResolveTableTlasTitleVaFromHandle;
+            CHECK(ResolveTableTlasTitleVaFromHandle(r.list.get(), tableHandle, 0u, resolved) && !resolved &&
+                  !ResolveTableTlasTitleVaFromHandle(r.list.get(), tableHandle, 1u, resolved) &&
+                  !ResolveTableTlasTitleVaFromHandle(r.list.get(), UINT64_MAX - 16u, 8u, resolved) &&
+                  !ResolveTableTlasTitleVaFromHandle(r.list.get(), tableHandle, 16u, resolved) && !resolved &&
+                  ResolveTableTlasTitleVaFromHandle(r.list.get(), tableHandle, 8u, resolved) && resolved == tlasTitle);
             CHECK(bytes >= copy && SUCCEEDED(r.list->desktop.As(&native)) &&
-                  hwrt::ResolveTlasForShaderBind(&hwrtDevice, tlasTitle, r.list->computeRecording, host) && host &&
+                  hwrt::ResolveTlasForShaderBind(&hwrtDevice, resolved, r.list->computeRecording, host) && host &&
                   SUCCEEDED(CreateBuffer(hwrtDevice, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                         BufferDesc(bytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS), output)) &&
                   SUCCEEDED(CreateBuffer(hwrtDevice, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST,

@@ -1869,6 +1869,14 @@ bool CheckGraphicsFixedStatePadding()
         return BuildUnifiedGraphicsPsoCacheKey(L'G', hostIdentity, hash, false, 0u, false, nullptr, true);
     };
     const auto cleanKey = key(clean, true);
+    for (UINT type : {0u,17u,19u,32u,UINT_MAX}) {
+        auto guest=clean;
+        guest.PrimitiveTopologyType=static_cast<D3D12_PRIMITIVE_TOPOLOGY_TYPE>(type);
+        if (key(guest,true)==cleanKey) {
+            std::fprintf(stderr,"FAIL: topology %u aliases TRIANGLE before PSO lowering\n",type);
+            return false;
+        }
+    }
     if (key(dirty, true) != cleanKey) {
         std::fprintf(stderr, "FAIL: graphics fixed-state padding changed the PSO key\n");
         return false;

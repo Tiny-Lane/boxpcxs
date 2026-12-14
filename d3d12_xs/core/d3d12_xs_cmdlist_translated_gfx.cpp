@@ -3029,16 +3029,6 @@ bool ResolveGraphicsTableViewTitleVa(
         &list, table.titleHandle, dwordOffset, outTitleVa);
 }
 
-bool ResolveGraphicsTableTlasTitleVa(
-    const ScarlettCommandList& list, UINT64 titleHandle, uint32_t tableDword, uint64_t& outTitleVa) noexcept
-{
-    outTitleVa = 0ull;
-    if (titleHandle < 0x10000ull || (tableDword & 7u) != 0u) {
-        return false;
-    }
-    return binding_detail::ResolveTableTlasTitleVaFromHandle(&list, titleHandle, tableDword, outTitleVa);
-}
-
 bool ResolveGraphicsTlas(
     void* context, uint8_t tableSlot, uint32_t tableDword,
     ID3D12DescriptorHeap* viewHeap, bool needsTriangles, pc_compat::hwrt::NativeTlasBinding& out) noexcept
@@ -3046,12 +3036,10 @@ bool ResolveGraphicsTlas(
     out = {};
     auto& list = *static_cast<ScarlettCommandList*>(context);
     uint64_t consoleTlasVa = 0ull;
-    if (tableSlot < list.translatedGraphicsTables.size()) {
-        const auto& table = list.translatedGraphicsTables[tableSlot];
-        if (table.bound) {
-            (void)ResolveGraphicsTableTlasTitleVa(list, table.titleHandle, tableDword, consoleTlasVa);
-        }
-    }
+    if (tableSlot >= list.translatedGraphicsTables.size()) return false;
+    const auto& table = list.translatedGraphicsTables[tableSlot];
+    if (!table.bound || !binding_detail::ResolveTableTlasTitleVaFromHandle(
+            &list, table.titleHandle, tableDword, consoleTlasVa)) return false;
     ComPtr<ID3D12Device> devHold;
     ID3D12Device* const dev = ResolveDesktopDevice(list, devHold);
     if (!dev) {
@@ -3857,8 +3845,9 @@ DemandedGraphicsPipeline ResolveDemandedGraphicsPipeline(
             return {pso, root, plan, isRect, S_OK, std::move(overlay)};
         }
         if (binding.pipeline && binding.root && binding.translatedPlan) {
+            const auto& layout = binding.translatedPlan->nativeLayout;
             return {binding.pipeline.Get(), binding.root.Get(), binding.translatedPlan.get(),
-                    false, S_OK, {}};
+                    layout && layout->expansion == cache::PrimitiveExpansion::Rectangle, S_OK, {}};
         }
         return {};
     };
@@ -3896,11 +3885,12 @@ const char* PrepareTranslatedGraphicsHeaps(
     viewHeap = samplerHeap = fallbackSamplerHeap = nullptr;
     if (const auto& layout=plan.nativeLayout) {
         const bool views=!layout->views.empty() || cache::UsesDirectResourceHeap(plan.featureMask);
-        if (!views && layout->samplers.empty()) return nullptr;
+        const bool samplers=!layout->samplers.empty() || plan.samplerClassesParam!=UINT_MAX;
+        if (!views && !samplers) return nullptr;
         if (!list.descriptors) return "skip=descriptor-heaps-required";
         ResolveGraphicsDescriptorHeaps(list, viewHeap, samplerHeap);
         if (views && !viewHeap) return "skip=view-heap-required";
-        if (!layout->samplers.empty() && !samplerHeap) return "skip=sampler-heap-required";
+        if (samplers && !samplerHeap) return "skip=sampler-heap-required";
         return nullptr;
     }
     if (!list.descriptors || list.activeDesktopDescriptorHeapCount < 1u) {
@@ -4084,6 +4074,13 @@ PreparedDrawContextStatus PrepareTranslatedDrawContextAndRetain(
                 return PreparedDrawContextStatus::RetentionFailed;
         }
         outCtx.nativeSamplersReady=true;
+        if (plan.shaderFaultParam!=UINT_MAX) {
+            // Mesh export and pixel sampler faults share the fence-owned UAV.
+            const auto& shader=plan.samplerClassesParam!=UINT_MAX ? plan.psSha256 : plan.primarySha256;
+            outCtx.shaderFaultVa=cmdlist_core_detail::ShaderFaultAddress(list,list.cachedDesktopDevice.Get(),
+                gpu_pass_profiler::ShaPrefix64(shader.data()));
+            if (!outCtx.shaderFaultVa) return PreparedDrawContextStatus::RetentionFailed;
+        }
     }
     outCtx.rectListExpandedByGs = rectListExpandedByGs;
     outCtx.bvhEmpty = cache::BvhEmptyUserData(list.bvhRaytracingActive);
@@ -4134,6 +4131,13 @@ PreparedDrawContextStatus PrepareTranslatedDrawContextAndRetain(
     const size_t retainedBefore = list.CheckpointTransferResources();
     outMark.heapsBefore = list.boundDescriptorHeaps.size();
     outMark.leasesBefore = list.dynamicTableLeases.size();
+    if (plan.samplerClassesParam!=UINT_MAX) {
+        outCtx.samplerClassesVa=cmdlist_core_detail::UploadSamplerClasses(list,boundSamplerHeap,false);
+        if (!outCtx.samplerClassesVa) {
+            list.RollbackTransferResources(retainedBefore);
+            return PreparedDrawContextStatus::RetentionFailed;
+        }
+    }
     if (!RetainTranslatedGraphicsBindings(list, plan, ready.strideBuffer,
                                           boundViewHeap, boundSamplerHeap, fallbackSamplerHeap)) {
         list.RollbackTransferResources(retainedBefore);
@@ -4168,6 +4172,13 @@ bool PrepareTranslatedGraphicsState(
     const char** outReason) noexcept
 {
     const auto* plan = &selectedPlan;
+    // Direct and indirect commands share this gate. A quad PSO already
+    // has host TRIANGLE state but still requires IA index expansion.
+    if (plan->nativeLayout && plan->nativeLayout->expansion == cache::PrimitiveExpansion::Quad &&
+        !translated_ia::IsConsoleQuadListTopology(list.topology)) {
+        if (outReason) *outReason = "skip=quadlist-pso-topology-mismatch";
+        return false;
+    }
     const bool formatsAlreadyValidated =
         list.desktopGfxCache.formatValidated &&
         list.desktopGfxCache.cmdList == list.desktop.Get() &&

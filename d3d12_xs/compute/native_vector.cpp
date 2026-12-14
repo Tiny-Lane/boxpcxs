@@ -73,7 +73,7 @@ std::string ComparePair(const WordPair& a, const WordPair& b, UINT rel, bool sig
 // selects another lane. All barriers must be reached by every thread.
 std::string Emitter::Lanes(UINT reg)
 {
-    if (!state.v[reg] || state.pendingBuffer[reg] || masked || guarded || !targets.empty() ||
+    if (!state.v[reg] || state.PendingVector(reg) || masked || guarded || !targets.empty() ||
         threads!=waveSize) {
         valid=false;
         return {};
@@ -116,15 +116,65 @@ bool Emitter::LocalMemory(UINT op)
 {
     const UINT kind=(op>>18)&255;
     const bool load=kind>=54 && kind<=56;
+    const bool narrowStore=kind==30 || kind==31 || kind==0xa0 || kind==0xa1;
+    const bool narrowLoad=(kind>=57 && kind<=60) || (kind>=0xa2 && kind<=0xa7);
     // The return variants share the low five opcode bits. WRXCHG
     // exists only in the return form. Opcode 13 is a plain write.
     const UINT operation=kind&31;
     const bool atomic=kind<64 && (operation<=1 || (operation>=7 && operation<=11) ||
                                  operation==16 || kind==45);
     const bool returns=atomic && kind>=32, compare=atomic && operation==16;
-    if (!localWords || (!load && !atomic && (kind<13 || kind>15)) || (op&0x30000)) return false;
+    if (!localWords || (op&0x30000) ||
+        (!load && !atomic && !narrowStore && !narrowLoad && (kind<13 || kind>15))) return false;
     const auto arg=Next();
     const UINT addr=arg&255, first=(arg>>8)&255, second=(arg>>16)&255, dst=arg>>24;
+    // One DS instruction increments LGKM once, even for READ2 or
+    // WRITE2. A write advances older reads without producing a VGPR.
+    // Mesh tracks its own LDS dependencies in the stage adapter.
+    const auto issue=[&](UINT count) {
+        if (graphicsStage) return;
+        for (auto& age:state.pendingLocal) if (age && age<64) ++age;
+        for (UINT i=0;i<count;++i) state.pendingLocal[dst+i]=1;
+    };
+    if (narrowStore || narrowLoad) {
+        const bool halfword=kind==31 || kind==59 || kind==60 || kind==0xa1 || kind>=0xa6;
+        const UINT offset=op&65535, bytes=halfword ? 2u : 1u;
+        if (second || (narrowStore ? dst : first) || offset+bytes>localWords*4) return false;
+        // Test before the 32-bit addition. A naturally aligned halfword
+        // cannot straddle two DWORDs. Snapshot VADDR before changing VDST.
+        const auto base=Read(256+addr,0);
+        const auto ok="base<="+Bits(localWords*4-offset-bytes)+(halfword ? "&&(at&1u)==0u" : "");
+        const auto mask=Bits(halfword ? 65535u : 255u);
+        body+="{uint base="+base+",at=base+"+Bits(offset)+",shift=(at&3u)*8u;\n";
+        if (narrowStore) {
+            // Multiple lanes may own disjoint fields in the same DWORD.
+            // Retry with the observed value so no update loses a sibling
+            // byte, including when a host wave interleaves its accesses.
+            const auto data=Read(256+first,0);
+            body+="if("+std::string(masked ? "active&&" : "")+ok+"){uint field="+mask+
+                  "<<shift,bits=(("+data+(kind>=0xa0 ? ">>16" : "")+")<<shift)&field;"
+                  "uint seen=0u,prior;[allow_uav_condition]do{prior=seen;"
+                  "InterlockedCompareExchange(lds[at>>2],prior,(prior&~field)|bits,seen);"
+                  "}while(prior!=seen);}\n";
+        } else {
+            const bool sign=kind==57 || kind==59 || kind==0xa4 || kind==0xa5;
+            const auto ext=Bits(32-8*bytes);
+            std::string value="(lds[at>>2]>>shift)";
+            value=sign ? "asuint(asint("+value+"<<"+ext+")>>"+ext+")" : "("+value+"&"+mask+")";
+            value="(("+ok+")?("+value+"):0u)";
+            if (kind>=0xa2) {
+                // D16 reads preserve the other half. Require its reaching
+                // definition, even when the load aliases its address.
+                const auto original=Read(256+dst,0);
+                value=(kind&1) ? "("+original+"&65535u)|("+value+"<<16)" :
+                                 "("+original+"&0xffff0000u)|("+value+"&65535u)";
+            }
+            Put(dst,value,kind>=0xa2,true);
+        }
+        issue(narrowLoad ? 1u : 0u);
+        body+="}\n";
+        return valid;
+    }
     const bool pair=!atomic && kind!=13 && kind!=54;
     if (atomic ? ((!compare && second) || (!returns && dst)) :
         load ? (first || second || (pair && dst==255)) : (dst || (!pair && second))) return false;
@@ -171,6 +221,7 @@ bool Emitter::LocalMemory(UINT op)
                   Read(256+(i ? second : first),0)+";\n";
         }
     }
+    issue(load ? (pair ? 2u : 1u) : (returns ? 1u : 0u));
     return valid;
 }
 
@@ -258,7 +309,7 @@ bool Emitter::PermutedBinary(UINT op, UINT dst, UINT src)
     if (!(rows&usedRows) || !banks) return valid;
     const bool maskRows=(rows&usedRows)!=usedRows;
     const bool partial=maskRows || banks!=15 || (!inside.empty() && !zero);
-    if (partial && (!state.v[dst] || state.pendingBuffer[dst])) return false;
+    if (partial && (!state.v[dst] || state.PendingVector(dst))) return false;
     body+="{uint l=WaveGetLaneIndex(),k="+pick+";uint value=WaveReadLaneAt("+a+",k);";
     if (!fetchInactive && masked) body+="if(!WaveReadLaneAt(active,k))value=0u;";
     if (!inside.empty() && zero) body+="if(!("+inside+"))value=0u;";
@@ -326,7 +377,7 @@ bool HalfAlu(Emitter& e, UINT op, UINT arg, UINT kind, UINT dst, UINT count, boo
             (widen && upper) || (narrow && high) || (integer && (absolute || negate || scale || clamp)))
             return false;
     }
-    if (keep && (e.state.pendingBuffer[dst] || e.state.HasSpill(dst))) return false;
+    if (keep && (e.state.PendingVector(dst) || e.state.HasSpill(dst))) return false;
     bool uniform=!e.masked && (!keep || e.state.uniform[dst]);
     std::optional<UINT> literal;
     std::array<std::string,3> values;
@@ -434,7 +485,7 @@ bool PackedFloat(Emitter& e, UINT op)
     auto result=evaluate(false);
     if (!mixed) result+="|("+evaluate(true)+"<<16)";
     else if (kind!=0xcc20) {
-        if (e.state.pendingBuffer[dst] || e.state.HasSpill(dst)) return false;
+        if (e.state.PendingVector(dst) || e.state.HasSpill(dst)) return false;
         result=kind==0xcc21 ? result+"|("+e.V(dst)+"&0xffff0000u)" :
                               "("+result+"<<16)|("+e.V(dst)+"&65535u)";
     }
@@ -492,7 +543,7 @@ bool Emitter::Vector(UINT op)
         // write, select by guest lane and preserve every other word.
         UINT lane=0;
         if ((op&0xff00) || a>=128 || (arg>>18) || !native_shader::InlineBits(b,lane) ||
-            lane>=waveSize || threads%waveSize || state.pendingBuffer[dst]) return false;
+            lane>=waveSize || threads%waveSize || state.PendingVector(dst)) return false;
         const UINT key=dst*64+lane;
         if (a<106 && state.s[a]>=0 && state.s[a]<HeapBuffer) {
             // Save the table component identity, not its SGPR number.
@@ -522,7 +573,7 @@ bool Emitter::Vector(UINT op)
         if (state.HasSpill(a-256)) {
             // A dynamic selection could mix views or even data and
             // descriptors. Only restore an unambiguous static word.
-            if (dynamic || state.pendingBuffer[a-256] || state.pendingScalar[dst]) return false;
+            if (dynamic || state.PendingVector(a-256) || state.pendingScalar[dst]) return false;
             const auto it=state.spills->find((a-256)*64+lane);
             if (it==state.spills->end() || it->second==Unknown) return false;
             state.s[dst]=it->second;
@@ -766,10 +817,10 @@ bool Emitter::Vector(UINT op)
             // inside the selection still go through Read and fail closed.
             UINT end=regs;
             while (end>base && !state.v[end-1] && !state.conditional[end-1] &&
-                   !state.pendingBuffer[end-1] && !state.HasSpill(end-1)) --end;
+                   !state.PendingVector(end-1) && !state.HasSpill(end-1)) --end;
             if (end!=regs) {
                 if (end==base || write || loops.empty() || !program.resources ||
-                    out.directRegister!=UINT_MAX || !guarded || pc>0xffffffu) return false;
+                    out.directRegister!=UINT_MAX || !guarded || pc>=0xf00000u) return false;
                 out.registerFaults=true;
                 for (auto& loop:loops)
                     for (UINT i=end;i<regs;++i) loop.unavailable.set(i);
@@ -786,7 +837,7 @@ bool Emitter::Vector(UINT op)
                 body+="if("+bad+"){uint old;registerFaults.InterlockedCompareExchange(0u,0u,"+
                       Bits(UINT(pc)<<8)+"|(m0+"+Bits(base)+"),old);jump=~0u;}else if(!"+hole+"){\n";
                 input="(m0<"+Bits(end-base)+"?"+select(select,0,end-base)+":"+Read(256,0)+")";
-                if (!valid || state.pendingBuffer[dst]) return false;
+                if (!valid || state.PendingVector(dst)) return false;
                 Put(dst,input,packed && state.packed[0]);
                 body+="}\n";
                 EndBlock();
@@ -801,7 +852,7 @@ bool Emitter::Vector(UINT op)
             // An out-of-range destination suppresses the write. Its
             // source instruction still consumes its operands above.
             if (offset>=regs-dst) return true;
-            if (state.pendingBuffer[dst+offset]) return false;
+            if (state.PendingVector(dst+offset)) return false;
             Put(dst+offset,input,packed);
             return true;
         }
@@ -813,10 +864,11 @@ bool Emitter::Vector(UINT op)
         body+="uint "+savedWord+"="+input+";\n";
         for (UINT i=dst;i<regs;++i) {
             for (const auto& loop:loops) if (loop.unavailable[i]) return false;
-            if (state.pendingBuffer[i] || state.HasSpill(i)) return false;
+            if (state.PendingVector(i) || state.HasSpill(i)) return false;
             snapshot[i]=0;
             state.uniform.reset(i);
             state.zero.reset(i);
+            state.ForgetZero(i);
             if (!packed) state.packed.reset(i);
             body+="if("+std::string(masked ? "active&&" : "")+"m0=="+Bits(i-dst)+")"+
                   V(i)+"="+savedWord+";\n";
@@ -885,6 +937,17 @@ bool Emitter::Vector(UINT op)
         if (update) WriteExec(true);
         else {
             DefinePredicate(target);
+            if (target==106 && !graphicsStage) {
+                state.vccSubset=true;
+                // Only an unmodified full-width integer comparison
+                // can use the zero proof from the incoming edges.
+                UINT bits=0;
+                if (integer && !wide && rhs>=256 && a!=249 && state.Constant(a,literal,bits) &&
+                    ((rel==2 && bits!=0) || (rel==5 && bits==0))) {
+                    for (const auto& edge:state.edges)
+                        if (edge.zeros[rhs-256]) state.whenVccFull|=edge.words;
+                }
+            }
             if (codeFacts && !integer && !class32 && !invert && !absMask && !neg) {
                 auto& range=codeFacts->range;
                 const bool constantLeft=rhs>=256 && rhs-256==range.scale.product;
@@ -933,7 +996,7 @@ bool Emitter::Vector(UINT op)
     const auto uniform = [&](UINT reg) { return reg<256 || state.uniform[reg-256]; };
     // SDWA's selector word can change both register banks. Prove
     // uniformity on the resolved operands before a destination aliases one.
-    const bool uniformInputs = !masked && uniform(source0) &&
+    const bool uniformInputs = (!masked || pixelUniformScope) && uniform(source0) &&
         (single || uniform(source1)) &&
         (kind!=0x140 && kind!=0x141 && (kind<0x144 || kind>0x147) &&
          kind!=0x14b && kind!=0x151 && kind!=0x154 && kind!=0x157 || uniform(c)) &&
@@ -946,6 +1009,7 @@ bool Emitter::Vector(UINT op)
         Put(dst,first,zero || (a>=256 && state.packed[a-256]));
         if (codeFacts) codeFacts->v[dst].bits=bits;
         state.zero.set(dst,zero);
+        if (!graphicsStage && a==128) state.activeZero.set(dst);
         if (uniformInputs) state.uniform.set(dst);
         return valid;
     }
@@ -973,6 +1037,15 @@ bool Emitter::Vector(UINT op)
     const auto second = single ? std::string{} : SelectedWord(value(source1,2),select1);
     const std::string y = "asfloat("+second+")";
     std::string expr;
+    if (kind==0x12f) {
+        // V_CVT_PKRTZ_F16_F32 reads both source words before an aliased
+        // destination is overwritten. ABS/NEG were applied to their bits.
+        if (clamp || scale || (extended && (c || ((absMask|neg)&4)))) return false;
+        usesTruncation=true;
+        Put(dst,"halfTowardZero("+first+")|(halfTowardZero("+second+")<<16)",true);
+        if (uniformInputs) state.uniform.set(dst);
+        return valid;
+    }
     if (kind==0x152 || kind==0x153 || kind==0x155 || kind==0x156 || kind==0x158 || kind==0x159) {
         if (clamp || absMask || neg || scale) return false;
         // Use integer min/max throughout. A float conversion loses the

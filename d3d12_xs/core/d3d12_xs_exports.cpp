@@ -1,5 +1,6 @@
 #include "d3d12_xs_internal.h"
 #include "cmdlist_telemetry.h"
+#include "../descriptors/stride_layout.h"
 #include "device/device_internal.h"
 #include "../../common/runtime_context.h"
 #include "translated_gfx/translated_gfx_internal.h"
@@ -1324,7 +1325,7 @@ HRESULT CreateXboxDevice(
                 return E_OUTOFMEMORY;
             }
             descriptors = std::make_shared<pc_compat::ScarlettDescriptorBridge>(desktopDevice.Get(), resourceRegistry);
-            descriptors->SetTranslatedHeapLayout(1023u, 1024u);
+            descriptors->SetTranslatedHeapLayout(stride_layout::primaryLimit, stride_layout::rawTwinBase);
             auto* rawPipelineRegistry = new (std::nothrow) pipeline_binding::GraphicsPipelineRegistry();
             if (!rawPipelineRegistry) {
                 return E_OUTOFMEMORY;

@@ -35,8 +35,7 @@ inline bool IsScreenPassPriorityDesc(
     if (isMesh) {
         return false;
     }
-    if (translated_shader_cache::detail::SanitizeGraphicsPrimitiveTopologyType(desc.PrimitiveTopologyType) !=
-        D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE) {
+    if (desc.PrimitiveTopologyType != D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE) {
         return false;
     }
     const bool hasDsv = (desc.DSVFormat != DXGI_FORMAT_UNKNOWN);
@@ -158,6 +157,8 @@ struct TranslatedDrawContext {
     // full range this PSO may index, including indices computed on the GPU.
     bool heapContentsReady = false;
     bool nativeSamplersReady = false;
+    D3D12_GPU_VIRTUAL_ADDRESS shaderFaultVa = 0;
+    D3D12_GPU_VIRTUAL_ADDRESS samplerClassesVa = 0;
 
     D3D12_PRIMITIVE_TOPOLOGY topology = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
     UINT firstVertexBufferSlot = 0;

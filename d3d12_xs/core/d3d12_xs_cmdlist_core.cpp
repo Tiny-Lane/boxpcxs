@@ -3420,14 +3420,46 @@ void STDMETHODCALLTYPE VTableStandardSetPipelineState(ScarlettCommandList* self,
     if (!PrepareStandardRecording(self, 0xC8, _ReturnAddress())) {
         return;
     }
+    if (pipeline && self->pipelineRegistry) {
+        // Registered passthrough PSOs need the same identity and fence
+        // retention as an initial PSO. RecordPipeline also binds the
+        // desktop PSO, so this path must not forward it a second time.
+        const auto binding = self->pipelineRegistry->Find(pipeline);
+        if (binding && binding->pipeline && !binding->translatedPlan) {
+            VTableSetGraphicsPipelineX(self, pipeline);
+            return;
+        }
+    }
     ID3D12PipelineState* const native = UnwrapCommandListPipelineState(pipeline);
     if (pipeline && !native) {
         self->RecordFailure("SetPipelineState", 0xC8, _ReturnAddress(), DXGI_ERROR_NOT_CURRENTLY_AVAILABLE);
         return;
     }
+    // A subsequent raw or compute PSO invalidates mesh provenance.
+    // ClearBindings preserves prior draws' retained objects until Reset.
+    self->graphicsRecording.ClearBindings();
+    self->graphicsPipelineIdentity = nullptr;
     self->desktop->SetPipelineState(native);
     self->SetQuadSampleMask(std::nullopt);
     self->desktopGfxCache.InvalidatePso();
+}
+
+void STDMETHODCALLTYPE VTableStandardSetGraphicsRootSignature(
+    ScarlettCommandList* self, ID3D12RootSignature* root)
+{
+    if (!PrepareStandardRecording(self, 0x110, _ReturnAddress())) return;
+    self->desktop->SetGraphicsRootSignature(root);
+    // A standard root is already a desktop object. Preserve its exact
+    // identity even when the caller sets it before the pipeline, and let
+    // DispatchMesh verify both identities against the retained binding.
+    MarkListDirtyFast(self, kDirtyGraphicsRec);
+    if (self->lastBoundTitleRoot != root) {
+        self->stagedGraphicsRootConstants.Reset();
+        self->ResetTranslatedGraphicsArguments();
+    }
+    self->lastBoundTitleRoot = root;
+    self->activeDesktopGraphicsRoot = root;
+    self->desktopGraphicsRootClobbered = false;
 }
 
 template<bool Graphics>
@@ -3724,7 +3756,7 @@ auto MakeScarlettCommandListVTable(bool graphicsBinding, bool computeBinding, bo
         table[0xC8 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&VTableStandardSetPipelineState);
         table[0xD8 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&VTableExecuteBundle);
         forward.operator()<0x108, &List::SetComputeRootSignature>();
-        forward.operator()<0x110, &List::SetGraphicsRootSignature>();
+        table[0x110 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&VTableStandardSetGraphicsRootSignature);
         table[0x118 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&VTableStandardSetRootTable<false>);
         table[0x120 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&VTableStandardSetRootTable<true>);
         forward.operator()<0x128, &List::SetComputeRoot32BitConstant>();

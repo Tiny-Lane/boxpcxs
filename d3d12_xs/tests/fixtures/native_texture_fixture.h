@@ -69,12 +69,15 @@ inline std::vector<uint8_t> ImageSizeShader(UINT first=0x90099e09, UINT wait=0xb
 // Sample outside U with a bound sampler, then sample alpha using the
 // inline clamp sampler. The dynamic sampler lives at byte 32 (slot 2).
 inline std::vector<uint8_t> HeapSamplerShader(UINT offset=32,UINT tail=0xbf800000,
-                                             UINT sample=0xf09c0708)
+                                             UINT sample=0xf09c0708,bool dynamic=false)
 {
     const uint32_t words[]{
         0xbe850380,0xf40c0202,0xfa000000,0xf40c0402,0xfa000020,
         0xb0000092,0xbe8103ff,0x100000,0xbe8203ff,0x04000000,0xbe830380,
-        0xbe870380,0xf4080603,0xfa000000u|offset,
+        // For a dynamic load, obtain the byte offset via READFIRSTLANE
+        // and overwrite that SGPR with the sampled descriptor itself.
+        0xbe870380,0x7e1002ff,offset,0x7e300508,
+        0xf4080603,dynamic ? 0x30000000u : (0xfa000000u|offset),
         0x7e1002ff,0x3fb00000,0x7e1202ff,0x3f200000,
         0xbf8cc07f,tail,sample,0x00c20408,0xbf8c3f70,0xf09c0808,0x00020708,
         0xbf8c3f70,0xf0201f08,0x00040400,0xbf810000

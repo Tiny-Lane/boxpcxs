@@ -88,11 +88,16 @@ inline std::vector<uint8_t> VolumeLoadShader(UINT shape=4, UINT load=0xf0001f10,
 inline std::vector<uint8_t> ArraySampleShader(UINT op, UINT tail=0x7e000000,
                                               UINT store=0xf0201f28, UINT extra=0)
 {
+    const bool a16=(extra&0x40000000)!=0;
     const uint32_t words[]{
         0xbe850380,0xf40c0202,0xfa000000,0xf40c0402,0xfa000040,
         0xb0000092,0xbe8103ff,0x100000,0xbe8203ff,0x04000000,0xbe830380,
         0x7e080d00,0x7e0a0d01,0x060808f0,0x060a0af0,
         0x0e0808ff,0x3e800000,0x0e0a0aff,0x3e800000,0x7e0c0d02,0x7e0e02f2,
+        // A16 packs XY into v4 and the array slice into low v5.
+        // Leave high v5 nonzero to detect a full-word slice read.
+        a16 ? 0x7e081504u : 0xbf800000u,a16 ? 0xd58a4004u : 0xbf800000u,
+        a16 ? 0x00000105u : 0xbf800000u,a16 ? 0x7e0a1506u : 0xbf800000u,
         0xbf8cc07f,op,extra|((op&2) ? 0x00020405u : 0x00020404u),tail,
         0xbf8c3f70,store,0x00040400u|(extra&0x80000000u),0xbf810000
     };
@@ -223,7 +228,7 @@ bool CheckNativeLayeredTexture(ID3D12Device* device, CommandQueueFixture& copy,
                                const Create& create, const Record& record, const Submit& submit, UINT slot)
 {
     // Reject reflected dimensional mismatches, unused NSA bytes,
-    // undefined LOD registers, multi-channel gathers and unsupported packed forms.
+    // undefined LOD registers, multi-channel gathers and excess A16 addresses.
     if (create(VolumeLoadShader(7))!=DXGI_ERROR_UNSUPPORTED ||
         create(VolumeLoadShader(4,0xf0001f12,0x010201))!=DXGI_ERROR_UNSUPPORTED ||
         create(ArraySampleShader(0xf0900f10))!=DXGI_ERROR_UNSUPPORTED ||
@@ -235,7 +240,7 @@ bool CheckNativeLayeredTexture(ID3D12Device* device, CommandQueueFixture& copy,
         create(ArrayGradientShader(true,0x00001e04))!=DXGI_ERROR_UNSUPPORTED ||
         create(ArraySampleShader(0xf11c0328))!=DXGI_ERROR_UNSUPPORTED ||
         create(DirectLayerShader(slot,0xf0001718,true))!=DXGI_ERROR_UNSUPPORTED ||
-        create(ArraySampleShader(0xf09c0f28,0x7e000000,0xf0201f28,0x40000000))!=DXGI_ERROR_UNSUPPORTED)
+        create(ArraySampleShader(0xf09c0f2a,0x00000604,0xf0201f28,0x40000000))!=DXGI_ERROR_UNSUPPORTED)
         return false;
 
     constexpr auto format=DXGI_FORMAT_R32G32B32A32_FLOAT;
@@ -405,6 +410,10 @@ bool CheckNativeLayeredTexture(ID3D12Device* device, CommandQueueFixture& copy,
            SUCCEEDED(create(ArrayGradientShader(false))) && verify(15,true,0) &&
            SUCCEEDED(create(ArrayGradientShader(true))) && verify(15,true,1) &&
            SUCCEEDED(create(ArraySampleShader(0xf09c0f28))) && verify(15,false,0) &&
+           SUCCEEDED(create(ArraySampleShader(0xf09c0f28,0x7e000000,0xf0201f28,0x40000000))) &&
+           verify(15,false,0) &&
+           SUCCEEDED(create(ArraySampleShader(0xf11c0128,0x7e000000,0xf0201f28,0x40000000))) &&
+           verify(15,false,0,Source::Gather) &&
            SUCCEEDED(create(ArraySampleShader(0xf11c0128))) && verify(15,false,0,Source::Gather) &&
            SUCCEEDED(create(ArraySampleShader(0xf0900728,0x7e000000,0xf0201f28,0x80000000))) &&
            verify(7,false,1,Source::Half) &&

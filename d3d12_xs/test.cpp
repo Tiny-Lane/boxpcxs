@@ -1509,6 +1509,29 @@ bool TestScarlettPipelineStream(void* device, const FARPROC* vtable, ID3DBlob* r
     if (!pc_compat::test_fixtures::CheckNativeGraphicsAtomic64(device, create, root.Get(), bytes, createRoot, serialize)) return false;
     if (!pc_compat::test_fixtures::CheckNativeStreamOptions(device, create, root.Get())) return false;
     const auto greenPs = NativeGraphicsShader(false,true);
+    {
+        using namespace pc_compat::test_fixtures;
+        const auto saved=bytes;
+        put(0x30,D3D12_SHADER_BYTECODE{greenPs.data(),greenPs.size()});
+        for (UINT ia : {17u,19u}) {
+            const auto vs=NativeGraphicsShader(true,false,false,0,NativeLinkCase::Single,ia);
+            put(0x18,D3D12_SHADER_BYTECODE{vs.data(),vs.size()});
+            put(0x27C,ia==17 ? 19u : 32u);
+            const auto original=bytes;
+            const HRESULT status=create(device,&stream,IID_PPV_ARGS(&pipeline));
+            if (FAILED(status) || !pipeline || original!=bytes ||
+                !CheckNativeColor(pipeline.Get(),root.Get(),0xff00ff00u,NativeLinkCase::Single,device,false,ia)) {
+                std::fprintf(stderr,"FAIL: native polygon stream IA=%u hr=0x%08lX\n",ia,status);
+                return false;
+            }
+            pipeline.Reset();
+        }
+        put(0x18,D3D12_SHADER_BYTECODE{nativeVs.data(),nativeVs.size()});
+        put(0x27C,17u); // IA RECTLIST is not a valid PSO topology type.
+        if (create(device,&stream,IID_PPV_ARGS(&pipeline))!=E_INVALIDARG || pipeline) return false;
+        bytes=saved;
+        std::puts("PASS: guest RECT and QUAD stream PSOs fill all 64 pixels, invalid IA-as-PSO rejected");
+    }
     // Keep the guest stream ABI (MS tag 0x18). IA and empty tessellation
     // stages are absent from a mesh pipeline, even with zero elements.
     ComPtr<ID3D12Device> host;
@@ -1525,7 +1548,8 @@ bool TestScarlettPipelineStream(void* device, const FARPROC* vtable, ID3DBlob* r
         for (auto mode:{MeshCase::Static,MeshCase::Dynamic,MeshCase::Duplicate,MeshCase::NoM0,
                        MeshCase::NoIndices,MeshCase::NoPosition,MeshCase::NullOnly,MeshCase::Unbounded,
                        MeshCase::GuardedCounts,MeshCase::LooseCounts,MeshCase::VaryingCounts,
-                       MeshCase::WaveTailCounts,MeshCase::WaveTailMismatch,MeshCase::PositionOnlyPS}) {
+                       MeshCase::WaveTailCounts,MeshCase::WaveTailMismatch,MeshCase::PositionOnlyPS,
+                       MeshCase::CheckedTail,MeshCase::MissingTail}) {
             const bool gradient=mode==MeshCase::PositionOnlyPS;
             const D3D12_SHADER_BYTECODE selected=gradient ?
                 D3D12_SHADER_BYTECODE{positionPS.data(),positionPS.size()} : ps;
@@ -1538,10 +1562,12 @@ bool TestScarlettPipelineStream(void* device, const FARPROC* vtable, ID3DBlob* r
                 packed.insert(packed.end(),meshBytes.begin()+begin,meshBytes.begin()+end);
             const D3D12_PIPELINE_STATE_STREAM_DESC meshStream{packed.size(),packed.data()};
             const auto status=create(device,&meshStream,IID_PPV_ARGS(&pipeline));
-            const bool valid=mode==MeshCase::Static || mode==MeshCase::Dynamic ||
+            const bool fault=mode==MeshCase::MissingTail;
+            const bool valid=mode==MeshCase::Static || mode==MeshCase::Dynamic || fault || mode==MeshCase::CheckedTail ||
                              mode==MeshCase::GuardedCounts || mode==MeshCase::WaveTailCounts || gradient;
             if (valid ? (FAILED(status) || !pipeline || !CheckNativeColor(pipeline.Get(),root.Get(),
-                           gradient ? 0u : 0xff00ff00u,NativeLinkCase::Single,device,true)) :
+                           gradient ? 0u : fault ? 0xffff0000u : 0xff00ff00u,
+                           NativeLinkCase::Single,device,true,0,fault)) :
                         (status!=DXGI_ERROR_UNSUPPORTED || pipeline)) {
                 std::fprintf(stderr,"FAIL: mesh stream and readback %u hr=0x%08lX\n",UINT(mode),status);
                 return false;
@@ -1549,7 +1575,7 @@ bool TestScarlettPipelineStream(void* device, const FARPROC* vtable, ID3DBlob* r
             pipeline.Reset();
         }
         std::memcpy(meshBytes.data()+0x30,&ps,sizeof(ps));
-        std::puts("PASS: guest DispatchMesh, position-only PS, static and bounded dynamic counts, 8x8 pixels and invalid exports");
+        std::puts("PASS: guest DispatchMesh, bounded counts, cross-wave tail coverage, missing EXP fault and 8x8 readback");
         if (!CheckNativeAmplification(device,create,meshBytes,root.Get())) return false;
         if (!CheckNativeDispatchMesh(device,create,meshBytes,root.Get())) return false;
     } else std::puts("SKIP: mesh output readback requires MeshShaderTier support");
@@ -1653,6 +1679,17 @@ bool TestScarlettPipelineStream(void* device, const FARPROC* vtable, ID3DBlob* r
                 return false;
             }
             desc.CachedPSO = {};
+            for (UINT type : {19u,32u,0u,17u,UINT_MAX}) {
+                desc.PrimitiveTopologyType=static_cast<D3D12_PRIMITIVE_TOPOLOGY_TYPE>(type);
+                const auto status=submit();
+                const bool valid=type==19u || type==32u;
+                if (UINT(desc.PrimitiveTopologyType)!=type ||
+                    (valid ? FAILED(status) || !pipeline : status!=E_INVALIDARG || pipeline)) {
+                    std::fprintf(stderr,"FAIL: guest PSO topology=%u X=%d hr=0x%08lX\n",type,int(extended),status);
+                    return false;
+                }
+            }
+            desc.PrimitiveTopologyType=D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
             desc.InputLayout = {&inputElement,1};
             if (!rejected()) return false;
             desc.InputLayout = {};
@@ -6238,7 +6275,12 @@ bool RunWideTableGpuReadback(TestRunState& s)
         live.MaxAnisotropy=1;
         live.ComparisonFunc=D3D12_COMPARISON_FUNC_NEVER;
         live.MaxLOD=1.f;
-        for (auto mode:{D3D12_TEXTURE_ADDRESS_MODE_CLAMP,D3D12_TEXTURE_ADDRESS_MODE_WRAP}) {
+        for (bool indirectSampler:{false,true}) {
+          if (indirectSampler && !check(
+                createStore(HeapSamplerShader(32,0xbe9b0380,0xf09c0708,true))==DXGI_ERROR_UNSUPPORTED && !pso &&
+                SUCCEEDED(createStore(HeapSamplerShader(32,0xbf800000,0xf09c0708,true))) && pso,
+                "SMEM dynamic sampler descriptor and overwritten word")) return false;
+          for (auto mode:{D3D12_TEXTURE_ADDRESS_MODE_CLAMP,D3D12_TEXTURE_ADDRESS_MODE_WRAP}) {
             live.AddressU=mode;
             createSampler(titleDeviceVoid,&live,{base+2ull*getIncrement(titleDeviceVoid,type)});
             if (!check(sampleReadback(1),"submit live sampler rewrite")) return false;
@@ -6248,7 +6290,9 @@ bool RunWideTableGpuReadback(TestRunState& s)
                           words[2]==canaries[start+2] && words[3]==canaries[143];
             pixels->Unmap(0,nullptr);
             if (!check(ok,"sampler heap slot rewrite and independent inline sampler")) return false;
+          }
         }
+        std::puts("PASS: fixed and SMEM-indexed live sampler rewrite, overwritten descriptor rejection");
         if (!check(CheckJoinedSamplers(createStore,sampleReadback,recordSample,pixels.Get(),mapped,canaries.data(),
             [&](UINT slot,const D3D12_SAMPLER_DESC& value){
                 createSampler(titleDeviceVoid,&value,{base+UINT64(slot)*getIncrement(titleDeviceVoid,type)});
@@ -6427,6 +6471,66 @@ bool RunWideTableGpuReadback(TestRunState& s)
         readback->Unmap(0,nullptr);
         return ok;
     };
+    {
+        // The same t7 table is not a two-SGPR root argument. Also reject
+        // an invalid RAW declaration and a changed assembled control word.
+        if (!check(createStore(NativeComputeRootSrv())==DXGI_ERROR_UNSUPPORTED && !pso,
+                   "reject descriptor table supplying a compute root SRV")) return false;
+        const auto savedRoot=root;
+        const auto savedParam=multi[0];
+        multi[0].ParameterType=D3D12_ROOT_PARAMETER_TYPE_SRV;
+        multi[0].Descriptor={7,3};
+        if (!check(SUCCEEDED(s.api.serialize(&rootDesc,rootBlob.ReleaseAndGetAddressOf(),nullptr)) &&
+                   SUCCEEDED(titleDevice->CreateRootSignature(0,rootBlob->GetBufferPointer(),
+                       rootBlob->GetBufferSize(),IID_PPV_ARGS(root.ReleaseAndGetAddressOf()))) &&
+                   createStore(NativeComputeRootSrv(4))==DXGI_ERROR_UNSUPPORTED && !pso &&
+                   createStore(NativeComputeRootSrv(1,0x11014fad))==DXGI_ERROR_UNSUPPORTED && !pso &&
+                   SUCCEEDED(createStore(NativeComputeRootSrv())) && pso,
+                   "compute root SRV declaration and RAW control")) return false;
+        using SetRootSrv = void (STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*,UINT,UINT64);
+        const auto setRootSrv=std::bit_cast<SetRootSrv>(listVtable[0x158 / sizeof(FARPROC)]);
+        // The first VA needs a byte bias. The second leaves exactly the
+        // four DWORDs required by the fixed load at byte offset twelve.
+        for (const UINT first:{1u,kTableSlots-4u}) {
+            if (FAILED(allocator->Reset()) || FAILED(list->Reset(allocator.Get(),pso.Get()))) return false;
+            setRoot(list.Get(),root.Get());
+            setHeaps(list.Get(),1,tables);
+            setRootSrv(list.Get(),0,pool->GetGPUVirtualAddress()+4ull*first);
+            setTable(list.Get(),1,gpuStart+UINT64{kRewriteSlot+1}*increment);
+            list->Dispatch(1,1,1);
+            transitionOut(D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_SOURCE);
+            list->CopyBufferRegion(readback.Get(),0,outBuffer.Get(),0,2*sizeof(UINT));
+            transitionOut(D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            if (!check(SUCCEEDED(list->Close()) && submitAndWait() &&
+                       SUCCEEDED(readback->Map(0,nullptr,&mapped)),"dispatch bounded root SRV")) return false;
+            const auto* pair=static_cast<const UINT*>(mapped);
+            const bool ok=pair[0]==canaries[first+3] && pair[1]==canaries[first+1];
+            readback->Unmap(0,nullptr);
+            if (!check(ok,"compute root SRV aligned bias and rebinding")) return false;
+        }
+        root=savedRoot;
+        multi[0]=savedParam;
+        std::puts("PASS: bounded compute root SRV, scalar and byte-indexed reads, VA rebinding");
+    }
+    {
+        const auto savedRoot=root;
+        D3D12_DESCRIPTOR_RANGE moved{D3D12_DESCRIPTOR_RANGE_TYPE_SRV,1,8,3,0};
+        multi[0].DescriptorTable={1,&moved};
+        if (!check(SUCCEEDED(s.api.serialize(&rootDesc,rootBlob.ReleaseAndGetAddressOf(),nullptr)) &&
+                   SUCCEEDED(titleDevice->CreateRootSignature(0,rootBlob->GetBufferPointer(),
+                       rootBlob->GetBufferSize(),IID_PPV_ARGS(root.ReleaseAndGetAddressOf()))) &&
+                   createStore(NativeUnusedAnchor(0x79))==DXGI_ERROR_UNSUPPORTED && !pso &&
+                   createStore(NativeUnusedAnchor(0x78,0x28))==DXGI_ERROR_UNSUPPORTED && !pso &&
+                   SUCCEEDED(createStore(NativeUnusedAnchor())) && pso &&
+                   SUCCEEDED(recordMulti(20,false)) && submitAndWait() &&
+                   SUCCEEDED(readback->Map(0,nullptr,&mapped)),
+                   "unused table entry proves compact relocation only with matching PRIV")) return false;
+        const UINT actual=*static_cast<const UINT*>(mapped);
+        readback->Unmap(0,nullptr);
+        if (!check(actual==canaries[3]+20,"relocated unused entry preserves the active ordinal")) return false;
+        root=savedRoot;
+        multi[0].DescriptorTable={1,&ranges[0]};
+    }
     if (!check(CheckNativeVectorRound(createStore,checkPair),"native vector floor and modifiers")) return false;
     const auto rejectNative=[&](std::vector<uint8_t> code) {
         return createStore(std::move(code))==DXGI_ERROR_UNSUPPORTED && !pso;
@@ -6571,6 +6675,18 @@ bool RunWideTableGpuReadback(TestRunState& s)
                checkPair(LocalPairShader(),1023,canaries[1]+1023),
                "LDS allocation, GDS rejection, paired offsets and group barrier")) return false;
     std::puts("PASS: native 12 KiB LDS, paired ST64 operations and 1024-thread exchange");
+    if (!check(rejectNative(LocalSubwordShader(0xd8f001ff)) &&
+               rejectNative(LocalSubwordShader(0xd8e8003c,0xd8f001fe,0xd8780000,0xd87c0180,0xbf8c3f70)) &&
+               rejectNative(LocalSubwordShader(0xd8e8003c,0xd8f001fe,0xd8780000,0xd87c0180,0xbf8cc17f,3)) &&
+               rejectNative(LocalSubwordShader(0xd8e8003c,0xd8f001fe,0xd87a0000)) &&
+               checkPair(LocalSubwordShader(),0xc0bfbebdu,0x80c080bfu) &&
+               checkPair(LocalSubwordShader(0xd8e8003c,0xd8f001fe),0xbdu,0x80c0u) &&
+               checkPair(LocalSubwordShader(0xd8e4003c,0xd8ec01fe),0xffffffbdu,0xffff80c0u) &&
+               checkPair(LocalSubwordShader(0xda94003c,0xda9801fe),0xffbd0001u,0xa11080c0u) &&
+               checkPair(LocalSubwordShader(0xd8d8003c,0xd8d801fc,0xda800000,0xda840180),
+                         0x10101010u,0xa110a110u),
+               "LDS byte and halfword lane packing, extension, D16 and range checks")) return false;
+    std::puts("PASS: LDS subword exchange, concurrent updates and last aligned halfword");
     const UINT high=static_cast<UINT>((UINT64{canaries[0]}*canaries[0])>>32);
     const UINT permuted=(high&0xff000000u)|(canaries[0]&0x00ffffffu);
     constexpr UINT waveStarts=2u*64u*64u*(15u*16u/2u);
@@ -6607,6 +6723,21 @@ bool RunWideTableGpuReadback(TestRunState& s)
                checkPair(DirectStructuredLoad(0xfffffffcu,5,0xbf8cc07f,0xe0341004),canaries[0],0),
                "scratch setup, direct SMEM extent, byte offset and wrap")) return false;
     std::puts("PASS: direct scalar and byte-addressed vector heap reads");
+    {
+        auto typed=uav;
+        typed.Buffer.StructureByteStride=0;
+        typed.Buffer.NumElements=1;
+        if (!check(rejectNative(DirectFormattedStore(0,0xbf800000)),
+                   "direct typed store requires a completed descriptor load")) return false;
+        for (auto fmt:{DXGI_FORMAT_R32G32_UINT,DXGI_FORMAT_R32G32_SINT,DXGI_FORMAT_R32G32_FLOAT}) {
+            typed.Format=fmt;
+            titleDevice->CreateUnorderedAccessView(outBuffer.Get(),nullptr,&typed,slotHandle(20));
+            if (!check(checkPair(DirectFormattedStore(),canaries[0],0x3f800000u) &&
+                       checkPair(DirectFormattedStore(1),canaries[0],0x3f800000u),
+                       "direct typed UAV store, numeric class and adjacent element rejection")) return false;
+        }
+        std::puts("PASS: direct typed UAV store, live UINT/SINT/FLOAT rewrites and element bound");
+    }
     auto formatted=inputDesc;
     formatted.Buffer.StructureByteStride=0;
     for (const auto format:{DXGI_FORMAT_R32G32_UINT,DXGI_FORMAT_R32G32_FLOAT,DXGI_FORMAT_R32G32_SINT}) {
@@ -6869,9 +7000,9 @@ bool RunWideTableGpuReadback(TestRunState& s)
     rootParams[1].ParameterType=D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
     rootParams[1].Constants={9,0,1};
     rootDesc.Desc_1_0={2,rootParams.data(),0,nullptr,D3D12_ROOT_SIGNATURE_FLAG_NONE};
-    const auto bindJoin=[&](UINT i,ID3D12Resource* resource) {
+    const auto bindJoin=[&](UINT i,ID3D12Resource* resource,DXGI_FORMAT format) {
         D3D12_UNORDERED_ACCESS_VIEW_DESC view{};
-        view.Format=DXGI_FORMAT_R32G32B32A32_FLOAT;
+        view.Format=format;
         view.ViewDimension=D3D12_UAV_DIMENSION_TEXTURE2D;
         titleDevice->CreateUnorderedAccessView(resource,nullptr,&view,slotHandle(kRewriteSlot+i));
     };
@@ -6888,6 +7019,9 @@ bool RunWideTableGpuReadback(TestRunState& s)
                                                   bindJoin,recordJoin,submitAndWait),
                "runtime image choice, pending and partial descriptors, dimension mismatch")) return false;
     std::puts("PASS: one joined image store updates only the selected UAV on four alternating dispatches");
+    if (!check(CheckNativeImageJoin(desktop,copy,pixels.Get(),createStore,rejectNative,
+                                    bindJoin,recordJoin,submitAndWait,true),
+               "CS image UMAX64, GLC pair, missing PSV/SFI features and missing vmcnt")) return false;
     return true;
 }
 

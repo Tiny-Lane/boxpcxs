@@ -4026,6 +4026,42 @@ bool ScarlettDescriptorBridge::PrepareDirectSamplers(ID3D12DescriptorHeap* visib
     return true;
 }
 
+bool ScarlettDescriptorBridge::SnapshotSamplerClasses(ID3D12DescriptorHeap* visible,
+                                                       SamplerClasses& classes) const
+{
+    if (!visible) return false;
+    std::shared_lock lock(mutex_);
+    Heap* heap=FindVisibleViewHeap(heaps_,visible);
+    if (!heap || heap->type_!=D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER ||
+        !CpuCopyMirrorEnabled() || !heap->mirrorXboxCpu_) return false;
+    const UINT n=heap->DirectVisibleCount();
+    if (!n || n>D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE) return false;
+    // Synchronize raw CPU token writes first. Never trust the previous
+    // dispatch's sampler classes, including for a reused native heap.
+    bool complete=false;
+    SyncDirectMirroredSamplerRange(*heap,0,n,&complete,false);
+    if (!complete) return false;
+    const auto* sigs=heap->EnsureLastSyncedTokenSigs();
+    if (!sigs || heap->lastSyncedTokenSigCount_<n) return false;
+    const auto& range=heap->cpuRanges_[0];
+    std::lock_guard<std::mutex> syncLock(samplerSyncMutex_);
+    classes.fill(0);
+    for (UINT i=0;i<n;++i) {
+        SamplerMirrorToken token{};
+        if (!ReadMirroredSamplerToken(reinterpret_cast<const uint8_t*>(range.At(i)),false,token))
+            return false;
+        if (token.magic!=kSamplerMirrorTokenMagic) continue;
+        D3D12_SAMPLER_DESC desc{};
+        if (!Initialized(*heap,i,1) ||
+            sigs[i].load(std::memory_order_acquire)!=ComputeSamplerMirrorTokenSig(token) ||
+            !samplerMirrorStore_.Lookup(token,desc)) return false;
+        const UINT mask=(D3D12_DECODE_IS_COMPARISON_FILTER(desc.Filter) ? 2u : 1u) |
+                        (desc.MinLOD<=0.f && desc.MaxLOD>=0.f ? 4u : 0u);
+        classes[i/8]|=mask<<((i%8)*4u);
+    }
+    return true;
+}
+
 ID3D12Resource* ScarlettDescriptorBridge::AcquireLiveStrideBufferForNativeHeap(ID3D12DescriptorHeap* nativeVisibleHeap) const noexcept
 {
     if (!nativeVisibleHeap || !device_) return nullptr;

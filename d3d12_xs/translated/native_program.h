@@ -10,6 +10,17 @@ using Bytes = std::span<const uint8_t>;
 using HostCode = std::shared_ptr<const std::vector<uint8_t>>;
 enum class Stage : UINT { Pixel = 0, Vertex = 1, Compute = 5, Mesh = 13, Amplification = 14 };
 
+// PKRTZ always truncates. Interpolation can request the same rounding
+// through MODE. Keep infinities distinct from saturated finite values
+// and quiet NaNs while preserving the sign and upper payload bits.
+inline constexpr char truncateHelper[]=
+    "uint halfTowardZero(uint x){uint s=(x>>16)&0x8000u,a=x&0x7fffffffu;"
+    "if(a>=0x7f800000u)return s|(a==0x7f800000u?0x7c00u:0x7e00u|((a>>13)&511u));"
+    "if(a>=0x47800000u)return s|0x7bffu;"
+    "if(a>=0x38800000u)return s|((a-0x38000000u)>>13);"
+    "if(a<0x33800000u)return s;"
+    "return s|(((a&0x7fffffu)|0x800000u)>>(126u-(a>>23)));}\n";
+
 // Stage-independent ALU and constant-buffer operations use the same
 // intrinsics regardless of where their input registers came from.
 inline constexpr char registerHelpers[] =
@@ -43,8 +54,13 @@ struct GraphicsSignature {
     // varyingMasks already retains the component count. Keep the row
     // identity as well, since an ordinary parameter can be just as wide.
     UINT clipRows=0, halfRows=0;
+    UINT compactClip=0;
     UINT payloadBytes=0;
     bool directBufferRead=false, directTextureRead=false;
+    // Cross-wave MS export coverage needs a host-only fault UAV when
+    // per-wave output predicates depend on runtime data.
+    bool meshExportFaults=false;
+    bool dynamicSampler=false;
     UINT inputElements = 0;
     UINT colorTargets = 0;
     UINT uintTargets = 0, intTargets = 0;

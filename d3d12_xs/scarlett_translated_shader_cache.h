@@ -91,6 +91,7 @@ inline constexpr uint8_t kSlotFaultsRegister = 253u;
 // Separate from the optional slot-memory fault ABI. u255 and t255
 // are distinct D3D12 namespaces in the synthesized compute signature.
 inline constexpr uint8_t kRegisterFaultUav = 255u;
+inline constexpr uint8_t kSamplerClassesSrv = 250u;
 
 [[nodiscard]] inline constexpr bool IsHwRtTlasRootSlot(uint8_t slot) noexcept
 {
@@ -689,6 +690,18 @@ struct NativeView {
     bool atomic64 = false;
 };
 
+// Typed and RAW aliases share a physical descriptor ordinal. Keep the
+// decision identical in the HLSL emitter, root plan and live view checks.
+inline bool HasNativeRawTwin(std::span<const NativeView> views, const NativeView& view) noexcept
+{
+    using Kind=NativeView::Kind;
+    if (view.kind!=Kind::Structured && view.kind!=Kind::UintSrv) return false;
+    const Kind peer=view.kind==Kind::Structured ? Kind::UintSrv : Kind::Structured;
+    return std::any_of(views.begin(),views.end(),[&](const auto& v) {
+        return v.kind==peer && v.table==view.table && v.ordinal==view.ordinal;
+    });
+}
+
 // Bits are indexed by compact view index, never by the guest's potentially
 // sparse table ordinal. Avoid any root cost when no alternative is legal.
 inline uint32_t NativeUavMaskDwords(std::span<const NativeView> views) noexcept
@@ -719,8 +732,13 @@ struct NativeRootSrv {
     UINT boundParameter=UINT_MAX;
 };
 
+// Keep the guest expansion with the binding. Both use TRIANGLE on the host
+// but only rectangles have a generated geometry shader.
+enum class PrimitiveExpansion : uint8_t { None, Rectangle, Quad };
+
 // Physical requirements retained for command recording on the original root.
 struct NativeGraphicsLayout {
+    PrimitiveExpansion expansion = PrimitiveExpansion::None;
     std::vector<NativeView> views;
     std::vector<NativeRootSrv> rootSrvs;
     std::vector<NativeConstantBlock> constants;
@@ -729,6 +747,7 @@ struct NativeGraphicsLayout {
 
 struct TranslatedComputePlan {
     uint32_t registerFaultParam = UINT_MAX;
+    uint32_t samplerClassesParam = UINT_MAX;
     std::vector<NativeView> nativeViews;
     // Compact list of sampler descriptors read from the bound heap.
     // These have separate lifetime and addressing from static samplers.
@@ -752,6 +771,10 @@ struct TranslatedComputePlan {
 };
 
 struct TranslatedGraphicsPlan {
+    // Host-only resources appended after the guest root. A checked MS
+    // and a dynamically indexed PS can report to the same fault word.
+    UINT shaderFaultParam = UINT_MAX;
+    UINT samplerClassesParam = UINT_MAX;
     // Absent for stages that use a synthesized user-data root.
     std::shared_ptr<const NativeGraphicsLayout> nativeLayout;
     struct InputElement {
@@ -936,20 +959,6 @@ inline bool SanitizeIntegerRtBlend(D3D12_BLEND_DESC& blend,
     return changed;
 }
 
-// Console hardware supports Scarlett-specific PrimitiveTopologyType values
-// (e.g. 19=RECT, 32=QUAD) or leaves UNDEFINED (0), which Desktop D3D12 rejects
-// with ERROR #673 (E_INVALIDARG). Map any value outside [POINT..PATCH] to TRIANGLE.
-inline D3D12_PRIMITIVE_TOPOLOGY_TYPE SanitizeGraphicsPrimitiveTopologyType(
-    D3D12_PRIMITIVE_TOPOLOGY_TYPE topologyType) noexcept
-{
-    const UINT raw = static_cast<UINT>(topologyType);
-    if (raw < static_cast<UINT>(D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT) ||
-        raw > static_cast<UINT>(D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH)) {
-        return D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
-    }
-    return topologyType;
-}
-
 // Single implementation lives in common/pc_compat_hash.h. These names are
 // compatibility aliases for existing detail:: callers outside this file.
 inline constexpr uint64_t kFnv1a64OffsetBasis = pc_compat::hash::kFnv1a64OffsetBasis;
@@ -1011,9 +1020,9 @@ inline uint64_t HashGraphicsFixedState(
     const auto depthStencil = CanonicalGraphicsFixedStateBytes(desc.DepthStencilState);
     h = pc_compat::hash::Fnv1a64Update(h, depthStencil.data(), depthStencil.size());
     h = pc_compat::hash::Fnv1a64Update(h, &desc.IBStripCutValue, sizeof(desc.IBStripCutValue));
-    const D3D12_PRIMITIVE_TOPOLOGY_TYPE sanitizedTopology =
-        SanitizeGraphicsPrimitiveTopologyType(desc.PrimitiveTopologyType);
-    h = pc_compat::hash::Fnv1a64Update(h, &sanitizedTopology, sizeof(sanitizedTopology));
+    // Hash the supplied state exactly. Only the PSO builder can lower an
+    // Xbox topology after proving its shader and recording requirements.
+    h = pc_compat::hash::Fnv1a64Update(h, &desc.PrimitiveTopologyType, sizeof(desc.PrimitiveTopologyType));
     h = pc_compat::hash::Fnv1a64Update(h, &desc.NumRenderTargets, sizeof(desc.NumRenderTargets));
     h = pc_compat::hash::Fnv1a64Update(h, desc.RTVFormats, sizeof(desc.RTVFormats));
     h = pc_compat::hash::Fnv1a64Update(h, &desc.DSVFormat, sizeof(desc.DSVFormat));
@@ -1254,7 +1263,8 @@ inline HRESULT SynthesizeTranslatedRootSignatureWithStrides(
     bool* outAllStaticSamplersPrimed = nullptr,
     uint64_t* outStaticSamplerOrderDigest = nullptr,
     std::shared_ptr<const std::vector<uint8_t>>* outRootBytes = nullptr,
-    uint32_t* registerFaultParam = nullptr) noexcept
+    uint32_t* registerFaultParam = nullptr,
+    uint32_t* samplerClassesParam = nullptr) noexcept
 try
 {
     outRootDescriptors.clear();
@@ -1449,6 +1459,15 @@ try
         *memory = detectedMemory;
     }
 
+    if (samplerClassesParam) {
+        if (graphicsPipeline || !registerFaultParam) return DXGI_ERROR_UNSUPPORTED;
+        D3D12_ROOT_PARAMETER1 rp{};
+        rp.ParameterType=D3D12_ROOT_PARAMETER_TYPE_SRV;
+        rp.Descriptor={kSamplerClassesSrv,kRootDescriptorSpace,D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE};
+        rp.ShaderVisibility=D3D12_SHADER_VISIBILITY_ALL;
+        *samplerClassesParam=static_cast<UINT>(params.size());
+        params.push_back(rp);
+    }
     if (registerFaultParam) {
         if (graphicsPipeline) return DXGI_ERROR_UNSUPPORTED;
         D3D12_ROOT_PARAMETER1 rp{};

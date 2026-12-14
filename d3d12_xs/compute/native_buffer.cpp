@@ -90,7 +90,8 @@ bool Emitter::ScalarLoad(UINT op)
     UINT addend = 0;
     if (scalar<106 && state.pendingScalar[scalar]) return false;
     const bool fixed = scalar==125 || (scalar<106 && state.Constant(scalar,0,addend));
-    const bool dynamic = scalar<106 && (state.s[scalar]==Data || state.s[scalar]==LoopInput ||
+    const bool dynamic = scalar<106 && (state.s[scalar]==Data || state.s[scalar]==Aligned16 ||
+        state.s[scalar]==LoopInput ||
         (graphicsStage && state.s[scalar]>=RootWord && state.s[scalar]<RootSamplerOffset));
     if (fixed) offset+=addend;
     if (offset%4) return false;
@@ -113,16 +114,26 @@ bool Emitter::ScalarLoad(UINT op)
             // a live descriptor, never the bit pattern of a static sampler.
             const bool indexed=pixelShader && scalar<106 && !offset &&
                 state.s[scalar]>=RootSamplerOffset && state.s[scalar]<RootSampler;
-            if (kind!=2 || (dst&3) || dst+4>106 || (!fixed && !indexed) || offset%16 ||
-                offset/16>=D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE ||
+            // Only a proven sampler stride may become a dynamic PS
+            // selector. A malformed root-word scale remains unsupported.
+            const bool indirect=dynamic && !fixed && (!graphicsStage ||
+                (pixelShader && state.s[scalar]==Aligned16));
+            if (kind!=2 || (dst&3) || dst+4>106 || (!fixed && !indexed && !indirect) || offset%16 ||
+                (!indirect && offset/16>=D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE) ||
                 state.s[base+1]!=Zero || state.pendingScalar[base] || state.pendingScalar[base+1])
                 return false;
             RequireIdentity(base,2);
-            const int first=indexed ? RootSampler+4*(state.s[scalar]-RootSamplerOffset) :
+            const int first=indirect ? DynamicSampler :
+                            indexed ? RootSampler+4*(state.s[scalar]-RootSamplerOffset) :
                                       HeapSampler+int(offset/4);
             // Keep the executed edge's slot for a later sampler join.
             // Descriptor tags prevent this selector from becoming scalar data.
-            if (!indexed) body+=S(dst)+"="+Bits(offset/16)+";\n";
+            if (indirect) {
+                // Snapshot before writing the destination (which can
+                // overlap the source). Keep the low alignment bits.
+                body+=S(dst)+"="+Read(scalar,0)+"+"+Bits(offset)+";\n";
+                if (!valid) return false;
+            } else if (!indexed) body+=S(dst)+"="+Bits(offset/16)+";\n";
             for (UINT i=0;i<4;++i) {
                 state.s[dst+i]=first+int(i);
                 state.descriptorDefined[dst+i]=pc;
@@ -133,6 +144,7 @@ bool Emitter::ScalarLoad(UINT op)
         if (state.s[base]==ResourceHeap) {
             const UINT width=1u<<kind;
             if (state.s[base+1]!=Zero || dst+width>106 || (dst&3) ||
+                state.pendingScalar[base] || state.pendingScalar[base+1] ||
                 !dynamic || offset%32) return false;
             // Snapshot the byte offset at SMEM issue. The offset SGPR
             // may be overwritten by this very descriptor load.
@@ -230,7 +242,8 @@ bool Emitter::ScalarLoad(UINT op)
     const auto resource="r"+to_string(index);
     for (UINT i=0; i<width; ++i) {
         state.s[dst+i] = Data;
-        const auto byte = fixed ? Bits(offset+i*4) : "("+address+"+"+Bits(i*4)+")";
+        auto byte = fixed ? Bits(offset+i*4) : "("+address+"+"+Bits(i*4)+")";
+        if (root && !graphicsStage) byte="rootBias"+to_string(out.views[index].table)+"+"+byte;
         if (!fixed && root) {
             const auto n="rootBytes"+to_string(out.views[index].table), size=Bits(4+i*4);
             body+="[branch]if("+n+">="+size+"&&"+address+"<="+n+"-"+size+")"+
@@ -266,7 +279,7 @@ bool Emitter::GlobalCodeLoad(UINT op)
     const auto bias=int64_t{lo.base}+displacement-static_cast<int64_t>(first*4);
     if (bias<0 || (bias&3) || (lo.bits&3) ||
         bias+lo.bits+4*width>int64_t{words}*4) return false;
-    for (UINT i=0;i<width;++i) if (state.pendingBuffer[dst+i]) return false;
+    for (UINT i=0;i<width;++i) if (state.PendingVector(dst+i)) return false;
     const auto low=Read(256+addr,0);
     Read(257+addr,0);
     if (!valid) return false;
@@ -398,7 +411,24 @@ bool Emitter::Buffer(UINT op)
         const UINT regs=d16 ? (channels+1)/2 : channels;
         if ((scalar!=128 && scalar!=125) || offset || offsetEnabled || data+regs>256) return false;
         if (base<106 && state.s[base]==HeapWord(base,0,false)) {
-            if (d16 || !read || !DirectDescriptor(base)) return false;
+            if (d16 || !DirectDescriptor(base)) return false;
+            if (!read) {
+                // A full FORMAT_XYZW supplies every component of the
+                // destination. Partial stores would require the actual
+                // channel count to rule out overwriting untouched fields.
+                if (graphicsStage || channels!=4 || out.directRegister!=UINT_MAX) return false;
+                std::string words;
+                for (UINT i=0;i<channels;++i) {
+                    if (i) words+=",";
+                    words+=Read(256+data+i,0);
+                }
+                const auto element=indexEnabled ? Read(256+addr,0) : "0u";
+                if (!valid) return false;
+                out.registerFaults=out.directTypedStore=hasStore=true;
+                if (masked) body+="if(active)";
+                body+="storeTyped4(heapOffset["+to_string(base/4)+"],"+element+",uint4("+words+"));\n";
+                return true;
+            }
             out.directTypedRead=true;
             // A scalar-selected SRV and uniform typed index return identical
             // bits on each live lane. Snapshot before VDATA overwrites VADDR.
@@ -416,14 +446,15 @@ bool Emitter::Buffer(UINT op)
         const auto r="r"+to_string(index), id=to_string(temp++);
         const auto element=indexEnabled ? Read(256+addr,0) : "0u";
         view.variableAddress|=indexEnabled;
-        if (d16 || (read && channels>1)) {
+        if (d16 || (read && (channels>1 || view.floatChannels)) || (!read && view.floatChannels==channels)) {
             // The reflection has no numeric class. Use an explicitly
             // float-compatible view of the right arity, checked at Close.
             // Never reinterpret a RAW or UINT alias as a float descriptor.
-            // Graphics SRVs are declared after every use. A shorter
-            // FORMAT load reads the leading components of that same
-            // descriptor, even when a wider use appears later.
-            const bool prefix=graphicsStage && view.kind==Kind::UintSrv;
+            // A narrow FORMAT read consumes a prefix of a previously
+            // proven wider typed view. Only late-declared graphics SRVs
+            // can widen again. Stores still require exact arity.
+            const bool prefix=read && (view.floatChannels>channels ||
+                                      (graphicsStage && view.kind==Kind::UintSrv));
             if (view.bytes || (!prefix && view.floatChannels && view.floatChannels!=channels)) return false;
             view.floatChannels=(std::max)(view.floatChannels,static_cast<uint8_t>(channels));
             view.alternateUav=false;
@@ -433,9 +464,14 @@ bool Emitter::Buffer(UINT op)
             body+="uint count"+id+";"+r+".GetDimensions(count"+id+");\n";
             if (!read) {
                 body+=guard+r+"["+element+"]=float"+suffix+"(";
-                for (UINT i=0;i<channels;++i)
-                    body+=(i ? "," : "")+std::string("f16tof32(")+Read(256+data+i/2,0)+
-                          (i&1 ? ">>16)" : "&65535u)");
+                for (UINT i=0;i<channels;++i) {
+                    // A preceding FORMAT load fixes the float arity.
+                    // Preserve DWORD lane bits for the non-D16 store.
+                    if (i) body+=",";
+                    const auto laneWord=Read(256+data+(d16 ? i/2 : i),0);
+                    body+=d16 ? "f16tof32("+laneWord+(i&1 ? ">>16)" : "&65535u)") :
+                                "asfloat("+laneWord+")";
+                }
                 body+=");\n";
                 hasStore=true;
                 return valid;
@@ -463,7 +499,7 @@ bool Emitter::Buffer(UINT op)
         view.bytes=4;
         if (!read) {
             for (UINT i=0;i<channels;++i)
-                if (!state.v[data+i] || state.pendingBuffer[data+i]) return false;
+                if (!state.v[data+i] || state.PendingVector(data+i)) return false;
             if (!indexEnabled) {
                 // Both validated views start at logical DWORD zero. The
                 // final helper selects a handle only after all uses are known.
@@ -595,6 +631,8 @@ bool Emitter::Buffer(UINT op)
         body+="uint"+suffix+" "+value+"=0u;\n";
         if (masked) condition=condition.empty() ? "active" : "active&&"+condition;
         if (!condition.empty()) body+="if("+condition+") ";
+        if (view.kind==Kind::RootSrv && !graphicsStage)
+            address="rootBias"+to_string(view.table)+"+"+address;
         body+=value+"="+resource+".Load"+suffix+"("+address+");\n";
         PublishBuffer(data,width,value,format,channels);
         return valid;

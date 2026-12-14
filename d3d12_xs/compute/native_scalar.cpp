@@ -297,6 +297,10 @@ bool Emitter::ScalarBinary(UINT op)
                state.Constant(b,literal,y) && (y&31u)==4) {
         // Only a proven 16-byte stride preserves a root sampler index.
         state.s[dst]=RootSamplerOffset+(state.s[a]-RootWord);
+    } else if (pixelShader && kind==30 && state.Constant(b,literal,y) && (y&31u)>=4) {
+        // A scalar index loaded from a CBV has no root-word identity.
+        // Preserve proven byte alignment without claiming a fixed slot.
+        state.s[dst]=Aligned16;
     } else state.s[dst]=Data;
     state.scc=state.uniformScc=true;
     return valid;
@@ -311,9 +315,12 @@ bool Emitter::Instruction(UINT op)
         (op&0xfff0f000)!=0xe0700000 && op!=0xbf8cc07f && op>>16!=0xd580 &&
         op>>16!=0xbf80 && op>>16!=0xbfa0) return false;
     if ((op>>16)==0xbf8c) {
-        if (!(op&0x3f00)) state.pendingScalar.reset();
-        const UINT remaining=(op&15)|((op>>10)&48);
-        if (remaining<63) for (auto& age:state.pendingBuffer) if (age>remaining) age=0;
+        const UINT lgkm=(op>>8)&63;
+        // SMEM can complete out of order. It shares the LGKM counter
+        // but cannot contribute to the age of an ordered LDS operation.
+        if (!lgkm) state.pendingScalar.reset();
+        State::Retire(state.pendingLocal,lgkm);
+        State::Retire(state.pendingBuffer,(op&15)|((op>>10)&48));
         return true;
     }
     if (op==0xbf8a0000) {
@@ -707,16 +714,40 @@ bool Emitter::Instruction(UINT op)
             RequireIdentity(src,1);
             state.s[dst]=state.s[src];
             state.descriptorDefined[dst]=pc;
-        } else if (src<106 && state.s[src]<=ResourceHeap) state.s[dst]=state.s[src];
+        } else if (src<106 && state.s[src]<=ResourceHeap && state.s[src]!=Aligned16)
+            state.s[dst]=state.s[src];
         else {
             UINT bits = src==255 ? Next() : 0;
             const auto word = Read(src,bits);
             if (state.Constant(src,bits,bits)) state.SetConstant(dst,bits);
-            else if (src<106 && state.s[src]>=RootWord && state.s[src]<RootSampler)
+            else if (src<106 && (state.s[src]==Aligned16 ||
+                     (state.s[src]>=RootWord && state.s[src]<RootSampler)))
                 state.s[dst]=state.s[src];
             else state.s[dst]=Data;
             body += S(dst)+"="+word+";\n";
         }
+        return valid;
+    }
+    if ((op>>16)==0xbf12 || (op>>16)==0xbf13) {
+        // S_CMP_EQ/LG_U64 compare both DWORDs and publish one SCC.
+        // A shared SOPC literal occupies one instruction word even when
+        // both operands use it. Never request a pixel wave ballot for
+        // EXEC or a predicate: the host may group different guest lanes.
+        const UINT a=op&255, b=(op>>8)&255;
+        const auto pair=[&](UINT src,std::string& lo,std::string& hi) {
+            if (graphicsStage && (src==126 || IsPredicate(src) ||
+                (src<105 && IsPredicate(src+1)))) return false;
+            return ScalarPairWords(*this,src,lo,hi);
+        };
+        std::string al,ah,bl,bh;
+        if (!pair(a,al,ah)) return false;
+        if (a==b) { bl=al; bh=ah; }
+        else if (!pair(b,bl,bh)) return false;
+        const bool unequal=(op>>16)==0xbf13;
+        body+=std::string("scc=")+(unequal ? "!" : "")+
+              "(("+al+")==("+bl+")&&("+ah+")==("+bh+"));\n";
+        state.scc=state.uniformScc=true;
+        state.knownScc=a==b ? int(!unequal) : -1;
         return valid;
     }
     const bool cmpk=(op>>23)>=0x163 && (op>>23)<=0x16e;

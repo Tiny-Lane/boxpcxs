@@ -7,41 +7,6 @@ namespace pc_compat::native_shader {
 // An NGG wave has eight system SGPRs before its user-data window.
 inline constexpr UINT kMeshUserBase=8;
 
-// A root SRV supplies a two-word address, not a table holding a four-word
-// buffer descriptor. LARP's Source::Built resolves it by user-data identity.
-// Check unused declarations too: no other parameter may own either word.
-inline bool RawRootSrvLayout(Bytes layout, UINT slot, UINT first, UINT reg) noexcept
-{
-    if (first>=31) return false;
-    bool found=false;
-    for (size_t at=0;at<layout.size();at+=20) {
-        std::array<UINT,5> entry{};
-        if (!compute_detail::ReadPod(layout,at,entry)) return false;
-        const auto [kind,offset,words,baseReg,user]=entry;
-        const UINT start=user&255;
-        if (kind==4) {
-            // Immediate sampler slots have their own numbering and no SGPRs.
-            if (offset || words || start) return false;
-            continue;
-        }
-        if (start>=32 || !words || words>32-start) return false;
-        if (kind==5 || kind==6) {
-            if (offset || words!=1 || baseReg || user!=start) return false;
-        } else {
-            if (kind!=0 && kind!=1 && kind!=3) return false;
-            if ((kind==0 && offset) || (kind==1 && (offset || words!=2)) ||
-                (kind==3 && (offset%8 || words!=1))) return false;
-            if ((user>>8)==slot) {
-                if (found || kind!=1 || start!=first || baseReg!=reg) return false;
-                found=true;
-                continue;
-            }
-        }
-        if (start<first+2 && first<start+words) return false;
-    }
-    return found;
-}
-
 // A graphics root is already present on the desktop stream. Retain its
 // logical registers and spaces, while resolving SMEM through physical
 // descriptor offsets. This path must never require the compute remap.
@@ -127,7 +92,7 @@ inline bool GraphicsBindings(compute_detail::rdna::Emitter& emitter, Bytes psv, 
             // The used-resource width describes the assembled descriptor,
             // not the two SGPRs or the length of the underlying resource.
             if (words!=4 || offset || step!=1 ||
-                !RawRootSrvLayout(p.subspan(layout,20ull*ranges),slot,first,reg)) return false;
+                !compute_detail::RawRootSrvLayout(p.subspan(layout,20ull*ranges),slot,first,reg)) return false;
         } else {
             for (UINT j=0;j<ranges;++j) {
                 std::array<UINT,5> entry{};

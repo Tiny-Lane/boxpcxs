@@ -255,7 +255,7 @@ bool ParseComputeRootSigProvided(
                     : ((paramType == static_cast<UINT>(D3D12_ROOT_PARAMETER_TYPE_SRV))
                            ? D3D12_DESCRIPTOR_RANGE_TYPE_SRV
                            : D3D12_DESCRIPTOR_RANGE_TYPE_UAV);
-            if (!outProvided.push_back(ProvidedRootBinding{rt, reg, 1u, space, false})) {
+            if (!outProvided.push_back(ProvidedRootBinding{rt, reg, 1u, space, false, i})) {
                 return false;
             }
         } else {
@@ -489,6 +489,117 @@ bool ParseRdefRequiredRanges(
 
 namespace compute_detail {
 
+// PSV omits unused entries. FSSM carries their register and ordinal but
+// lacks type and space. Decode PRIV only when a reflected table shift
+// could not be established, and require agreement across the whole root.
+static bool EmbeddedTableShift(const NativeRootLayout& layout,
+    std::span<const ProvidedRootBinding> bindings, std::span<const NativeTableRange> ranges) noexcept
+{
+    std::span<const uint8_t> priv;
+    if (!translated_shader_cache::detail::FindDxbcChunk(layout.container,"PRIV",priv,true) ||
+        priv.size()<8 || priv.size()%4 || priv[0]!=0xdc || priv[1]!=0xe2 ||
+        priv[2]!=layout.count || priv[3] || (UINT(priv[4])<<8)!=layout.heapFlags) return false;
+
+    // A partial dictionary cannot prove that a name has a unique owner.
+    constexpr size_t capacity=NativeRootLayout::maxDescriptors;
+    std::array<UINT,capacity> keys{}, regs{};
+    size_t pos=8, total=0;
+    UINT tables=0, constants=0, srvs=0;
+    bool shifted=false;
+    for (UINT slot=0;slot<layout.count;++slot) {
+        const auto& param=layout.params[slot];
+        const UINT count=param.descriptors ? param.descriptors : 1u;
+        if (count>capacity-total) return false;
+        // CompleteRootLayout already proved the ordinal set is dense and
+        // unique and each declaration occupies the right user SGPRs.
+        for (size_t at=0;at<layout.declarations.size();at+=20) {
+            std::array<UINT,5> entry{};
+            if (!ReadPod(layout.declarations,at,entry)) return false;
+            if (entry[0]>3 || (entry[4]>>8)!=slot) continue;
+            if (entry[1]/8>=count) return false;
+            regs[entry[1]/8]=entry[3];
+        }
+        UINT ordinal=0;
+        const auto accept=[&](UINT type,UINT space,UINT reg) {
+            if (ordinal>=count || regs[ordinal]!=reg) return false;
+            keys[total++]=(reg<<4)|(space<<2)|type;
+            for (const auto& view:ranges) {
+                if (view.slot!=slot || (param.descriptors && view.ordinal!=ordinal)) continue;
+                if (UINT(view.type)!=type || view.space!=space || view.reflectedRegister!=reg) return false;
+            }
+            if (param.descriptors) {
+                bool named=false;
+                for (const auto& b:bindings) {
+                    if (UINT(b.rangeType)!=type || b.space!=space ||
+                        reg<b.baseReg || reg-b.baseReg>=b.numDescriptors) continue;
+                    if (named) return false;
+                    named=true;
+                    if (b.slot==slot && b.isDescriptorTable && b.tableOffset+reg-b.baseReg!=ordinal)
+                        shifted=true;
+                }
+            }
+            ++ordinal;
+            return true;
+        };
+        uint16_t header=0;
+        if (!ReadPod(priv,pos,header)) return false;
+        pos+=2;
+        if (param.constantCount) {
+            if ((header&3)!=1 || ((header>>2)&31u)!=param.constantCount ||
+                !accept(D3D12_DESCRIPTOR_RANGE_TYPE_CBV,0,header>>7)) return false;
+            constants+=param.constantCount;
+        } else if (param.rootSrv) {
+            if ((header&15)!=2 || !accept(D3D12_DESCRIPTOR_RANGE_TYPE_SRV,(header>>4)&3,header>>6))
+                return false;
+            ++srvs;
+        } else {
+            if ((header&3)!=0 || (UINT(header)>>4)!=count) return false;
+            ++tables;
+            const UINT space=(header>>2)&3;
+            // Each nonempty run carries a count and an MSB-first packed
+            // register vector. Empty classes consume a single zero byte.
+            for (UINT type=0;type<4;++type) {
+                if (pos>=priv.size()) return false;
+                if (!priv[pos]) {++pos; continue;}
+                uint16_t run=0;
+                if (!ReadPod(priv,pos,run)) return false;
+                pos+=2;
+                const UINT n=run>>4, bits=3+(run&15), bytes=(n*bits+7)/8;
+                if (!n || n>count-ordinal || bytes>priv.size()-pos) return false;
+                UINT cursor=0;
+                for (UINT i=0;i<n;++i) {
+                    UINT reg=0;
+                    for (UINT bit=0;bit<bits;++bit,++cursor)
+                        reg=(reg<<1)|((priv[pos+cursor/8]>>(7-cursor%8))&1);
+                    if (!accept(type,space,reg)) return false;
+                }
+                pos+=bytes;
+            }
+            if (ordinal!=count) return false;
+        }
+    }
+    if (!shifted || tables!=(priv[5]&7u) || constants!=(UINT(priv[5])>>3) || srvs!=priv[6] ||
+        9ull*priv[7]>priv.size()-pos) return false;
+    // Static sampler state is separately checked by ResolveCompactSamplers.
+    // Here the suffix must agree with all declared ordinals and registers.
+    std::bitset<256> seen;
+    for (size_t at=0;at<layout.declarations.size();at+=20) {
+        std::array<UINT,5> entry{};
+        if (!ReadPod(layout.declarations,at,entry)) return false;
+        if (entry[0]!=4) continue;
+        const UINT ordinal=entry[4]>>8;
+        if (ordinal>=priv[7]) return false;
+        const auto name=priv[pos+ordinal*9+8];
+        if (seen[name] || (name&63u)!=entry[3]) return false;
+        seen.set(name);
+    }
+    pos+=9ull*priv[7];
+    if (seen.count()!=priv[7] || priv.size()-pos>=4) return false;
+    for (;pos<priv.size();++pos) if (priv[pos]) return false;
+    std::sort(keys.begin(),keys.begin()+total);
+    return std::adjacent_find(keys.begin(),keys.begin()+total)==keys.begin()+total;
+}
+
 // As in LARP user(), the word at each slot is either a table pointer or
 // part of a constant block. A shifted (type, space, register) in the same
 // table independently demonstrates that the public names have moved.
@@ -516,6 +627,12 @@ static bool HasPhysicalRemap(const NativeRootLayout& layout, const NativeRootInf
         UINT extent=0;
         for (const auto& b:bindings) {
             if (b.slot!=slot) continue;
+            if (param.rootSrv) {
+                if (b.isDescriptorTable || b.rangeType!=D3D12_DESCRIPTOR_RANGE_TYPE_SRV || extent)
+                    return false;
+                extent=1;
+                continue;
+            }
             if (param.constantCount) {
                 if (b.constantCount!=param.constantCount || extent) return false;
                 extent=1;
@@ -532,7 +649,7 @@ static bool HasPhysicalRemap(const NativeRootLayout& layout, const NativeRootInf
             extent=(std::max)(extent,end);
         }
         if (!extent) return false;
-        if (param.constantCount) continue;
+        if (param.constantCount || param.rootSrv) continue;
         if (offsets.count()!=extent) return false;
 
         // A compact root can omit an entire view class. Each accessed
@@ -558,7 +675,7 @@ static bool HasPhysicalRemap(const NativeRootLayout& layout, const NativeRootInf
         }
         if (accessed && !sharedClass) return false;
     }
-    return shifted;
+    return shifted || EmbeddedTableShift(layout,bindings,ranges);
 }
 
 bool HasComputeTableRanges(std::span<const uint8_t> root,
@@ -578,7 +695,7 @@ bool HasComputeTableRanges(std::span<const uint8_t> root,
         if (v.slot>=viewCounts.size()) return false;
         if (v.directRegister!=UINT_MAX) continue;
         if (v.reflectedRegister==UINT_MAX) return false;
-        if (v.rootConstant==UINT_MAX) ++viewCounts[v.slot];
+        if (!v.rootSrv && v.rootConstant==UINT_MAX) ++viewCounts[v.slot];
         // Matching distinct PSV records does not imply distinct bindings.
         // A logical register in one namespace may name only one resource,
         // even when the two FSSM descriptors live at different offsets.
@@ -637,7 +754,7 @@ bool HasComputeTableRanges(std::span<const uint8_t> root,
         std::bitset<ImageProgram::maxViews> moved;
         for (size_t index=0;index<ranges.size();++index) {
             const auto& view=ranges[index];
-            if (view.rootConstant!=UINT_MAX) continue;
+            if (view.rootSrv || view.rootConstant!=UINT_MAX) continue;
             if (view.ordinal==UINT_MAX || view.reflectedRegister==UINT_MAX) return false;
             if (shiftedTables.test(view.slot)) {
                 anchored=true;
@@ -654,7 +771,7 @@ bool HasComputeTableRanges(std::span<const uint8_t> root,
                 moved.set(index,reg!=view.reflectedRegister);
                 for (size_t k=0;k<index && !anchored;++k) {
                     const auto& other=ranges[k];
-                    if (other.rootConstant==UINT_MAX && other.type==view.type &&
+                    if (!other.rootSrv && other.rootConstant==UINT_MAX && other.type==view.type &&
                         other.slot==view.slot && other.space==view.space && moved[k]!=moved[index])
                         anchored=true;
                 }
@@ -665,6 +782,25 @@ bool HasComputeTableRanges(std::span<const uint8_t> root,
     };
     bool needsRemap=false, missingTableClass=false;
     for (const auto& range : ranges) {
+        if (range.rootSrv) {
+            // A descriptor table at the same register cannot supply a VA.
+            // Keep the original name unless another table independently
+            // proves relocation across a complete physical signature.
+            const auto arg=std::find_if(bindings.begin(),bindings.end(),
+                [&](const auto& b){return b.slot==range.slot;});
+            if (arg==bindings.end() || arg->isDescriptorTable || arg->rangeType!=range.type ||
+                arg->space!=range.space || arg->baseReg==UINT_MAX) return false;
+            if (arg->baseReg!=range.reflectedRegister) {
+                for (const auto& other:bindings)
+                    if (other.rangeType==range.type && other.space==range.space &&
+                        range.reflectedRegister>=other.baseReg &&
+                        range.reflectedRegister-other.baseReg<other.numDescriptors) return false;
+                if (!layout.count || range.slot>=layout.count || !layout.params[range.slot].rootSrv)
+                    return false;
+                needsRemap=true;
+            }
+            continue;
+        }
         if (range.rootConstant==UINT_MAX && range.directRegister==UINT_MAX &&
             shiftedTables.test(range.slot)) continue;
         bool found = false;

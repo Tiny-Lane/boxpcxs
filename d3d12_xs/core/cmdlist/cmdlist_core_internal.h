@@ -547,6 +547,10 @@ struct BufferReadbackOptions {
     // CopyMemory must publish the destination when the recording executes.
     bool requirePublication = false;
 };
+UINT64 UploadSamplerClasses(ScarlettCommandList& list, ID3D12DescriptorHeap* heap, bool compute) noexcept;
+// Compute and graphics use the same per-list, fence-owned fault channel.
+UINT64 ShaderFaultAddress(ScarlettCommandList& list, ID3D12Device* device, UINT64 shader) noexcept;
+
 std::shared_ptr<const PredicatedBufferCopyResult> PreparePredicatedBufferCopyResult(ScarlettCommandList& self) noexcept;
 bool TryQueueBufferCpuReadback(
     ScarlettCommandList* self,

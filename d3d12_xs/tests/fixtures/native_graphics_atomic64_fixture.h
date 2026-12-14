@@ -86,16 +86,7 @@ inline std::vector<uint8_t> NativeGraphicsAtomic64Shader(bool vertex, Atomic64Ca
     std::memcpy(p + r[10] / 4, binding, sizeof(binding));
     const UINT psv[]{0x30565350, 88, 52, 0, 0, 0, 0, 0, UINT32_MAX, 0, 0, 0, 0, 0, 0, 0,
                      1, 24, 6, 1, 3, 3, 2u, 1u};
-    auto blob = AttachComputePsv(PackNativeShader(raw, 0), psv);
-    if (blob.empty()) return {};
-    const UINT feature[]{0x30494653, 8, 0x00408000u, 0};
-    const UINT offset = static_cast<UINT>(blob.size()) + 4;
-    blob.insert(blob.begin() + 40, 4, 0);
-    blob.resize(offset + sizeof(feature));
-    const UINT directory[]{offset + UINT(sizeof(feature)), 3, 44, offset - UINT(sizeof(psv)), offset};
-    std::memcpy(blob.data() + 24, directory, sizeof(directory));
-    std::memcpy(blob.data() + offset, feature, sizeof(feature));
-    return blob;
+    return AttachNativeFeatures(PackNativeShader(raw, 0), psv, 0x00408000u);
 }
 
 // Create the PSO through the guest stream ABI for each case. The two

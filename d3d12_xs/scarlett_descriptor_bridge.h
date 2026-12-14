@@ -853,6 +853,19 @@ public:
         const auto stride = EncodeBufferStride(format, structuredStride, raw);
         return !raw && !structuredStride && stride ? stride | stride_layout::typedSrv : stride;
     }
+    // Only tag the final native descriptor. A guest typed view may be
+    // materialized as RAW for an offset or an incompatible element stride.
+    static UINT EncodeBufferUavStride(const D3D12_UNORDERED_ACCESS_VIEW_DESC& desc,
+                                      UINT preserved = 0) noexcept
+    {
+        if (desc.ViewDimension!=D3D12_UAV_DIMENSION_BUFFER) return 0u;
+        const bool raw=(desc.Buffer.Flags&D3D12_BUFFER_UAV_FLAG_RAW)!=0;
+        const UINT stride=EncodeBufferStride(desc.Format,desc.Buffer.StructureByteStride,raw);
+        if (preserved && preserved!=stride) return preserved;
+        return !raw && !desc.Buffer.StructureByteStride && !desc.Buffer.CounterOffsetInBytes &&
+               desc.Format!=DXGI_FORMAT_UNKNOWN && (stride&stride_layout::elementBytes)
+            ? stride|stride_layout::typedUav : stride;
+    }
 
     struct Alias {
         UINT64 base = 0;
@@ -2794,6 +2807,10 @@ public:
     ID3D12Resource* AcquireLiveStrideBufferForNativeHeap(ID3D12DescriptorHeap* nativeVisibleHeap) const noexcept;
     bool PrepareDirectSamplers(ID3D12DescriptorHeap* visible,
         std::span<const translated_shader_cache::NativeSamplerUse> slots) const;
+    // Four bits per sampler. Missing/out-of-heap entries have no valid
+    // class and are rejected only if a live lane actually selects them.
+    using SamplerClasses = std::array<UINT,D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE/8>;
+    bool SnapshotSamplerClasses(ID3D12DescriptorHeap* visible, SamplerClasses& classes) const;
 
     // The HWRT snapshot owns the resources and proves the buffer extents.
     // Keep that snapshot alive along with the returned descriptor lease.
@@ -3236,9 +3253,7 @@ private:
 
     static UINT ViewStride(const D3D12_UNORDERED_ACCESS_VIEW_DESC* desc) noexcept
     {
-        return desc && desc->ViewDimension == D3D12_UAV_DIMENSION_BUFFER
-            ? EncodeBufferStride(desc->Format, desc->Buffer.StructureByteStride,
-                                 (desc->Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW) != 0u) : 0u;
+        return desc ? EncodeBufferUavStride(*desc) : 0u;
     }
 
     void CopyViewMetadata(const Span& dest, const Span& source) const;

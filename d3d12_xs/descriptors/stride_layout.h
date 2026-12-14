@@ -2,6 +2,10 @@
 #include <cstdint>
 
 namespace pc_compat::stride_layout {
+// Both the generated heap index and the visible heap must use this ABI.
+// The last descriptor in each bank is reserved for out-of-range clamps.
+inline constexpr uint32_t rawTwinBase = 1u << 10;
+inline constexpr uint32_t primaryLimit = rawTwinBase - 1u;
 // t255 contains direct, leased and auxiliary slots. Only the prefix
 // recorded in the trailer can be addressed by a guest heap byte offset.
 // Resolved buffers use 00 (float/raw), 10 (UINT) or 11 (SINT) in bits
@@ -16,7 +20,11 @@ inline constexpr uint32_t texture3D = texture2D | (1u << 25);
 // an untagged float stride is indistinguishable from a RAW projection
 // of a structure of that size. UAVs never set this bit.
 inline constexpr uint32_t typedSrv = 1u << 29;
-inline constexpr uint32_t elementBytes = typedSrv-1;
+// A writable typed view must be positively identified. Neither an SRV
+// nor a structured UAV projected as RAW can be used with RWBuffer<T>.
+// Bit 24 is disjoint from all texture tags and the numeric class.
+inline constexpr uint32_t typedUav = 1u << 24;
+inline constexpr uint32_t elementBytes = typedUav-1;
 // Only resolved SRV/UAV metadata may use this test. Pending raw
 // descriptors store a heap identity in the same token field.
 constexpr bool IsBuffer(uint32_t encoded) noexcept

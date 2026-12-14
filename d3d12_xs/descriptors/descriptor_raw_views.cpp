@@ -668,7 +668,8 @@ HRESULT ScarlettDescriptorBridge::PrepareProjectedUav(const ScarlettResource::Na
         titleBuffer.NumElements, stride, raw, strided, nativeCounter != nullptr, range);
     if (FAILED(hr)) return hr;
     if (diagnostic.unsupportedOnDevice && !range.raw) return DXGI_ERROR_UNSUPPORTED;
-    result.encodedStride = EncodeBufferStride(desc.Format, stride, raw);
+    result.encodedStride = range.raw ? EncodeBufferStride(desc.Format, stride, raw)
+                                     : EncodeBufferUavStride(desc);
     desc.Buffer.FirstElement = range.nativeFirstElement;
     desc.Buffer.NumElements = range.numElements;
     desc.Buffer.CounterOffsetInBytes = 0ull;

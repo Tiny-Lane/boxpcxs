@@ -1,6 +1,8 @@
 #include "device_internal.h"
 #include "../../compute/compute_internal.h"
+#include "../../translated/native_atomic.h"
 #include "../../translated/native_program.h"
+#include "../../translated/translated_rectlist.h"
 #include "../../translated/translated_root_signature_cache.h"
 #include "../binding/native_view_access.h"
 #include "../queue_state/queue_async_sync.h"
@@ -367,22 +369,6 @@ HRESULT WrapNativeComputePipelineForTitle(
     const HRESULT hr = proxy->QueryInterface(iid, out);
     proxy->Release();
     return hr;
-}
-
-// Shader bytecode is shared across devices. Check support on the device that
-// will own the PSO, even when the translation was already cached.
-bool SupportsTypedAtomic64(ID3D12Device* device) noexcept
-{
-    D3D12_FEATURE_DATA_SHADER_MODEL model{D3D_SHADER_MODEL_6_6};
-    D3D12_FEATURE_DATA_D3D12_OPTIONS1 integer{};
-    D3D12_FEATURE_DATA_D3D12_OPTIONS9 typed{};
-    return device &&
-        SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL,&model,sizeof(model))) &&
-        model.HighestShaderModel>=D3D_SHADER_MODEL_6_6 &&
-        SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1,&integer,sizeof(integer))) &&
-        integer.Int64ShaderOps &&
-        SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS9,&typed,sizeof(typed))) &&
-        typed.AtomicInt64OnTypedResourceSupported;
 }
 
 // Shared host PSO creation for extended, deserialized and native compute inputs.
@@ -785,8 +771,34 @@ struct GraphicsStages {
     // Prepare, and CreateHostPipeline re-checks all three conditions before
     // recording this provenance on the created binding.
     bool desktopMesh = false;
+    translated_shader_cache::PrimitiveExpansion expansion{};
+    std::shared_ptr<const translated_gfx::RectListGsBlob> rectangle;
 
     bool Translated() const noexcept { return vertex || pixel || amplification; }
+
+    HRESULT LowerTopology(D3D12_PRIMITIVE_TOPOLOGY_TYPE& topology) noexcept
+    {
+        using translated_shader_cache::PrimitiveExpansion;
+        const UINT raw = static_cast<UINT>(topology);
+        if (raw >= D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT &&
+            raw <= D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH) return S_OK;
+        // GDKX gen9 PSO types differ from IA topology values (IA 19
+        // means QUADLIST). Both paths need a translated recording plan.
+        constexpr UINT rectType = 19u, quadType = 32u;
+        if (raw != rectType && raw != quadType) return E_INVALIDARG;
+        if (!vertex || mesh || amplification || desktop) return DXGI_ERROR_UNSUPPORTED;
+        if (raw == rectType) {
+            const std::span<const uint8_t> ps = pixel ? std::span<const uint8_t>(*pixel) :
+                                                      std::span<const uint8_t>{};
+            rectangle = translated_gfx::AcquireGlobalRectListGsCache().GetOrSynthesize(*vertex, ps);
+            if (!rectangle || !rectangle->Valid()) return DXGI_ERROR_UNSUPPORTED;
+            expansion = PrimitiveExpansion::Rectangle;
+        } else {
+            expansion = PrimitiveExpansion::Quad;
+        }
+        topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        return S_OK;
+    }
 
     HRESULT Prepare(UINT tag, D3D12_SHADER_BYTECODE& bc) noexcept
     {
@@ -831,7 +843,10 @@ struct GraphicsStages {
                     translated_shader_cache::TranslatedGraphicsPlan& graphics)
     {
         const bool direct=translated_shader_cache::UsesDirectResourceHeap(graphics.featureMask);
-        const bool extendRoot=direct ||
+        if (vertexIO.meshExportFaults && !mesh) return false;
+        const bool dynamicSampler=pixelIO.dynamicSampler;
+        const bool fault=vertexIO.meshExportFaults || dynamicSampler;
+        const bool extendRoot=direct || fault ||
             std::any_of(roots.begin(),roots.end(),[](auto& r){return r.variableAddress;});
         if (!extendRoot && vertexIO.staticSamplers.empty() && pixelIO.staticSamplers.empty()) return true;
         const auto record=device_detail::LookupRootSignatureFastRecord(device,root);
@@ -871,24 +886,38 @@ struct GraphicsStages {
                 !matches(pixelIO.staticSamplers,D3D12_SHADER_VISIBILITY_PIXEL)) return false;
             if (!extendRoot) return true;
             using Param=std::remove_cvref_t<decltype(original.pParameters[0])>;
-            if (!original.NumParameters || !original.pParameters) return false;
-            std::vector<Param> params(original.pParameters,original.pParameters+original.NumParameters);
+            std::vector<Param> params;
+            if (original.NumParameters) {
+                if (!original.pParameters) return false;
+                params.assign(original.pParameters,original.pParameters+original.NumParameters);
+            }
             UINT64 cost=0;
             constexpr UINT space=translated_shader_cache::kNativeRootBoundSpace;
             constexpr UINT metadata=translated_shader_cache::kSlotStridesRegister;
+            constexpr UINT classes=translated_shader_cache::kSamplerClassesSrv;
+            if (dynamicSampler && !(original.Flags&D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED))
+                return false;
             if (direct && !(original.Flags&D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED))
                 return false;
             for (const auto& p:params) {
                 const auto type=p.ParameterType;
-                if (direct && type==D3D12_ROOT_PARAMETER_TYPE_SRV && p.Descriptor.RegisterSpace==space &&
-                    p.Descriptor.ShaderRegister==metadata) return false;
-                if (direct && type==D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE)
+                // Test the entire range, including unbounded guest tables.
+                const auto overlaps=[&](D3D12_ROOT_PARAMETER_TYPE rootType,
+                                        D3D12_DESCRIPTOR_RANGE_TYPE rangeType,UINT reg) {
+                    if (type==rootType) return p.Descriptor.RegisterSpace==space &&
+                                               p.Descriptor.ShaderRegister==reg;
+                    if (type!=D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE) return false;
                     for (UINT i=0;i<p.DescriptorTable.NumDescriptorRanges;++i) {
                         const auto& r=p.DescriptorTable.pDescriptorRanges[i];
-                        if (r.RangeType==D3D12_DESCRIPTOR_RANGE_TYPE_SRV && r.RegisterSpace==space &&
-                            metadata>=r.BaseShaderRegister && metadata-r.BaseShaderRegister<r.NumDescriptors)
-                            return false;
+                        if (r.RangeType==rangeType && r.RegisterSpace==space && reg>=r.BaseShaderRegister &&
+                            reg-r.BaseShaderRegister<r.NumDescriptors) return true;
                     }
+                    return false;
+                };
+                if ((direct && overlaps(D3D12_ROOT_PARAMETER_TYPE_SRV,D3D12_DESCRIPTOR_RANGE_TYPE_SRV,metadata)) ||
+                    (dynamicSampler && overlaps(D3D12_ROOT_PARAMETER_TYPE_SRV,D3D12_DESCRIPTOR_RANGE_TYPE_SRV,classes)) ||
+                    (fault && overlaps(D3D12_ROOT_PARAMETER_TYPE_UAV,D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
+                                       translated_shader_cache::kRegisterFaultUav))) return false;
                 cost+=type==D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE ? 1u :
                       type==D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS ? p.Constants.Num32BitValues : 2u;
                 for (const auto& srv:roots) if (srv.variableAddress) {
@@ -915,11 +944,34 @@ struct GraphicsStages {
             }
             if (direct) {
                 if (cost>62) return false;
+                cost+=2;
                 graphics.strides.slotStridesParamIndex=static_cast<UINT>(params.size());
                 Param param{};
                 param.ParameterType=D3D12_ROOT_PARAMETER_TYPE_SRV;
                 param.Descriptor.ShaderRegister=metadata;
                 param.Descriptor.RegisterSpace=space;
+                params.push_back(param);
+            }
+            if (dynamicSampler) {
+                if (cost>62) return false;
+                cost+=2;
+                graphics.samplerClassesParam=static_cast<UINT>(params.size());
+                Param param{};
+                param.ParameterType=D3D12_ROOT_PARAMETER_TYPE_SRV;
+                param.Descriptor.ShaderRegister=classes;
+                param.Descriptor.RegisterSpace=space;
+                param.ShaderVisibility=D3D12_SHADER_VISIBILITY_PIXEL;
+                params.push_back(param);
+            }
+            if (fault) {
+                if (cost>62) return false;
+                graphics.shaderFaultParam=static_cast<UINT>(params.size());
+                Param param{};
+                param.ParameterType=D3D12_ROOT_PARAMETER_TYPE_UAV;
+                param.Descriptor.ShaderRegister=translated_shader_cache::kRegisterFaultUav;
+                param.Descriptor.RegisterSpace=space;
+                param.ShaderVisibility=dynamicSampler ? (vertexIO.meshExportFaults ?
+                    D3D12_SHADER_VISIBILITY_ALL : D3D12_SHADER_VISIBILITY_PIXEL) : D3D12_SHADER_VISIBILITY_MESH;
                 params.push_back(param);
             }
             original.NumParameters=static_cast<UINT>(params.size());
@@ -953,6 +1005,7 @@ struct GraphicsStages {
             (inputs.NumElements && !inputs.pInputElementDescs)) return false;
         auto p=std::make_shared<cache::TranslatedGraphicsPlan>();
         auto layout=std::make_shared<cache::NativeGraphicsLayout>();
+        layout->expansion=expansion;
         const auto entry=device->rootSignatureCatalog ? device->rootSignatureCatalog->Find(root) : nullptr;
         p->hasMs=mesh;
         p->hasPs=bool(pixel);
@@ -1052,7 +1105,7 @@ struct GraphicsStages {
                     cache::kFeatPreciseDirectHeapClass | cache::kFeatDirectResourceHeapRead;
             if (io.directBufferRead) stage.featureMask|=cache::kFeatDirectResourceHeapBufferRead;
             if (io.directTextureRead) stage.featureMask|=cache::kFeatDirectResourceHeapTextureRead;
-            if (!src.samplers.empty()) stage.featureMask|=cache::kFeatDirectHeap|
+            if (!src.samplers.empty() || io.dynamicSampler) stage.featureMask|=cache::kFeatDirectHeap|
                 cache::kFeatDirectSamplerHeap|cache::kFeatPreciseDirectHeapClass;
             p->featureMask|=stage.featureMask;
             return true;
@@ -1061,7 +1114,7 @@ struct GraphicsStages {
             (pixel && !include(pixelIO,p->ps,cache::Stage::Pixel))) return false;
         // These views are root-table registers, not ResourceDescriptorHeap
         // lookups. Only heap-indexed atomics additionally require OPTIONS11.
-        if (needsAtomic64 && !SupportsTypedAtomic64(device->desktop.Get())) return false;
+        if (needsAtomic64 && !native_shader::SupportsTypedAtomic64(device->desktop.Get(),false)) return false;
         if (hasTableUav) {
             // Classify both stages from the validated host programs. A read-only
             // UAV declaration does not prove a write, and an unparsed companion
@@ -1099,6 +1152,7 @@ struct GraphicsStages {
             // A hole or an extra row before the last input can, so compare
             // the complete prefix, including its unused row positions.
             if (!psRows || vsRows==UINT_MAX) return false;
+            if (pixelIO.clipRows && vertexIO.compactClip!=pixelIO.compactClip) return false;
             const UINT changed=(vsRows^psRows) | (vertexIO.halfRows^pixelIO.halfRows) |
                                (vertexIO.clipRows^pixelIO.clipRows);
             UINT remaining=psRows;
@@ -1314,6 +1368,9 @@ HRESULT TranslateScarlettPipelineStateStream(
 
     size_t offset = 0u;
     size_t rootOffset=SIZE_MAX;
+    size_t cullOffset=SIZE_MAX;
+    size_t topologyOffset=SIZE_MAX, gsOffset=SIZE_MAX;
+    D3D12_PRIMITIVE_TOPOLOGY_TYPE topology{};
     bool hasDepthStencilSubobject = false;
     bool hasDsOptions = false;
     ScarlettDepthStencilOptionsDesc dsOptions{};
@@ -1340,6 +1397,11 @@ HRESULT TranslateScarlettPipelineStateStream(
                 rootOffset=out.desktopBytes.size()+alignUp(sizeof(UINT),payloadAlign);
                 std::memcpy(&out.rootSignature, payloadPtr, sizeof(out.rootSignature));
                 if (!appendDesktop(desktopTag, payloadPtr, payloadSize, payloadAlign)) return E_OUTOFMEMORY;
+            } else if (rawTag == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY) {
+                if (topologyOffset!=SIZE_MAX) return E_INVALIDARG;
+                topologyOffset=out.desktopBytes.size()+alignUp(sizeof(UINT),payloadAlign);
+                std::memcpy(&topology,payloadPtr,sizeof(topology));
+                if (!appendDesktop(desktopTag,payloadPtr,payloadSize,payloadAlign)) return E_OUTOFMEMORY;
             } else if (rawTag == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS ||
                        rawTag == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS ||
                        rawTag == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DS ||
@@ -1349,6 +1411,13 @@ HRESULT TranslateScarlettPipelineStateStream(
                        rawTag == 0x17u || rawTag == 0x18u) {
                 D3D12_SHADER_BYTECODE bc{};
                 std::memcpy(&bc, payloadPtr, sizeof(bc));
+                // Retain the original subobject order for ordinary streams.
+                // A zero-length GS placeholder can be filled after VS and PS
+                // have both been translated. A real guest GS fails Prepare.
+                if (rawTag == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS) {
+                    if (gsOffset!=SIZE_MAX) return E_INVALIDARG;
+                    gsOffset=out.desktopBytes.size()+alignUp(sizeof(UINT),payloadAlign);
+                }
                 if (bc.BytecodeLength > 0u) {
                     const HRESULT prepareHr = out.stages.Prepare(desktopTag, bc);
                     if (FAILED(prepareHr)) return prepareHr;
@@ -1373,6 +1442,13 @@ HRESULT TranslateScarlettPipelineStateStream(
                 std::memcpy(&cache, payloadPtr, sizeof(cache));
             } else if (rawTag == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER ||
                        rawTag == 0x65u || rawTag == 0x66u) {
+                // Retain the original rasterizer version, including float
+                // bias and line mode. Only culling changes for rectangles.
+                static_assert(offsetof(D3D12_RASTERIZER_DESC,CullMode) == offsetof(D3D12_RASTERIZER_DESC1,CullMode) &&
+                              offsetof(D3D12_RASTERIZER_DESC,CullMode) == offsetof(D3D12_RASTERIZER_DESC2,CullMode));
+                if (cullOffset!=SIZE_MAX) return E_INVALIDARG;
+                cullOffset=out.desktopBytes.size()+alignUp(sizeof(UINT),payloadAlign)+
+                           offsetof(D3D12_RASTERIZER_DESC,CullMode);
                 if (rawTag == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER) {
                     std::memcpy(&rasterizer, payloadPtr, sizeof(D3D12_RASTERIZER_DESC));
                 } else if (rawTag == 0x65u) {
@@ -1480,6 +1556,26 @@ HRESULT TranslateScarlettPipelineStateStream(
             if (FAILED(validationHr)) return validationHr;
         }
         offset = (nextOff <= srcBytes.size()) ? nextOff : srcBytes.size();
+    }
+    if (topologyOffset!=SIZE_MAX) {
+        const HRESULT topologyHr=out.stages.LowerTopology(topology);
+        if (FAILED(topologyHr)) return topologyHr;
+        std::memcpy(out.desktopBytes.data()+topologyOffset,&topology,sizeof(topology));
+        if (out.stages.rectangle) {
+            const auto gs=out.stages.rectangle->Bytecode();
+            if (gsOffset!=SIZE_MAX) {
+                std::memcpy(out.desktopBytes.data()+gsOffset,&gs,sizeof(gs));
+            } else if (!appendDesktop(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS,&gs,sizeof(gs),alignof(decltype(gs)))) {
+                return E_OUTOFMEMORY;
+            }
+            rasterizer.CullMode=D3D12_CULL_MODE_NONE;
+            if (cullOffset!=SIZE_MAX) {
+                std::memcpy(out.desktopBytes.data()+cullOffset,&rasterizer.CullMode,sizeof(rasterizer.CullMode));
+            } else if (!appendDesktop(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER,
+                                      &rasterizer,sizeof(rasterizer),alignof(decltype(rasterizer)))) {
+                return E_OUTOFMEMORY;
+            }
+        }
     }
     if (!hasDepthStencilSubobject && dsvFormat == DXGI_FORMAT_UNKNOWN) {
         // D3D12 spec: omitted depth-stencil state defaults to DepthEnable=TRUE only when a DSV
@@ -1919,7 +2015,9 @@ HRESULT STDMETHODCALLTYPE CreateGraphicsPipelineStateWithOomRecovery(
         if (SUCCEEDED(hr)) hr = stages.Prepare(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DS, sanitizedDesc.DS);
         if (SUCCEEDED(hr)) hr = stages.Prepare(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_HS, sanitizedDesc.HS);
         if (SUCCEEDED(hr)) hr = stages.Prepare(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS, sanitizedDesc.GS);
+        if (SUCCEEDED(hr)) hr = stages.LowerTopology(sanitizedDesc.PrimitiveTopologyType);
         if (FAILED(hr)) return hr;
+        if (stages.rectangle) translated_gfx::ApplyRectListPsoFixedState(sanitizedDesc, stages.rectangle->Bytecode());
         {
             const HRESULT formatsHr = TranslateScarlettGraphicsPsoFormats(self, sanitizedDesc);
             if (FAILED(formatsHr)) return formatsHr;

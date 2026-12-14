@@ -236,6 +236,13 @@ bool Prepare(const TranslatedDrawContext& ctx, bool mesh, DrawBindings& bindings
     if (const auto& layout=plan.nativeLayout) {
         // Desktop shaders compiled for the original root use its tables
         // directly. Never upload a synthetic user-data block into slot 0.
+        if (plan.shaderFaultParam!=UINT_MAX &&
+            (!ctx.shaderFaultVa || plan.shaderFaultParam>=kMaxRootParams))
+            return Skip(counters.skipInvalidDraw,"native-shader-fault-binding",outReason);
+        if (plan.samplerClassesParam!=UINT_MAX && (!plan.hasPs || !ctx.samplerClassesVa ||
+            !samplerCount || !ctx.nativeSamplersReady || plan.shaderFaultParam==UINT_MAX ||
+            plan.samplerClassesParam>=kMaxRootParams))
+            return Skip(counters.skipInvalidDraw,"native-sampler-metadata",outReason);
         if (externalMesh || plan.rootDescriptors.size()>kMaxRootParams ||
             (!layout->samplers.empty() && (!ctx.nativeSamplersReady || !samplerCount)))
             return Skip(counters.skipInvalidDraw,"native-graphics-layout",outReason);
@@ -1054,6 +1061,10 @@ void Bind(const TranslatedDrawContext& ctx, const DrawBindings& bindings) noexce
     }
 
     if (const auto& layout=ctx.plan->nativeLayout) {
+        if (ctx.plan->shaderFaultParam!=UINT_MAX)
+            list->SetGraphicsRootUnorderedAccessView(ctx.plan->shaderFaultParam,ctx.shaderFaultVa);
+        if (ctx.plan->samplerClassesParam!=UINT_MAX)
+            list->SetGraphicsRootShaderResourceView(ctx.plan->samplerClassesParam,ctx.samplerClassesVa);
         for (const auto& block:layout->constants)
             list->SetGraphicsRoot32BitConstants(block.slot,block.count,bindings.originalWords[block.slot],0);
         // The same PSO can see a shorter projection on the next draw, even

@@ -3972,8 +3972,18 @@ static void ExecuteCommandListsImmediateImpl(ScarlettCommandQueue* self, UINT co
                                     rb.readback->Unmap(0,&noWrites);
                                     if (!mapped) return E_UNEXPECTED;
                                     if (fault) {
-                                        pc_compat::Trace("[pc_compat] undefined VGPR shader=%016llx scheduled_pc=%u v%u",
-                                            rb.registerFaultShader,(fault>>8)-1u,fault&255u);
+                                        // Values below 0xf0000000 encode (scheduled PC + 1, VGPR).
+                                        // Other faults identify a missing lane output or a heap slot.
+                                        const UINT kind=fault>>24;
+                                        if (kind>=0xf1 && kind<=0xf3) {
+                                            const char* reason=kind==0xf1 ? "uncovered mesh export" :
+                                                kind==0xf2 ? "invalid typed UAV" : "invalid sampler";
+                                            pc_compat::Trace("[pc_compat] %s shader=%016llx index=%u",
+                                                reason,rb.registerFaultShader,fault&0xffffffu);
+                                        } else {
+                                            pc_compat::Trace("[pc_compat] undefined VGPR shader=%016llx scheduled_pc=%u v%u",
+                                                rb.registerFaultShader,(fault>>8)-1u,fault&255u);
+                                        }
                                         return DXGI_ERROR_UNSUPPORTED;
                                     }
                                 }

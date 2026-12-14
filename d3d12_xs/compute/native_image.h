@@ -34,7 +34,8 @@ struct ImageProgram {
     std::array<UINT, 3> group{};
     UINT flags = 0;
     bool directBufferRead = false, directTextureRead = false;
-    bool directTypedRead = false;
+    bool directTypedRead = false, directTypedStore = false;
+    bool dynamicSampler = false;
     bool registerFaults = false;
     UINT directRegister = UINT_MAX;
     std::vector<translated_shader_cache::NativeView> views;
@@ -55,6 +56,9 @@ struct ImageProgram {
 namespace rdna {
 void AppendCubeHelper(const ImageProgram& program, std::string& source);
 }
+
+// Both compute and graphics consume a root SRV as an address pair.
+bool RawRootSrvLayout(native_shader::Bytes layout, UINT slot, UINT first, UINT reg) noexcept;
 
 // FSSM ordinals select the compact records. PSV supplies the distinct
 // logical keys and each consuming MIMG must still match a decoded state.

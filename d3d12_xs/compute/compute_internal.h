@@ -77,6 +77,7 @@ struct NativeTableRange {
     // PSV0 CBV reflection do not encode a root argument's length.
     UINT constantCount = 0;
     UINT ordinal = UINT_MAX, reflectedRegister = UINT_MAX;
+    bool rootSrv = false;
 };
 struct NativeStaticSampler {
     UINT reg = 0, space = 0;
@@ -93,9 +94,13 @@ struct NativeRootLayout {
     struct Parameter {
         UINT firstUser = UINT_MAX;
         UINT constantCount = 0, descriptors = 0;
+        bool rootSrv = false;
     };
     std::array<Parameter,32> params{};
     UINT count = 0, heapFlags = 0;
+    // Borrowed for the synchronous signature comparison only. The complete
+    // FSSM table contains unused declarations omitted from PSV reflection.
+    std::span<const uint8_t> declarations, container;
 };
 bool HasComputeTableRanges(std::span<const uint8_t> root,
     std::span<const NativeTableRange> ranges, std::span<NativeStaticSampler> samplers,

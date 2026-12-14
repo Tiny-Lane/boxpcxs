@@ -19,7 +19,8 @@ struct GraphicsLinkage {
 
     using Emitter=compute_detail::rdna::Emitter;
     UINT slots=0, halfSlots=0, packedSlots=0, halfRows=0, clipMask=0, clipRows=0;
-    bool barycentrics=false, truncateHalf=false, usesTruncation=false;
+    bool barycentrics=false, truncateHalf=false;
+    UINT compactClip=0;
     std::array<uint8_t,rowCount> channels{};
     // One-based signature component per physical halfword. A zero is
     // padding, never a source of data. A signature element always begins
@@ -219,7 +220,33 @@ struct GraphicsLinkage {
             maskBySlot[slot]=(1u<<used[slot])-1;
         }
         rows=declared;
+        // A full 128-lane mesh may exhaust the host output allocation
+        // when POS1 and a user interpolator both carry SV_ClipDistance.
+        // Use one semantic for a dense signature only. The producer
+        // must separately prove that the two guest exports are equal.
+        if (stage!=Stage::Vertex && clipRows && !(flat&clipRows) && MeshBytes(128,128)>32768) {
+            compactClip=clipMask;
+            // A trailing +0 plane cannot clip. Never infer this from
+            // unused signature bits: MeshExports must prove the value on
+            // the emitting lanes. The PS still validates the original
+            // guest signature and cannot interpolate an omitted channel.
+            while (compactClip>1 && MeshBytes(128,128)>32768) compactClip>>=1;
+        }
         return true;
+    }
+
+    UINT MeshBytes(UINT vertices,UINT primitives) const
+    {
+        // DXIL counts DWORD components, rounding each output array up
+        // to a multiple of 32. SV_CullPrimitive costs one DWORD.
+        UINT width=4+(compactClip ? 0u : UINT(std::popcount(clipMask)));
+        for (UINT set=rows;set;set&=set-1) {
+            const UINT row=std::countr_zero(set);
+            const UINT n=(compactClip && (clipRows&(1u<<row))) ?
+                std::popcount(compactClip) : std::popcount(channels[row]);
+            width+=(halfRows&(1u<<row)) ? (n+1)/2 : n;
+        }
+        return 4u*(width*((vertices+31u)&~31u)+((primitives+31u)&~31u));
     }
 
     // Snapshot each actual dword at EXP. In particular an odd half
@@ -247,6 +274,11 @@ struct GraphicsLinkage {
             const auto word=e.Read(256+((extra>>(8*ch))&255),0);
             if (!e.valid) return false;
             if (!(required&(1u<<ch))) continue;
+            if (compactClip && !(compactClip&(1u<<ch)) &&
+                (clip || (clipRows&(1u<<rowBySlot[slot])))) {
+                if (!mesh || !e.state.zero[(extra>>(8*ch))&255]) return false;
+                continue;
+            }
             if (!clip && (halfSlots&(1u<<slot))) {
                 for (UINT high=0;high<2;++high) {
                     const auto component=halves[slot][2*ch+high];
@@ -258,7 +290,8 @@ struct GraphicsLinkage {
                             (high ? ">>16;\n" : "&65535u;\n");
                 }
             } else {
-                const auto field=clip ? std::string("clipValue.")+"xyzw"[ch] : Attribute(4*rowBySlot[slot]+ch);
+                const auto field=clip ? (compactClip ? Attribute(4*std::countr_zero(clipRows)+ch) :
+                    std::string("clipValue.")+"xyzw"[ch]) : Attribute(4*rowBySlot[slot]+ch);
                 e.body+=prefix+field+"=asfloat("+word+");\n";
             }
         }
@@ -275,6 +308,8 @@ struct GraphicsLinkage {
         const auto n=std::to_string(row);
         const auto width=std::popcount(channels[row]);
         const bool half=(halfRows&(1u<<row))!=0;
+        if (compactClip && (clipRows&(1u<<row)))
+            return "float"+std::to_string(std::popcount(compactClip))+" attr"+n+":SV_ClipDistance0";
         return (half ? "uint" : "float")+std::to_string(half ? (width+1)/2 : width)+
                " attr"+n+":TEXCOORD"+n;
     }
@@ -310,17 +345,6 @@ struct GraphicsLinkage {
     {
         return "float"+std::to_string(std::popcount(clipMask))+" clipValue:SV_ClipDistance0";
     }
-
-    // MODE[3:2] = 3 truncates the magnitude. Finite overflows must
-    // saturate to 65504, whereas infinities keep their exponent. A NaN
-    // retains its sign and payload and is quieted as for nearest-even.
-    static constexpr char truncateHelper[]=
-        "uint halfTowardZero(uint x){uint s=(x>>16)&0x8000u,a=x&0x7fffffffu;"
-        "if(a>=0x7f800000u)return s|(a==0x7f800000u?0x7c00u:0x7e00u|((a>>13)&511u));"
-        "if(a>=0x47800000u)return s|0x7bffu;"
-        "if(a>=0x38800000u)return s|((a-0x38000000u)>>13);"
-        "if(a<0x33800000u)return s;"
-        "return s|(((a&0x7fffffu)|0x800000u)>>(126u-(a>>23)));}\n";
 
     // The override is local to pixel interpolation. An f32 operation
     // can read half inputs under either mode, but a different operation
@@ -389,6 +413,7 @@ struct GraphicsLinkage {
         if (slot>=rowCount || !(maskBySlot[slot]&(1u<<chan)) || e.state.pendingBuffer[dst])
             return false;
         const UINT row=rowBySlot[slot];
+        if (compactClip && (clipRows&(1u<<row)) && !(compactClip&(1u<<chan))) return false;
         if (partial[dst]!=(step==1 ? pair : 0)) return false;
         if (flat&(1u<<row)) {
             if (step!=2 || src!=2) return false; // P0, the provoking vertex

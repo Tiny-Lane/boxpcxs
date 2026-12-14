@@ -290,7 +290,25 @@ An unformatted DWORD load from a reflected four-byte buffer SRV requires
 a RAW alias with that exact original stride. BUFFER_LOAD_FORMAT_X resolves
 that declaration to Buffer<uint> on first use. Close requires an R32_UINT
 SRV with default component mapping. A floating-point view or a RAW view
-cannot satisfy the formatted read. Reject mixed uses of the same handle.
+cannot satisfy that formatted read. A descriptor consumed both as typed
+and RAW requires a validated RAW twin. The [heap layout](../d3d12_xs/descriptors/stride_layout.h)
+sets the offset used by the compiler, the bridge and the recording checks.
+Both banks reserve their final slot for clamping. Incompatible layouts fail
+before dispatch.
+
+A direct raw root SRV occupies two symbolic guest SGPRs. The host binds
+a bounded view in space 1 and passes its alignment bias in the packed
+user arguments. Static accesses must fit before the prefix is added.
+Dynamic reads subtract that prefix from the live byte bound. An alternate
+root must retain the original SRV slot, register, space and visibility.
+A compact descriptor table can use an unaccessed register as evidence
+of a physical shift only when the complete PRIV and FSSM declarations
+agree and every used PSV binding keeps its type and space.
+
+Direct formatted stores check the live typed UAV class in the stride
+mirror before creating a nonuniform handle. An invalid class or heap slot
+faults the submission. An element outside a valid view follows the guest
+out-of-range store rule.
 Vector FORMAT reads and D16 transfers use a float-compatible binding with
 the requested channel count. D16 packs two half channels per VGPR in
 little-endian order, rounding to nearest even. MTBUF carries its own Ufmt
@@ -448,7 +466,10 @@ gather requirement on the PSO. At recording time resolve the current
 mirror token on the bound heap, check the direct prefix, initialization,
 filter class and required LOD range. Never use the fallback heap for
 these reads. A sampler rewrite changes the result without rebuilding
-the PSO. A dynamic SGPR offset needs a separate proof of the live slot.
+the PSO. A dynamic SGPR offset uses a dispatch-owned snapshot of the
+sampler classes. The shader validates alignment, slot bounds, filter
+class and required LOD bits before using the corresponding heap entry.
+The recording retains the snapshot through completion.
 
 Gathers use a single selected channel and signed six-bit texel offsets.
 For explicit LOD, compute the level relative to the SRV, then read the
@@ -562,7 +583,16 @@ the original graphics register declarations. The standard graphics descriptor
 (0x50), extended descriptor (0x1E0) and stream (0x2B0) use the same
 [stage preparation and linkage checks](../d3d12_xs/core/device/device_pso_creation.cpp).
 Replacing any stage discards the caller's cached driver blob on the
-private copy. Desktop-only stages keep their original cache. Vertex fetch
+private copy. Desktop-only stages keep their original cache.
+
+Scarlett PSO topology 19 requires a signature-compatible rectangle
+geometry shader and disabled face culling. Topology 32 requires quad
+index expansion on direct draws. Both use triangle state on the host.
+An indirect quad draw needs conversion of its GPU-generated arguments
+and is rejected until such conversion is available. Unknown topology
+values fail at PSO creation.
+
+Vertex fetch
 and vertex ID feed the VS. The signature links interpolated and flat rows.
 PS exports carry the target mask and depth flag into pipeline validation.
 The bounded stage cache compares the full guest container and stage. It
@@ -592,10 +622,14 @@ prove positive bounded vertex and primitive counts on the surviving path.
 A bound on the allocating lane alone cannot prove that every producing
 wave supplies the required exports. A periodic input can prove that all
 waves broadcast the same first lane value without making every lane
-uniform. The two-wave test references vertex 64 and rejects a missing
-producer in the second wave. An empty mesh requires evidence of both
-the disabled position and the culled primitive. Unbounded counts, missing
-exports and ambiguous merges fail translation.
+uniform. For bounded counts with wave-dependent prefixes, each export
+keeps its own EXEC predicate. The group compares coverage with the actual
+request from lane zero before setting the host counts. A missing producer
+cancels that group's exports and records a fault in a private root UAV.
+The submission checks the fault after the fence and before publishing
+guest memory. An empty mesh still requires both the disabled position
+and the culled primitive. Unbounded counts and unproven register sources
+fail translation.
 
 [Amplification](../d3d12_xs/translated/native_amplification.h) reads the
 native task record at directory offset 56. It tracks the payload store
@@ -623,12 +657,21 @@ follows the pixel user SGPRs and keeps its identity through scalar moves.
 Pixel paths that re-enter whole-quad mode require a proven helper-lane
 state and restore live coverage before export.
 Vertex and pixel programs can read the first active lane when the source
-VGPR is provably uniform. SDWA integer-to-float conversion selects and
+VGPR is provably uniform. For descriptor partitions, the compiler checks
+the key, remaining mask and final EXEC restore. Per-lane descriptor
+selection requires the same key for each resource in the partition.
+SDWA integer-to-float conversion selects and
 extends the component, then scales the result before applying saturation.
 [Pixel control flow](../d3d12_xs/translated/native_graphics_wave.h)
 uses a scalar VCC test only when the comparison and mask operations
 prove that all active lanes agree. Forward branches intersect incoming
-definitions. Nested loop headers retain only uniform values that stay
+definitions. Acyclic regions with shared tails use common postdominators
+to order both paths before the join. Branch targets must land on instruction
+boundaries. This includes two crossing conditional branches with no
+unconditional jump. A selected scalar branch restores the incoming state
+on the second arm and predicates both arms on active lanes. A shared
+empty-wave exit requires a proven empty survivor mask and a null export.
+Nested loop headers retain only uniform values that stay
 uniform on the back edge. A changed assumption requires another lowering
 pass. An EXECZ arm can load an image under its lane mask, but a descriptor
 defined only inside the arm cannot be used after the join. Guarded
@@ -653,8 +696,14 @@ retain their DWORD-aligned guest stride. Recording requires a RAW view
 with a 16-byte aligned base, a matching stride and a whole number of
 elements. An unaligned origin needs an exact aligned shadow. A pixel shader can
 index the sampler heap with a root word scaled by the descriptor size
-(16 bytes) when SFI0 declares the heap. The host uses implicit pixel
-derivatives for ordinary samples. Indirect commands that change root
+(16 bytes) when SFI0 declares the heap. An index computed from a CBV
+uses the same per-command snapshot of sampler classes as compute. Only
+a covered invocation reports a bad index or filter through the shared
+fault UAV. Quad helpers supply derivatives without publishing faults.
+Implicit samples under narrowed EXEC require defined whole-quad
+coordinates before computing gradients. Direct and indirect draws use
+the same validation and keep the upload alive through retirement.
+Indirect commands that change root
 arguments require additional validation and are rejected on this path.
 
 Graphics UAVs keep the original table register, space and ordinal. FSSM

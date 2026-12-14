@@ -218,7 +218,8 @@ bool Emitter::Branch(UINT op)
         test = kind&1 ? vote : "!"+vote;
     } else if (kind!=2) return false;
     blockStart=pc;
-    if (kind==8 || kind==9 || ((kind==6 || kind==7) && state.vccVote)) {
+    if (kind==8 || kind==9 || ((kind==6 || kind==7) &&
+        (state.vccVote || state.vccSubset || state.whenVccEmpty.any()))) {
         State taken=state;
         if (kind>=8) {
             taken.nonemptyExec=kind==9;
@@ -227,6 +228,10 @@ bool Emitter::Branch(UINT op)
             const int condition=kind==7 ? state.vccVote : -state.vccVote;
             taken.Narrow(condition);
             state.Narrow(-condition);
+            // A nonempty subset implies a nonempty EXEC, even when
+            // the other branch can execute with no lanes selected.
+            if (state.vccSubset) (kind==7 ? taken : state).nonemptyExec=true;
+            (kind==7 ? state : taken).NarrowEmptyVcc();
         }
         auto [pending,fresh]=targets.try_emplace(target,std::move(taken));
         if (!fresh) pending->second.Merge(taken);

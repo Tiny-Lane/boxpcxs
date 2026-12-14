@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <span>
 #include <vector>
 
 namespace pc_compat::test_fixtures {
@@ -113,6 +114,43 @@ inline std::vector<uint8_t> AttachComputePsv(const std::vector<uint8_t>& base, c
     std::memcpy(blob.data(), header, sizeof(header));
     std::memcpy(blob.data() + 40, base.data() + 36, base.size() - 36);
     std::memcpy(blob.data() + next, psv, sizeof(psv));
+    return blob;
+}
+
+inline std::vector<uint8_t> AttachComputePriv(const std::vector<uint8_t>& program,
+                                              std::span<const uint8_t> records)
+{
+    if (program.size()<40) return {};
+    const UINT end=static_cast<UINT>(program.size())+4;
+    const UINT size=end+8+static_cast<UINT>(records.size());
+    UINT psv=0;
+    std::memcpy(&psv,program.data()+36,4);
+    const UINT header[]{0x43425844,0,0,0,0,1,size,3,44,psv+4,end};
+    const UINT chunk[]{0x56495250,static_cast<UINT>(records.size())};
+    std::vector<uint8_t> bytes(size);
+    std::memcpy(bytes.data(),header,sizeof(header));
+    std::memcpy(bytes.data()+44,program.data()+40,program.size()-40);
+    std::memcpy(bytes.data()+end,chunk,sizeof(chunk));
+    std::memcpy(bytes.data()+end+8,records.data(),records.size());
+    return bytes;
+}
+
+// Keep the DXIL and PSV chunk offsets aligned when the feature record
+// adds one directory word. Both graphics and compute consume this ABI.
+template<size_t N>
+inline std::vector<uint8_t> AttachNativeFeatures(const std::vector<uint8_t>& base,
+    const uint32_t (&psv)[N], uint32_t flags)
+{
+    auto blob=AttachComputePsv(base,psv);
+    if (blob.empty() || !flags) return blob;
+    const uint32_t feature[]{0x30494653,8,flags,0};
+    const uint32_t offset=static_cast<uint32_t>(blob.size())+4;
+    blob.insert(blob.begin()+40,4,0);
+    blob.resize(offset+sizeof(feature));
+    const uint32_t directory[]{static_cast<uint32_t>(blob.size()),3,44,
+                               offset-static_cast<uint32_t>(sizeof(psv)),offset};
+    std::memcpy(blob.data()+24,directory,sizeof(directory));
+    std::memcpy(blob.data()+offset,feature,sizeof(feature));
     return blob;
 }
 
@@ -305,7 +343,7 @@ inline std::vector<uint8_t> TwoTableProgram(const std::vector<uint32_t>& instruc
                                             uint32_t localBytes=0, uint32_t granules=0,
                                             uint32_t heapKind=0, uint32_t rootWords=1,
                                             uint32_t firstConstant=6, bool wave32=false,
-                                            uint32_t vgprs=7)
+                                            uint32_t vgprs=7, bool unusedSrv=false)
 {
     std::vector<uint32_t> words{
         0xbe880305,0xbe890380,0xbe850380,
@@ -328,7 +366,7 @@ inline std::vector<uint8_t> TwoTableProgram(const std::vector<uint32_t>& instruc
     r[2]=length;
     r[10]=256;
     r[12]=336;
-    r[14]=heapKind ? 4 : 3;
+    r[14]=heapKind || unusedSrv ? 4 : 3;
     r[15]=3;
     r[5]=wave32 ? 32u : 0u;
     r[19]=localBytes;
@@ -341,7 +379,7 @@ inline std::vector<uint8_t> TwoTableProgram(const std::vector<uint32_t>& instruc
     r[32]=r[33]=1;
     const uint32_t layout[]{
         3,0,1,7,4, 3,0,1,6,0x105, 0,0,rootWords,reg,0x200|firstConstant,
-        heapKind,0,1,0,7,
+        unusedSrv ? 3u : heapKind,unusedSrv ? 8u : 0u,1,unusedSrv ? 8u : 0u,unusedSrv ? 4u : 7u,
         2,0,reg,0,0x20004|(firstConstant<<8), 0x303,0,6,16,0x10504, 0x300,0,7,16,0x404
     };
     std::memcpy(p+64,layout,sizeof(layout));
@@ -361,6 +399,22 @@ inline std::vector<uint8_t> TwoTableShader(uint32_t reg=9, uint32_t wait=0xbf8cc
         0xf4200506,0xfa00000c,wait,0x7e000214,0x4a000000u|firstConstant,
         0xe0700000u|outputOffset,0x80040000
     },reg,1,0,0,heapKind,1,firstConstant);
+}
+
+// Unused t8 at ordinal one establishes the relocation while only t7
+// appears in PSV. A changed key or space must invalidate the proof.
+inline std::vector<uint8_t> NativeUnusedAnchor(uint8_t packed=0x78, uint8_t header=0x2c)
+{
+    const auto code=TwoTableProgram({
+        0xf4200506,0xfa00000c,0xbf8cc07f,0x7e000214,0x4a000006,0xe0700000,0x80040000
+    },10,1,0,0,0,1,6,false,7,true);
+    const uint8_t priv[]{
+        0xdc,0xe2,3,0,0,10,0,0,
+        header,0,0x21,0,packed,0,0,0,
+        0x1c,0,0,0x10,0,0xc0,0,0,
+        5,5,0,0
+    };
+    return AttachComputePriv(code,priv);
 }
 
 // Read s6-4 into s6, replacing the offset. Load two words from element
@@ -402,6 +456,24 @@ inline std::vector<uint8_t> LocalPairShader(UINT granules=24, UINT operation=0xd
         operation,0x01000001,0xbf8cc07f,0x7da40080,
         0xe0740000,0x80040100
     },9,1024,12288,granules);
+}
+
+// Every lane owns one byte at the start of LDS and one halfword at the
+// end. Adjacent lanes update the same DWORD. A full group rendezvous
+// precedes the read of the final packed words by lane zero. LGKM=1
+// permits copying the first result before the second has retired.
+inline std::vector<uint8_t> LocalSubwordShader(UINT low=0xd8d8003c, UINT high=0xd8d801fc,
+                                              UINT writeByte=0xd8780000, UINT writeHalf=0xd87c0180,
+                                              UINT wait=0xbf8cc17f, UINT firstSource=2)
+{
+    return TwoTableProgram({
+        0xf4200506,0xfa000004,0xbf8cc07f,
+        0x34020081,0x4a060014,0x4a0606ff,0x00008080,
+        writeByte,0x00000300,writeHalf,0x00000301,0xbf8cc07f,0xbf8a0000,
+        0x7e080280,0x7e040214,0x7e060214,
+        low,0x02000004,high,0x03000004,wait,0x7e020300u|firstSource,
+        0xbf8cc07f,0x7e040303,0x7da40080,0xe0740000,0x80040100
+    },9,64,512,1);
 }
 
 // After two complete iterations only lanes 0 and 1 of the first guest
@@ -494,6 +566,17 @@ inline std::vector<uint8_t> DirectFormattedLoad(UINT index=1)
         0xf4200606,0xfa000000,0xbe880307,0x8f148506,0xf4080504,0x28000000,0xbf8cc07f,
         0x7e0002ff,index,0xe0042000,0x80050000,0xbf8c3f70,0x4a000018,
         0xe0740000,0x80040000
+    },9,1,0,0,5);
+}
+
+// Read a canary through the declared table, then write a different
+// element through each of the table and the dynamically selected UAV.
+inline std::vector<uint8_t> DirectFormattedStore(UINT index=0,UINT wait=0xbf8cc07f)
+{
+    return TwoTableProgram({
+        0xf4200606,0xfa000000,0xbe880307,0x8f148506,0xf4080504,0x28000000,wait,
+        0x7e000218,0x7e0202f2,0x7e040282,0x7e060283,0x7e0802ff,index,
+        0xe0700008,0x80040200,0xe01c2000,0x80050004
     },9,1,0,0,5);
 }
 

@@ -88,62 +88,43 @@ bool ResolveTableViewTitleVaFromHandle(
     const ScarlettCommandList* list, UINT64 titleHandle, UINT32 dwordOffset,
     UINT64& outTitleVa, bool* outUav = nullptr, UINT64* outSpanBytes = nullptr) noexcept;
 
-// Resolves a table slot to its RTAS title VA for compute and graphics table
-// binding. Pending RAW tokens are materialized first; only an SRV whose
-// descriptor is a raytracing acceleration structure with a nonzero Location
-// yields a title VA.
+// A buffer and a TLAS can have the same address. Require the authored
+// SRV dimension before handing a VA to the HWRT map. Keep an explicit
+// null descriptor distinct from a broken token or an unbound table.
 inline bool ResolveTableTlasTitleVaFromHandle(
     const ScarlettCommandList* list, UINT64 titleHandle, UINT32 dwordOffset,
     UINT64& outTitleVa) noexcept
 {
     outTitleVa = 0ull;
-    if (!list) {
-        return false;
-    }
-    if (ResolveTableViewTitleVaFromHandle(list, titleHandle, dwordOffset, outTitleVa) &&
-        outTitleVa != 0ull) {
-        return true;
-    }
     using Bridge = pc_compat::ScarlettDescriptorBridge;
+    const UINT64 offset = UINT64{dwordOffset} * sizeof(UINT32);
+    if (!list || titleHandle < 0x10000ull || (dwordOffset & 7u) ||
+        titleHandle > UINTPTR_MAX - offset - sizeof(Bridge::CpuMirrorToken)) return false;
     const Bridge* const descriptors = list->descriptors.get();
-    if (!descriptors) {
-        return false;
-    }
-    const UINT64 descIdx = static_cast<UINT64>(dwordOffset / 8u);
+    if (!descriptors) return false;
     Bridge::CpuMirrorToken tok{};
-    if (!CopyTitleTableBytes(
-            &tok,
-            reinterpret_cast<const std::byte*>(static_cast<UINT_PTR>(titleHandle)) +
-                static_cast<SIZE_T>(descIdx) * sizeof(Bridge::CpuMirrorToken),
-            sizeof(tok)) ||
-        tok.magic != Bridge::kCpuMirrorTokenMagic) {
+    if (!CopyTitleTableBytes(&tok, reinterpret_cast<const void*>(titleHandle + offset), sizeof(tok)))
         return false;
-    }
+    const Bridge::CpuMirrorToken empty{};
+    if (std::memcmp(&tok, &empty, sizeof(tok)) == 0) return true;
+    const uint8_t kind = static_cast<uint8_t>(tok.kindAndGen & 0xFu);
+    if (tok.magic != Bridge::kCpuMirrorTokenMagic ||
+        (kind != Bridge::kCpuMirrorKindSrv && kind != Bridge::kCpuMirrorKindLazySrv)) return false;
     Bridge::CpuMirrorToken effectiveTok = tok;
     if (Bridge::IsPendingRawToken(tok)) {
         Bridge::PendingRawMaterializeResult matRes{};
-        if (descriptors->ResolvePendingRawTokenForExternal(tok, effectiveTok, &matRes) && matRes.ok) {
-            if (!matRes.isUav && !matRes.useDefaultDesc &&
-                matRes.srvDesc.ViewDimension == D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE &&
-                matRes.srvDesc.RaytracingAccelerationStructure.Location != 0ull) {
-                outTitleVa = matRes.srvDesc.RaytracingAccelerationStructure.Location;
-                return true;
-            }
-            if (matRes.isNull) {
-                return false;
-            }
+        if (!descriptors->ResolvePendingRawTokenForExternal(tok, effectiveTok, &matRes) ||
+            !matRes.ok || matRes.isUav) return false;
+        if (!matRes.useDefaultDesc &&
+            matRes.srvDesc.ViewDimension == D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE) {
+            outTitleVa = matRes.srvDesc.RaytracingAccelerationStructure.Location;
+            return true;
         }
-    }
-    const uint8_t kind = static_cast<uint8_t>(effectiveTok.kindAndGen & 0xFu);
-    if (kind == Bridge::kCpuMirrorKindUav || kind == Bridge::kCpuMirrorKindLazyUav ||
-        kind == Bridge::kCpuMirrorKindCbv) {
-        return false;
     }
     D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc{};
     ComPtr<ID3D12Resource> resource;
     descriptors->InspectCpuMirrorSrv(effectiveTok, srvDesc, resource);
-    if (srvDesc.ViewDimension == D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE &&
-        srvDesc.RaytracingAccelerationStructure.Location != 0ull) {
+    if (srvDesc.ViewDimension == D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE) {
         outTitleVa = srvDesc.RaytracingAccelerationStructure.Location;
         return true;
     }

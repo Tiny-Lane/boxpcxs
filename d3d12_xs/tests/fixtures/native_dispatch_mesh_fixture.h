@@ -1,6 +1,7 @@
 #pragma once
 
 #include "native_graphics_fixture.h"
+#include "../../translated/compute_shader_compiler.h"
 
 namespace pc_compat::test_fixtures {
 
@@ -33,23 +34,27 @@ inline bool CheckNativeDispatchMesh(void* device, auto create,
         "struct OutputVertex { float4 position : SV_Position; };\n"
         "[outputtopology(\"triangle\")]\n"
         "[numthreads(32, 1, 1)]\n"
-        "void main(out vertices OutputVertex verts[3], out indices uint3 tris[1]) {\n"
+        "void main(uint i:SV_GroupIndex,out vertices OutputVertex verts[3], out indices uint3 tris[1]) {\n"
         "  SetMeshOutputCounts(3, 1);\n"
+        "  if (i != 0) return;\n"
         "  verts[0].position = float4(-1, -1, 0, 1);\n"
         "  verts[1].position = float4(3, -1, 0, 1);\n"
         "  verts[2].position = float4(-1, 3, 0, 1);\n"
         "  tris[0] = uint3(0, 1, 2);\n"
         "}\n";
     constexpr char psSource[] =
-        "float4 ps() : SV_Target { return float4(0, 1, 0, 1); }";
+        "float4 main() : SV_Target { return float4(0, 1, 0, 1); }";
     constexpr char vsSource[] =
-        "float4 vs(uint id : SV_VertexID) : SV_Position { return float4(0, 0, 0, 1); }";
+        "float4 main(uint id : SV_VertexID) : SV_Position { return float4(0, 0, 0, 1); }";
     std::vector<uint8_t> meshDxbc, psDxbc, vsDxbc;
-    if (!CompileHlslShaderDxbc(meshSource, "main", "ms_6_5", 0u, meshDxbc) ||
-        !CompileHlslShaderDxbc(psSource, "ps", "ps_5_0", 0u, psDxbc) ||
-        !CompileHlslShaderDxbc(vsSource, "vs", "vs_5_0", 0u, vsDxbc)) {
-        std::puts("SKIP: native DispatchMesh requires DXBC mesh compilation support");
-        return true;
+    // Use one shader model and validated DXIL throughout. A legacy SM5
+    // pixel shader would mix bytecode generations in the mesh pipeline.
+    using translated_shader_cache::owned_cpp_compute::CompileNativeSource;
+    if (FAILED(CompileNativeSource(meshSource, L"ms_6_5", meshDxbc)) ||
+        FAILED(CompileNativeSource(psSource, L"ps_6_5", psDxbc)) ||
+        FAILED(CompileNativeSource(vsSource, L"vs_6_5", vsDxbc))) {
+        std::fprintf(stderr,"FAIL: native DispatchMesh stage compilation\n");
+        return false;
     }
     const auto packStream = [](std::array<unsigned char, 0x2B0> bytes, UINT stageTag,
                                const std::vector<uint8_t>& stage,
@@ -75,9 +80,11 @@ inline bool CheckNativeDispatchMesh(void* device, auto create,
     const auto meshPacked = packStream(meshBytes, 0x18u, meshDxbc, psDxbc);
     const auto vsPacked = packStream(meshBytes,
                                      D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS, vsDxbc, psDxbc);
-    if (FAILED(createFromStream(meshPacked, meshPso)) || !meshPso ||
-        FAILED(createFromStream(vsPacked, vsPso)) || !vsPso) {
-        std::fprintf(stderr, "FAIL: native DispatchMesh DXBC PSO creation\n");
+    const HRESULT meshHr = createFromStream(meshPacked, meshPso);
+    const HRESULT vsHr = createFromStream(vsPacked, vsPso);
+    if (FAILED(meshHr) || !meshPso || FAILED(vsHr) || !vsPso) {
+        std::fprintf(stderr, "FAIL: native DispatchMesh DXIL PSO creation MS=0x%08lX VS=0x%08lX\n",
+                     static_cast<DWORD>(meshHr), static_cast<DWORD>(vsHr));
         return false;
     }
     // A distinct desktop root for the identity-mismatch subcase.
@@ -200,7 +207,9 @@ inline bool CheckNativeDispatchMesh(void* device, auto create,
             return false;
         }
         auto* readbackList = readbackQueue.List();
-        const auto ready = TransitionBarrier(color.Get(), D3D12_RESOURCE_STATE_COMMON,
+        // The standard list binds an already renderable desktop texture.
+        // Unlike a translated draw, it does not stage it through COMMON.
+        const auto ready = TransitionBarrier(color.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET,
                                              D3D12_RESOURCE_STATE_COPY_SOURCE);
         readbackList->ResourceBarrier(1, &ready);
         D3D12_TEXTURE_COPY_LOCATION dst{readback.Get(),

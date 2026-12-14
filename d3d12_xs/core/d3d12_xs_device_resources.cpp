@@ -3657,10 +3657,8 @@ bool TryMaterializeShadowUavForPendingRaw(
     outResult.nativeResourceDesc = shadowActualDesc;
     outResult.hasNativeResourceDesc = true;
     if (finalShadowDesc.ViewDimension == D3D12_UAV_DIMENSION_BUFFER) {
-        outResult.encodedStride = preservedEncodedStride ? preservedEncodedStride
-            : pc_compat::ScarlettDescriptorBridge::EncodeBufferStride(
-                  finalShadowDesc.Format, finalShadowDesc.Buffer.StructureByteStride,
-                  (finalShadowDesc.Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW) != 0u);
+        outResult.encodedStride = pc_compat::ScarlettDescriptorBridge::EncodeBufferUavStride(
+            finalShadowDesc,preservedEncodedStride);
     }
     return true;
 }
@@ -4040,10 +4038,11 @@ bool DecodePendingRawUavSnapshot(
                         pc_compat::view_reconcile_detail::kScarlettBufferFlagStridedTyped);
                 }
                 if (uavDim == D3D12_UAV_DIMENSION_BUFFER) {
-                    outResult.encodedStride = pc_compat::ScarlettDescriptorBridge::EncodeBufferStride(
+                    outResult.encodedStride = pc_compat::ScarlettDescriptorBridge::EncodeBufferUavStride(
+                        outResult.uavDesc,pc_compat::ScarlettDescriptorBridge::EncodeBufferStride(
                         uavDesc.Format,
                         (isStridedTyped && bufEffectiveStride == bufTypedElemBytes) ? 0u : bufEffectiveStride,
-                        (bufEffectiveFlags & D3D12_BUFFER_UAV_FLAG_RAW) != 0u);
+                        (bufEffectiveFlags & D3D12_BUFFER_UAV_FLAG_RAW) != 0u));
                 }
                 return true;
             }
@@ -4236,12 +4235,8 @@ bool DecodePendingRawUavSnapshot(
     outResult.nativeResourceDesc = resolved.desc;
     outResult.hasNativeResourceDesc = true;
     if (finalDesc.ViewDimension == D3D12_UAV_DIMENSION_BUFFER) {
-        outResult.encodedStride = origBufEncodedStride
-            ? origBufEncodedStride
-            : pc_compat::ScarlettDescriptorBridge::EncodeBufferStride(
-                  finalDesc.Format,
-                  finalDesc.Buffer.StructureByteStride,
-                  (finalDesc.Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW) != 0u);
+        outResult.encodedStride = pc_compat::ScarlettDescriptorBridge::EncodeBufferUavStride(
+            finalDesc,origBufEncodedStride);
     }
     return true;
 }

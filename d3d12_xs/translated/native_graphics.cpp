@@ -110,11 +110,33 @@ struct PixelExports {
     }
 };
 
+// Word-valued SALU instructions can compute an SMEM address or inline
+// sampler state inside an EXEC arm. Mask operations are dispatched first.
+// A multiply, MOVK or bit reverse leaves the incoming SCC untouched.
+enum class ScalarEffect { None, Word, WordAndScc };
+ScalarEffect ScalarWordEffect(UINT op)
+{
+    if (((op>>16)&127)>=106) return ScalarEffect::None;
+    if ((op&0xff80ff00)==0xbe800b00) return ScalarEffect::Word;
+    if ((op&0xff80ff00)==0xbe800700) return ScalarEffect::WordAndScc;
+    switch (op>>23) {
+    case 0x126: case 0x135: case 0x160: case 0x170:
+        return ScalarEffect::Word;
+    case 0x102: case 0x103: case 0x106: case 0x107: case 0x108: case 0x109:
+    case 0x10e: case 0x110: case 0x11e: case 0x120: case 0x127: case 0x128: case 0x16f:
+        return ScalarEffect::WordAndScc;
+    default: return ScalarEffect::None;
+    }
+}
+
 // Share register ALU and memory decoding across stages. Pixel UAV writes
 // require covered EXEC. Stage-specific flow owns votes and group barriers.
 bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps)
 {
     const UINT family=op>>26;
+    // Uniformity belongs to the whole live parent, including helpers
+    // in WQM. Selected writes can never claim that wider fact.
+    e.pixelUniformScope=ps && ps->Live();
     // A relative zero S_BRANCH falls through, preserving VCC and EXEC.
     if (ps && op==0xbf820000) return true;
     if (ps && ps->survivors!=UINT_MAX && !ps->Live() && !ps->join) {
@@ -122,6 +144,11 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps)
         if ((op>>16)==0xbf80) return true;
         if ((op>>16)==(wide ? 0x87feu : 0x877eu)) return ps->Intersect(e,op);
         if (ps->expanded!=UINT_MAX) return false;
+        if (ps->scope==PixelExecution::Scope::Empty || ps->scope==PixelExecution::Scope::ParentCoverage ||
+            ps->scope==PixelExecution::Scope::SurvivingSubset ||
+            (ps->scope==PixelExecution::Scope::Selected && !ps->excluded &&
+             ((op&0xff80ffffu)==(wide ? 0xbe80047eu : 0xbe80037eu) || op>>25==62)))
+            return ps->CoverageInstruction(e,op);
         if ((op&0xff80ff00)==(wide ? 0xbe800a00u : 0xbe800900u))
             return ps->ExpandSurvivors(e,op);
         if ((op>>16)==0xbf88 && !ps->testSurvivors) return ps->BranchEmpty(e,op);
@@ -146,9 +173,16 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps)
             if (family==0x35 && !ReadPod(e.code,e.pc*4,source)) return false;
             source&=511;
             const UINT dest=family==0x35 ? op&255 : (op>>17)&255;
-            if (e.masked || (ps && !ps->flow.loops.empty()) || source<256 || !e.state.uniform[source-256] ||
-                dest>=106 || e.state.pendingScalar[dest]) return false;
-            if (ps) ps->saved[e.waveSize==64 ? dest&~1u : dest]=PixelExecution::Scope::Unknown;
+            if ((e.masked && !e.pixelUniformScope) || (ps && !ps->flow.loops.empty()) ||
+                source<256 || !e.state.v[source-256] || !e.state.uniform[source-256] ||
+                e.state.PendingVector(source-256) || dest>=106 || e.state.pendingScalar[dest]) return false;
+            if (ps) {
+                const UINT pair=e.waveSize==64 ? dest&~1u : dest;
+                if (pair==ps->survivors || pair==ps->expanded || pair==ps->localSave) return false;
+                ps->saved[pair]=PixelExecution::Scope::Unknown;
+                ps->flow.uniform.reset(pair);
+                ps->liveParents.reset(pair);
+            }
         }
         if ((kind>=0x360 && kind<=0x366 && kind!=0x364) || kind==0x377 || kind==0x378) return false;
         if (family!=0x35 && ((op&511)==233 || (op&511)==234 || (op&511)==250)) return false;
@@ -168,12 +202,20 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps)
                 (e.waveSize==64 && e.state.pendingScalar[dst+1])) return false;
             if (!ps->flow.loops.empty() && (dst!=106 || sdwa)) return false;
             if (e.masked && !ps->Live()) {
-                if (!ps->join || kind>=256 || sdwa) return false;
+                if (!ps->join || kind>=256) return false;
+                // SDWA can compare against the very SGPR pair it writes.
+                // Vector reads both old words before publishing active &&
+                // result. A saved EXEC must survive, and the new predicate
+                // belongs only to this arm, never to its EXECZ bypass.
+                if (sdwa && (dst==ps->localSave || dst==ps->survivors ||
+                    dst==ps->expanded || dst==ps->subset ||
+                    ps->Mask(e,dst)!=PixelExecution::Scope::Unknown)) return false;
                 ps->selectedPredicates.set(dst);
                 if (dst==106) ps->selectedVote=true; // VCMP already includes EXEC.
             }
             ps->flow.Compare(e,op,kind,dst);
             ps->saved[dst]=PixelExecution::Scope::Unknown;
+            ps->liveParents.reset(dst);
         }
         return e.Vector(op) && !e.exchange && !e.firstActive && !e.snapshots;
     }
@@ -204,13 +246,14 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps)
         }
         if ((op&0xff80ff00)==(wide ? 0xbe802400u : 0xbe803c00u))
             return ps->Select(e,op,true);
-        if ((op>>16)>=0xbf00 && (op>>16)<=0xbf0b)
+        if (((op>>16)>=0xbf00 && (op>>16)<=0xbf0b) || (op>>16)==0xbf12 || (op>>16)==0xbf13)
             return ps->CompareScalar(e,op);
         if ((op>>8)==(wide ? 0xbeea04u : 0xbeea03u)) {
             ps->saved[106]=PixelExecution::Scope::Unknown;
             return ps->flow.MoveVcc(e,op&255);
         }
-        if (ps->join && (op>>17)==(0xbf86u>>1)) return ps->GuardDiscard(e,op);
+        if (ps->join && (op>>18)==(0xbf84u>>2)) return ps->SelectedBranch(e,op);
+        if (ps->join && (op>>16)==0xbf82) return ps->SelectedAlternate(e,op);
         if ((op>>16)==0xbf82 || (op>>18)==(0xbf84u>>2))
             return ps->localSave==UINT_MAX && !ps->outstanding.any() && ps->flow.Branch(e,op,ps->Live());
         // The latch checks the identity of every incoming SGPR. Keep
@@ -226,13 +269,19 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps)
             }
             if (ps->LoadParameter(e,src))
                 return dst<106 && !e.state.pendingScalar[dst] && e.Instruction(op);
-            // EXECZ skips scalar MOVs too. Numeric literals may feed
-            // this arm, but cannot establish an identity past the join.
+            // A literal MOV after CMPX is wave-wide even on empty EXEC.
+            // Only an actual EXECZ bypass makes its definition local.
             UINT bits=0;
-            if (ps->join && dst<106 && (src==255 || InlineBits(src,bits)))
-                return ps->TemporaryWord(e,dst) && e.Instruction(op);
-            // A scalar write to NULL only consumes its source (and literal).
-            if (dst==125) return (!e.masked || ps->Live()) && e.Instruction(op);
+            if (ps->scope==PixelExecution::Scope::Selected && dst<106 &&
+                (src==255 || InlineBits(src,bits))) {
+                if (!ps->TemporaryWord(e,dst) || !e.Instruction(op)) return false;
+                if (!ps->join) ps->temporaryScalars.reset(dst);
+                return true;
+            }
+            // NULL has no destination that can escape an EXECZ bypass.
+            // The shared decoder must still read and validate SRC0,
+            // including a trailing literal and pending SGPR hazards.
+            if (dst==125) return (!e.masked || ps->Live() || ps->join) && e.Instruction(op);
         }
         const bool allowScopeChange=!ps->flow.Open();
         // Uniform branches do not split a quad. Require retirement
@@ -246,29 +295,84 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps)
         if (op==(wide ? 0xbefe0a7eu : 0xbefe097eu)) return allowScopeChange && ps->Expand(e);
         if ((op>>16)==(wide ? 0x87feu : 0x877eu)) return allowScopeChange && ps->Intersect(e,op);
         if ((op>>16)==0xbf8c && ps->outstanding.any()) ps->Wait(e,op);
-        if (e.masked && (!ps->Live() || family==0x3c) && (op>>16)!=0xbf8c && (op>>16)!=0xbf80)
-            return ps->SelectedLoad(e,op);
+        if (e.masked && (!ps->Live() || family==0x3c) && (op>>16)!=0xbf8c && (op>>16)!=0xbf80) {
+            const auto effect=ScalarWordEffect(op);
+            if (effect==ScalarEffect::None) return ps->SelectedLoad(e,op);
+            if (!ps->join || !ps->TemporaryWord(e,(op>>16)&127)) return false;
+            // The source may itself be defined by a selected SMEM.
+            // Neither that read nor the destination can escape EXECZ.
+            if (effect==ScalarEffect::WordAndScc) return ps->CompareScalar(e,op);
+            e.body+="if(active){\n";
+            if (!e.Instruction(op)) return false;
+            e.body+="}\n";
+            return true;
+        }
         if (ps->outstanding.any() && family==0x3d) ps->mixedLgkm=true;
     }
     // SampleImage validates explicit LOD and gradient forms for VS/MS.
     // SelectedLoad above owns the separate pixel-quad execution rules.
     if (family==0x3d || family==0x38 || family==0x3a ||
-        (!ps && (op>>8)==0xbefd03) || (op&0xff80ff00)==0xbe800b00 ||
+        (!ps && (op>>8)==0xbefd03) || ScalarWordEffect(op)!=ScalarEffect::None ||
         ((op&0xff80ff00)==0xbe800400 && e.RootWordAt(op&255,0)) ||
         ((op&0xff80ff00)==0xbe801d00 && e.RootWordAt((op>>16)&127,1)) ||
         (family==0x3c && ((op&0x1000) || !ps || !e.masked)) ||
-        ((op>>30)==2 && (op>>28)!=11 && ((op>>16)&127)<106 &&
-         (((op>>23)&127)==2 || ((op>>23)&127)==3 ||
-          (((op>>23)&127)>=6 && ((op>>23)&127)<=9) || ((op>>23)&127)==14 ||
-          ((op>>23)&127)==16 || ((op>>23)&127)==30 || ((op>>23)&127)==32 ||
-          ((op>>23)&127)==38 || ((op>>23)&127)==53)) ||
         (op>>16)==0xbf8c || (op>>16)==0xbfa0 || (op>>16)==0xbf80 ||
         ((op&0xff80ff00)==0xbe800300 && ((op>>16)&127)<106 && (op&255)!=126) ||
-        (op&0xff80ff00)==0xbe800700 || (op>>23)==0x16f || (op>>23)==0x170 || (op>>23)==0x175 ||
-        (op>>23)==0x160)
+        (op>>23)==0x175)
         return e.Instruction(op) && (!ps || !e.hasStore ||
             (ps->scope==PixelExecution::Scope::Covered && !e.masked && !ps->join && !ps->nullPath));
     return false;
+}
+
+// The shared waterfall proof substitutes each lane's own key only when
+// equality partitions the incoming EXEC and the sole effect is a read.
+// Pixel execution additionally owns the whole-quad and discard masks.
+bool PixelPartition(Emitter& e, PixelExecution& ps, GraphicsWaveFlow& wave, size_t edge, UINT op)
+{
+    using Scope=PixelExecution::Scope;
+    if (e.waveSize!=64 || !ps.quadInputs || ps.join || ps.flow.Open() || ps.outstanding.any() ||
+        ps.localSave!=UINT_MAX || ps.expanded!=UINT_MAX || ps.nullPath ||
+        !(ps.scope==Scope::Quad || (ps.scope==Scope::LiveQuad && ps.Live())) ||
+        (ps.emptyPath && edge+1>=ps.emptyPath)) return false;
+    const bool masked=e.masked, nonempty=e.state.nonemptyExec;
+    const auto parent=[&](UINT reg) {
+        return reg<106 && ps.Mask(e,reg)==ps.scope && (!masked || ps.liveParents[reg]);
+    };
+    wave.partition=GraphicsWaveFlow::Partition{edge};
+    // Inactive *quads* need not have defined coordinates or heap keys.
+    // No lane inside an executing quad diverges before SampleGrad.
+    if (masked) e.body+="if(active){\n";
+    while (e.pc<=edge) {
+        if ((op&0xff80ff00)==0xbe803a00) {
+            const UINT remaining=(op>>16)&127;
+            if (!parent(remaining)) return false;
+            wave.masks[remaining]=wave.exec;
+            ps.saved[remaining]=Scope::Unknown;
+            ps.liveParents.reset(remaining);
+            ps.flow.uniform.reset(remaining);
+        }
+        if (!wave.PartitionInstruction(e,op) || !e.valid || e.pc>edge) return false;
+        op=e.Next();
+    }
+    // The last class's SGPR values cannot escape this lowering. Also
+    // forget the PS-specific tags for either half of an overwritten pair.
+    const auto& writes=wave.partition->writes;
+    for (UINT i=0;i<106;++i) if (writes[i]) {
+        const UINT pair=i&~1u;
+        if (pair==ps.survivors) return false;
+        ps.saved[pair]=Scope::Unknown;
+        ps.liveParents.reset(pair);
+        ps.flow.uniform.reset(pair);
+    }
+    if (!wave.PartitionInstruction(e,op) || !e.valid || !wave.restore) return false;
+    const UINT restore=e.Next();
+    if (!e.valid || (restore>>8)!=0xbefe04 || !parent(restore&255) ||
+        !e.Instruction(restore)) return false;
+    wave.restore.reset();
+    e.masked=masked;
+    e.state.nonemptyExec=nonempty;
+    if (masked) e.body+="}scc=false;\n"; // empty EXEC at the final latch
+    return e.valid;
 }
 
 bool Lower(Program& program, Stage stage, Bytes container, Bytes psv, std::string& source,
@@ -285,10 +389,11 @@ bool Lower(Program& program, Stage stage, Bytes container, Bytes psv, std::strin
     MeshExports geometry;
     MeshPayload payload;
     GraphicsWaveFlow waveFlow{stage};
-    if (!link.Read(program.io,stage,container) ||
-        (pixel && (!outputs.Prepare(program,container) || !execution.flow.Prepare(program.code)))) return false;
     compute_detail::ImageProgram resources;
     Emitter e{program,resources};
+    if (!link.Read(program.io,stage,container) ||
+        (pixel && (!outputs.Prepare(program,container) ||
+                   !execution.flow.Prepare(e.code,waveFlow.partitions)))) return false;
     e.graphicsStage=true;
     e.pixelShader=pixel;
     UINT flags=0;
@@ -314,7 +419,7 @@ bool Lower(Program& program, Stage stage, Bytes container, Bytes psv, std::strin
         return std::any_of(partial.begin(),partial.end(),[](UINT i){return i!=0;});
     };
     UINT written=0;
-    while (e.pc<program.code.size()/4) {
+    while (e.pc<e.code.size()/4) {
         // A P1/P2 pair is local to one basic block. An arm may reload
         // the same M0 but cannot initialize it on just one incoming edge.
         if (pixel && !execution.flow.arms.empty() && execution.flow.arms.back().end==e.pc &&
@@ -333,6 +438,13 @@ bool Lower(Program& program, Stage stage, Bytes container, Bytes psv, std::strin
         if (ended) {
             if (op!=0xbf9f0000) return false;
             continue;
+        }
+        if (pixel && !waveFlow.partitions.empty()) {
+            const auto it=waveFlow.partitions.find(e.pc-1);
+            if (it!=waveFlow.partitions.end()) {
+                if (partialPair() || !PixelPartition(e,execution,waveFlow,it->second,op)) return false;
+                continue;
+            }
         }
         if (!pixel) {
             bool handled=false;
@@ -424,7 +536,7 @@ bool Lower(Program& program, Stage stage, Bytes container, Bytes psv, std::strin
             const UINT mode=e.Next();
             if (!e.valid || (mode!=0 && mode!=3)) return false;
             link.truncateHalf=mode==3;
-            link.usesTruncation|=link.truncateHalf;
+            e.usesTruncation|=link.truncateHalf;
             continue;
         }
         if (pixel && ((op>>26)==0x32 || (op>>16)==0xd742 || (op>>16)==0xd75a)) {
@@ -447,7 +559,7 @@ bool Lower(Program& program, Stage stage, Bytes container, Bytes psv, std::strin
     // Validate the capabilities actually required by the lowered operations.
     // A typed 64-bit atomic requires both Int64Ops and AtomicInt64OnTypedResource.
     const bool directResources=resources.directBufferRead || resources.directTextureRead;
-    UINT required=(!resources.directSamplerSlots.empty() ? 0x04000000u : 0u) |
+    UINT required=(!resources.directSamplerSlots.empty() || resources.dynamicSampler ? 0x04000000u : 0u) |
                   (directResources ? 0x02000000u : 0u);
     for (const auto& view:resources.views) if (view.atomic64) required|=0x00408000u;
     if (required) {
@@ -464,6 +576,11 @@ bool Lower(Program& program, Stage stage, Bytes container, Bytes psv, std::strin
         compute_detail::rdna::AppendHeapHelpers(resources,source,translated_shader_cache::kNativeRootBoundSpace);
         e.body.insert(0,"uint heapOffset[26];\n");
     }
+    if (resources.dynamicSampler) {
+        if (!pixel) return false;
+        signature.dynamicSampler=true;
+        compute_detail::rdna::AppendValidationHelpers(resources,source,translated_shader_cache::kNativeRootBoundSpace);
+    }
     if (!FinishGraphicsBindings(e,source,signature)) return false;
     signature.layout.views=std::move(resources.views);
     signature.layout.samplers=std::move(resources.directSamplerSlots);
@@ -476,12 +593,14 @@ bool Lower(Program& program, Stage stage, Bytes container, Bytes psv, std::strin
         if (link.clipMask) args+=",out "+link.ClipDeclaration();
     } else if (mesh) {
         if (!payload.Finish() || !geometry.Finish(e,link)) return false;
+        signature.meshExportFaults=geometry.checkExports;
     } else if (!outputs.Finish(args,e.body,signature)) return false;
     varyingRows=link.Key();
     signature.varyingMasks=link.channels;
     signature.clipRows=link.clipRows;
+    signature.compactClip=link.compactClip;
     signature.halfRows=link.halfRows;
-    if (link.usesTruncation) source+=GraphicsLinkage::truncateHelper;
+    if (e.usesTruncation) source+=truncateHelper;
     source+=mesh ? geometry.Entry(link,signature.payloadBytes!=0) : "void main("+args+")";
     constexpr std::string_view opening="{uint s[106],v[256],m0;bool mask[108],active=true,scc;\n";
     const auto bytes=source.size()+opening.size()+e.body.size()+1;
@@ -553,7 +672,7 @@ try {
     // Cache deterministic rejections, never compiler or allocation failures.
     // Typed 64-bit texture atomics need SM 6.6 even on an ordinary
     // descriptor table. Keep root heap flags independent of the target.
-    const bool needs66=!io.layout.samplers.empty() || io.directBufferRead || io.directTextureRead ||
+    const bool needs66=io.dynamicSampler || !io.layout.samplers.empty() || io.directBufferRead || io.directTextureRead ||
         std::any_of(io.layout.views.begin(),io.layout.views.end(),[](const auto& v){return v.atomic64;});
     if (supported && FAILED(Compile(std::move(source), stage, needs66, code))) return false;
     if (bytes.size() + (code ? code->size() : 0) <= 8192) {

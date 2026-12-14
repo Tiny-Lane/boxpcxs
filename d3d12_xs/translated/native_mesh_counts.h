@@ -38,6 +38,17 @@ struct MeshCountLimits {
 // the other arm may still supply that value at the join.
 struct MeshGroupValues {
     std::bitset<128> scalar;
+    // A scalar edge selected by the entire group may overwrite a
+    // wave-varying SGPR (e.g. a wave ID reused as a descriptor offset).
+    // Dependents in this arm read the replacement, while the merge
+    // still keeps the union of both arms' possible dependencies.
+    std::bitset<128> localScalar;
+    size_t scalarEdge=0;
+    void EnterScalarEdge(size_t end)
+    {
+        if (!end || scalarEdge!=end) localScalar.reset();
+        scalarEdge=end;
+    }
     std::bitset<256> vector;
     // A lane-dependent value can still agree at the first lane of
     // every logical wave. Only converged READFIRSTLANE consumes this
@@ -49,12 +60,14 @@ struct MeshGroupValues {
     {
         if (src>=256) return vector[src-256] && !(first && sameFirst[src-256]);
         if (src==126) return divergent;
-        return src<128 && scalar[src];
+        return src<128 && scalar[src] && !localScalar[src];
     }
     void Scalar(UINT dst, bool varies, UINT width=1)
     {
-        for (UINT i=dst;i<128 && i<dst+width;++i)
+        for (UINT i=dst;i<128 && i<dst+width;++i) {
             scalar.set(i,divergent || varies || (!whole && scalar[i]));
+            localScalar.set(i,scalarEdge && !divergent && !varies);
+        }
     }
     void Vector(UINT dst, bool varies, UINT width=1)
     {

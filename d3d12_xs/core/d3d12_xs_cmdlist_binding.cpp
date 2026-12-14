@@ -135,19 +135,6 @@ try {
     // A diagnostic allocation failure must not fail the title dispatch.
 }
 
-bool ResolveComputeTableTlasTitleVa(
-    const ScarlettCommandList* self,
-    UINT64 titleHandle,
-    uint32_t tableDword,
-    uint64_t& outTitleVa) noexcept
-{
-    outTitleVa = 0ull;
-    if (!self || titleHandle < 0x10000ull || (tableDword & 7u) != 0u) {
-        return false;
-    }
-    return ResolveTableTlasTitleVaFromHandle(self, titleHandle, tableDword, outTitleVa);
-}
-
 // One copy exists per changed TLAS/heap identity in the recording. Its address
 // map is immutable, while t251 still follows the title descriptor updates.
 bool ResolveDynamicTlasMap(ScarlettCommandList& list, OptComputeListState& state,
@@ -386,12 +373,7 @@ bool binding_detail::MatchesNativeViews(
             // is checked against the primary descriptor below; the RAW
             // entry is checked against its derived twin descriptor, never
             // against the primary format.
-            const bool mixedPair=(view.kind==Kind::Structured || view.kind==Kind::UintSrv) &&
-                std::any_of(views.begin(),views.end(),[&](const auto& other){
-                    return other.table==slot && other.ordinal==i &&
-                        ((view.kind==Kind::Structured && other.kind==Kind::UintSrv) ||
-                         (view.kind==Kind::UintSrv && other.kind==Kind::Structured));
-                });
+            const bool mixedPair=translated_shader_cache::HasNativeRawTwin(views,view);
             if (!(mixedPair && view.kind==Kind::Structured) &&
                 UINT64{desc.Buffer.NumElements} * 4 < view.bytes) return false;
             if (view.kind==Kind::UintSrv) {
@@ -406,11 +388,11 @@ bool binding_detail::MatchesNativeViews(
                     desc.Shader4ComponentMapping!=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING) return false;
             } else if (mixedPair) {
                 // The RAW entry of a mixed pair lives in the twin bank at
-                // visibleSlot+rawViewsBase. The HLSL offset (1024) and the
+                // visibleSlot+rawViewsBase. The HLSL offset and the
                 // plan fields set in native_compute.cpp use this base; a
                 // bridge layout with any other base cannot serve it.
                 const UINT rawBase=bridge.TranslatedRawViewsBase();
-                if (rawBase!=1024u) return false;
+                if (rawBase!=stride_layout::rawTwinBase) return false;
                 const UINT limit=bridge.TranslatedViewHeapLimit();
                 const UINT effectiveLimit=limit!=0u ? limit : rawBase-1u;
                 if (rawBase<=effectiveLimit) return false;
@@ -530,8 +512,9 @@ bool binding_detail::MatchesNativeViews(
                     continue;
                 }
                 const bool compatible=view.floatChannels ?
-                    FloatBufferFormat(desc.Format,stride,view.floatChannels) :
-                    desc.Format==DXGI_FORMAT_R32_UINT && (stride&0x3fffffffu)==view.stride;
+                    FloatBufferFormat(desc.Format,stride&~stride_layout::typedUav,view.floatChannels) :
+                    desc.Format==DXGI_FORMAT_R32_UINT &&
+                    (stride&~(0xc0000000u|stride_layout::typedUav))==view.stride;
                 if (desc.ViewDimension!=D3D12_UAV_DIMENSION_BUFFER || !compatible ||
                     desc.Buffer.StructureByteStride || desc.Buffer.CounterOffsetInBytes ||
                     desc.Buffer.Flags!=D3D12_BUFFER_UAV_FLAG_NONE || !desc.Buffer.NumElements)
@@ -585,9 +568,10 @@ namespace {
 static bool MatchesNativeArguments(
     const translated_shader_cache::TranslatedComputePlan& plan,
     const scarlett_compute::RootSignatureCatalog::Entry& root,
-    const scarlett_compute::ComputeCommandRecording& recording, UINT& failedSlot) noexcept
+    const scarlett_compute::ComputeCommandRecording& recording, UINT& failedSlot,
+    const scarlett_compute::RootSignatureCatalog::Entry* original) noexcept
 {
-    if (!plan.RequiresNativeViews() || plan.cs.userData.empty() || !plan.rootDescriptors.empty())
+    if (!plan.RequiresNativeViews() || plan.cs.userData.empty())
         return false;
     // Preserve the guest argument that failed, before a rejected list
     // releases its staged root and descriptor tables.
@@ -613,9 +597,30 @@ static bool MatchesNativeArguments(
         } else if (arg.rootKind==translated_shader_cache::kRootKindConstants) {
             if (!root.Accepts32BitConstants(arg.slot,1,arg.dword) ||
                 !recording.HasStagedConstant(arg.slot,arg.dword)) return reject("constant",arg.slot,arg.dword);
+        } else if (arg.rootKind==translated_shader_cache::kRootKindOther &&
+                   arg.otherCode==translated_shader_cache::kUserViewBias) {
+            // An alternate root may move a table. A directly staged VA must
+            // still name exactly the original SRV register at this slot.
+            if (!original || !original->AcceptsRootSrv(arg.slot) || !root.AcceptsRootSrv(arg.slot))
+                return reject("root-srv-type",arg.slot);
+            const auto& prior=original->params[arg.slot];
+            const auto& now=root.params[arg.slot];
+            const auto staged=recording.GetStagedRootDescriptor(arg.slot);
+            if (now.visibility!=D3D12_SHADER_VISIBILITY_ALL || now.shaderRegister!=prior.shaderRegister ||
+                now.registerSpace!=prior.registerSpace || !staged.bound || !staged.titleVa ||
+                staged.type!=D3D12_ROOT_PARAMETER_TYPE_SRV)
+                return reject("root-srv-identity",arg.slot);
         } else return reject("argument",arg.slot);
     }
+    for (const auto& rd:plan.rootDescriptors) {
+        if (!rd.boundedTable || rd.paramType!=D3D12_ROOT_PARAMETER_TYPE_SRV ||
+            std::none_of(plan.cs.userData.begin(),plan.cs.userData.end(),[&](const auto& u) {
+                return u.slot==rd.titleSlot && u.rootKind==translated_shader_cache::kRootKindOther &&
+                       u.otherCode==translated_shader_cache::kUserViewBias;
+            })) return reject("root-srv-plan",rd.titleSlot);
+    }
     for (const auto& view:plan.nativeViews) {
+        if (view.kind==translated_shader_cache::NativeView::Kind::RootSrv) continue;
         if (!root.AcceptsDescriptorTable(view.table)) return reject("view-type",view.table);
         const auto [expected,access]=binding_detail::ClassifyNativeTableView(view.kind);
         if (!access) return reject("view-kind",view.table,view.ordinal);
@@ -635,10 +640,28 @@ static bool MatchesNativeArguments(
     return true;
 }
 
+} // namespace
+
+// Keep a distinct snapshot for each recording even when the heap pointer
+// is unchanged. The sampler descriptors may have been rewritten in place.
+UINT64 cmdlist_core_detail::UploadSamplerClasses(ScarlettCommandList& list, ID3D12DescriptorHeap* heap, bool compute) noexcept
+try {
+    ScarlettDescriptorBridge::SamplerClasses classes;
+    if (!list.descriptors || !list.descriptors->SnapshotSamplerClasses(heap,classes)) return 0;
+    pipeline_binding::VertexUploadSlice slice{};
+    auto& staging=list.vertexBufferStaging;
+    if (FAILED(staging.ReserveUploadSlice(list.desktop.Get(),sizeof(classes),slice))) return 0;
+    auto* chunk=staging.uploads.back().Get();
+    if (!(compute ? list.computeRecording.RetainExternalObject(chunk) : list.RetainTransferResource(chunk)))
+        return 0;
+    std::memcpy(slice.mapped,classes.data(),sizeof(classes));
+    return slice.gpuVa;
+} catch (...) { return 0; }
+
 // The runtime bound can be produced on this very queue. Never inspect a
 // CPU mirror while recording. A private, zero-initialized committed UAV
 // accumulates the first failure until the unconditional queue after-list.
-static UINT64 RegisterFaultAddress(ScarlettCommandList& list, ID3D12Device* device,
+UINT64 cmdlist_core_detail::ShaderFaultAddress(ScarlettCommandList& list, ID3D12Device* device,
                                    UINT64 shader) noexcept
 try {
     auto* side=cmdlist_core_detail::GetOrCreateSideState(&list);
@@ -668,6 +691,8 @@ try {
     return 0;
 }
 
+namespace {
+
 bool TryRecordTranslatedComputeOptimized(
     ScarlettCommandList* self,
     std::span<ID3D12DescriptorHeap* const> activeDesktopHeaps,
@@ -696,7 +721,10 @@ bool TryRecordTranslatedComputeOptimized(
     if (!activeRoot || !activeRoot->root) return unavailable("translated-no-bound-root");
     if (activePso->root.Get()!=activeRoot->root.Get()) {
         UINT failedSlot=UINT_MAX;
-        if (!MatchesNativeArguments(*activePso->translatedPlan,*activeRoot,self->computeRecording,failedSlot))
+        const auto original=activePso->translatedPlan->rootDescriptors.empty() ? nullptr :
+            LookupCachedRootSignature(self->rootSignatureCatalog.get(),activePso->root.Get());
+        if (!MatchesNativeArguments(*activePso->translatedPlan,*activeRoot,self->computeRecording,
+                                    failedSlot,original.get()))
             return unavailable("translated-root-mismatch",failedSlot);
     }
 
@@ -817,6 +845,12 @@ bool TryRecordTranslatedComputeOptimized(
     if (!plan.nativeSamplerSlots.empty() && (!descriptors ||
         !descriptors->PrepareDirectSamplers(state.samplerHeap,plan.nativeSamplerSlots)))
         return rejectDispatch("translated-missing-direct-sampler", &counters.skippedUnresolvedTable);
+    UINT64 samplerClassesVa=0;
+    if (plan.samplerClassesParam!=UINT_MAX) {
+        samplerClassesVa=cmdlist_core_detail::UploadSamplerClasses(*self,state.samplerHeap,true);
+        if (!samplerClassesVa)
+            return rejectDispatch("translated-dynamic-sampler-upload", &counters.skippedUnresolvedTable);
+    }
     if (!state.samplerHeap) {
         ID3D12Device* dev = resolveCtx.desktopDevice;
         ComPtr<ID3D12Device> fallbackDev;
@@ -2157,8 +2191,12 @@ bool TryRecordTranslatedComputeOptimized(
             }
             uint64_t consoleTlasVa = 0ull;
             const auto tlasTable = self->computeRecording.GetStagedTable(tb->tableSlot);
-            if (tlasTable.bound) {
-                (void)ResolveComputeTableTlasTitleVa(self, tlasTable.titleHandle, tb->tableDword, consoleTlasVa);
+            if (!tlasTable.bound || !binding_detail::ResolveTableTlasTitleVaFromHandle(
+                    self, tlasTable.titleHandle, tb->tableDword, consoleTlasVa)) {
+                self->RollbackDynamicTableLeases(leasesBefore);
+                translatedCounters.skipRootDesc.fetch_add(1ull, std::memory_order_relaxed);
+                return rejectDispatch("translated-invalid-tlas-descriptor", &counters.skippedMissingRootOrMismatch,
+                                      tb->tableSlot, D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE, tlasTable.titleHandle);
             }
             ID3D12Device* dev = resolveCtx.desktopDevice;
             ComPtr<ID3D12Device> fallbackDev;
@@ -2250,6 +2288,20 @@ bool TryRecordTranslatedComputeOptimized(
             addUavBarrierResource(resolved.resource.Get());
         }
         if (rd.boundedTable) {
+            // Static loads must fit the original view before its alignment
+            // prefix is added. Dynamic accesses check the residual size in HLSL.
+            if (rd.paramType==D3D12_ROOT_PARAMETER_TYPE_SRV && plan.RequiresNativeViews()) {
+                const auto it=std::find_if(plan.nativeViews.begin(),plan.nativeViews.end(),[&](const auto& v) {
+                    return v.kind==cache::NativeView::Kind::RootSrv && v.table==rd.titleSlot;
+                });
+                const UINT64 extent=resolved.remainingBytes & ~3ull;
+                if (it==plan.nativeViews.end() || it->bytes>extent ||
+                    extent>UINT_MAX-(resolved.gpuVirtualAddress & 15ull)) {
+                    self->RollbackDynamicTableLeases(leasesBefore);
+                    return rejectDispatch("translated-root-srv-extent", &counters.skippedUnbackedRootVa,
+                                          rd.titleSlot,rd.paramType,staged.titleVa);
+                }
+            }
             UINT byteBias = 0u;
             if (!translated_gfx_detail::AcquireBoundedRootView(
                     *self, state.viewHeap, resolved.resource.Get(), resolved.gpuVirtualAddress,
@@ -2360,7 +2412,7 @@ bool TryRecordTranslatedComputeOptimized(
 
     UINT64 registerFaultVa=0;
     if (plan.registerFaultParam!=UINT_MAX) {
-        registerFaultVa=RegisterFaultAddress(*self,resolveCtx.desktopDevice,
+        registerFaultVa=cmdlist_core_detail::ShaderFaultAddress(*self,resolveCtx.desktopDevice,
             gpu_pass_profiler::ShaPrefix64(plan.sourceSha256.data()));
         if (!registerFaultVa) {
             self->RollbackDynamicTableLeases(leasesBefore);
@@ -2607,6 +2659,8 @@ bool TryRecordTranslatedComputeOptimized(
     };
     if (plan.registerFaultParam!=UINT_MAX)
         bindRootVaIfChanged(plan.registerFaultParam,D3D12_ROOT_PARAMETER_TYPE_UAV,registerFaultVa);
+    if (plan.samplerClassesParam!=UINT_MAX)
+        bindRootVaIfChanged(plan.samplerClassesParam,D3D12_ROOT_PARAMETER_TYPE_SRV,samplerClassesVa);
     if (plan.strides.slotStridesParamIndex != UINT_MAX) {
         bindRootVaIfChanged(plan.strides.slotStridesParamIndex, D3D12_ROOT_PARAMETER_TYPE_SRV, strideVa);
     }

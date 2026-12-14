@@ -1,7 +1,6 @@
 #include "translated_ia.h"
 
 namespace pc_compat::d3d12_internal::translated_ia {
-namespace cache = pc_compat::translated_shader_cache;
 namespace {
 thread_local std::vector<std::byte> g_quadScratch;
 constexpr UINT kScarlettQuadListTopology19 = 19u;
@@ -13,14 +12,6 @@ bool IsConsoleQuadListTopology(D3D_PRIMITIVE_TOPOLOGY topo) noexcept
 {
     const UINT v = static_cast<UINT>(topo);
     return v == kScarlettQuadListTopology19 || v == kScarlettQuadListTopology32;
-}
-
-bool HasPerVertexInputElements(const cache::TranslatedGraphicsPlan& plan) noexcept
-{
-    return std::any_of(plan.inputElements.begin(), plan.inputElements.end(),
-        [](const cache::TranslatedGraphicsPlan::InputElement& e) {
-            return e.slotClass == D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA;
-        });
 }
 
 bool TryBuildSvVertexIdQuadListIndexBuffer(

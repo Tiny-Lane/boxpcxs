@@ -2,6 +2,7 @@
 #include "native_image.h"
 #include "../../common/sha256.h"
 #include "../translated/native_program.h"
+#include "../translated/native_atomic.h"
 
 namespace pc_compat::compute_detail {
 
@@ -29,6 +30,11 @@ HRESULT TranslateNativeCompute(ID3D12Device* device, Bytes container, Bytes root
     if (inspection.guestThreadGroupDimensions != std::array<UINT,3>{} &&
         inspection.guestThreadGroupDimensions != image.group) return DXGI_ERROR_UNSUPPORTED;
     const bool indexed = program.resources && image.directRegister==UINT_MAX;
+    for (const auto& view:image.views) if (view.atomic64) {
+        out.rejection={"atomic64-capability"};
+        if (!indexed || !native_shader::SupportsTypedAtomic64(device,true)) return DXGI_ERROR_UNSUPPORTED;
+        break;
+    }
     HostCode host;
     out.rejection={"compile"};
     const auto hr = native_shader::Compile(std::move(image.source), native_shader::Stage::Compute, indexed, host);
@@ -38,24 +44,6 @@ HRESULT TranslateNativeCompute(ID3D12Device* device, Bytes container, Bytes root
         out.rejection={"host-layout"};
         auto plan = std::make_shared<cache::TranslatedComputePlan>();
         plan->nativeViews = std::move(image.views);
-        // A mixed DwordSrv slot keeps its typed entry in the primary bank
-        // and its RAW entry in the twin bank. These values match the
-        // offset baked into the HLSL declarations in native_image.cpp;
-        // the bridge must publish the same layout before heap creation.
-        constexpr UINT kViewHeapLimit = 1023u, kRawViewsBase = 1024u;
-        for (size_t a=0;a<plan->nativeViews.size();++a) {
-            const auto& x=plan->nativeViews[a];
-            for (size_t b=a+1;b<plan->nativeViews.size();++b) {
-                const auto& y=plan->nativeViews[b];
-                using Kind=cache::NativeView::Kind;
-                if (x.table==y.table && x.ordinal==y.ordinal &&
-                    ((x.kind==Kind::Structured && y.kind==Kind::UintSrv) ||
-                     (x.kind==Kind::UintSrv && y.kind==Kind::Structured))) {
-                    plan->viewHeapLimit=kViewHeapLimit;
-                    plan->rawViewsBase=kRawViewsBase;
-                }
-            }
-        }
         plan->nativeSamplerSlots = std::move(image.directSamplerSlots);
         plan->threadGroupDimensions = image.group;
         plan->sourceSha256 = ComputeSha256Array(part.data(), part.size());
@@ -72,12 +60,33 @@ HRESULT TranslateNativeCompute(ID3D12Device* device, Bytes container, Bytes root
         // Table reads use their leases. Direct reads use live view metadata and
         // request refresh for the resource classes consumed by this shader.
         stage.featureMask = cache::kFeatPreciseDirectHeapClass | cache::kFeatUavWriteKinds;
-        if (!plan->nativeSamplerSlots.empty())
+        for (const auto& view:plan->nativeViews) {
+            using Kind=cache::NativeView::Kind;
+            if (view.kind==Kind::RootSrv) {
+                // Root synthesis pairs t<slot>,space1 with the bias DWORD.
+                // A missing pair must never silently become an unbounded VA.
+                if (view.ordinal || view.stride!=1 || (!view.bytes && !view.variableAddress) ||
+                    std::none_of(stage.userData.begin(),stage.userData.end(),[&](const auto& u) {
+                        return u.slot==view.table && u.rootKind==cache::kRootKindOther &&
+                               u.otherCode==cache::kUserViewBias;
+                    })) return DXGI_ERROR_UNSUPPORTED;
+                stage.rootSrvs.push_back(view.table);
+                stage.featureMask |= cache::kFeatRootDescriptors | cache::kFeatSpecialUserData;
+            } else if (view.kind==Kind::Structured && cache::HasNativeRawTwin(plan->nativeViews,view)) {
+                plan->viewHeapLimit=stride_layout::primaryLimit;
+                plan->rawViewsBase=stride_layout::rawTwinBase;
+            }
+        }
+        if (!plan->nativeSamplerSlots.empty() || image.dynamicSampler)
             stage.featureMask |= cache::kFeatDirectHeap | cache::kFeatDirectSamplerHeap;
         if (image.directBufferRead || image.directTextureRead)
             stage.featureMask |= cache::kFeatSlotStrides | cache::kFeatDirectHeap |
                 cache::kFeatDirectResourceHeapRead;
         if (image.directBufferRead) stage.featureMask |= cache::kFeatDirectResourceHeapBufferRead;
+        if (image.directTypedStore)
+            stage.featureMask |= cache::kFeatSlotStrides | cache::kFeatDirectHeap |
+                cache::kFeatDirectResourceHeapUav | cache::kFeatDirectResourceHeapBufferUav |
+                cache::kFeatBufferUavWrite;
         if (image.directTextureRead) stage.featureMask |= cache::kFeatDirectResourceHeapTextureRead;
         if (image.flags & kShaderTableAccessTextureUav) stage.featureMask |= cache::kFeatTextureUavWrite;
         if (image.flags & kShaderTableAccessBufferUav) stage.featureMask |= cache::kFeatBufferUavWrite;
@@ -86,7 +95,8 @@ HRESULT TranslateNativeCompute(ID3D12Device* device, Bytes container, Bytes root
         const auto rootHr = cache::SynthesizeTranslatedRootSignatureWithStrides(
             device, stages, false, plan->rootDescriptors, out.root.GetAddressOf(), &plan->strides,
             &plan->memory, nullptr, nullptr, nullptr, &out.rootBytes,
-            image.registerFaults ? &plan->registerFaultParam : nullptr);
+            image.registerFaults ? &plan->registerFaultParam : nullptr,
+            image.dynamicSampler ? &plan->samplerClassesParam : nullptr);
         if (FAILED(rootHr)) return rootHr;
         plan->cs = cache::MakeTranslatedStagePlan(stage, 0);
         if (!plan->cs.psv0.parsed || plan->cs.psv0.threadGroupDimensions != image.group)

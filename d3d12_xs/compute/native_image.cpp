@@ -2,6 +2,23 @@
 
 namespace pc_compat::compute_detail::rdna {
 
+// CS and PS validate the same packed sampler classes. Their root
+// signatures reserve different spaces for these host-only descriptors.
+void AppendValidationHelpers(const ImageProgram& out, std::string& source, UINT space)
+{
+    const auto Bits=Emitter::Bits;
+    if (out.registerFaults)
+        source+="RWByteAddressBuffer registerFaults:register(u"+
+            to_string(translated_shader_cache::kRegisterFaultUav)+",space"+to_string(space)+");\n";
+    if (out.dynamicSampler)
+        source+="ByteAddressBuffer samplerClasses:register(t"+
+            to_string(translated_shader_cache::kSamplerClassesSrv)+",space"+to_string(space)+");\n"
+            "bool validSampler(uint o,uint need){uint i=o>>4;"
+            "if((o&15u)||i>="+Bits(D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE)+")return false;"
+            "uint bits=samplerClasses.Load((i>>3)*4u)>>((i&7u)*4u);"
+            "return (bits&need)==need;}\n";
+}
+
 // Direct graphics and compute accesses share the same descriptor metadata.
 void AppendHeapHelpers(const ImageProgram& out, std::string& source, UINT space)
 {
@@ -26,6 +43,22 @@ void AppendHeapHelpers(const ImageProgram& out, std::string& source, UINT space)
                 "4> t=ResourceDescriptorHeap[NonUniformResourceIndex(slot)];"
                 "t.GetDimensions(n);if(element<n)return asuint(t[element]);}";
         source+="return 0u;}\n";
+    }
+    if (out.directTypedStore) {
+        // Only form the UAV handle after checking the dispatch's live
+        // metadata. A typed store past NumElements is discarded by GFX10;
+        // an incompatible or missing descriptor is a translation fault.
+        source+="void storeTyped4(uint o,uint element,uint4 data){"
+            "uint slot=o>>5;[branch]if(!(o&31u)&&slot<directCount()){"
+            "uint tag=heapStrides.Load(slot*4u);"
+            "[branch]if((tag&"+Bits(stride_layout::typedUav|stride_layout::typedSrv)+
+            ")=="+Bits(stride_layout::typedUav)+"){uint n;";
+        for (const auto& [numeric,type] : {std::pair{0u,"float"}, {2u,"uint"}, {3u,"int"}})
+            source+="[branch]if((tag>>30)=="+Bits(numeric)+"){RWBuffer<"+type+
+                "4> t=ResourceDescriptorHeap[NonUniformResourceIndex(slot)];"
+                "t.GetDimensions(n);if(element<n)t[element]=as"+type+"(data);return;}";
+        source+="}}uint prev;registerFaults.InterlockedCompareExchange(0u,0u,"
+                "0xf2000000u|(slot&0xffffffu),prev);}\n";
     }
     if (out.directTextureRead) {
         // SMEM does not encode a dimension. An explicit GET_RESINFO
@@ -81,7 +114,17 @@ bool Emitter::Run(UINT config, UINT wave)
         if (user>=sys) return false;
         if (input.rootKind==translated_shader_cache::kRootKindTable)
             state.s[user]=Table-input.slot;
-        else {
+        else if (input.rootKind==translated_shader_cache::kRootKindOther &&
+                 input.otherCode==translated_shader_cache::kUserViewBias) {
+            const auto root=std::find_if(out.views.begin(),out.views.end(),
+                [&](const auto& v){return v.table==input.slot && v.kind==Kind::RootSrv;});
+            if (root==out.views.end() || user+1>=sys) return false;
+            // SGPR tags carry provenance only. The guest VA never becomes
+            // a host scalar that can escape through a numeric operation.
+            const auto tag=static_cast<int>((root-out.views.begin())*8);
+            state.s[user]=tag;
+            state.s[user+1]=tag+1;
+        } else {
             state.s[user]=Data;
             body+=S(user)+"=ud"+to_string(input.index)+";\n";
         }
@@ -273,9 +316,7 @@ bool Emitter::Run(UINT config, UINT wave)
     if (snapshots) out.source += "groupshared uint lanes["+to_string(snapshots)+"]["+
                                  to_string(threads)+"];\n";
     const bool direct=out.directRegister!=UINT_MAX;
-    if (out.registerFaults)
-        out.source+="RWByteAddressBuffer registerFaults:register(u"+
-            to_string(translated_shader_cache::kRegisterFaultUav)+",space1);\n";
+    AppendValidationHelpers(out,out.source,translated_shader_cache::kRootDescriptorSpace);
     if (direct) {
         out.source+="RWByteAddressBuffer r0:register(u"+to_string(out.directRegister)+");\n";
     } else if (!out.inputs.empty()) {
@@ -286,6 +327,7 @@ bool Emitter::Run(UINT config, UINT wave)
         out.source+="};\n";
     }
     out.source += native_shader::registerHelpers;
+    if (usesTruncation) out.source += native_shader::truncateHelper;
     const bool heapRead=out.directBufferRead || out.directTextureRead;
     AppendHeapHelpers(out,out.source,1);
     out.rejection={"view-declaration"};
@@ -296,18 +338,27 @@ bool Emitter::Run(UINT config, UINT wave)
         const auto input=std::find_if(out.inputs.begin(),out.inputs.end(),
             [&](const auto& arg){return arg.slot==view.table;});
         if (input==out.inputs.end() || type==Kind::None || type==Kind::DwordSrv) return false;
+        if (type==Kind::RootSrv) {
+            if (input->rootKind!=translated_shader_cache::kRootKindOther ||
+                input->otherCode!=translated_shader_cache::kUserViewBias) return false;
+            const auto slot=to_string(view.table), name="r"+to_string(i);
+            out.source+="ByteAddressBuffer "+name+":register(t"+slot+",space"+
+                to_string(translated_shader_cache::kRootDescriptorSpace)+");\n";
+            declarations+="uint rootBias"+slot+"=ud"+to_string(input->index)+";\n";
+            if (view.variableAddress) {
+                // GetDimensions includes the padded prefix. Bounds in the
+                // emitter are relative to the logical address, after bias.
+                const auto size="rootBytes"+slot, bias="rootBias"+slot;
+                declarations+="uint "+size+";"+name+".GetDimensions("+size+");"+
+                    size+"-=min("+size+","+bias+");\n";
+            }
+            continue;
+        }
         // A DwordSrv slot consumed both ways has one Structured and one
         // UintSrv entry. The typed entry stays in the primary bank; the
-        // RAW entry uses the twin bank at the rawViewsBase offset that
-        // native_compute.cpp records in the plan (1024, limit 1023). The
-        // descriptor bridge must publish that layout before heap creation.
-        const bool paired=std::any_of(out.views.begin(),out.views.end(),
-            [&](const auto& other){
-                return &other!=&view && other.table==view.table && other.ordinal==view.ordinal &&
-                    ((view.kind==Kind::Structured && other.kind==Kind::UintSrv) ||
-                     (view.kind==Kind::UintSrv && other.kind==Kind::Structured));
-            });
-        const UINT offset=view.ordinal+(paired && type==Kind::Structured ? 1024u : 0u);
+        // RAW entry uses the same bank offset as the live descriptor bridge.
+        const bool twin=type==Kind::Structured && translated_shader_cache::HasNativeRawTwin(out.views,view);
+        const UINT offset=view.ordinal+(twin ? stride_layout::rawTwinBase : 0u);
         const auto handle="ResourceDescriptorHeap[(ud"+to_string(input->index)+
                           ">>5)+"+to_string(offset)+"]";
         if (view.floatChannels) {

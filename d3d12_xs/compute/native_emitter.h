@@ -29,13 +29,18 @@ enum Value : int {
     // address forms. None of them can be read as a scalar number.
     PayloadPackedHi = -10, PayloadEncodedLo = -11, PayloadEncodedHi = -12,
     PayloadLow = -13, PayloadHigh = -14, Table = -64,
+    // A numeric SGPR with known zero low nibble, never a descriptor.
+    Aligned16 = -15,
     HeapBuffer = ImageProgram::maxViews*8, HeapTexture = HeapBuffer+108,
     HeapTextureTail = HeapTexture+108, CodeLow=HeapTextureTail+108, CodeHigh, JoinedImage,
     JoinedSampler=JoinedImage+8, HeapSampler=JoinedSampler+4,
     // These identities describe values, never guest addresses. The low
     // five bits of the index identify the word within its root block.
     RootWord=HeapSampler+4*D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE,
-    RootSamplerOffset=RootWord+1024, RootSampler=RootSamplerOffset+1024
+    RootSamplerOffset=RootWord+1024, RootSampler=RootSamplerOffset+1024,
+    // The four tagged words carry one byte offset selected at SMEM
+    // issue. The actual sampler state is validated at dispatch.
+    DynamicSampler=RootSampler+4*1024
 };
 using ViewSet = std::bitset<ImageProgram::maxViews>;
 
@@ -89,9 +94,22 @@ struct State {
     std::bitset<256> v, conditional, uniform, packed, zero;
     // A proven payload address in a VGPR is not ordinary numeric data.
     std::bitset<256> payloadLow, payloadHigh;
-    // One-based age among ordered VM loads. A wait for N outstanding
-    // loads retires only results older than the N youngest instructions.
-    std::array<uint8_t,256> pendingBuffer{};
+    // VM and LDS issue in separate domains. A partial wait retires
+    // results older than the N youngest instructions in that domain.
+    using PendingAges=std::array<uint8_t,256>;
+    PendingAges pendingBuffer{}, pendingLocal{};
+    bool PendingVector(UINT reg) const { return pendingBuffer[reg] || pendingLocal[reg]; }
+    static void Retire(PendingAges& ages, UINT remaining)
+    {
+        if (remaining==63) return; // Encoded "no wait", even after saturation.
+        for (auto& age:ages) if (age>remaining) age=0;
+    }
+    static void MergeAges(PendingAges& ages, const PendingAges& other)
+    {
+        // A consumer must be safe on the edge with the youngest writer.
+        for (size_t i=0;i<ages.size();++i)
+            if (!ages[i] || (other[i] && other[i]<ages[i])) ages[i]=other[i];
+    }
     bool scc = false, uniformScc = false;
     int knownScc = -1;
     // A whole-wave scalar select yields either an empty or a full mask.
@@ -100,6 +118,36 @@ struct State {
     std::array<int,108> wholeMask{}, wordWhen{};
     int vccVote=0, path=0;
     bool nonemptyExec=true;
+    // On a nonempty edge, a zero VGPR rules out an all-lanes match
+    // against a nonzero integer. Record which *other* edge's scalar
+    // words are then available. No descriptor tags cross this proof.
+    struct EdgeWords {
+        std::bitset<256> zeros;
+        std::bitset<108> words;
+    };
+    std::array<EdgeWords,2> edges{};
+    std::bitset<256> activeZero;
+    std::bitset<108> whenVccFull, whenVccEmpty;
+    bool vccSubset=false;
+    void ResetVote()
+    {
+        vccSubset=false;
+        whenVccFull.reset();
+        whenVccEmpty.reset();
+    }
+    void ForgetZero(UINT dst)
+    {
+        activeZero.reset(dst);
+        for (auto& edge:edges) edge.zeros.reset(dst);
+    }
+    void NarrowEmptyVcc()
+    {
+        if (whenVccEmpty.none()) return;
+        // Recover only the word's type. A load still in flight keeps
+        // its pendingScalar bit until an actual LGKM wait retires it.
+        for (UINT i=0;i<106;++i)
+            if (whenVccEmpty[i] && s[i]==Unknown) s[i]=Data;
+    }
     // A live M0 may be a different scalar on different incoming edges.
     // Keep validity separate from a proven compile-time index.
     bool hasM0=false;
@@ -195,12 +243,21 @@ struct State {
         }
         // Keep a conditional numeric word only when its defining path
         // is proven. Never promote descriptors, pending reads or masks.
-        const auto word=[](int x) { return x==Data || x==LoopInput || x==Zero || x==Immediate; };
+        const auto word=[](int x) { return x==Data || x==Aligned16 || x==LoopInput || x==Zero || x==Immediate; };
+        // Rebuild at every join. Further predecessors may invalidate
+        // either the zero on one path or the definition on the other.
+        ResetVote();
+        edges={};
+        if (nonemptyExec) edges[0].zeros=activeZero;
+        if (other.nonemptyExec) edges[1].zeros=other.activeZero;
+        activeZero&=other.activeZero;
         for (size_t i=0;i<s.size();++i) {
             if (wholeMask[i]!=other.wholeMask[i]) wholeMask[i]=0;
             const int a=s[i]==Unknown ? wordWhen[i] : 0;
             const int b=other.s[i]==Unknown ? other.wordWhen[i] : 0;
             wordWhen[i]=0;
+            if (!word(s[i]) && word(other.s[i])) edges[0].words.set(i);
+            if (!word(other.s[i]) && word(s[i])) edges[1].words.set(i);
             if (pendingScalar[i] || other.pendingScalar[i]) continue;
             if (a && (a==b || word(other.s[i]))) wordWhen[i]=a;
             else if (b && word(s[i])) wordWhen[i]=b;
@@ -272,11 +329,8 @@ struct State {
                 for (const auto& item:*other.spills) joined.try_emplace(item.first,Unknown);
             for (const auto& item:joined) conditional.reset(item.first/64);
         }
-        for (size_t i=0;i<pendingBuffer.size();++i) {
-            auto& age=pendingBuffer[i];
-            const auto incoming=other.pendingBuffer[i];
-            if (!age || (incoming && incoming<age)) age=incoming;
-        }
+        MergeAges(pendingBuffer,other.pendingBuffer);
+        MergeAges(pendingLocal,other.pendingLocal);
         if (knownScc!=other.knownScc) knownScc=-1;
         hasM0 &= other.hasM0;
         if (!hasM0 || m0!=other.m0) m0.reset();
@@ -288,6 +342,7 @@ struct State {
 
 // One instance owns one lowering. Code is never shared across concurrent
 // compilations. All instruction families update this same validation state.
+void AppendValidationHelpers(const ImageProgram& out, std::string& source, UINT space);
 void AppendHeapHelpers(const ImageProgram& out, std::string& source, UINT space);
 
 struct Emitter {
@@ -308,6 +363,10 @@ struct Emitter {
     bool masked = false;
     bool graphicsStage = false;
     bool pixelShader = false;
+    // After PS coverage shrinks, a value can still agree across the
+    // entire remaining parent EXEC. It cannot be inferred in a sub-arm.
+    bool pixelUniformScope = false;
+    bool usesTruncation = false;
     bool selectWrites = false;
     UINT temp = 0;
     UINT waveSize = 0, threads = 0, snapshots = 0;
@@ -381,7 +440,7 @@ struct Emitter {
         if (src==124 && state.hasM0) return "m0";
         if (src<106 && state.pendingScalar[src]) { valid=false; return {}; }
         if (src < 106 && ((state.s[src]>=RootWord && state.s[src]<RootSampler) ||
-                          state.s[src]==Data || state.s[src]==LoopInput ||
+                          state.s[src]==Data || state.s[src]==Aligned16 || state.s[src]==LoopInput ||
                           state.s[src]==Zero || state.s[src]==Immediate ||
                           state.s[src]==CodeLow || state.s[src]==CodeHigh)) return S(src);
         if (src<106 && state.s[src]>=0) {
@@ -390,7 +449,7 @@ struct Emitter {
             auto value=DimensionWord(src,needed);
             if (!value.empty()) return value;
         }
-        if (src >= 256 && src < 512 && !state.pendingBuffer[src-256] &&
+        if (src >= 256 && src < 512 && !state.PendingVector(src-256) &&
             (state.v[src-256] || (masked && state.conditional[src-256]))) return V(src-256);
         if (src == 255) return Bits(literal);
         UINT value = 0;
@@ -414,6 +473,7 @@ struct Emitter {
         state.conditional.reset(dst);
         state.packed.set(dst,packed);
         state.zero.reset(dst);
+        state.ForgetZero(dst);
         snapshot[dst]=0;
         state.uniform.reset(dst);
     }
@@ -451,7 +511,8 @@ struct Emitter {
     bool DirectBufferLoad(UINT base, UINT data, UINT addr, UINT width, UINT offset,
                           bool indexed, bool byteOffset, UINT scalar, UINT format, UINT channels);
     bool Buffer(UINT op);
-    bool SampleImage(UINT op, UINT arg, const ImageShape& shape);
+    bool SampleImage(UINT op, UINT arg, const ImageShape& shape,
+                     const std::bitset<256>* quadInputs);
     std::string Lanes(UINT reg);
     bool Swizzle(UINT op);
     bool LocalMemory(UINT op);
@@ -461,7 +522,7 @@ struct Emitter {
     void DeclareRecordCount(UINT index, std::string& declarations) const;
     bool DeclareImage(UINT index, const std::string& handle, std::string& declarations);
     static std::string SwizzleMask(UINT mask);
-    bool Image(UINT op);
+    bool Image(UINT op, const std::bitset<256>* quadInputs=nullptr);
     bool PermutedBinary(UINT op, UINT dst, UINT src);
     bool Vector(UINT op);
     void EndBlock();
@@ -488,7 +549,10 @@ struct Emitter {
             facts.range.WritePredicate(reg);
         }
         state.wholeMask[reg]=0;
-        if (reg==106) state.vccVote=0;
+        if (reg==106) {
+            state.vccVote=0;
+            state.ResetVote();
+        }
         state.s[reg]=Predicate;
         if (waveSize==64) state.s[reg+1]=Predicate;
     }
@@ -501,6 +565,9 @@ struct Emitter {
         else if (state.codeFacts) state.EditCodeFacts().range.savedExec=UINT_MAX;
         masked=true;
         state.nonemptyExec=false;
+        state.activeZero.reset();
+        state.edges={};
+        state.ResetVote();
     }
     void DefineMaskOperation(UINT dst, UINT kind, UINT a, UINT b)
     {
@@ -516,9 +583,17 @@ struct Emitter {
             else if (full(b)) mask=vote=identity(a);
             else if (state.nonemptyExec && (a==126 || b==126)) vote=identity(a==126 ? b : a);
         }
+        // EXEC & ~VCC is empty exactly when the incoming VCC covers
+        // EXEC. Save this fact before overwriting an aliased VCC.
+        const bool subtract=(kind|1u)==21 && a==126;
+        const auto fullWords=state.whenVccFull;
         DefinePredicate(dst);
         state.wholeMask[dst]=mask;
-        if (dst==106) state.vccVote=vote;
+        if (dst==106) {
+            state.vccVote=vote;
+            state.vccSubset=subtract || ((kind|1u)==15 && (a==126 || b==126));
+            if (subtract && b==106) state.whenVccEmpty=fullWords;
+        }
     }
     std::string PredicateSource(UINT src);
     bool ScalarBinary(UINT op);

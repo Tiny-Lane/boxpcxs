@@ -4,7 +4,6 @@
 namespace pc_compat::d3d12_internal::translated_ia {
 
 bool IsConsoleQuadListTopology(D3D_PRIMITIVE_TOPOLOGY topo) noexcept;
-bool HasPerVertexInputElements(const translated_shader_cache::TranslatedGraphicsPlan& plan) noexcept;
 
 // 64-bit envelope for BaseVertexLocation + index values read from an index
 // buffer: every accessed vertex must stay within [0, UINT32_MAX].

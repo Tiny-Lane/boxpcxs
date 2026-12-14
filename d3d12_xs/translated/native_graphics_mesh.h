@@ -46,7 +46,7 @@ struct MeshExports {
     // depended on its previous contents, even when the number is reused.
     using Emitter=compute_detail::rdna::Emitter;
     enum Tag { None, Wave, Low, Local, Lane, Selected, Shifted, Counts, Complement, Cull,
-               Masked, Positive, FirstWord, RejectMask, RejectFlag };
+               Masked, Positive, FirstWord, RejectMask, RejectFlag, LanePlus, VaryingWord };
     struct Fact {
         Tag tag=None;
         UINT v=UINT_MAX,p=UINT_MAX,mask=UINT_MAX;
@@ -61,8 +61,10 @@ struct MeshExports {
     MeshCountLimits sccLimits;
     MeshGroupValues group;
     bool merged=true, uniform=true, allocated=false, broadcast=false, nullPos=false, nullPrim=false;
-    bool position=false, uniformExports=true;
+    bool position=false, checkExports=false;
     UINT written=0;
+    size_t clipPc=0;
+    UINT clipWords=0;
 
     template<class Flow> bool Observe(Emitter& e,Flow& flow)
     {
@@ -76,6 +78,10 @@ struct MeshExports {
         group.whole=whole;
         if (whole) group.divergent=false;
         else sccLimits={};
+        const bool straight=flow.Full() && flow.loops.empty() && flow.arms.size()==1 &&
+            !flow.arms.front().forward && (flow.arms.front().branch==Flow::Branch::Scalar ||
+                                           flow.arms.front().branch==Flow::Branch::Else);
+        group.EnterScalarEdge(straight ? flow.arms.front().end : 0);
         const auto scalar=[&](UINT dst,Fact value=Fact{}) {
             if (!whole && value.tag!=None) {
                 const bool pack=value.tag==Shifted || value.tag==Counts;
@@ -161,7 +167,7 @@ struct MeshExports {
             bool varies=family!=0x38 || (kind>3 && (kind<12 || kind>15)) ||
                         group.Varying(arg>>24) || ((op&0x3000) && group.vector[addr]) ||
                         ((op&0x3000)==0x3000 && (addr==255 || group.vector[addr+1]));
-            for (UINT i=0;i<4;++i) varies|=group.scalar[base+i];
+            for (UINT i=0;i<4;++i) varies|=group.Varying(base+i);
             constexpr UINT widths[]{1,2,4,3};
             const UINT width=varies ? 4u : kind<4 ? kind+1 : widths[kind&3];
             group.Vector(start,varies,width);
@@ -235,22 +241,23 @@ struct MeshExports {
                 const bool launch=a==5 && !e.state.v[5];
                 if (!launch) uniform=false;
                 group.Scalar(d,!launch && group.Varying(256+a,whole));
-                scalar(d,(vg[a].tag==Selected || vg[a].tag==Positive ||
+                scalar(d,(vg[a].tag==Selected || vg[a].tag==Positive || vg[a].tag==LanePlus ||
                           vg[a].tag==RejectFlag) ? vg[a] : Fact{});
                 // READFIRSTLANE is an identity if every lane of its
                 // guest wave agrees. Agreement across waves is a
                 // separate condition checked for the export domain.
-                if (whole && !launch && (!group.vector[a] || e.state.uniform[a]) && vg[a].tag==None)
-                    vg[a]={FirstWord,d};
+                if (whole && !launch && vg[a].tag==None)
+                    vg[a]={(!group.vector[a] || e.state.uniform[a]) ? FirstWord : VaryingWord,d};
             } else if (op>>25==62 || (family==0x35 && (op>>16)<0xd500)) {
                 // A comparison names the VGPR version at the compare,
                 // not a lane ID reconstructed later inside the branch.
                 const bool sdwa=!ext && (op&511)==249;
                 flow.laneCompare=!sdwa && vg[((ext ? arg : op)>>9)&255].tag==Lane;
-                if (whole && !ext && (op&511)>=256 && vg[a].tag==Lane &&
-                    vg[(op>>9)&255].tag==FirstWord) {
-                    flow.firstLaneCompare=true;
-                    flow.vectorPrefix=vg[(op>>9)&255].v;
+                if (whole && !ext && (op&511)>=256 && vg[a].tag==Lane) {
+                    const auto& bound=vg[(op>>9)&255];
+                    flow.firstLaneCompare=bound.tag==FirstWord;
+                    flow.varyingBound=bound.tag==VaryingWord;
+                    flow.vectorPrefix=bound.v;
                 }
                 uniform=false;
                 if (sdwa && !ReadPod(e.code,e.pc*4+4,arg)) return false;
@@ -302,6 +309,17 @@ struct MeshExports {
                 if ((op&0xffffff00)==0xd7460000 && x<106 && sg[x].tag==Wave &&
                     y==(e.waveSize==64 ? 134u : 133u) && z>=256 && vg[z-256].tag==Local)
                     result.tag=Lane;
+                // A copied group index plus a constant has a known value
+                // at each logical wave's first invocation. Keep this
+                // separate from Lane, which authorizes export prefixes.
+                if ((op&0xfe01ff00)==0x7e000300 && vg[a].tag==Lane)
+                    result={LanePlus,UINT_MAX,UINT_MAX,UINT_MAX,0};
+                if (op>>25==0x25 && (op&511)<255 && e.state.Constant(op&511,0,bits)) {
+                    const auto& src=vg[(op>>9)&255];
+                    if (src.tag==Lane || src.tag==LanePlus)
+                        result={LanePlus,UINT_MAX,UINT_MAX,UINT_MAX,
+                                bits+(src.tag==Lane ? 0u : src.upper)};
+                }
                 if ((op&0xffffff00)==0xd5010000 && !(arg>>27) && x<106 && y==129 && z<106)
                     result={Selected,x,UINT_MAX,z};
                 if ((op&0xffffff00)==0xd5010000 && !(arg>>27) && x==128 && y==129 &&
@@ -363,12 +381,18 @@ struct MeshExports {
                     return false;
                 // Only group lane zero allocates. Its legal range says
                 // nothing about a different guest wave's EXP guards.
-                // For guarded bounds, either every output belongs to
-                // wave zero or both counts and the predicate must agree.
-                if (v.tag!=Positive || p.tag!=Positive || v.upper>vMax || p.upper>pMax)
-                    uniformExports=(vMax<=e.waveSize && pMax<=e.waveSize) ||
-                        (!group.scalar[allocation.v] && !group.scalar[allocation.p] &&
-                         !group.scalar[allocation.mask]);
+                // Never defer a statically known missing tail to the GPU.
+                // If wave zero requests a second wave's outputs but its
+                // count plus the wave stride trips the guard, the second
+                // wave cannot produce the necessary prefix.
+                const auto missesTail=[&](const Fact& count,UINT limit) {
+                    return count.tag==LanePlus && count.upper>e.waveSize &&
+                           count.upper<=limit && count.upper+e.waveSize>limit;
+                };
+                if (missesTail(v,vMax) || missesTail(p,pMax)) return false;
+                checkExports=(vMax>e.waveSize || pMax>e.waveSize) &&
+                    (group.scalar[allocation.v] || group.scalar[allocation.p] ||
+                     group.scalar[allocation.mask]);
                 broadcast=true;
             } else {
                 const auto& packed=sg[124];
@@ -382,6 +406,8 @@ struct MeshExports {
             // One proven group lane writes both values together. Bit 31
             // lies outside the verified 11+11-bit request. Accept its
             // meaning only after validating the whole disabled export arm.
+            if (checkExports)
+                e.body+="if(active)meshInvalid=0u;\n";
             if (broadcast)
                 e.body+="if(active)meshRequest=m0|("+e.Mask(allocation.mask)+"?0x80000000u:0u);\n";
             else e.body+="meshRequest=m0;\n";
@@ -446,7 +472,7 @@ struct MeshExports {
         }
         const bool prim=slot==20;
         if (broadcast) {
-            if (!uniformExports || !nullPrim || allocation.tag!=Counts ||
+            if (!nullPrim || allocation.tag!=Counts ||
                 flow.Filter()!=allocation.mask) return false;
             const UINT count=prim ? allocation.p : allocation.v;
             if (!flow.Prefix(flow.exec.lane,count)) {
@@ -457,15 +483,61 @@ struct MeshExports {
                     !flow.Prefix(flow.exec.lane,128+bound.upper)) return false;
             }
         } else if (!flow.Full() || flow.Open() || e.guarded) return false;
-        if (prim) {
+        if (link.compactClip && (slot==13 ||
+            (slot>=32 && (link.clipRows&(1u<<link.rowBySlot[slot-32]))))) {
+            // Only EXPs can intervene. This preserves both EXEC and the
+            // exact VGPR versions of every clip operand in either order.
+            if (clipPc) {
+                if (extra!=clipWords) return false;
+                for (size_t pc=clipPc;pc+2<e.pc;pc+=2) {
+                    UINT exp=0;
+                    if (!compute_detail::ReadPod(e.code,pc*4,exp) || (exp&0xffffe000)!=0xf8000000)
+                        return false;
+                }
+            }
+            clipPc=e.pc;
+            clipWords=extra;
+        }
+        // A vertex producer guarded by a vector comparison may have
+        // fewer lanes than its scalar export. Its definition is local
+        // to that exact producer's EXEC and must not escape this EXP.
+        const auto saved=e.state.conditional;
+        std::string guard;
+        if (checkExports && !prim && e.masked) {
+            for (const auto& def:flow.guardedExports) {
+                if (!flow.Prefix(def.domain.lane,def.domain.count)) continue;
+                bool used=false;
+                for (UINT ch=0;ch<4;++ch) {
+                    const UINT word=(extra>>(8*ch))&255;
+                    if (!(mask&(1u<<ch)) || e.state.v[word] || !def.words[word]) continue;
+                    used=true;
+                    e.state.conditional.set(word);
+                }
+                if (!used) continue;
+                if (!guard.empty()) guard+="&&";
+                guard+="meshGuard"+std::to_string(def.domain.definition);
+            }
+        }
+        if (!guard.empty()) e.body+="if("+guard+"){\n";
+        const bool ok=WriteExport(e,link,slot,mask,extra);
+        if (!guard.empty()) e.body+="}else if(active){meshAttrMissing=true;}\n";
+        e.state.conditional=saved;
+        return ok;
+    }
+
+    bool WriteExport(Emitter& e,const GraphicsLinkage& link,UINT slot,UINT mask,UINT extra)
+    {
+        if (slot==20) {
             if (indices || mask!=1) return false;
             indices=true;
+            if (checkExports) e.body+="if(active)meshPrimReady=true;\n";
             e.body+="if(active)meshTriangle="+e.Read(256+(extra&255),0)+";\n";
             return e.valid;
         }
         if (slot!=12) return link.ExportParameters(e,slot,mask,extra,written,distance,true);
         if (mask!=15 || position) return false;
         position=true;
+        if (checkExports) e.body+="if(active)meshPosReady=true;\n";
         e.body+="if(active)meshVertex.pos=asfloat(uint4(";
         for (UINT i=0;i<4;++i)
             e.body+=(i ? "," : "")+e.Read(256+((extra>>(8*i))&255),0);
@@ -473,20 +545,42 @@ struct MeshExports {
         return e.valid;
     }
 
-    bool Finish(Emitter& e,const GraphicsLinkage& link) const
+    bool Finish(Emitter& e,const GraphicsLinkage& link)
     {
         if (!allocated || !position || !indices || written!=link.slots || e.guarded ||
-            pendingLocal.any() || localWords+firstLaneWords+UINT(broadcast)>28672/4 ||
+            pendingLocal.any() || localWords+firstLaneWords+UINT(broadcast)+UINT(checkExports)>28672/4 ||
             distance!=bool(link.clipMask) ||
             !e.targets.empty() || !e.loops.empty() || (broadcast && (!nullPrim || !nullPos))) return false;
+        if (link.MeshBytes(maxVertices,maxPrimitives)>32768) {
+            // The allocation checks above constrain both counts to the
+            // workgroup. Only shrink unreachable capacity, never an
+            // actual invocation or a live interpolator.
+            maxVertices=(std::min)(maxVertices,vertices ? vertices : lanes);
+            maxPrimitives=(std::min)(maxPrimitives,primitives ? primitives : lanes);
+            if (link.MeshBytes(maxVertices,maxPrimitives)>32768) return false;
+        }
         // Keep the snapshots private. The sole allocating group lane
         // broadcasts its request, and all threads call SetMeshOutputCounts
         // once, after reconvergence and before the first host export.
         e.body.insert(0,std::string("Vertex meshVertex;uint meshTriangle;")+
             (broadcast ? "\n" : "uint meshRequest;\n"));
+        if (checkExports)
+            e.body.insert(0,"bool meshPosReady=false,meshPrimReady=false,meshAttrMissing=false;\n");
         if (broadcast) e.body+="GroupMemoryBarrierWithGroupSync();\n";
         e.body+="uint meshV=meshRequest&2047u,meshP=(meshRequest>>12)&2047u;\n";
         if (broadcast) e.body+="if(meshRequest>>31){meshV=0u;meshP=0u;}\n";
+        if (checkExports) {
+            // All vertex exports above have the same verified lane prefix
+            // and filter as POS0. Evaluate the actual guest EXEC in each
+            // wave. A larger prefix is harmless; an uncovered requested
+            // lane faults the submission before any vertex is consumed.
+            // No thread may leave the group ahead of this rendezvous.
+            e.body+="if((lane<meshV&&(!meshPosReady||meshAttrMissing))||(lane<meshP&&!meshPrimReady)){"
+                    "uint old;InterlockedOr(meshInvalid,1u);"
+                    "meshFaults.InterlockedCompareExchange(0u,0u,0xf1000000u|lane,old);}\n"
+                    "GroupMemoryBarrierWithGroupSync();\n"
+                    "if(meshInvalid!=0u){meshV=0u;meshP=0u;}\n";
+        }
         e.body+="SetMeshOutputCounts(meshV,meshP);\nif(lane<meshV){\n";
         link.PackOutputs(e.body,true);
         e.body+="result[lane]=meshVertex;}\n"
@@ -500,12 +594,16 @@ struct MeshExports {
     {
         using std::to_string;
         std::string text=broadcast ? "groupshared uint meshRequest;\n" : "";
+        if (checkExports)
+            text+="groupshared uint meshInvalid;\nRWByteAddressBuffer meshFaults:register(u"+
+                to_string(translated_shader_cache::kRegisterFaultUav)+",space"+
+                to_string(translated_shader_cache::kNativeRootBoundSpace)+");\n";
         if (firstLaneWords) text+="groupshared uint firstWords["+to_string(firstLaneWords)+"];\n";
         if (localWords) text+="groupshared uint lds["+to_string(localWords)+"];\n";
         text+="struct Vertex{float4 pos:SV_Position;";
         for (UINT pending=linkage.rows;pending;pending&=pending-1)
             text+=linkage.Declaration(std::countr_zero(pending))+";";
-        if (linkage.clipMask) text+=linkage.ClipDeclaration()+";";
+        if (linkage.clipMask && !linkage.compactClip) text+=linkage.ClipDeclaration()+";";
         text+="};struct Primitive{bool culled:SV_CullPrimitive;};\n";
         text+="[outputtopology(\"triangle\")][numthreads("+to_string(lanes)+",1,1)]"
               "void main(uint3 group:SV_GroupID,uint lane:SV_GroupIndex,";

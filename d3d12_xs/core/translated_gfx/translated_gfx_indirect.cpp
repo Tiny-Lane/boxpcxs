@@ -1761,15 +1761,14 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
     if (!isMesh && gpuRectList != target.rectListExpandedByGs) {
         return skipIndirect(IndirectSkipBucket::GfxState);
     }
-    const bool cpuQuadList = !isMesh && IsConsoleQuadListTopology(topology);
     if (!isMesh && (ready.topology != topology || topology == D3D_PRIMITIVE_TOPOLOGY_UNDEFINED)) {
         return skipIndirect(IndirectSkipBucket::GfxState);
     }
-    if (cpuQuadList) {
-        if (isIndexed || HasPerVertexInputElements(plan)) {
-            return skipIndirect(IndirectSkipBucket::GfxState);
-        }
-        ready.topology = D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
+    if (!isMesh && IsConsoleQuadListTopology(topology)) {
+        // The clamp pass preserves DRAW's four words. Even a shader with
+        // no IA attributes observes SV_VertexID and needs indices 012023.
+        // A GPU count cannot drive the direct draw's CPU index expansion.
+        return skipIndirect(IndirectSkipBucket::GfxState, /*poisonList=*/true);
     }
     ID3D12Resource* nativeIbResource = nullptr;
     if (!isMesh) {

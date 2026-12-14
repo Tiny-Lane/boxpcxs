@@ -95,11 +95,10 @@ bool Emitter::DeclareImage(UINT index, const std::string& handle, std::string& d
     const std::string position=shape->coords==1 ? "uint" : "uint"+to_string(shape->coords);
     if (view.scalarUintUav && (type!=Kind::Surface || view.uint4 || view.alternateUav ||
         wideReads[index] || halfAccess[index] || imageWrites[index])) return false;
-    // No ordinary load/store or DWORD atomic accepts a flagged view.
-    // Thus a write here proves actual 64-bit use, even if the descriptor
-    // was previously accessed by a scalar dimension query.
-    if (view.atomic64 && (!graphicsStage || type!=Kind::Surface || view.uint4 || view.scalarUintUav ||
-        view.alternateUav || imageReads[index] || !imageWrites[index])) return false;
+    // A flagged view permits an XY read of the same 64-bit texel before
+    // the interlock. Ordinary stores and DWORD atomics cannot set this bit.
+    if (view.atomic64 && (type!=Kind::Surface || view.uint4 || view.scalarUintUav ||
+        view.alternateUav || !imageWrites[index])) return false;
     const auto primary=(srv ? "" : "RW")+texture+
         (view.atomic64 ? "<uint64_t>" : view.scalarUintUav ? "<uint>" : view.uint4 ? "<uint4>" : "<float4>");
     const auto select="[branch]if((viewMask"+to_string(index/32)+"&"+Bits(1u<<(index%32))+")!=0u)";
@@ -112,8 +111,9 @@ bool Emitter::DeclareImage(UINT index, const std::string& handle, std::string& d
     };
     // Graphics resources already have a global register declaration.
     // Compute also needs a typed lvalue for Interlocked operations.
-    if ((srv || view.scalarUintUav) && !graphicsStage) declarations+=primary+" r"+id+"="+handle+";\n";
-    if (imageReads[index]) {
+    if ((srv || view.scalarUintUav || view.atomic64) && !graphicsStage)
+        declarations+=primary+" r"+id+"="+handle+";\n";
+    if (imageReads[index] && !view.atomic64) {
         // Scalar UINT is selected only for an X-only read, so the other
         // three words are unreachable in the consuming DMASK.
         out.source+="uint4 readView"+id+"("+position+" p){"+
@@ -302,7 +302,8 @@ static std::string DirectRead(const ImageShape& shape, const std::string& offset
         offset+">>5)];"+result+"=asuint("+expression+");}\n";
 }
 
-bool Emitter::SampleImage(UINT op, UINT arg, const ImageShape& shape)
+bool Emitter::SampleImage(UINT op, UINT arg, const ImageShape& shape,
+                          const std::bitset<256>* quadInputs)
 {
     const UINT coord=arg&255, dst=(arg>>8)&255, base=((arg>>16)&31)*4, ss=((arg>>21)&31)*4;
     const UINT channel=(op>>8)&15, opcode=op&~0x00000f3eu;
@@ -328,16 +329,19 @@ bool Emitter::SampleImage(UINT op, UINT arg, const ImageShape& shape)
         (arg&0x3c000000) || !channel || dst+ImageWords(result,d16)>256 ||
         (implicit && threads%4) || (compare && ((!flat && !array) || channel!=1)) ||
         (gather && !flat && (!array || explicitGather)) ||
-        (packed && !query && (!flat || compare || gather)) ||
+        (packed && !query && ((!flat && !array) || compare || explicitGather || (array && gradient))) ||
+        (quadInputs && (!pixelShader || query || bias || compareImplicit)) ||
         ss>102) return false;
     if (direct) {
         // Validate all eight words, including any clobber after SMEM.
         // Explicit gather also needs the handle while setting up its taps.
         if (explicitGather || !HeapImage(base)) return false;
     } else if (!Descriptor(base,8,shape.srv,index)) return false;
-    const bool rootSampler=state.s[ss]>=RootSampler;
+    const bool dynamicSampler=state.s[ss]==DynamicSampler;
+    const bool rootSampler=state.s[ss]>=RootSampler && state.s[ss]<DynamicSampler;
     const bool joinedSampler=state.s[ss]==JoinedSampler;
-    const bool heapSampler=rootSampler || joinedSampler || (state.s[ss]>=HeapSampler && state.s[ss]<RootWord);
+    const bool heapSampler=dynamicSampler || rootSampler || joinedSampler ||
+        (state.s[ss]>=HeapSampler && state.s[ss]<RootWord);
     if (heapSampler && (explicitGather || (state.s[ss]-HeapSampler)%4)) return false;
     // All four words must name the same live slot or prove an inline
     // state on every path. Mixed or partly overwritten tuples are invalid.
@@ -371,7 +375,15 @@ bool Emitter::SampleImage(UINT op, UINT arg, const ImageShape& shape)
             }
             return true;
         };
-        if (joinedSampler) {
+        if (dynamicSampler) {
+            // Derivative operations need all four lanes before a dynamic
+            // descriptor guard. Leave those to the converged quad path.
+            if ((graphicsStage && !pixelShader) || (implicit && !pixelShader) ||
+                query || bias || compareImplicit || out.directRegister!=UINT_MAX) return false;
+            RequireIdentity(ss,4);
+            out.dynamicSampler=out.registerFaults=true;
+            samplerIndex="NonUniformResourceIndex("+S(ss)+">>4)";
+        } else if (joinedSampler) {
             // Joined tags alone cannot prove the same alternatives at a
             // backedge. Require all four words to be reloaded in the loop.
             for (const auto& loop:loops)
@@ -429,6 +441,25 @@ bool Emitter::SampleImage(UINT op, UINT arg, const ImageShape& shape)
     // In a narrowed VS/MS wave only selected lanes have coordinates.
     // PS quad execution and compute's wave reads have their own guards.
     body+=graphicsStage && !pixelShader && masked ? "if(active){" : "{";
+    if (quadInputs || dynamicSampler) {
+        // A narrowed EXEC still sees the other lanes' retained VGPR bits
+        // for implicit derivatives. Read only proven whole-quad inputs
+        // before the active branch. No helper forms an inactive handle.
+        if (implicit) {
+            if (quadInputs) for (UINT i=0;i<components;++i)
+                if (!(*quadInputs)[address.Source(packed ? i/2 : i)-256]) return false;
+            const auto type=components==1 ? std::string("float") : "float"+to_string(components);
+            const auto spatial=array ? "("+coords+").xy" : coords;
+            body+=type+" spatial="+spatial+",gx=ddx_coarse(spatial),gy=ddy_coarse(spatial);\n";
+        }
+        body+="if(active){";
+    }
+    if (dynamicSampler) {
+        const UINT required=(compare ? 2u : 1u)|(gather ? 4u : 0u);
+        // Inactive lanes must not form a handle, including on a
+        // waterfall iteration where another lane selected the sampler.
+        body+="[branch]if(validSampler("+S(ss)+","+Bits(required)+")){";
+    }
     if (heapSampler) {
         body+=compare ? "SamplerComparisonState " : "SamplerState ";
         body+="liveSampler=SamplerDescriptorHeap["+samplerIndex+"];\n";
@@ -453,7 +484,8 @@ bool Emitter::SampleImage(UINT op, UINT arg, const ImageShape& shape)
     } else if (implicit && pixelShader) {
         // Host pixel derivatives include helper invocations. Compute's
         // linear lane indices do not describe the rasterizer's quads.
-        sample=texture+".Sample("+sampler+","+coords+")";
+        sample=(quadInputs || dynamicSampler) ? texture+".SampleGrad("+sampler+","+coords+",gx,gy)" :
+                            texture+".Sample("+sampler+","+coords+")";
     } else if (implicit) {
         // GFX10 computes one gradient pair per four consecutive lanes.
         // SampleGrad uses the spatial part only, never the array slice.
@@ -497,7 +529,21 @@ bool Emitter::SampleImage(UINT op, UINT arg, const ImageShape& shape)
         body+="uint4 "+name+"=0u;"+DirectRead(shape,heapAddress,name,sample);
     } else body+="uint4 "+name+"=asuint("+sample+");\n";
     PublishImage(*this,dst,result,d16,name);
+    if (dynamicSampler) {
+        // A helper invocation can supply derivatives, but cannot report
+        // a visible fault. Never form a handle for its invalid offset.
+        body+=pixelShader ? "}else{if(!IsHelperLane()){" : "}else{";
+        body+="uint prev;registerFaults.InterlockedCompareExchange(0u,0u,"
+              "0xf3000000u|(("+S(ss)+">>4)&0xffffffu),prev);";
+        body+=pixelShader ? "}discard;}" : "jump=~0u;}";
+    }
+    if (quadInputs || dynamicSampler) body+="}";
     body+="}\n";
+    if (dynamicSampler && !pixelShader) {
+        // Park a faulting lane without returning before any LDS barriers.
+        earlyExit=true;
+        EndBlock();
+    }
     sampled|=!heapSampler;
     return valid;
 }
@@ -575,7 +621,7 @@ static bool AtomicSurface(Emitter& e, UINT op, UINT arg, const ImageAddress& add
     auto& view=e.out.views[index];
     if (view.atomic64!=wide || view.uint4 || e.wideReads[index] || e.halfAccess[index]) return false;
     if (wide) {
-        if (!e.graphicsStage || view.scalarUintUav || e.imageReads[index]) return false;
+        if (view.scalarUintUav) return false;
         e.imageWrites.set(index);
     } else {
         if (e.imageWrites[index]) return false;
@@ -606,13 +652,13 @@ static bool AtomicSurface(Emitter& e, UINT op, UINT arg, const ImageAddress& add
     return e.valid;
 }
 
-bool Emitter::Image(UINT op)
+bool Emitter::Image(UINT op, const std::bitset<256>* quadInputs)
 {
     const UINT arg = Next(), data = (arg>>8)&255, addr = arg&255, base = ((arg>>16)&31)*4;
     const auto shape=std::find_if(imageShapes.begin(),imageShapes.end(),
         [op](const auto& image) { return image.dim==((op>>3)&7); });
     if (shape==imageShapes.end()) return false;
-    if (!(op&0x1000)) return SampleImage(op,arg,*shape);
+    if (!(op&0x1000)) return SampleImage(op,arg,*shape,quadInputs);
     if (base<106 && state.s[base]==HeapWord(base,0,true)) return DirectImage(op,arg,base,*shape);
     // Cubes have no integer texel Load or UAV form. In a load/store,
     // A16 packs two unsigned coordinates while D16 packs data separately.
@@ -637,7 +683,20 @@ bool Emitter::Image(UINT op)
             !address.Valid(packed ? 1u : shape->coords+mip)) return false;
         if (!srv) {
             auto& view=out.views[index];
-            if (view.atomic64 || (d16 && view.uint4) || (view.scalarUintUav && (d16 || mask!=1)))
+            if (view.atomic64) {
+                // Preserve both DWORDs from a single UAV access. A pair of
+                // independent loads could tear across another lane's UMAX.
+                if (view.kind!=Kind::Surface || mask!=3 || d16) return false;
+                view.alternateUav=false;
+                imageReads.set(index);
+                const auto name="pair"+to_string(temp++);
+                if (masked) body+="if(active){\n";
+                body+="uint64_t "+name+"=r"+to_string(index)+".Load("+position()+");\n";
+                PublishLoad(data,2,"uint2(uint("+name+"),uint("+name+">>32u))",true);
+                if (masked) body+="}\n";
+                return valid;
+            }
+            if ((d16 && view.uint4) || (view.scalarUintUav && (d16 || mask!=1)))
                 return false;
             imageReads.set(index);
             if (mask!=1) wideReads.set(index);

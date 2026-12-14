@@ -219,7 +219,7 @@ $testSpecs = @(
     @{ Exe = 'd3d12_xs_writable_alias_gpu_test.exe'; Src = '..\test_writable_alias_gpu.cpp'; Gate = 'gpu'; Requires = @('gpu', 'xmem'); StructuredRunner = $true; LinkDllInputs = $true; Deps = @(); SysLibs = @('user32.lib') }
     @{ Exe = 'd3d12_xs_pass_probe_rtv_mip_gpu_test.exe'; Src = '..\tests\present\test_pass_probe_rtv_mip_gpu.cpp'; Gate = 'gpu'; Requires = @('gpu'); StructuredRunner = $false; Deps = @('obj\scarlett_present_capture.obj'); SysLibs = @() }
     @{ Exe = 'd3d12_xs_present_hdr_overlay_test.exe'; Src = '..\test_present_hdr_overlay.cpp'; Gate = 'gpu'; Requires = @('gpu'); StructuredRunner = $false; LinkDllInputs = $true; Deps = @(); SysLibs = @('user32.lib') }
-    @{ Exe = 'd3d12_xs_test.exe'; Src = '..\test.cpp'; Gate = 'gpu'; Requires = @('gpu'); StructuredRunner = $true; RuntimeDll = $true; Deps = @('..\..\third_party\libdeflate\lib\libdeflate.lib'); SysLibs = @() }
+    @{ Exe = 'd3d12_xs_test.exe'; Src = '..\test.cpp'; Gate = 'gpu'; Requires = @('gpu'); StructuredRunner = $true; RuntimeDll = $true; Deps = @('..\..\third_party\libdeflate\lib\libdeflate.lib', 'obj\compute_shader_compiler.obj'); SysLibs = @() }
 )
 
 if ($PSBoundParameters.ContainsKey('TestArgs') -and ($ListTests -or $ShowManifest -or $SkipTests -or $BuildTestsOnly)) {

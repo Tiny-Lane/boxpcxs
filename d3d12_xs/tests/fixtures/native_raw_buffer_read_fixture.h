@@ -5,7 +5,8 @@
 namespace pc_compat::test_fixtures {
 
 template<size_t N>
-inline std::vector<uint8_t> PackNativeBufferPair(const UINT (&words)[N], UINT stride, UINT type, UINT shape)
+inline std::vector<uint8_t> PackNativeBufferPair(const UINT (&words)[N], UINT stride, UINT type, UINT shape,
+                                            bool rootSrv=false)
 {
     constexpr UINT layout=256, used=layout+40, code=used+40;
     std::vector<UINT> raw((16+code+sizeof(words))/4);
@@ -23,11 +24,11 @@ inline std::vector<uint8_t> PackNativeBufferPair(const UINT (&words)[N], UINT st
     r[12]=used;
     r[14]=r[15]=2;
     r[20]=7;
-    r[30]=12;
+    r[30]=rootSrv ? 14u : 12u;
     r[31]=r[32]=r[33]=1;
     const UINT bindings[]{
-        3,0,1,7,4, 3,0,1,6,0x105,
-        0x300,0,7,stride,0x404, 0x303,0,6,16,0x10504
+        rootSrv ? 1u : 3u,0,rootSrv ? 2u : 1u,7,4, 3,0,1,6,rootSrv ? 0x106u : 0x105u,
+        rootSrv ? 0x100u : 0x300u,0,7,stride,0x404, 0x303,0,6,16,rootSrv ? 0x10604u : 0x10504u
     };
     std::memcpy(p+layout/4,bindings,sizeof(bindings));
     std::memcpy(p+code/4,words,sizeof(words));
@@ -36,6 +37,19 @@ inline std::vector<uint8_t> PackNativeBufferPair(const UINT (&words)[N], UINT st
         2,24, type,3,7,7,shape,0, 8,3,6,6,12,0
     };
     return AttachComputePsv(PackNativeShader(raw,5),psv);
+}
+
+// Assemble a RAW descriptor from s4:s5, then read it through both
+// SMEM and a byte-indexed VMEM load before writing the two canaries.
+inline std::vector<uint8_t> NativeComputeRootSrv(UINT stride=1, UINT control=0x11014facu)
+{
+    const UINT words[]{
+        0xbe8303ff,control,0xbe8203c1,0xbe800304,0x8801ff05,0x00010000,
+        0xbe870380,0xf4080403,0xfa000000,0xf4200200,0xfa00000c,0xbf8cc07f,
+        0x7e000208,0x7e020284,0xe0301000,0x80000101,0xbf8c3f70,
+        0xe0740000,0x80040000,0xbf810000
+    };
+    return PackNativeBufferPair(words,stride,4,11,true);
 }
 
 // The PSV typed SRV has no format in the instruction. BUFFER_LOAD_DWORD

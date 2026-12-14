@@ -93,6 +93,19 @@ bool CheckNativeAluWidths(const Reject& reject, const CheckPair& checkPair, UINT
         !checkPair(narrow(0x477ff000),canary+0xc0007c00u,0xc0000000) ||
         !checkPair(narrow(0xff800001),canary+0xc000fe00u,0xc0000000)) return false;
 
+    // PKRTZ aliases its high input. These pairs distinguish truncation
+    // from nearest-even, saturation from infinity and a quieted NaN
+    // payload from a canonical NaN. Retain the sign of underflow.
+    const auto pack=[](UINT lo,UINT hi,UINT lo2,UINT hi2) {
+        return TwoTableProgram({
+            0xf4200506,0xfa000000,0xbf8cc07f,0x7e0002ff,hi,0x5e0000ff,lo,
+            0x7e0202ff,hi2,0x5e0202ff,lo2,0x4a000014,0xe0740000,0x80040000
+        });
+    };
+    if (!checkPair(pack(0x3f801800,0xc7800000,0x7f800000,0xffa44000),canary+0xfbff3c00u,0xff227c00u) ||
+        !checkPair(pack(0x33ffffff,0xb37fffff,0x7f7fffff,0xff800000),canary+0x80000001u,0xfc007bffu))
+        return false;
+
     // Clamp follows the scale: saturate(3 * .5) is 1, not .5.
     // The high half contains 5, scaled by four without saturation.
     const auto scaled=[](UINT selection) {
@@ -211,6 +224,39 @@ inline std::vector<uint8_t> CheckedRelativeLoop(UINT source=0x7e0a0214)
 template<class Reject, class CheckPair>
 bool CheckNativeWaveOps(const Reject& reject, const CheckPair& checkPair, UINT canary)
 {
+    // A pair must wait for its high DWORD too. Both literal selectors
+    // consume the same extension word, leaving the next CSELECT intact.
+    const auto scalarPair=[](UINT wait,UINT compare) {
+        return TwoTableProgram({
+            0xbe940380,0xf4200546,0xfa000000,wait,compare,0x85168081,
+            0xbf12ffff,0x80000000,0x85178015,0x7e000216,0x7e020217,0xe0740000,0x80040000
+        });
+    };
+    if (!checkPair(scalarPair(0xbf8cc07f,0xbf138014),1,canary) ||
+        !reject(scalarPair(0xbf800000,0xbf138014)) ||
+        !reject(scalarPair(0xbf8cc07f,0xbf12800c))) return false;
+
+    // Only one arm loads s20. On the bypass v2 stays zero, so an
+    // all-lane match to -1 proves the load ran before reading s20.
+    // A replacement VGPR, a different comparison or a pending load
+    // cannot establish that proof, even for a one-thread group.
+    const auto guardedLoad=[](bool wave32, bool bypass, UINT change=0xbf800000,
+                              UINT compare=0x7d8404c1, UINT wait=0xbf8cc07f, UINT lateWait=0xbf800000) {
+        return TwoTableProgram({
+            0x7e040280,0x7e020285,bypass ? 0x7d840080u : 0x7d840081u,0xbf870004,
+            0xf4200506,0xfa000000,wait,0x7e0402c1,
+            change,compare,wave32 ? 0x8a6a6a7eu : 0x8aea6a7eu,0xbf870003,
+            lateWait,0x7e000214,0x7e020286,0xe0740000,0x80040000
+        },9,1,0,0,0,1,6,wave32);
+    };
+    if (!checkPair(guardedLoad(true,false),canary,6) ||
+        !checkPair(guardedLoad(false,true),0,5) ||
+        !checkPair(guardedLoad(false,false,0xbf800000,0x7d8404c1,0xbf800000,0xbf8cc07f),canary,6) ||
+        !reject(guardedLoad(true,true,0x7e0402c1)) ||
+        !reject(guardedLoad(true,true,0xbefe0380)) ||
+        !reject(guardedLoad(false,true,0xbf800000,0x7d840480)) ||
+        !reject(guardedLoad(true,false,0xbf800000,0x7d8404c1,0xbf800000))) return false;
+
     // Compute the offset while every ballot bit exists. The load must
     // preserve ADD's overflow or OR's nonzero SCC until CSELECT.
     const auto vccAddress=[](UINT op,UINT literal,UINT lanes=32u) {
