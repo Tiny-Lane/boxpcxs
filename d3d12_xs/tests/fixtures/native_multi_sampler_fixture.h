@@ -8,25 +8,34 @@ namespace pc_compat::test_fixtures {
 // The registered root has s3/space4 (clamp), then s3/space3 (border).
 // PSV lists them in the opposite order. Neither the FSSM ordinals nor
 // the address of the scalar tuple identify a host sampler register.
-enum class SamplerLoop { None, Wave32, Wave64, Changed, Aliased, Reordered };
+enum class SamplerLoop { None, Wave32, Wave64, Changed, Aliased, Reordered, Gather };
 inline std::vector<uint8_t> MultiSamplerShader(uint32_t secondSpace=4, uint32_t lastAddress=0x92,
                                                uint32_t secondOrdinal=1, SamplerLoop loop=SamplerLoop::None)
 {
     const bool aliases=loop==SamplerLoop::Aliased;
-    const bool reordered=loop==SamplerLoop::Reordered;
+    const bool gather=loop==SamplerLoop::Gather;
+    const bool reordered=loop==SamplerLoop::Reordered || gather;
     std::vector<uint32_t> words{
         0xbe850380,0xf40c0202,0xfa000000,0xf40c0402,0xfa000020,
         0xb0000092,0xbe8103ff,0x100000,0xbe8203ff,0x04000000,0xbe830380,
         0x7e040d00,0x7e060d01,0x060404f0,0x060606f0,
         0x0e0404ff,0x3e800000,0x0e0606ff,0x3e800000,0xbf8cc07f,
-        0xf09c0108,0x00020402,                 // clamp R
-        aliases ? 0xb0000092u : reordered ? 0xb0000000u : 0xb00001b6u,0xf09c0208,0x00020502,
-        0xb0000000u|lastAddress,                // restore clamp
     };
+    if (gather) {
+        // Keep the upper-left red tap. Switch to the linear sampler
+        // at the same texel center for GBA before the lane exchange.
+        words.insert(words.end(),{0xf11c0108,0x00020402,0xbf8c3f70,0x7e080307,
+            0xbe8203ff,0x04500000,0xf09c0e08,0x00020502});
+    } else {
+        words.insert(words.end(),{0xf09c0108,0x00020402, // clamp R
+            aliases ? 0xb0000092u : reordered ? 0xb0000000u : 0xb00001b6u,0xf09c0208,0x00020502,
+            0xb0000000u|lastAddress});                    // restore clamp
+    }
     if (aliases || reordered) {
         // Match SampleLaneShader's readback after three channel samples.
         // At lane 63 both WRAP and CLAMP select (3,3) for the G broadcast.
-        words.insert(words.end(),{0xf09c0c08,0x00020602,0xbf8c3f70,
+        if (!gather) words.insert(words.end(),{0xf09c0c08,0x00020602});
+        words.insert(words.end(),{0xbf8c3f70,
             0xd8d4041f,0x04000004,0xd7600018,0x00017f05,0x7e0a0218,0xbf8cc07f});
     } else if (loop!=SamplerLoop::None) {
         // The low wave sees y=1 on the first visit. The high wave waits
@@ -106,6 +115,25 @@ bool CheckNativeCompactSamplers(const Create& create, const Readback& readback, 
     const auto moved=AttachComputePriv(SampleLaneShader(),one);
     const auto rejected=[&](const auto& code) {return create(code)==DXGI_ERROR_UNSUPPORTED && !pso;};
     D3D12_STATIC_SAMPLER_DESC states[]{clamp,clamp};
+    // Both registered samplers have the same gather footprint. Only
+    // s3 is POINT in PRIV. Require a unique, fully matching identity.
+    states[0].Filter=D3D12_FILTER_ANISOTROPIC;
+    states[0].MaxAnisotropy=4;
+    states[1].ShaderRegister=4;
+    states[1].Filter=D3D12_FILTER_MIN_MAG_LINEAR_MIP_POINT;
+    const auto gather=MultiSamplerShader(3,0x92,0,SamplerLoop::Gather);
+    const auto keyed=[&](uint8_t filter, uint8_t key, uint8_t lod) {
+        const uint8_t data[]{
+            0xdc,0xe2,1,0,0,0,0,2,0,0,0,0,
+            filter,0,0x33,0x13,1,24,24,32,0xc4,
+            0,0,0x33,0x13,1,24,24,lod,key,0,0
+        };
+        return AttachComputePriv(gather,data);
+    };
+    if (!stage(1,states,false) || !rejected(gather) || !rejected(keyed(0,0xc3,32)) ||
+        !rejected(keyed(0x14,0xc2,32)) || !rejected(keyed(0x14,0xc3,33)) ||
+        FAILED(create(keyed(0x14,0xc3,32))) || !pso || !readback()) return false;
+    states[0]=states[1]=clamp;
     states[0].AddressU=D3D12_TEXTURE_ADDRESS_MODE_WRAP;
     states[1].ShaderRegister=4;
     if (!stage(1,states,false) || !rejected(moved)) return false;

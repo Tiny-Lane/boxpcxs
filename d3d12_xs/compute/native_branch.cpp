@@ -34,17 +34,24 @@ bool Emitter::UniformScc()
 
 std::string Emitter::CountMask(UINT src)
 {
+    // ScalarWord can request a surviving half of a split predicate.
+    // Its ballot still lives at the original even base. Exclude the
+    // overwritten half here, without treating the pair as a predicate.
+    const bool split=!graphicsStage && waveSize==64 && src<106 &&
+                     state.s[src]==Predicate && !IsPredicate(src&~1u);
+    const auto predicate=split ? "((lane&32u)=="+Bits((src&1u)*32u)+"&&"+Mask(src&~1u)+")" :
+                                 PredicateSource(src);
     if (program.resources && out.directRegister==UINT_MAX && (waveSize==32 || threads<=32)) {
         // One host wave supplies exactly one guest mask, even at an
         // odd SGPR. No group scratch or cross-wave barrier is necessary.
         const auto name="ballot"+to_string(temp++);
-        body+="uint2 "+name+"=uint2(WaveActiveBallot("+PredicateSource(src)+").x,0u);\n";
+        body+="uint2 "+name+"=uint2(WaveActiveBallot("+predicate+").x,0u);\n";
         return name;
     }
     ballots=true;
     EndBlock();
     const auto name="ballot"+to_string(temp++);
-    body+="uint2 "+name+"=guestMask("+PredicateSource(src)+",lane);\n";
+    body+="uint2 "+name+"=guestMask("+predicate+",lane);\n";
     BeginBlock(pc-1);
     return name;
 }
@@ -87,48 +94,84 @@ bool Emitter::CloseLoop(size_t target, UINT kind)
     const auto id=to_string(target);
     body+="repeat"+id+"=jump<="+to_string(pc-1)+"u;"
           "if(repeat"+id+")jump="+id+"u;}while(groupAny(repeat"+id+",lane));\n";
+    // The scheduler funnels every backedge through this latch. A
+    // pending exit can depend on the loop's incoming EXEC only if
+    // the latch preserves that fact on all paths, including aliases.
+    for (auto& [exit,pending]:targets)
+        pending.ResolveLoop(loops.size(),state.nonemptyExec);
     loops.pop_back();
     reachable=false;
     return true;
 }
 
 // Reuse the scalar emitter for proof of a bounded, constant SCC cycle.
-// This probe is isolated from the output and accepts only arithmetic
-// SOP2 / SOPC. A dynamic condition goes through the ordinary CFG.
+// A dynamic condition goes through the ordinary CFG.
 bool Emitter::FoldScalarLoop(size_t edge)
 {
-    if (guarded || !targets.empty() || !loops.empty() || earlyExit) return true;
+    // A single-block SCC loop can index a code table using an induction
+    // SGPR. Opening a runtime loop would discard that exact value. Probe
+    // all instructions in isolation, including waits and VGPR writers,
+    // then replay on the real emitter only after proving every backedge.
+    const bool table=state.codeFacts && schedule.tableStart;
+    if (!loops.empty() || (!table && (guarded || !targets.empty() || earlyExit))) return true;
     UINT op=0;
     if (!ReadPod(code,edge*4,op)) return false;
-    Emitter trial{program,out};
+    ImageProgram preview;
+    if (table) preview=out;
+    Emitter trial{program,table ? preview : out};
     trial.code=code;
     trial.state=state;
     trial.temp=temp;
     trial.waveSize=waveSize;
+    if (table) {
+        trial.schedule=schedule;
+        trial.masked=masked;
+        trial.threads=threads;
+        trial.localWords=localWords;
+        trial.selectWrites=selectWrites;
+    }
     for (unsigned pass=0;pass<64;++pass) {
         trial.pc=pc;
         while (trial.pc<edge) {
             const auto start=trial.pc;
             const UINT word=trial.Next();
-            if (word>>23!=0x17e && (word>>30!=2 || word>>28==11)) return true;
-            // A descriptor operand could publish a resource use during
-            // probing. Restrict this pass to actual scalar constants.
-            UINT bits=0;
-            if (!trial.state.Constant(word&255,0,bits) ||
-                !trial.state.Constant((word>>8)&255,0,bits)) return true;
-            if (!trial.Instruction(word) || !trial.valid || !schedule.Consumed(start,trial.pc) ||
-                trial.masked || trial.ballots || trial.reduces || !trial.state.uniformScc) return true;
+            if (!table) {
+                if (word>>23!=0x17e && (word>>30!=2 || word>>28==11)) return true;
+                // Without a private output the probe may only touch constants.
+                UINT bits=0;
+                if (!trial.state.Constant(word&255,0,bits) ||
+                    !trial.state.Constant((word>>8)&255,0,bits)) return true;
+            }
+            if (!trial.Instruction(word) || !trial.valid || !schedule.Consumed(start,trial.pc)) return true;
+            if (!table && (trial.masked || trial.ballots || trial.reduces || !trial.state.uniformScc))
+                return true;
         }
-        if (trial.pc!=edge || !trial.state.scc || trial.state.knownScc<0) return true;
+        if (trial.pc!=edge || !trial.state.scc || !trial.state.uniformScc || trial.state.knownScc<0)
+            return true;
         if (body.size()+trial.body.size()>kMaxNativeSourceBytes) {
             out.rejection={"source-size",pc,op};
             return false;
         }
         if (trial.state.knownScc==int((op>>16)&1)) continue;
-        body+=trial.body;
-        state=std::move(trial.state);
-        temp=trial.temp;
-        pc=schedule.loops.at(pc)+1;
+        const auto header=pc;
+        if (table) {
+            for (unsigned n=0;n<=pass;++n) {
+                pc=header;
+                while (pc<edge) {
+                    const auto start=pc;
+                    BeginBlock(start);
+                    if (!Instruction(Next()) || !valid || !schedule.Consumed(start,pc) ||
+                        body.size()>kMaxNativeSourceBytes) return false;
+                }
+                if (pc!=edge || !state.scc || !state.uniformScc ||
+                    state.knownScc!=int(((op>>16)&1)^(n==pass))) return false;
+            }
+        } else {
+            body+=trial.body;
+            state=std::move(trial.state);
+            temp=trial.temp;
+        }
+        pc=schedule.loops.at(header)+1;
         blockStart=pc;
         return true;
     }
@@ -145,7 +188,10 @@ bool Emitter::OpenLoop(size_t target)
     EndBlock();
     // An EXEC write can be ordered after all vector operations on the
     // first pass and reach their inputs on every subsequent pass.
-    WriteExec();
+    auto invariant=state.nonemptyExec;
+    if (invariant.depth<=loops.size()) invariant.depth=uint8_t(loops.size()+1);
+    WriteExec(false,invariant);
+    state.nonemptyMasks.fill(false);
     // A definition in a later dynamic iteration cannot prove which
     // scalar words a previous iteration supplied to the header.
     state.path=state.vccVote=0;

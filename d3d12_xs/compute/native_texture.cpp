@@ -21,6 +21,15 @@ void AppendCubeHelper(const ImageProgram& program, std::string& source)
 std::string Emitter::DimensionWord(UINT src, UINT needed)
 {
     const int tag=state.s[src];
+    // A direct descriptor's NUM_RECORDS is a complete scalar word.
+    // Resolve its type from the live heap, never from an SGPR address.
+    // Only compute currently binds a general register fault UAV.
+    if (src%4==2 && tag==HeapWord(src-2,2,false) && !graphicsStage) {
+        if (!state.descriptorDefined[src] || !out.directBufferRead ||
+            out.directRegister!=UINT_MAX || !DirectDescriptor(src-2)) return {};
+        out.directBufferCount=out.registerFaults=true;
+        return "measureBuffer(heapOffset["+to_string(src/4)+"])";
+    }
     const bool heap=tag==static_cast<int>(HeapTexture+src);
     if (!state.descriptorDefined[src] || (!heap && (tag<0 || tag>=HeapBuffer))) return {};
     const UINT word=heap ? src%4 : UINT(tag)%8;
@@ -94,8 +103,8 @@ bool Emitter::DeclareImage(UINT index, const std::string& handle, std::string& d
     const bool srv=type==shape->srv;
     const std::string texture=shape->texture;
     const std::string position=shape->coords==1 ? "uint" : "uint"+to_string(shape->coords);
-    if (view.scalarUintUav && (type!=Kind::Surface || view.uint4 || view.alternateUav ||
-        wideReads[index] || halfAccess[index] || imageWrites[index])) return false;
+    if (view.scalarUintUav && (srv || view.uint4 || view.alternateUav ||
+        wideReads[index] || halfAccess[index])) return false;
     // A flagged view permits an XY read of the same 64-bit texel before
     // the interlock. Ordinary stores and DWORD atomics cannot set this bit.
     if (view.atomic64 && (type!=Kind::Surface || view.uint4 || view.scalarUintUav ||
@@ -143,12 +152,10 @@ bool Emitter::DeclareImage(UINT index, const std::string& handle, std::string& d
 
 // SQ_IMG_SAMP carries a comparison function even on ordinary samples.
 // The operation decides whether the four words name a comparison sampler.
-static bool SelectSampler(ImageProgram& out, const std::array<UINT,4>& words, bool compare, UINT& slot)
+static bool SelectSampler(ImageProgram& out, const std::array<UINT,4>& words,
+                          bool compare, bool gatherLz, UINT& slot)
 {
-    for (slot=0;slot<out.samplerWords.size();++slot)
-        if (out.samplerWords[slot]==words && ((out.samplers[slot].filter&0x180)==0x80)==compare)
-            return true;
-    if (slot>=64 || out.samplerBindings.empty()) return false;
+    if (out.samplerBindings.empty()) return false;
     const auto [a,lod,f,border]=words;
     const UINT mag=(f>>20)&3, minFilter=(f>>22)&3, mip=(f>>26)&3;
     const UINT aniso=(a>>9)&7, reduction=(a>>29)&3;
@@ -176,6 +183,21 @@ static bool SelectSampler(ImageProgram& out, const std::array<UINT,4>& words, bo
         decoded.mipLodBias>D3D12_MIP_LOD_BIAS_MAX) return false;
 
     using Spec=translated_shader_cache::StaticSamplerSpec;
+    const auto exact=[&](const Spec& spec) {
+        return decoded.filter==spec.filter && decoded.mipLodBias==spec.mipLodBias &&
+               decoded.minLod==spec.minLod && decoded.maxLod==spec.maxLod &&
+               decoded.maxAnisotropy==spec.maxAnisotropy && decoded.border==spec.border &&
+               (!compare || decoded.comparison==spec.comparison) &&
+               std::equal(std::begin(decoded.address),std::end(decoded.address),spec.address);
+    };
+    // A previous GATHER4_LZ may have used a root sampler with different
+    // inactive fields. Never carry that proof into a filtered sample.
+    for (slot=0;slot<out.samplerWords.size();++slot) {
+        const auto& spec=out.samplers[slot];
+        if (out.samplerWords[slot]==words && ((spec.filter&0x180)==0x80)==compare &&
+            (gatherLz || exact(spec))) return true;
+    }
+    if (slot>=64) return false;
     const Spec* matched=nullptr;
     if (out.samplerBindings.front().inlineState) {
         // Only a proven physical remap can admit an inline-only key.
@@ -190,13 +212,44 @@ static bool SelectSampler(ImageProgram& out, const std::array<UINT,4>& words, bo
         for (auto& binding:out.samplerBindings) {
             if (binding.inlineState) return false;
             const auto& spec=binding.spec;
-            if (decoded.filter!=spec.filter || decoded.mipLodBias!=spec.mipLodBias ||
-                decoded.minLod!=spec.minLod || decoded.maxLod!=spec.maxLod ||
-                decoded.maxAnisotropy!=spec.maxAnisotropy || decoded.border!=spec.border ||
-                (compare && decoded.comparison!=spec.comparison) ||
-                !std::equal(std::begin(decoded.address),std::end(decoded.address),spec.address)) continue;
+            if (!exact(spec)) continue;
             binding.referenced=true;
             if (!matched) matched=&spec;
+        }
+        // A level-zero 2D footprint returns four unfiltered taps. Array
+        // slices are indices, so neither form addresses W. The compiler
+        // can materialize a point sampler with WRAP in the unused field.
+        // Keep the actual root descriptor and require a unique candidate,
+        // matching every active field. Comparison and reduction are distinct.
+        if (!matched && gatherLz && decoded.filter==D3D12_FILTER_MIN_MAG_MIP_POINT &&
+            decoded.maxAnisotropy==1 && decoded.minLod==0 && decoded.mipLodBias==0) {
+            NativeStaticSampler *candidate=nullptr, *point=nullptr;
+            bool ambiguous=false;
+            for (auto& binding:out.samplerBindings) {
+                const auto& spec=binding.spec;
+                if ((spec.filter&~0x55u) || ((spec.filter&0x40) && spec.filter!=D3D12_FILTER_ANISOTROPIC) ||
+                    !std::has_single_bit(spec.maxAnisotropy) || spec.maxAnisotropy>16 ||
+                    spec.address[2]<D3D12_TEXTURE_ADDRESS_MODE_WRAP ||
+                    spec.address[2]>D3D12_TEXTURE_ADDRESS_MODE_MIRROR_ONCE ||
+                    (decoded.address[2]!=D3D12_TEXTURE_ADDRESS_MODE_WRAP && decoded.address[2]!=spec.address[2]) ||
+                    decoded.address[0]!=spec.address[0] || decoded.address[1]!=spec.address[1] ||
+                    decoded.border!=spec.border || decoded.mipLodBias!=spec.mipLodBias ||
+                    decoded.minLod!=spec.minLod || decoded.maxLod!=spec.maxLod) continue;
+                // A validated PRIV record can distinguish two otherwise
+                // equivalent footprints. Require its full address tuple:
+                // do not combine a missing W and an ambiguous filter.
+                if (binding.compactPoint && decoded.address[2]==spec.address[2]) {
+                    if (point) return false;
+                    point=&binding;
+                }
+                ambiguous|=candidate!=nullptr;
+                candidate=&binding;
+            }
+            if (ambiguous) candidate=point;
+            if (candidate) {
+                candidate->referenced=true;
+                matched=&candidate->spec;
+            }
         }
     }
     if (!matched) return false;
@@ -417,7 +470,8 @@ bool Emitter::SampleImage(UINT op, UINT arg, const ImageShape& shape,
         }
     } else if (out.samplerBindings.empty() ||
                !SelectSampler(out,{state.literals[ss],state.literals[ss+1],
-                                   state.literals[ss+2],state.literals[ss+3]},compare,slot)) return false;
+                                   state.literals[ss+2],state.literals[ss+3]},
+                              compare,gather && !explicitGather,slot)) return false;
     const auto sampler=heapSampler ? std::string("liveSampler") : "samp"+to_string(slot);
     const auto name="sampled"+to_string(temp++);
     const auto texture=direct ? std::string("directImage") : "r"+to_string(index);
@@ -630,57 +684,70 @@ std::string Emitter::SwizzleMask(UINT mask)
 // Match LARP's image_atomic rules. CMPSWAP uses two input words for a
 // single DWORD. The same DMASK on a binary operation means a 64-bit
 // texel, which cannot be implemented through an R32_UINT binding.
-static bool AtomicSurface(Emitter& e, UINT op, UINT arg, const ImageAddress& address)
+static bool AtomicSurface(Emitter& e, UINT op, UINT arg, const ImageAddress& address,
+                          const ImageShape& shape)
 {
     const UINT data=(arg>>8)&255, base=((arg>>16)&31)*4;
     const bool returns=(op&0x2000u)!=0;
-    const UINT encoding=op&~0x2002u; // Only GLC and one NSA word may vary.
+    // DIM is decoded by Image. Keep DMASK in the opcode key. GLC and
+    // one NSA extension are independent of the texel width.
+    const UINT encoding=op&~0x203au;
     std::string_view method;
     switch (encoding) {
-    case 0xf03c1108: method="InterlockedExchange"; break;
-    case 0xf0401308: method="InterlockedCompareExchange"; break;
-    case 0xf0441108:
-    case 0xf0481108: method="InterlockedAdd"; break;
-    case 0xf0541108: method="InterlockedMin"; break;
-    case 0xf05c1108:
-    case 0xf05c1308: method="InterlockedMax"; break;
-    case 0xf0601108: method="InterlockedAnd"; break;
-    case 0xf0641108: method="InterlockedOr"; break;
-    case 0xf0681108: method="InterlockedXor"; break;
+    case 0xf03c1100: method="InterlockedExchange"; break;
+    case 0xf0401300: method="InterlockedCompareExchange"; break;
+    case 0xf0441100:
+    case 0xf0481100: method="InterlockedAdd"; break;
+    case 0xf0541100: method="InterlockedMin"; break;
+    case 0xf05c1100:
+    case 0xf05c1300: method="InterlockedMax"; break;
+    case 0xf0601100: method="InterlockedAnd"; break;
+    case 0xf0641100: method="InterlockedOr"; break;
+    case 0xf0681100: method="InterlockedXor"; break;
     default: return false;
     }
-    const bool compare=encoding==0xf0401308;
-    const bool wide=encoding==0xf05c1308;
+    const bool compare=encoding==0xf0401300;
+    const bool wide=encoding==0xf05c1300;
     UINT index=0;
-    if ((arg&0xffe00000u) || ((compare || wide) && data==255) || !address.Valid(2) ||
-        !e.Descriptor(base,8,Kind::Surface,index)) return false;
+    if (shape.uav==Kind::None || (wide && shape.uav!=Kind::Surface) ||
+        (arg&0xffe00000u) || ((compare || wide) && data==255) || !address.Valid(shape.coords) ||
+        !e.Descriptor(base,8,shape.uav,index)) return false;
     auto& view=e.out.views[index];
-    if (view.atomic64!=wide || view.uint4 || e.wideReads[index] || e.halfAccess[index]) return false;
+    if (view.atomic64!=wide || e.wideReads[index] || e.halfAccess[index]) return false;
     if (wide) {
-        if (view.scalarUintUav) return false;
+        if (view.scalarUintUav || view.uint4) return false;
         e.imageWrites.set(index);
     } else {
-        if (e.imageWrites[index]) return false;
+        // A full store can already use the scalar X path. An interlock
+        // on that view fixes the type for every access, even earlier
+        // stores. Close must now see precisely R32_UINT.
+        if (e.imageWrites[index] && !view.scalarUintUav && !view.alternateUav) return false;
+        view.uint4=false;
         view.scalarUintUav=true;
     }
     view.alternateUav=false;
 
     // Read the complete address and replacement before publishing the
     // old value. The guest may reuse VDATA as one of the coordinates.
-    const auto x=e.Read(address.Source(0),0), y=e.Read(address.Source(1),0);
+    auto coords=e.Read(address.Source(0),0);
+    for (UINT i=1;i<shape.coords;++i) coords+=","+e.Read(address.Source(i),0);
     auto value=e.Read(256+data,0);
     if (compare) value=e.Read(257+data,0)+","+value;
     // Little-endian VGPR pair. One typed 64-bit interlock preserves
     // ordering between contenders even when their high words differ.
     if (wide) value="(uint64_t("+value+")|(uint64_t("+e.Read(257+data,0)+")<<32u))";
-    if (encoding==0xf0481108) value="(0u-"+value+")";
+    if (encoding==0xf0481100) value="(0u-"+value+")";
     if (!e.valid) return false;
     const auto resource="r"+to_string(index), old="old"+to_string(e.temp++);
-    const bool needOld=returns || compare || encoding==0xf03c1108;
+    const bool needOld=returns || compare || encoding==0xf03c1100;
     if (needOld) e.body+=(wide ? "uint64_t " : "uint ")+old+"=0u;\n";
     if (e.masked) e.body+="if(active)";
-    e.body+="{uint2 pos=uint2("+x+","+y+");uint w,h;"+resource+".GetDimensions(w,h);"
-        "if(pos.x<w&&pos.y<h) "+std::string(method)+"("+resource+"[pos],"+value+
+    const auto type=shape.coords==1 ? std::string("uint") : "uint"+to_string(shape.coords);
+    const std::string extent=shape.coords==1 ? "w" : shape.coords==2 ? "w,h" : "w,h,d";
+    const auto bounds=shape.coords==1 ? "pos<w" : shape.coords==2 ? "pos.x<w&&pos.y<h" :
+                      "pos.x<w&&pos.y<h&&pos.z<d";
+    e.body+="{"+type+" pos="+type+"("+coords+");uint "+extent+";"+resource+".GetDimensions("+extent+");"
+        "if("+bounds+") "+std::string(method)+"("+resource+"[pos],"+value+
         (needOld ? ","+old : "")+");}\n";
     if (returns && wide) e.PublishLoad(data,2,"uint2(uint("+old+"),uint("+old+">>32u))",true);
     else if (returns) e.PublishLoad(data,1,old,true);
@@ -759,7 +826,7 @@ bool Emitter::Image(UINT op, const std::bitset<256>* quadInputs)
     }
     if (packedArray) return false;
     const UINT opcode=(op>>18)&127;
-    if (opcode>=0x0f && opcode<=0x1f) return AtomicSurface(*this,op,arg,address);
+    if (opcode>=0x0f && opcode<=0x1f) return AtomicSurface(*this,op,arg,address,*shape);
     const Kind target=shape->uav;
     if ((op&~0x3au)!=0xf0201f00 || (arg&0x3fe00000) || data>(d16 ? 254u : 252u) ||
         !address.Valid(packed ? 1u : shape->coords)) return false;
@@ -794,15 +861,16 @@ bool Emitter::Image(UINT op, const std::bitset<256>* quadInputs)
         if (!UseView(i,target)) return false;
         --remaining;
         auto& view=out.views[i];
-        if (view.scalarUintUav || view.atomic64) return false;
+        if (view.atomic64 || (view.scalarUintUav && d16)) return false;
         imageWrites.set(i);
         if (d16) halfAccess.set(i);
-        view.uint4=view.uint4 || integer;
+        view.uint4=view.uint4 || (integer && !view.scalarUintUav);
         if (view.uint4 && halfAccess[i]) return false;
         // A packed value requires UINT on every path, including prior
         // reads or a subsequent clear with an immediate. A scalar UINT
         // handle can also represent a pure 2D store's first component.
-        view.alternateUav=view.uint4 ? !wideReads[i] : target==Kind::Surface && !imageReads[i];
+        view.alternateUav=!view.scalarUintUav &&
+                          (view.uint4 ? !wideReads[i] : target==Kind::Surface && !imageReads[i]);
         if (masked) body+="if(active) ";
         if (choices.count()>1) body+="if("+S(base)+"=="+Bits(i)+") ";
         body+="writeView"+to_string(i)+"("+coords+","+value+");\n";

@@ -299,6 +299,15 @@ bool ParseComputeRootSigProvided(
                     if (sampler.reg==shaderReg) {
                         if (flags || found.test(i)) return false;
                         sampler.spec=spec;
+                        // Only the exact reflected register and space can
+                        // disambiguate a GATHER4_LZ footprint. The compact
+                        // array has already passed the full ordinal check.
+                        if (!native->compact.empty()) {
+                            auto point=spec;
+                            point.filter=D3D12_FILTER_MIN_MAG_MIP_POINT;
+                            point.maxAnisotropy=1;
+                            sampler.compactPoint=SameSamplerState(native->compact[i].spec,point);
+                        }
                         found.set(i);
                     }
                     if (!flags && !native->compact.empty() && SameSamplerState(native->compact[i].spec,spec))
@@ -594,7 +603,7 @@ static bool ProvesRenamedPrefix(const NativeRootLayout& layout,
     return constant && output && seen.count()==count;
 }
 
-enum class EmbeddedMatch { Remap, ExactHeap, SamplerShift };
+enum class EmbeddedMatch { Remap, ExactHeap, SamplerShift, ProjectedTables };
 
 // PSV omits unused entries. FSSM carries their register and ordinal but
 // lacks type and space. Decode PRIV for a full physical comparison.
@@ -612,9 +621,13 @@ static bool MatchEmbeddedTable(const NativeRootLayout& layout,
     std::array<UINT,capacity> keys{}, regs{};
     size_t pos=8, total=0;
     UINT tables=0, constants=0, srvs=0;
-    bool shifted=false;
+    const bool projected=match==EmbeddedMatch::ProjectedTables;
+    if (projected && (layout.count<2 || priv[7])) return false;
+    std::bitset<4> spaces;
+    UINT shifted=0;
     for (UINT slot=0;slot<layout.count;++slot) {
         const auto& param=layout.params[slot];
+        if (projected && !param.descriptors) return false;
         const UINT count=param.descriptors ? param.descriptors : 1u;
         if (count>capacity-total) return false;
         // CompleteRootLayout already proved the ordinal set is dense and
@@ -627,6 +640,7 @@ static bool MatchEmbeddedTable(const NativeRootLayout& layout,
             regs[entry[1]/8]=entry[3];
         }
         UINT ordinal=0;
+        bool sharedClass=false;
         const auto accept=[&](UINT type,UINT space,UINT reg) {
             if (ordinal>=count || regs[ordinal]!=reg) return false;
             keys[total++]=(reg<<4)|(space<<2)|type;
@@ -651,12 +665,13 @@ static bool MatchEmbeddedTable(const NativeRootLayout& layout,
             } else if (param.descriptors) {
                 bool named=false;
                 for (const auto& b:bindings) {
-                    if (UINT(b.rangeType)!=type || b.space!=space ||
-                        reg<b.baseReg || reg-b.baseReg>=b.numDescriptors) continue;
+                    if (UINT(b.rangeType)!=type || b.space!=space) continue;
+                    sharedClass|=b.slot==slot && b.isDescriptorTable;
+                    if (reg<b.baseReg || reg-b.baseReg>=b.numDescriptors) continue;
                     if (named) return false;
                     named=true;
                     if (b.slot==slot && b.isDescriptorTable && b.tableOffset+reg-b.baseReg!=ordinal)
-                        shifted=true;
+                        ++shifted;
                 }
             }
             ++ordinal;
@@ -677,6 +692,22 @@ static bool MatchEmbeddedTable(const NativeRootLayout& layout,
             if ((header&3)!=0 || (UINT(header)>>4)!=count) return false;
             ++tables;
             const UINT space=(header>>2)&3;
+            if (projected) {
+                // A slot and a space must identify the same unique table
+                // in both signatures. HasPhysicalRemap already verified
+                // dense physical offsets and bounded register ranges.
+                if (spaces[space]) return false;
+                spaces.set(space);
+                for (size_t i=0;i<bindings.size();++i) {
+                    const auto& b=bindings[i];
+                    if (b.slot!=slot) continue;
+                    if (b.space!=space) return false;
+                    for (const auto& other:bindings.first(i))
+                        if (other.slot==slot && other.rangeType==b.rangeType &&
+                            b.baseReg<other.baseReg+other.numDescriptors &&
+                            other.baseReg<b.baseReg+b.numDescriptors) return false;
+                }
+            }
             // Each nonempty run carries a count and an MSB-first packed
             // register vector. Empty classes consume a single zero byte.
             for (UINT type=0;type<4;++type) {
@@ -696,10 +727,15 @@ static bool MatchEmbeddedTable(const NativeRootLayout& layout,
                 }
                 pos+=bytes;
             }
-            if (ordinal!=count) return false;
+            if (ordinal!=count || (projected && !sharedClass)) return false;
         }
     }
-    if (match==EmbeddedMatch::ExactHeap) {
+    if (projected) {
+        // Without a static output or an accessed class in one table,
+        // a lone coincident register cannot prove the permutation. Both
+        // shifted keys must be unique in the full physical dictionary.
+        if (shifted<2) return false;
+    } else if (match==EmbeddedMatch::ExactHeap) {
         UINT64 declared=0;
         for (const auto& b:bindings)
             if (b.rangeType!=D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER) declared+=b.numDescriptors;
@@ -732,12 +768,21 @@ static bool MatchEmbeddedTable(const NativeRootLayout& layout,
     return true;
 }
 
+static bool HasResourceHeapFeature(const NativeRootLayout& layout) noexcept
+{
+    std::span<const uint8_t> sfi;
+    UINT64 features=0;
+    return translated_shader_cache::detail::FindDxbcChunk(layout.container,"SFI0",sfi,true) &&
+           sfi.size()==sizeof(features) && ReadPod(sfi,0,features) && (features&kSfiResourceHeapIndexing);
+}
+
 // As in LARP user(), the word at each slot is either a table pointer or
 // part of a constant block. A shifted (type, space, register) in the same
 // table independently demonstrates that the public names have moved.
 // A different constant or sampler alone is never evidence for this path.
 static bool HasPhysicalRemap(const NativeRootLayout& layout, const NativeRootInfo& native, UINT flags,
-    std::span<const ProvidedRootBinding> bindings, std::span<const NativeTableRange> ranges) noexcept
+    std::span<const ProvidedRootBinding> bindings, std::span<const NativeTableRange> ranges,
+    bool heapOnly=false) noexcept
 {
     constexpr UINT heapFlags=UINT(D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED) |
                              UINT(D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED);
@@ -752,6 +797,7 @@ static bool HasPhysicalRemap(const NativeRootLayout& layout, const NativeRootInf
         for (size_t i=0;i<native.samplers.size();++i)
             for (const auto& other:native.samplers.first(i))
                 if (other.reg==native.samplers[i].reg) return false;
+    bool projected=heapOnly;
     bool shifted=false;
     for (UINT slot=0;slot<layout.count;++slot) {
         const auto& param=layout.params[slot];
@@ -805,7 +851,18 @@ static bool HasPhysicalRemap(const NativeRootLayout& layout, const NativeRootInf
             }
             if (!space) return false;
         }
-        if (accessed && !sharedClass) return false;
+        if (accessed && !sharedClass) projected=true;
+    }
+    if (projected) {
+        // The registered root may project a class out of the accessed
+        // subset. Prove the slot using the complete PRIV/FSSM dictionary,
+        // including unused entries. The shader continues to use the
+        // physical table and the recorder checks the actual live views.
+        if (flags!=D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED ||
+            !native.samplers.empty() || (!heapOnly && !HasResourceHeapFeature(layout)) ||
+            std::any_of(bindings.begin(),bindings.end(),
+                [](const auto& b){return !b.isDescriptorTable;})) return false;
+        return MatchEmbeddedTable(layout,bindings,ranges,EmbeddedMatch::ProjectedTables);
     }
     return shifted || MatchEmbeddedTable(layout,bindings,ranges,
         native.samplers.empty() ? EmbeddedMatch::Remap : EmbeddedMatch::SamplerShift);
@@ -889,14 +946,11 @@ bool HasComputeTableRanges(std::span<const uint8_t> root,
     if (std::none_of(ranges.begin(),ranges.end(),[](const auto& v) {
             return v.type==D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
         })) {
-        std::span<const uint8_t> sfi;
-        UINT64 features=0;
         return layout.count && layout.count==native.parameters && samplers.empty() &&
             (flags&D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED) &&
-            flags==layout.heapFlags &&
-            translated_shader_cache::detail::FindDxbcChunk(layout.container,"SFI0",sfi,true) &&
-            sfi.size()==sizeof(features) && ReadPod(sfi,0,features) && (features&kSfiResourceHeapIndexing) &&
-            MatchEmbeddedTable(layout,bindings,ranges,EmbeddedMatch::ExactHeap);
+            flags==layout.heapFlags && HasResourceHeapFeature(layout) &&
+            (MatchEmbeddedTable(layout,bindings,ranges,EmbeddedMatch::ExactHeap) ||
+             HasPhysicalRemap(layout,native,flags,bindings,ranges,true));
     }
 
     // LARP user() binds native arguments by physical slot and DWORD.

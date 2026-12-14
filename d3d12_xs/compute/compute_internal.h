@@ -86,6 +86,9 @@ struct NativeStaticSampler {
     // A physically equivalent root with a different register layout cannot
     // identify a static sampler by name. Require a complete inline descriptor.
     bool inlineState = false;
+    // The complete FSSM/PSV/PRIV dictionary identifies this same key as
+    // point-filtered, with every other field matching the registered root.
+    bool compactPoint = false;
 };
 // A complete native user-data layout contains unused arguments too. The
 // table lengths belong to the shader, not to the root supplied at creation.

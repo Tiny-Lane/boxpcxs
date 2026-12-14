@@ -35,6 +35,7 @@ struct ImageProgram {
     UINT flags = 0;
     bool directBufferRead = false, directTextureRead = false;
     bool directTypedRead = false, directTypedStore = false;
+    bool directBufferCount = false;
     bool dynamicSampler = false;
     bool registerFaults = false;
     UINT directRegister = UINT_MAX;

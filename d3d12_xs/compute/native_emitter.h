@@ -117,6 +117,9 @@ struct State {
         return *codeFacts;
     }
     std::bitset<256> v, conditional, uniform, packed, zero;
+    // A flat pixel input agrees within a primitive's quad, never across
+    // the wave. Only whole-quad writes can establish this weaker fact.
+    std::bitset<256> quadUniform;
     // A byte offset may vary by lane yet still name an aligned sampler.
     std::bitset<256> aligned16;
     // A proven payload address in a VGPR is not ordinary numeric data.
@@ -144,7 +147,27 @@ struct State {
     // a predicate across reconvergence and later narrowing of EXEC.
     std::array<int,108> wholeMask{}, wordWhen{};
     int vccVote=0, path=0;
-    bool nonemptyExec=true;
+    // Nonempty EXEC can be saved in an SGPR and restored later. Depth
+    // zero is unconditional. A loop invariant cannot justify a read
+    // until its merged latch proves it for every subsequent iteration.
+    struct Nonempty {
+        uint8_t depth;
+        Nonempty(bool proven=false) : depth(proven ? 0 : 255) {}
+        operator bool() const { return depth==0; }
+        void Merge(Nonempty other) { depth=(std::max)(depth,other.depth); }
+        Nonempty Union(Nonempty other) const { return depth<=other.depth ? *this : other; }
+    };
+    Nonempty nonemptyExec=true;
+    std::array<Nonempty,108> nonemptyMasks{};
+    void ResolveLoop(size_t depth, Nonempty latch)
+    {
+        const auto resolve=[&](Nonempty& proof) {
+            if (proof.depth==depth)
+                proof.depth=latch.depth<=depth ? uint8_t(depth-1) : 255;
+        };
+        resolve(nonemptyExec);
+        for (auto& proof:nonemptyMasks) resolve(proof);
+    }
     // On a nonempty edge, a zero VGPR rules out an all-lanes match
     // against a nonzero integer. Record which *other* edge's scalar
     // words are then available. No descriptor tags cross this proof.
@@ -281,6 +304,7 @@ struct State {
         activeZero&=other.activeZero;
         for (size_t i=0;i<s.size();++i) {
             if (wholeMask[i]!=other.wholeMask[i]) wholeMask[i]=0;
+            nonemptyMasks[i].Merge(other.nonemptyMasks[i]);
             const int a=s[i]==Unknown ? wordWhen[i] : 0;
             const int b=other.s[i]==Unknown ? other.wordWhen[i] : 0;
             wordWhen[i]=0;
@@ -296,7 +320,7 @@ struct State {
         }
         if (path!=other.path) path=0;
         if (vccVote!=other.vccVote) vccVote=0;
-        nonemptyExec &= other.nonemptyExec;
+        nonemptyExec.Merge(other.nonemptyExec);
         for (size_t i=0; i<s.size(); ++i) {
             // Both edges must supply a whole sampler load. Preserve pending
             // flags until a common wait or matching waits on both paths.
@@ -342,6 +366,7 @@ struct State {
         conditional |= other.conditional | (v ^ other.v);
         v &= other.v;
         uniform &= other.uniform;
+        quadUniform &= other.quadUniform & v;
         aligned16 &= other.aligned16;
         packed &= other.packed;
         zero &= other.zero;
@@ -518,6 +543,7 @@ struct Emitter {
         state.ForgetZero(dst);
         snapshot[dst]=0;
         state.uniform.reset(dst);
+        state.quadUniform.reset(dst);
         state.aligned16.reset(dst);
     }
     void Put(UINT dst, std::string rhs, bool packed=false, bool readsLds=false)
@@ -584,8 +610,24 @@ struct Emitter {
         return reg<=106 && state.s[reg]==Predicate &&
                (waveSize==32 || (!(reg&1) && state.s[reg+1]==Predicate));
     }
-    void DefinePredicate(UINT reg)
+    State::Nonempty NonemptySource(UINT src) const
     {
+        if (graphicsStage) return false;
+        if (src==126) return state.nonemptyExec;
+        if (IsPredicate(src)) return state.nonemptyMasks[src];
+        return src==193; // All ones, including the lanes of a partial wave.
+    }
+    void DefinePredicate(UINT reg, State::Nonempty proof=false)
+    {
+        // An outstanding SMEM write can replace either half after the
+        // mask is produced. A wait at the consumer cannot repair that
+        // collision. Wave32 owns only the named word, even at odd SGPRs.
+        if (reg>106 || state.pendingScalar[reg] ||
+            (waveSize==64 && ((reg&1) || state.pendingScalar[reg+1]))) {
+            valid=false;
+            return;
+        }
+        state.nonemptyMasks[reg]=proof;
         if (pixelShader && reg<pixelParentPredicates.size()) pixelParentPredicates.reset(reg);
         if (state.codeFacts) {
             auto& facts=state.EditCodeFacts();
@@ -601,7 +643,7 @@ struct Emitter {
         state.s[reg]=Predicate;
         if (waveSize==64) state.s[reg+1]=Predicate;
     }
-    void WriteExec(bool subset=false)
+    void WriteExec(bool subset=false, State::Nonempty proof=false)
     {
         // CMPX and AND_SAVEEXEC only remove active lanes. The surviving
         // lanes still satisfy their old bounds. Any additional EXEC
@@ -614,7 +656,7 @@ struct Emitter {
             facts.firstAddress=0;
         }
         masked=true;
-        state.nonemptyExec=false;
+        state.nonemptyExec=proof;
         state.activeZero.reset();
         state.edges={};
         state.ResetVote();
@@ -637,7 +679,9 @@ struct Emitter {
         // EXEC. Save this fact before overwriting an aliased VCC.
         const bool subtract=(kind|1u)==21 && a==126;
         const auto fullWords=state.whenVccFull;
-        DefinePredicate(dst);
+        State::Nonempty proof;
+        if ((kind|1u)==17) proof=NonemptySource(a).Union(NonemptySource(b));
+        DefinePredicate(dst,proof);
         state.wholeMask[dst]=mask;
         if (dst==106) {
             state.vccVote=vote;

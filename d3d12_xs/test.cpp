@@ -6455,9 +6455,13 @@ bool RunWideTableGpuReadback(TestRunState& s)
         setHeaps(list.Get(),1,tables);
         const auto& desc=rootDesc.Desc_1_0;
         const UINT constants=desc.NumParameters-1;
-        if (!omitFirst) setConstant(list.Get(),constants,value,0);
-        for (UINT i=1;i<desc.pParameters[constants].Constants.Num32BitValues;++i)
-            setConstant(list.Get(),constants,3u*i,i);
+        // A projected heap root can finish with a descriptor table.
+        // Never interpret that union member as a constants block.
+        if (desc.pParameters[constants].ParameterType==D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS) {
+            if (!omitFirst) setConstant(list.Get(),constants,value,0);
+            for (UINT i=1;i<desc.pParameters[constants].Constants.Num32BitValues;++i)
+                setConstant(list.Get(),constants,3u*i,i);
+        }
         setTable(list.Get(),0,gpuStart+UINT64{kRewriteSlot+UINT(reverse)}*increment);
         if (constants==2)
             setTable(list.Get(),1,gpuStart+UINT64{kRewriteSlot+(reverse ? 0u : ranges[0].NumDescriptors)}*increment);
@@ -6841,6 +6845,10 @@ bool RunWideTableGpuReadback(TestRunState& s)
                checkPair(DirectStructuredLoad(),canaries[0]+canaries[5],canaries[6]) &&
                checkPair(DirectStructuredLoad(UINT_MAX),canaries[0],0),
                "direct SRV stride, overwritten operands, invalid element and sampler heap")) return false;
+    if (!check(rejectNative(DirectBufferCount(21)) && rejectNative(DirectBufferCount(23)) &&
+               rejectNative(DirectBufferCount(22,0xbf800000)) &&
+               checkPair(DirectBufferCount(),canaries[0],inputDesc.Buffer.NumElements),
+               "direct structured NUM_RECORDS, adjacent fields and pending descriptor")) return false;
     std::puts("PASS: direct heap SRV index and live stride");
     if (!check(createStore(DirectScalarLoad(0xba800241))==DXGI_ERROR_UNSUPPORTED && !pso &&
                createStore(DirectScalarLoad(0xba80f814,0xbf800000))==DXGI_ERROR_UNSUPPORTED && !pso &&
@@ -6907,6 +6915,21 @@ bool RunWideTableGpuReadback(TestRunState& s)
                    rejectNative(NativeSoleOutput(true,0xc0)) && rejectNative(NativeSoleOutput(true,0xe0,false)) &&
                    checkPair(NativeSoleOutput(true,0xe0),20,0x3f000000u),
                    "direct-only output requires SFI0, matching unused ordinal and actual store")) return false;
+        D3D12_DESCRIPTOR_RANGE projected[]{{D3D12_DESCRIPTOR_RANGE_TYPE_SRV,1,8,3,0},
+                                          {D3D12_DESCRIPTOR_RANGE_TYPE_SRV,2,6,0,0}};
+        params[0].DescriptorTable={1,projected};
+        params[1]=params[0];
+        params[1].DescriptorTable={1,projected+1};
+        if (!check(makeRoot() && rejectNative(NativeProjectedHeap(0xdcu)) &&
+                   checkPair(NativeProjectedHeap(),canaries[0],0x3f000000u),
+                   "direct heap projection requires two independent shifted anchors")) return false;
+        projected[1].NumDescriptors=1;
+        if (!check(makeRoot() && rejectNative(NativeProjectedHeap()),
+                   "one shared name cannot project a heap root")) return false;
+        projected[1].NumDescriptors=2;
+        projected[1].RegisterSpace=1;
+        if (!check(makeRoot() && rejectNative(NativeProjectedHeap()),
+                   "reject projected table in a different register space")) return false;
         root=savedRoot;
         rootDesc.Desc_1_0=original;
         std::puts("PASS: physical UAV prefix and direct-only typed heap write without static UAV");
@@ -6917,7 +6940,8 @@ bool RunWideTableGpuReadback(TestRunState& s)
         formatted.Format=format;
         createSRV(titleDeviceVoid,pool.Get(),&formatted,slotHandle(20));
         if (!check(checkPair(DirectFormattedLoad(),canaries[0]+canaries[2],canaries[3]) &&
-                   checkPair(DirectFormattedLoad(2),canaries[0],0),
+                   checkPair(DirectFormattedLoad(2),canaries[0],0) &&
+                   checkPair(DirectBufferCount(),canaries[0],formatted.Buffer.NumElements),
                    "direct typed SRV component bits, numeric class and extent")) return false;
     }
     createSRV(titleDeviceVoid,pool.Get(),&inputDesc,slotHandle(20));
@@ -6927,7 +6951,9 @@ bool RunWideTableGpuReadback(TestRunState& s)
                checkPair(DirectImageLoad(),canaries[0]+1,0),
                "reject pending descriptor and guard non-image slots")) return false;
     createSRV(titleDeviceVoid,input.Get(),&readView,slotHandle(20));
-    if (!check(checkPair(DirectImageLoad(),canaries[0]+8,canaries[132]) &&
+    if (!check(createStore(DirectImageLoad(0xbf8cc07f,0x8f148506,true,true))==DXGI_ERROR_UNSUPPORTED && !pso &&
+               checkPair(DirectImageLoad(0xbf8cc07f,0x8f148506,true),canaries[0]+8,canaries[132]) &&
+               checkPair(DirectImageLoad(),canaries[0]+8,canaries[132]) &&
                checkPair(DirectImageLoad(0xbf8cc07f,0x8f149406),canaries[0]+1,0),
                "dynamic 2D descriptor dimensions, texel, and heap limit")) return false;
     std::puts("PASS: direct 2D SRV, dimension fields, mip query and masked channels");
@@ -6952,6 +6978,12 @@ bool RunWideTableGpuReadback(TestRunState& s)
         return checkPair(shader,canaries[0]&1 ? 0x31578423u : 0x12345678u,
                                canaries[0]&1 ? 0xfcba8213u : 0x89abcdefu);
     };
+    if (!check(rejectNative(NarrowCodeTable(false,1)) &&
+               rejectNative(NarrowCodeTable(false,2)) && rejectNative(NarrowCodeTable(true,1)) &&
+               rejectNative(NarrowCodeTable(false,0,0xbf8c3f71)) &&
+               checkPair(NarrowCodeTable(),0x89abu,0xffff89abu) &&
+               checkPair(NarrowCodeTable(true),0x89u,0xffffff89u),
+               "scalar loop code address, signed and unsigned subwords, alignment, bounds and vmcnt")) return false;
     if (!check(rejectNative(FirstLaneCodeTable(0x01a81681)) &&
                rejectNative(FirstLaneCodeTable(0x01a81680,0xbf800000)) &&
                rejectNative(PrefixCodeTable(10)) && checkTable(FirstLaneCodeTable()) &&

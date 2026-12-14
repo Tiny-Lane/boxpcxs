@@ -4,6 +4,25 @@
 
 namespace pc_compat::test_fixtures {
 
+// Scale a loop counter in s[0:1], add it to GETPC and broadcast the
+// result into v[2:3]. The last iteration reads the top half (or byte)
+// of the last DWORD. Check both extensions with the same sign bit.
+inline std::vector<uint8_t> NarrowCodeTable(bool bytes=false, UINT extra=0, UINT wait=0xbf8c3f70)
+{
+    std::vector<UINT> words{
+        0xf4200606,0xfa000000,0xbf8cc07f,0xbe8a1f00,0x800aff0a,0,0x820b800b,
+        0xbe800380,0xbe810380,
+        bytes ? 0x8f888000u : 0x8f888100u,0x800c0a08,0x820d0b09,0x7e04020c,0x7e06020d,
+        (bytes ? 0xdc208000u : 0xdc288000u)|extra,0x007d0002,
+        bytes ? 0xdc248000u : 0xdc2c8000u,0x017d0002,wait,
+        0x81008100,bytes ? 0xbf068800u : 0xbf068400u,0xbf84fff3,
+        0xe0740000,0x80040000
+    };
+    words[5]=4u*(UINT(words.size())+3-4);
+    words.insert(words.end(),{0xbf810000,0xbf810000,2,0x12345678,0x89abcdef});
+    return TwoTableProgram(words);
+}
+
 // READFIRSTLANE broadcasts the two halves of the vector address to
 // s2:s3. Both the carry chain and the scalar wait must survive.
 inline std::vector<uint8_t> FirstLaneCodeTable(UINT high=0x01a81680, UINT wait=0xbf8cc07f)
@@ -124,6 +143,17 @@ inline std::vector<uint8_t> NativeD16StorePrefix(bool missingHigh=false)
         0x7e000281,0x7e0802ff,0x3c003800,0xe21c2000,0x80040400,0xbf810000
     };
     return PackNativeBufferPair(words,4,3,10,false,true);
+}
+
+// A dynamic SRV in s[20:23] supplies its extent through the third
+// DWORD. V_CNDMASK chooses that numeric word, never a guest VA.
+inline std::vector<uint8_t> DirectBufferCount(UINT word=22, UINT wait=0xbf8cc07f)
+{
+    return TwoTableProgram({
+        0xf4200606,0xfa000000,0xbe880307,0x8f148506,0xf4080504,0x28000000,wait,
+        0x7e000218,0x7d840100,0xd5010001,128u|(word<<9)|(106u<<18),
+        0xe0740000,0x80040000
+    },9,1,0,0,5);
 }
 
 // S_CSELECT consumes the complete descriptor DWORD, then V_MOV reads

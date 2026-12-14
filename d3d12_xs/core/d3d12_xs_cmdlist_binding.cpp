@@ -542,7 +542,7 @@ bool binding_detail::MatchesNativeViews(
             if (view.scalarUintUav || view.atomic64) {
                 // SM 6.6 represents one uint64_t texel with two UINT words.
                 const auto format=view.atomic64 ? DXGI_FORMAT_R32G32_UINT : DXGI_FORMAT_R32_UINT;
-                if (desc.ViewDimension!=D3D12_UAV_DIMENSION_TEXTURE2D || desc.Format!=format)
+                if (desc.ViewDimension!=dim || desc.Format!=format)
                     return mismatch(view.atomic64 ? "image-uint64-atomic" : "image-uint-atomic");
                 continue;
             }

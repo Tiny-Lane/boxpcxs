@@ -30,6 +30,24 @@ void AppendHeapHelpers(const ImageProgram& out, std::string& source, UINT space)
         "bool isRawBuffer(uint o){if((o&31u)||(o>>5)>=directCount())return false;"
         "uint stride=heapStrides.Load((o>>5)*4u);"
         "return stride==1u||(stride>=4u&&stride<=2048u&&(stride&3u)==0u);}\n";
+    if (out.directBufferCount) {
+        // Match the live SRV's extent. RAW uses byte records, structured
+        // views are projected as RAW with the original stride, and typed
+        // views already report an element count. Reject stale heap tags
+        // before creating a handle of the wrong class.
+        source+="uint measureBuffer(uint o){uint slot=o>>5,n;"
+            "[branch]if(!(o&31u)&&slot<directCount()){uint tag=heapStrides.Load(slot*4u);"
+            "[branch]if(isRawBuffer(o)){ByteAddressBuffer raw=ResourceDescriptorHeap["
+            "NonUniformResourceIndex(slot)];raw.GetDimensions(n);if(n%tag==0u)return n/tag;}"
+            "[branch]if((tag&"+Bits(stride_layout::typedSrv|stride_layout::typedUav)+
+            ")=="+Bits(stride_layout::typedSrv)+"){";
+        for (const auto& [numeric,type] : {std::pair{0u,"float"}, {2u,"uint"}, {3u,"int"}})
+            source+="[branch]if((tag>>30)=="+Bits(numeric)+"){Buffer<"+type+
+                "4> t=ResourceDescriptorHeap[NonUniformResourceIndex(slot)];"
+                "t.GetDimensions(n);return n;}";
+        source+="}}uint prev;registerFaults.InterlockedCompareExchange(0u,0u,"
+                "0xf4000000u|(slot&0xffffffu),prev);return 0u;}\n";
+    }
     if (out.directTypedRead) {
         // Do not create a handle for another view class, even transiently.
         // Preserve the actual SRV component mapping and reinterpret each

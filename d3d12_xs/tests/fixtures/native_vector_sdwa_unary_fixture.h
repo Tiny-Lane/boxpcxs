@@ -7,6 +7,48 @@ namespace pc_compat::test_fixtures {
 template<class Reject, class CheckPair>
 bool CheckNativeSdwaUnary(const Reject& reject, const CheckPair& checkPair, UINT canary)
 {
+    // Save the table base in two lanes, overwrite both SGPRs and
+    // restore to a different pair before issuing a real descriptor load.
+    const auto tableSpill=[](UINT high) {
+        return TwoTableProgram({
+            0xd7610002,0x00010004,0xd7610002,0x00010200u|high,
+            0xbe840380,0xbe850381,0xd7600018,0x00010102,0xd7600019,0x00010302,
+            0xf408060c,0xfa000000,0xbf8cc07f,0xf420050c,0xfa000000,0xbf8cc07f,
+            0x7da40080,0x7e000214,0x7e020206,0xe0740000,0x80040000
+        },9,32,0,0,0,1,6,true);
+    };
+    if (!checkPair(tableSpill(5),canary,20) || !reject(tableSpill(6))) return false;
+
+    // 1.0 + 2^-52 cannot survive a float intermediate. The literal
+    // occupies the high half and the result aliases the paired source.
+    const auto doubleAdd=[](UINT src) {
+        return TwoTableProgram({
+            0xf4200506,0xfa000000,0xbf8cc07f,0x7e000280,0x7e0202ff,0x3ff00000,
+            0xd5640000,src|(255u<<9),0x3cb00000,0xe0740000,0x80040000
+        },9,1,0,0,0,1,6,true);
+    };
+    if (!checkPair(doubleAdd(256),1,0x3ff00000u) ||
+        !reject(doubleAdd(257)) || !reject(doubleAdd(511))) return false;
+    // The root word is 20. Convert to binary64, multiply by -0.5 and
+    // narrow the pair with ABS into its own high word.
+    if (!checkPair(TwoTableProgram({
+        0xf4200506,0xfa000000,0xbf8cc07f,0x7e002c06,
+        0xd5650000,256u|(241u<<9),0xd58f0101,256u,0xe0740000,0x80040000
+    },9,1,0,0,0,1,6,true),0,0x41200000u)) return false;
+    // A packed operation writes two results using independent OP_SEL
+    // fields. The source high half is negative and the count wraps to 4.
+    const auto packed=[](UINT op, UINT extra=0) {
+        return TwoTableProgram({
+            0xf4200506,0xfa000000,0xbf8cc07f,0x7e020214,
+            0x7e0002ff,0x80017ffe,op,148u|(256u<<9)|extra,0xe0740000,0x80040000
+        },9,1,0,0,0,1,6,true);
+    };
+    if (!checkPair(packed(0xcc040000,1u<<28),0x0010ffe0u,canary) ||
+        !checkPair(packed(0xcc050000,1u<<28),0x080007ffu,canary) ||
+        !checkPair(packed(0xcc060000,1u<<28),0xf80007ffu,canary) ||
+        !checkPair(packed(0xcc071000),0x7ffe0014u,canary) ||
+        !checkPair(packed(0xcc0c1000),0x7ffe8001u,canary) ||
+        !reject(packed(0xcc058000)) || !reject(packed(0xcc050000,1u<<29))) return false;
     // V_BFM_B32 aliases the width source. Both counts wrap at bit 5.
     const auto field=[](UINT width,UINT shift,UINT extra=0) {
         return TwoTableProgram({

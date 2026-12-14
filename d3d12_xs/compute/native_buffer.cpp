@@ -269,7 +269,8 @@ bool Emitter::ScalarLoad(UINT op)
     return true;
 }
 
-// GLOBAL_LOAD_DWORD[X2/X3/X4] with a VGPR pair and no scalar base.
+// GLOBAL_LOAD_{U/S}{BYTE/SHORT} and GLOBAL_LOAD_DWORD[X2/X3/X4]
+// with a VGPR pair and no scalar base.
 // Only an address derived from GETPC can name this array. Do not treat
 // guest VA loads, the end marker or alignment padding as table data.
 bool Emitter::GlobalCodeLoad(UINT op)
@@ -277,9 +278,13 @@ bool Emitter::GlobalCodeLoad(UINT op)
     const auto& codeFacts=state.codeFacts;
     const UINT arg=Next(),addr=arg&255,dst=arg>>24;
     constexpr UINT widths[]{1,2,4,3};
-    const UINT width=widths[(op>>18)&3];
+    const UINT kind=(op>>18)&7;
+    const bool narrow=kind<4;
+    const UINT width=narrow ? 1 : widths[kind-4];
+    const UINT bytes=narrow ? (kind<2 ? 1u : 2u) : 4*width;
+    const UINT alignment=narrow ? bytes : 4u;
     const int displacement=int((op&4095)^2048)-2048;
-    if (!codeFacts || !schedule.tableStart || (op&~0x000c0fffu)!=0xdc308000 ||
+    if (!codeFacts || !schedule.tableStart || (op&~0x001c0fffu)!=0xdc208000 ||
         (arg&0x00ffff00)!=0x007d0000 || addr==255 || dst+width>256) return false;
     const auto lo=codeFacts->v[addr],hi=codeFacts->v[addr+1];
     const auto first=schedule.tableStart;
@@ -287,8 +292,8 @@ bool Emitter::GlobalCodeLoad(UINT op)
     if (lo.base==UINT_MAX || hi.base!=UINT_MAX || hi.bits ||
         !ReadPod(program.code,(first-1)*4,words) || words>4096) return false;
     const auto bias=int64_t{lo.base}+displacement-static_cast<int64_t>(first*4);
-    if (bias<0 || (bias&3) || (lo.bits&3) ||
-        bias+lo.Upper()+4*width>int64_t{words}*4) return false;
+    if (bias<0 || ((bias|lo.bits)&(alignment-1)) ||
+        bias+lo.Upper()+bytes>int64_t{words}*4) return false;
     for (UINT i=0;i<width;++i) if (state.PendingVector(dst+i)) return false;
     const auto low=Read(256+addr,0);
     Read(257+addr,0);
@@ -301,13 +306,23 @@ bool Emitter::GlobalCodeLoad(UINT op)
     // The proof applies to active lanes. Inactive address VGPRs may
     // retain arbitrary older values, so guard the table access itself.
     if (masked) body+="if(active){\n";
-    body+="uint "+name+"Index=("+low+"-"+Bits(UINT(first*4)-UINT(displacement))+")>>2;"+
-        type+" "+name+"="+type+"(";
-    for (UINT i=0;i<width;++i) {
-        if (i) body+=",";
-        body+="codeWords["+name+"Index+"+Bits(i)+"]";
+    const auto relative="("+low+"-"+Bits(UINT(first*4)-UINT(displacement))+")";
+    if (narrow) {
+        // The alignment proof keeps the little-endian field inside a
+        // single DWORD. Extend after moving its sign bit into bit 31.
+        const auto shift=Bits(32-bytes*8);
+        body+="uint "+name+"Offset="+relative+";uint "+name+"=codeWords["+
+              name+"Offset>>2]>>(("+name+"Offset&3u)*8u);";
+        if (kind&1) body+=name+"=asuint(asint("+name+"<<"+shift+")>>"+shift+");\n";
+        else body+=name+"&="+Bits((1u<<(bytes*8))-1)+";\n";
+    } else {
+        body+="uint "+name+"Index="+relative+">>2;"+type+" "+name+"="+type+"(";
+        for (UINT i=0;i<width;++i) {
+            if (i) body+=",";
+            body+="codeWords["+name+"Index+"+Bits(i)+"]";
+        }
+        body+=");\n";
     }
-    body+=");\n";
     PublishLoad(dst,width,name);
     if (masked) body+="}\n";
     return true;

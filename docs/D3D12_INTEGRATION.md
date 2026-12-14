@@ -341,7 +341,9 @@ and the comparison from the second. Only the optional returned word
 becomes pending. The GPU test checks both a match and a mismatch.
 It snapshots addresses before writing aliased destinations. Scalar loads add
 a signed 21-bit displacement to a scalar register. Scalar waits are
-tracked per destination. For two ordered vector loads, vmcnt(1) retires
+tracked per destination. A pending scalar word cannot be overwritten
+by arithmetic or a predicate, even if a later wait precedes the read.
+For two ordered vector loads, vmcnt(1) retires
 only the older result. A full wait retires both. The [instruction length
 decoder](../d3d12_xs/compute/native_control_flow.h) accounts for literal
 words, DPP, SDWA and extra MIMG address words before identifying edges.
@@ -357,8 +359,10 @@ emitter cross-checks how many words it consumed for each instruction.
 Vector GLOBAL loads use the original counted table only when the guest
 PC base, high word, carry, alignment and the full range of lane offsets
 are proven. Address facts expire at branches, joins and EXEC changes.
-The destination can overlap the address pair. A load of up to four
-words advances the VM counter once.
+The destination can overlap the address pair. Byte and aligned halfword
+loads extract a little-endian field and extend its sign only for signed
+operations. Each load advances the VM counter once, including a load
+of up to four words.
 Integer CMP and CMPX read both halves of 64-bit operands through the same
 pending-load checks. Only the high halves use signed ordering for I64.
 SDWA can select and extend either operand of a 32-bit integer comparison.
@@ -384,7 +388,10 @@ updated value even if an earlier read cached a snapshot of the VGPR.
 Mask pairs saved this way are reconstructed from the two membership
 words before a join with a path that retained the predicate. CNDMASK
 can also select a bit directly from restored numeric words. Wave64
-requires an aligned pair with both halves ready. Masked compute register
+requires an aligned pair with both halves ready. Replacing one half with
+a numeric DWORD preserves the other half for individual scalar reads.
+Reusing a saved EXEC as evidence of active lanes requires agreement on
+every incoming edge, including the loop latch. Masked compute register
 updates use HLSL select to retain inactive lane values without adding
 a branch for each ALU operation. LDS reads, atomics and stores keep
 their access predicates. Scalar
@@ -393,6 +400,9 @@ V_FLOOR_F32 applies source modifiers before rounding and output scaling afterwar
 Code-relative scalar loads validate the entire range before replacing
 aliased SGPRs. A sparse VGPR can hold both numeric lanes and descriptor
 identities. Reads require an exact lane and a reaching definition.
+A direct texture descriptor can be restored from fixed lanes only when
+all eight components trace to the same completed scalar load. The saved
+index and projected dimensions survive reuse of the original SGPRs.
 Every loop-carried identity must hold at the back edge. Conditional
 scratch writes cannot initialize a lane at the next loop entry.
 For renamed root constants, require matching slot, space and word count,

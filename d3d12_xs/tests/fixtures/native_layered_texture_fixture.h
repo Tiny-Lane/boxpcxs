@@ -73,11 +73,11 @@ bool CheckJoinedSamplers(const Create& create, const Readback& readback, const R
 // The descriptors occupy ordinals 0 and 2. The single group is 4x4x4,
 // so the source and destination both need three address registers.
 inline std::vector<uint8_t> VolumeLoadShader(UINT shape=4, UINT load=0xf0001f10,
-                                              UINT tail=0x7e000000)
+                                              UINT tail=0x7e000000, UINT write=0xf0201f10)
 {
     const uint32_t words[]{
         0xbe850380,0xf40c0202,0xfa000000,0xf40c0402,0xfa000040,0xbf8cc07f,
-        load,0x00020400,tail,0xbf8c3f70,0xf0201f10,0x00040400,0xbf810000
+        load,0x00020400,tail,0xbf8c3f70,write,0x00040400,0xbf810000
     };
     return TwoViewShader(words,4,true,false,true,shape);
 }
@@ -226,13 +226,17 @@ inline std::vector<uint8_t> LayerExtentShader()
 
 // Read the existing DWORD from a UAV before the store establishes its
 // integer type. Include both the SRV and a forced low bit in the result.
-inline std::vector<uint8_t> PackedLayerShader(UINT mask=1)
+// Optionally add one to that texel using a separate NSA Y/Z pair after
+// the full store retires. Every invocation owns a distinct texel.
+inline std::vector<uint8_t> PackedLayerShader(UINT mask=1, UINT atomicTail=0)
 {
+    constexpr UINT nop=0xbf800000;
     const uint32_t words[]{
         0xbe850380,0xf40c0202,0xfa000000,0xf40c0402,0xfa000040,0xbf8cc07f,
         0xf0001028u|(mask<<8),0x00040400,0xf0001128,0x00020800,0xbf8c3f70,
         0x38080908,0x38080881,0x7e0a0304,0x7e0c0304,0x7e0e0304,
-        0xf0201f28,0x00040400,0xbf810000
+        0xf0201f28,0x00040400,atomicTail ? 0xbbfd0000u : nop,atomicTail ? 0x7e080281u : nop,
+        atomicTail ? 0xf044112au : nop,atomicTail ? 0x00040400u : nop,atomicTail ? atomicTail : nop,0xbf810000
     };
     return TwoViewShader(words,4,true,false,true,7);
 }
@@ -246,6 +250,8 @@ bool CheckNativeLayeredTexture(ID3D12Device* device, CommandQueueFixture& copy,
     // undefined LOD registers, multi-channel gathers and excess A16 addresses.
     if (create(VolumeLoadShader(7))!=DXGI_ERROR_UNSUPPORTED ||
         create(VolumeLoadShader(4,0xf0001f12,0x010201))!=DXGI_ERROR_UNSUPPORTED ||
+        create(PackedLayerShader(1,0x00010201))!=DXGI_ERROR_UNSUPPORTED ||
+        create(PackedLayerShader(3,0x00000201))!=DXGI_ERROR_UNSUPPORTED ||
         create(ArrayA16LoadShader(0xf0001f2a,0x106))!=DXGI_ERROR_UNSUPPORTED || // NSA padding
         create(ArrayA16LoadShader(0xf0001f2a,7))!=DXGI_ERROR_UNSUPPORTED || // missing slice
         create(ArrayA16LoadShader(0xf0041f2a))!=DXGI_ERROR_UNSUPPORTED || // packed mip
@@ -333,10 +339,10 @@ bool CheckNativeLayeredTexture(ID3D12Device* device, CommandQueueFixture& copy,
     cubeSrv.TextureCube={0,2,0.f};
     lineSrv.ViewDimension=D3D12_SRV_DIMENSION_TEXTURE1D;
     lineSrv.Texture1D={0,1,0.f};
-    enum class Source { Array, Line, Cube, Gather, Half, Dimensions, Packed, WrongLine, WrongArray };
+    enum class Source { Array, Line, Cube, Gather, Half, Dimensions, Packed, Atomic, WrongLine, WrongArray };
     const auto verify=[&](UINT mask, bool transpose=false, UINT mip=1, Source source=Source::Array) {
         const bool array=mask!=0;
-        const bool packed=source==Source::Packed;
+        const bool packed=source==Source::Packed || source==Source::Atomic;
         const bool linear=source==Source::Line || source==Source::WrongLine;
         auto* output=packed ? integerArray.Get() : array ? arrayOut.Get() : volumeOut.Get();
         auto* input=linear ? line.Get() : array ? arrayIn.Get() : volume;
@@ -363,8 +369,9 @@ bool CheckNativeLayeredTexture(ID3D12Device* device, CommandQueueFixture& copy,
                 const UINT row=384*(z+1)+64*y;
                 const UINT bits=std::bit_cast<UINT>(seed[row+x])|std::bit_cast<UINT>(seed[row+4*x])|1u;
                 const UINT actual=static_cast<const UINT*>(mapped)[256*z+64*y+x];
-                if (exact && bits!=actual) {
-                    std::printf("FAIL: packed layer (%u,%u,%u) expected %08x got %08x\n",x,y,z,bits,actual);
+                const UINT expected=bits+UINT(source==Source::Atomic);
+                if (exact && expected!=actual) {
+                    std::printf("FAIL: packed layer (%u,%u,%u) expected %08x got %08x\n",x,y,z,expected,actual);
                     exact=false;
                 }
                 continue;
@@ -447,7 +454,12 @@ bool CheckNativeLayeredTexture(ID3D12Device* device, CommandQueueFixture& copy,
            SUCCEEDED(create(LayerExtentShader())) && verify(15,false,0,Source::Dimensions) &&
            SUCCEEDED(create(PackedLayerShader(3))) && record(arrayIn.Get(),as,integerArray.Get(),intUav)==E_NOTIMPL &&
            SUCCEEDED(create(PackedLayerShader())) && record(arrayIn.Get(),as,arrayOut.Get(),au)==E_NOTIMPL &&
-           verify(15,false,0,Source::Packed);
+           verify(15,false,0,Source::Packed) &&
+           SUCCEEDED(create(VolumeLoadShader(4,0xf0001f10,0x7e000000,0xf0441110))) &&
+           record(volume,vs,integerArray.Get(),intUav)==E_NOTIMPL &&
+           SUCCEEDED(create(PackedLayerShader(1,0x00000201))) &&
+           record(arrayIn.Get(),as,arrayOut.Get(),au)==E_NOTIMPL &&
+           verify(15,false,0,Source::Atomic);
 }
 
 } // namespace pc_compat::test_fixtures

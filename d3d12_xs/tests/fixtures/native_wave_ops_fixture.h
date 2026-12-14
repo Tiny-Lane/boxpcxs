@@ -409,15 +409,34 @@ bool CheckNativeWaveOps(const Reject& reject, const CheckPair& checkPair, UINT c
     // A replacement VGPR, a different comparison or a pending load
     // cannot establish that proof, even for a one-thread group.
     const auto guardedLoad=[](bool wave32, bool bypass, UINT change=0xbf800000,
-                              UINT compare=0x7d8404c1, UINT wait=0xbf8cc07f, UINT lateWait=0xbf800000) {
-        return TwoTableProgram({
-            0x7e040280,0x7e020285,bypass ? 0x7d840080u : 0x7d840081u,0xbf870004,
+                              UINT compare=0x7d8404c1, UINT wait=0xbf8cc07f, UINT lateWait=0xbf800000,
+                              UINT clobber=0) {
+        std::vector<UINT> words;
+        // On the first iteration save EXEC, clear it, then restore it
+        // before the latch. Clobbering the save lets the next iteration
+        // reach the VCCZ exit empty. SCC on the bypass proves no lanes.
+        if (clobber) words={
+            0x7e060280,0x4a060681,0x7d840681,0xbf860004,
+            wave32 ? 0xbe883c80u : 0xbe882480u,clobber,
+            wave32 ? 0xbefe0308u : 0xbefe0408u,0xbf82fff9
+        };
+        words.insert(words.end(),{
+            0x7e040280,0x7e020285,
+            clobber ? (bypass ? 0xbf069406u : 0xbf068106u) : (bypass ? 0x7d840080u : 0x7d840081u),
+            clobber ? 0xbf850004u : 0xbf870004u,
             0xf4200506,0xfa000000,wait,0x7e0402c1,
             change,compare,wave32 ? 0x8a6a6a7eu : 0x8aea6a7eu,0xbf870003,
             lateWait,0x7e000214,0x7e020286,0xe0740000,0x80040000
-        },9,1,0,0,0,1,6,wave32);
+        });
+        return TwoTableProgram(words,9,1,0,0,0,1,6,wave32);
     };
-    if (!checkPair(guardedLoad(true,false),canary,6) ||
+    const auto loopLoad=[&](bool wave32,bool bypass,UINT clobber) {
+        return guardedLoad(wave32,bypass,0xbf800000,0x7d8404c1,0xbf8cc07f,0xbf800000,clobber);
+    };
+    if (!checkPair(loopLoad(true,false,0xbf800000),canary,6) ||
+        !checkPair(loopLoad(false,true,0xbf800000),0,5) ||
+        !reject(loopLoad(true,true,0xbe88037e)) || !reject(loopLoad(false,true,0xbe88047e)) ||
+        !checkPair(guardedLoad(true,false),canary,6) ||
         !checkPair(guardedLoad(false,true),0,5) ||
         !checkPair(guardedLoad(false,false,0xbf800000,0x7d8404c1,0xbf800000,0xbf8cc07f),canary,6) ||
         !reject(guardedLoad(true,true,0x7e0402c1)) ||
@@ -514,6 +533,56 @@ bool CheckNativeWaveOps(const Reject& reject, const CheckPair& checkPair, UINT c
     };
     if (!reject(ranks(0xd7650102)) ||
         !checkPair(ranks(0xd7650002),canary+62u,canary+33u)) return false;
+
+    // v0 < 34 gives s[22:23] = {~0,3}. READLANE replaces just one
+    // DWORD with 5. Lane 63's rank must agree with the pair's popcount
+    // since bit 63 is clear. A missing or pending half stays unreadable.
+    const auto splitRank=[](UINT overwrite, UINT compare=0xd4c10016, bool pending=false) {
+        std::vector<UINT> words{
+            0xf4200506,0xfa000000,0xbf8cc07f,compare,256u|(162u<<9),
+            overwrite,256u|(133u<<9)
+        };
+        if (pending) words.insert(words.end(),{0xf42005c6,0xfa000000});
+        words.insert(words.end(),{
+            0xd7650002,22u|(128u<<9),0xd7660002,23u|(258u<<9),
+            0xd7600018,258u|(191u<<9),0xbe991016,
+            0x7da40080,0x7e000218,0x4a000014,0x7e020219,0xe0740000,0x80040000
+        });
+        return TwoTableProgram(words,9,64,0,0,0,1,6,false);
+    };
+    if (!checkPair(splitRank(0xd7600016),canary+4u,4u) ||
+        !checkPair(splitRank(0xd7600017),canary+34u,34u) ||
+        !reject(splitRank(0xd7600016,0xd4c1001a)) ||
+        !reject(splitRank(0xd7600016,0xd4c10016,true))) return false;
+
+    // A load still owns s23 until LGKM retires it. Both a compare and a
+    // carry-out write the full s[22:23] pair before its population count.
+    const auto maskHazard=[](UINT op,bool waitFirst) {
+        return TwoTableProgram({
+            0xf4200506,0xfa000000,0xf42005c6,0xfa000000,
+            waitFirst ? 0xbf8cc07fu : 0xbf800000u,op,256u|(193u<<9),
+            0xbf8cc07f,0xbe991016,0x7da40080,
+            0x7e000214,0x7e020219,0xe0740000,0x80040000
+        },9,64);
+    };
+    // v0 < UINT_MAX is true on all lanes. v0 + UINT_MAX carries on
+    // all but lane zero. A wait after either write is too late.
+    if (!checkPair(maskHazard(0xd4c10016,true),canary,64u) ||
+        !checkPair(maskHazard(0xd70f1602,true),canary,63u) ||
+        !reject(maskHazard(0xd4c10016,false)) ||
+        !reject(maskHazard(0xd70f1602,false))) return false;
+    // The same ownership rule applies to plain SALU writes. Each
+    // instruction sets s23 to one without reading the pending value.
+    for (UINT write : {0xbe970381u,0xb0170001u,0x81178081u}) {
+        const auto replace=[&](bool waitFirst) {
+            return TwoTableProgram({
+                0xf4200506,0xfa000000,0xf42005c6,0xfa000000,
+                waitFirst ? 0xbf8cc07fu : 0xbf800000u,write,
+                0xbf8cc07f,0x7e000214,0x7e020217,0xe0740000,0x80040000
+            });
+        };
+        if (!checkPair(replace(true),canary,1) || !reject(replace(false))) return false;
+    }
 
     // MOV_B64 copies zero and an independent wave32 ballot to s[28:29].
     // Its first set bit is 63. Copying that same pair to VCC drops the

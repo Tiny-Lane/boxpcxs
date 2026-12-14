@@ -98,6 +98,17 @@ WordPair ReadPair(Emitter& e, UINT src, UINT literal)
     return {Emitter::Bits(UINT(wide)),Emitter::Bits(UINT(wide>>32))};
 }
 
+// Floating literals occupy the high DWORD on GFX10. In contrast to
+// integer pair operations, ABS and NEG apply only to the sign bit there.
+std::string DoubleOperand(Emitter& e,UINT src,UINT literal,bool absolute,bool negate)
+{
+    const auto pair=src==255 ? WordPair{"0u",Emitter::Bits(literal)} : ReadPair(e,src,literal);
+    auto high=pair.hi;
+    if (absolute) high="("+high+"&0x7fffffffu)";
+    if (negate) high="("+high+"^0x80000000u)";
+    return "asdouble("+pair.lo+","+high+")";
+}
+
 // Compare register pairs without requiring host Int64ShaderOps. For
 // equal high halves the low halves are unsigned even for a signed test.
 std::string ComparePair(const WordPair& a, const WordPair& b, UINT rel, bool sign)
@@ -513,12 +524,13 @@ bool HalfAlu(Emitter& e, UINT op, UINT arg, UINT kind, UINT dst, UINT count, boo
     return e.valid;
 }
 
-bool PackedFloat(Emitter& e, UINT op)
+bool PackedAlu(Emitter& e, UINT op)
 {
     const UINT kind=op>>16, dst=op&255;
     const bool mixed=kind>=0xcc20 && kind<=0xcc22;
-    if (!mixed && (kind<0xcc0e || kind>0xcc12)) return false;
-    const UINT fields=e.Next(), count=mixed || kind==0xcc0e ? 3 : 2;
+    const bool integer=kind>=0xcc00 && kind<=0xcc0d;
+    if (!mixed && !integer && (kind<0xcc0e || kind>0xcc12)) return false;
+    const UINT fields=e.Next(), count=mixed || kind==0xcc0e || kind==0xcc00 || kind==0xcc09 ? 3 : 2;
     const UINT low=(op>>11)&7, high=((fields>>27)&3)|((op>>12)&4);
     const UINT negLo=fields>>29, negHi=(op>>8)&7;
     if (count==2 && (((fields>>18)&511) || ((negLo|negHi|low)&4))) return false;
@@ -529,6 +541,34 @@ bool PackedFloat(Emitter& e, UINT op)
         if (reg==255 && !literal) literal=e.Next();
         words[i]=mixed && !(high&(1u<<i)) ? e.Read(reg,literal.value_or(0)) :
                                              HalfOperand(e,reg,literal.value_or(0));
+    }
+    if (integer) {
+        // Both destinations select each input half independently. Keep
+        // modulo arithmetic unsigned, sign-extending only for ASHR and
+        // signed comparisons. A packed shift masks each count to 4 bits.
+        if (negLo || negHi || (op&0x8000)) return false;
+        const auto evaluate=[&](UINT selectors) {
+            const auto part=[&](UINT i) {
+                return "("+words[i]+((selectors&(1u<<i)) ? ">>16)" : "&65535u)");
+            };
+            const auto x=part(0), y=part(1);
+            const auto sign=[](const std::string& v) { return "(asint("+v+"<<16)>>16)"; };
+            switch (kind) {
+            case 0xcc00: case 0xcc09: return x+"*"+y+"+"+part(2);
+            case 0xcc01: return x+"*"+y;
+            case 0xcc02: case 0xcc0a: return x+"+"+y;
+            case 0xcc03: case 0xcc0b: return x+"-"+y;
+            case 0xcc04: return y+"<<("+x+"&15u)";
+            case 0xcc05: return y+">>("+x+"&15u)";
+            case 0xcc06: return "asuint("+sign(y)+">>("+x+"&15u))";
+            case 0xcc07: return "asuint(max("+sign(x)+","+sign(y)+"))";
+            case 0xcc08: return "asuint(min("+sign(x)+","+sign(y)+"))";
+            case 0xcc0c: return "max("+x+","+y+")";
+            default: return "min("+x+","+y+")";
+            }
+        };
+        e.Put(dst,"(("+evaluate(low)+")&65535u)|(("+evaluate(high)+")<<16)",true);
+        return e.valid;
     }
     // Packed operations choose and negate each source separately for
     // each result. MIX uses OP_SEL_HI for widths and NEG_HI for ABS.
@@ -573,7 +613,7 @@ bool Emitter::Vector(UINT op)
     // DefineVector and DefinePredicate detach a shared predecessor before
     // publishing a result. Follow the current state's pointer after Put.
     const auto& codeFacts=state.codeFacts;
-    if (op>>26==0x33) return PackedFloat(*this,op);
+    if (op>>26==0x33) return PackedAlu(*this,op);
     const bool extended = (op>>26)==0x35;
     const UINT tag = op>>25;
     const bool unary = tag==63, compare = tag==62;
@@ -611,6 +651,17 @@ bool Emitter::Vector(UINT op)
         body+="}\n";
         return valid;
     }
+    // A descriptor table or heap base is a symbolic address. Its
+    // identity survives a lane round-trip, but its low word can never
+    // be consumed as an integer. Dynamic descriptors need their offsets.
+    const auto tableBase=[](int tag) {
+        return tag<=Table || tag==ResourceHeap || tag==SamplerHeap;
+    };
+    const auto symbolic=[&](int tag) { return (tag>=0 && tag<HeapBuffer) || tableBase(tag); };
+    // Incomplete lane restores must remain outside every public SGPR
+    // class. The issue position and component identify a single load
+    // only when no loop can revisit it.
+    constexpr int imageSpill=DynamicSampler+4;
     if (kind==0x361) {
         // V_WRITELANE_B32 is a scalar operation. It can save an SGPR
         // in the inactive half of a guest wave. Like LARP's general lane
@@ -619,7 +670,7 @@ bool Emitter::Vector(UINT op)
         if ((op&0xff00) || a>=128 || (arg>>18) || !native_shader::InlineBits(b,lane) ||
             lane>=waveSize || threads%waveSize || state.PendingVector(dst)) return false;
         const UINT key=dst*64+lane;
-        if (a<106 && state.s[a]>=0 && state.s[a]<HeapBuffer) {
+        if (a<106 && symbolic(state.s[a])) {
             // Save the table component identity, not its SGPR number.
             // A reload of the same SGPR must not change a saved word.
             if (state.pendingScalar[a]) return false;
@@ -636,11 +687,40 @@ bool Emitter::Vector(UINT op)
         // Raster stages have no fixed mapping from guest lanes to host
         // invocations. A static descriptor spill above needs no lane op.
         if (graphicsStage) return false;
-        const auto value=ScalarWord(a);
+        std::string value;
+        int imageWord=Unknown;
+        if (a<106 && (state.s[a]==int(HeapTexture+a) || state.s[a]==int(HeapTextureTail+a))) {
+            const bool tail=state.s[a]==int(HeapTextureTail+a);
+            if ((tail && a<4) || !loops.empty() || expandedWords) return false;
+            const UINT base=(a&~3u)-(tail ? 4u : 0u), component=a-base;
+            const size_t issue=state.descriptorDefined[a];
+            UINT load=0;
+            // Merged descriptors can carry the earlier edge's stamp.
+            // Require the original S_LOAD_DWORDX8 in this very block.
+            if (issue<blockStart+2 || issue>size_t((INT_MAX-imageSpill-7)/8) ||
+                !ReadPod(code,(issue-2)*4,load) || (load&0xfffc0000u)!=0xf40c0000u ||
+                ((load>>6)&127)!=base || !HeapImage(base)) return false;
+            for (UINT i=0;i<8;++i) if (state.descriptorDefined[base+i]!=issue) return false;
+            imageWord=imageSpill+int(issue)*8+int(component);
+            // Snapshot the selector and the exact dimension projection
+            // before the source SGPRs or heapOffset slot can be reused.
+            value=component && component<4 ? S(a) : "heapOffset["+to_string(base/4)+"]";
+        } else value=ScalarWord(a);
         if (!valid) return false;
         // Data proves that this particular lane holds a runtime word.
         // Keep the write itself here, before the SGPR can be reused.
-        if (!state.v[dst]) state.EditSpills()[key]=Data;
+        if (imageWord!=Unknown) {
+            auto& words=state.EditSpills();
+            if (state.v[dst] && !masked)
+                for (UINT i=0;i<waveSize;++i) words[dst*64+i]=Data;
+            words[key]=imageWord;
+        } else if (!state.v[dst]) {
+            // A zero high DWORD of a table address is also a numeric
+            // word. Preserve its value through the actual lane transfer.
+            const bool tableHigh=a<106 && (a&1) && state.s[a]==Zero && tableBase(state.s[a-1]);
+            if (tableHigh) RequireIdentity(a-1,2);
+            state.EditSpills()[key]=tableHigh ? Zero : Data;
+        }
         body+="if((lane&"+Bits(waveSize-1)+")=="+Bits(lane)+")"+V(dst)+"="+value+";\n";
         DefineVector(dst,false,true);
         return valid;
@@ -651,14 +731,20 @@ bool Emitter::Vector(UINT op)
         if ((op&0xff00) || dst>=106 || state.pendingScalar[dst] || a<256 || (arg>>18) ||
             (!dynamic && (!native_shader::InlineBits(b,lane) || lane>=waveSize))) return false;
         const bool sparse=state.HasSpill(a-256);
+        bool knownZero=false;
+        int imageWord=Unknown;
         if (sparse) {
             // A dynamic selection could mix views or even data and
             // descriptors. Only restore an unambiguous static word.
             if (dynamic || state.PendingVector(a-256)) return false;
             const auto it=state.spills->find((a-256)*64+lane);
             if (it==state.spills->end()) return false;
-            if (it->second!=Data) {
-                if (it->second<0 || it->second>=HeapBuffer) return false;
+            knownZero=it->second==Zero;
+            if (it->second>=imageSpill) {
+                if (!loops.empty() || expandedWords) return false;
+                imageWord=it->second;
+            } else if (it->second!=Data && !knownZero) {
+                if (!symbolic(it->second)) return false;
                 state.s[dst]=it->second;
                 state.descriptorDefined[dst]=pc;
                 return true;
@@ -692,8 +778,27 @@ bool Emitter::Vector(UINT op)
             body+="uint "+word+"=pickWord("+source+",lane,"+index+");\n";
             BeginBlock(pc-2);
         }
-        state.s[dst]=Data;
         body += S(dst)+"="+word+";\n";
+        if (imageWord!=Unknown) {
+            const UINT component=UINT(imageWord-imageSpill)%8;
+            if (dst<component || ((dst-component)&3) || dst-component+8>106) return false;
+            const UINT base=dst-component;
+            state.s[dst]=imageWord;
+            state.descriptorDefined[dst]=pc;
+            // A partial restore is opaque. Publish only an entire tuple
+            // from the same issue, in order, with no pending overwrites.
+            for (UINT i=0;i<8;++i) {
+                if (state.s[base+i]!=imageWord-int(component)+int(i) ||
+                    state.pendingScalar[base+i] || state.descriptorDefined[base+i]<=blockStart)
+                    return valid;
+            }
+            body+="heapOffset["+to_string(base/4)+"]="+S(base)+";\n";
+            for (UINT i=0;i<8;++i) {
+                state.s[base+i]=HeapWord(base,i,true);
+                state.descriptorDefined[base+i]=pc;
+            }
+        } else if (knownZero) state.SetConstant(dst,0);
+        else state.s[dst]=Data;
         return valid;
     }
     if (kind==0x365 || kind==0x366) {
@@ -930,6 +1035,37 @@ bool Emitter::Vector(UINT op)
         if (neg&bit) word = "("+word+"^0x80000000u)";
         return word;
     };
+    if (kind==0x164 || kind==0x165 || kind==0x18f || kind==0x190 ||
+        kind==0x184 || kind==0x196) {
+        // Native binary64 retains the low half of a wave reduction even
+        // when the two input words alias either destination. Graphics
+        // flow currently accounts for one written VGPR per conversion.
+        if (graphicsStage || selected || (extended && (c || (absMask&4) || (neg&4)))) return false;
+        if (kind==0x18f) {
+            const auto src=DoubleOperand(*this,a,literal,absMask&1,neg&1);
+            Put(dst,FloatOutput("float("+src+")",scale,clamp));
+            return valid;
+        }
+        if (dst>=255 || clamp || scale) return false;
+        std::string result;
+        if (kind==0x164 || kind==0x165) {
+            const auto lhs=DoubleOperand(*this,a,literal,absMask&1,neg&1);
+            const auto rhs=DoubleOperand(*this,b,literal,absMask&2,neg&2);
+            result=lhs+(kind==0x164 ? "+" : "*")+rhs;
+        } else if (kind==0x190) result="double(asfloat("+value(a,1)+"))";
+        else {
+            if (absMask || neg) return false;
+            auto input=Read(a,literal);
+            if (kind==0x184) input="asint("+input+")";
+            result="double("+input+")";
+        }
+        if (!valid) return false;
+        body+="{precise double result64="+result+";uint lo,hi;asuint(result64,lo,hi);\n";
+        Put(dst,"lo");
+        Put(dst+1,"hi");
+        body+="}\n";
+        return valid;
+    }
     if (kind>=0x1c2 && kind<=0x1c4) {
         // M0 selects a source, a destination, or both. The FSSM record
         // counts physical VGPRs, not the size of the host scratch array.
@@ -1016,6 +1152,7 @@ bool Emitter::Vector(UINT op)
             if (state.PendingVector(i) || state.HasSpill(i)) return false;
             snapshot[i]=0;
             state.uniform.reset(i);
+            state.quadUniform.reset(i);
             state.aligned16.reset(i);
             state.zero.reset(i);
             state.ForgetZero(i);
@@ -1216,9 +1353,22 @@ bool Emitter::Vector(UINT op)
         // A zero-filled word may be the other arm of a packed store.
         // SDWA resolves source0 and its selection before this move.
         const bool zero=source0==128 || (source0>=256 && state.zero[source0-256]);
-        const auto bits=codeFacts ? SelectedBits(PossibleBits(source0,literal),select0) : UINT_MAX;
+        CodeFacts::VectorWord copy;
+        if (codeFacts) {
+            copy.bits=SelectedBits(PossibleBits(source0,literal),select0);
+            // Only an unmodified DWORD preserves a code address. Take
+            // the source before Put invalidates an aliased destination.
+            if ((select0&7)==6) {
+                if (source0>=256) copy=codeFacts->v[source0-256];
+                else if (source0<106 && state.s[source0]==CodeLow) {
+                    const auto base=CodeWord(source0);
+                    if (base!=UINT_MAX) copy={0,base,0};
+                } else if (source0<106 && state.s[source0]==CodeHigh && !CodeWord(source0))
+                    copy.bits=0;
+            }
+        }
         Put(dst,first,zero || ((select0&7)==6 && source0>=256 && state.packed[source0-256]));
-        if (codeFacts) codeFacts->v[dst].bits=bits;
+        if (codeFacts) codeFacts->v[dst]=copy;
         state.zero.set(dst,zero);
         if (!graphicsStage && source0==128) state.activeZero.set(dst);
         if (uniformInputs) state.uniform.set(dst);

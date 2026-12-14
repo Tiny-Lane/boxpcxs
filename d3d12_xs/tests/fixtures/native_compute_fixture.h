@@ -678,6 +678,39 @@ inline std::vector<uint8_t> NativeSoleOutput(bool direct, uint8_t packed=0xc0,
     return AttachComputePriv(AttachComputePsv(base,psv),priv);
 }
 
+// Two table arguments occupy distinct spaces. The unused table's
+// t7,t6 order is the reverse of the registered t6,t7. The live table
+// supplies the low five bits of the dynamic UAV index through t7 space3.
+inline std::vector<uint8_t> NativeProjectedHeap(uint8_t packed=0xf8)
+{
+    constexpr UINT code=356;
+    const UINT words[]{
+        0xbe850380,0xf4080302,0xfa000000,0xbf8cc07f,0xf4200506,0xfa000000,0xbf8cc07f,
+        0x7e000214,0x7e0202ff,0x3f000000,0x7e040282,0x7e060283,
+        0x87059f14,0x81059405,0xbe870380,0x8f148505,0xf4080503,0x28000000,0xbf8cc07f,
+        0xe01c0000,0x80050000,0xbf810000
+    };
+    std::vector<UINT> raw((16+code+sizeof(words))/4);
+    raw[0]=0x4d535346; raw[1]=0x101; raw[2]=code+sizeof(words);
+    auto* p=raw.data()+4;
+    p[0]=6;
+    for (UINT i=2;i<24;++i) p[i]=0xdeadbeef;
+    p[24]=112;
+    auto* r=p+28;
+    r[0]=code; r[2]=sizeof(words);
+    r[10]=256; r[12]=336; r[14]=4; r[15]=1;
+    r[20]=7; r[30]=7u<<1; r[31]=r[32]=r[33]=1;
+    const UINT layout[]{3,0,1,7,4, 3,0,1,7,0x105, 3,8,1,6,0x105, 5,0,1,0,6,
+                        0x300,0,7,16,0x404};
+    std::memcpy(p+64,layout,sizeof(layout));
+    std::memcpy(p+code/4,words,sizeof(words));
+    const UINT psv[]{0x30565350,88,52,0,0,0,0,0,UINT32_MAX,5,0,0,1,1,1,0,
+                     1,24, 5,3,7,7,12,0};
+    const uint8_t priv[]{0xdc,0xe2,2,0,4,2,0,0, 0x1c,0,0x10,0,0xe0,0,0,0,
+                         0x20,0,0x20,0,packed,0,0,0};
+    return AttachComputePriv(AttachNativeFeatures(PackNativeShader(raw,5),psv,0x02000000u),priv);
+}
+
 // The scratch-register literal looks like END, but is not executable.
 // The dynamic 8-DWORD SMEM load starts at byte 20 of a 32-byte view
 // and overwrites its own descriptor. Only the first three words fit.
@@ -717,15 +750,30 @@ inline std::vector<uint8_t> BitScanLoop(UINT first, UINT second, UINT step=0x910
 // A heap-selected Texture2D reports its width both as a descriptor
 // field and as an IMAGE_GET_RESINFO result. Read (1,2) using separate
 // address registers and overwrite the address only after issuing the load.
-inline std::vector<uint8_t> DirectImageLoad(UINT wait=0xbf8cc07f, UINT slotShift=0x8f148506)
+inline std::vector<uint8_t> DirectImageLoad(UINT wait=0xbf8cc07f, UINT slotShift=0x8f148506,
+                                             bool spill=false, bool mix=false)
 {
-    return TwoTableProgram({
-        0xf4200706,0xfa000000,0xbe880307,slotShift,0xf40c0504,0x28000000,wait,
+    std::vector<UINT> words{
+        0xf4200706,0xfa000000,0xbe880307,slotShift,0xf40c0504,0x28000000,wait
+    };
+    if (spill) {
+        // Reuse both the original SGPRs and the heap selector. A single
+        // lane from the second load must not validate a mixed descriptor.
+        for (UINT i=0;i<8;++i)
+            words.insert(words.end(),{0xd7610005,(20u+i)|((128u+i)<<9)});
+        words.insert(words.end(),{0x8f149406,0xf40c0504,0x28000000,0xbf8cc07f});
+        if (mix) words.insert(words.end(),{0xd7610005,27u|(135u<<9)});
+        for (UINT i=0;i<8;++i)
+            words.insert(words.end(),{0xd7600014u+i,261u|((128u+i)<<9)});
+        words.push_back(0x7da40080);
+    }
+    words.insert(words.end(),{
         0x90009e15,0x8f018216,0x88000100,0x8700ff00,0x0000ffff,0x81008100,
         0x7e000280,0x7e020281,0x7e040282,0xf0381308,0x00050400,
         0xf004110a,0x00050101,0x00000002,0xbf8c3f70,
         0x4a000800,0x4a00001c,0xe0740000,0x80040000
-    },9,1,0,0,5);
+    });
+    return TwoTableProgram(words,9,spill ? 32 : 1,0,0,5,1,6,spill);
 }
 
 // S20:23 is one guest root argument. Pair the two outer and the two

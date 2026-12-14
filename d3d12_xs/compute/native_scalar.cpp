@@ -10,6 +10,12 @@ std::string Emitter::ScalarWord(UINT src, UINT literal)
     const UINT base=waveSize==32 ? src : src&~1u;
     if (base==126 || IsPredicate(base))
         return CountMask(base)+(src==base ? ".x" : ".y");
+    // A DWORD write does not retire the other half of a wave64
+    // predicate. Ask for that exact SGPR, never its overwritten peer.
+    if (!graphicsStage && waveSize==64 && src<106 && state.s[src]==Predicate) {
+        if (state.pendingScalar[src]) { valid=false; return {}; }
+        return CountMask(src)+(src==base ? ".x" : ".y");
+    }
     return Read(src,literal);
 }
 
@@ -65,6 +71,7 @@ bool Emitter::ScalarBinary(UINT op)
     // bitwise operations need the full DWORD, including the signed overflow
     // test, before we distribute its bits across a complete guest wave.
     const bool preservesScc=kind==36 || kind==38 || kind==53;
+    if (dst<106 && state.pendingScalar[dst]) return false;
     const bool numericVcc=dst==106 && !graphicsStage && waveSize==32 && threads && !(threads%32) &&
         (kind==2 || kind==3 || preservesScc || ((a==255 || b==255) &&
             (kind==14 || kind==16 || kind==18 || kind==20)));
@@ -91,7 +98,9 @@ bool Emitter::ScalarBinary(UINT op)
             if ((kind|1u)==21 && b==126 && IsPredicate(a) && state.codeFacts &&
                 state.codeFacts->range.savedExec==a)
                 restore=state.codeFacts->range.inactive;
-            WriteExec();
+            State::Nonempty proof;
+            if ((kind|1u)==17) proof=NonemptySource(a).Union(NonemptySource(b));
+            WriteExec(false,proof);
             if (state.codeFacts) state.codeFacts->range.SetScale(restore);
         } else {
             CodeIndexRange::Bounds bounds;
@@ -115,7 +124,7 @@ bool Emitter::ScalarBinary(UINT op)
     if (kind==16 && dst<106 && (RootWordAt(a,1) || RootWordAt(b,1))) {
         const UINT high=RootWordAt(a,1) ? a : b, stride=high==a ? b : a;
         UINT bits=0;
-        if (state.pendingScalar[dst] || (stride<106 && state.pendingScalar[stride]) ||
+        if ((stride<106 && state.pendingScalar[stride]) ||
             !state.Constant(stride,literal,bits) || bits!=(1u<<16)) return false;
         RequireIdentity(high,1);
         if (stride<106) RequireIdentity(stride,1);
@@ -197,16 +206,27 @@ bool Emitter::ScalarBinary(UINT op)
         return valid;
     }
     if (kind==31) {
-        if (dst>=105 || a>=105 || ((dst|a)&1)) return false;
+        if (dst>=105 || a>=105 || ((dst|a)&1) || state.pendingScalar[dst+1]) return false;
         const auto high=Read(a+1,0);
         // Snapshot both source words before an in-place shift.
         body+="{uint lo="+left+",hi="+high+",n="+right+"&63u;"+
             S(dst)+"=n<32u?lo<<(n&31u):0u;"+
             S(dst+1)+"=n>=32u?lo<<(n&31u):((hi<<n)|(n?lo>>((32u-n)&31u):0u));"+
             "scc=("+S(dst)+"|"+S(dst+1)+")!=0;}\n";
-        state.s[dst]=state.s[dst+1]=Data;
         state.scc=state.uniformScc=true;
-        state.knownScc=-1;
+        // A scaled scalar induction variable can supply both halves of
+        // a PC-relative byte address. Capture aliased inputs together.
+        UINT lo=0,hi=0,n=0;
+        if (state.Constant(a,literal,lo) && state.Constant(a+1,literal,hi) &&
+            state.Constant(b,literal,n)) {
+            const UINT64 shifted=((UINT64{hi}<<32)|lo)<<(n&63u);
+            state.SetConstant(dst,static_cast<UINT>(shifted));
+            state.SetConstant(dst+1,static_cast<UINT>(shifted>>32));
+            state.knownScc=int(shifted!=0);
+        } else {
+            state.s[dst]=state.s[dst+1]=Data;
+            state.knownScc=-1;
+        }
         return valid;
     }
     if (kind==34) {
@@ -269,7 +289,7 @@ bool Emitter::ScalarBinary(UINT op)
     const auto target=numericVcc ? "vccWord"+to_string(temp++) : dst==124 ? std::string("m0") : S(dst);
     if (numericVcc) body+="uint "+target+";\n";
     if (preservesScc) {
-        if (dst==124 || state.pendingScalar[dst]) return false;
+        if (dst==124) return false;
         // S_BFM_B32 masks both shift counts. Width 32 therefore makes
         // an empty mask. Like the scalar multiplies, it preserves SCC.
         const auto result=kind==36 ? "((1u<<("+left+"&31u))-1u)<<("+right+"&31u)" :
@@ -359,7 +379,8 @@ bool Emitter::Instruction(UINT op)
     if ((op>>23)==0x17f) return Branch(op);
     if ((op&0xff80ffffu)==0xbe801f00u) {
         const UINT dst=(op>>16)&127, offset=schedule.CodeAddress(pc-1);
-        if (!offset || !schedule.tableStart || dst>=105 || (dst&1)) return false;
+        if (!offset || !schedule.tableStart || dst>=105 || (dst&1) ||
+            state.pendingScalar[dst] || state.pendingScalar[dst+1]) return false;
         state.s[dst]=CodeLow;
         state.s[dst+1]=CodeHigh;
         state.literals[dst]=offset;
@@ -507,6 +528,7 @@ bool Emitter::Instruction(UINT op)
         // SGPR mask pairs and VCC can move without changing EXEC.
         if ((dst&1) || (dst>106 && dst!=126)) return false;
         if (waveSize==32) {
+            if (dst<106 && (state.pendingScalar[dst] || state.pendingScalar[dst+1])) return false;
             std::string lo,hi;
             if (!ScalarPairWords(*this,src,lo,hi)) return false;
             if (dst<106) {
@@ -524,10 +546,10 @@ bool Emitter::Instruction(UINT op)
         const auto source=PredicateSource(src);
         if (!valid) return false;
         if (dst==126) {
-            WriteExec();
+            WriteExec(false,NonemptySource(src));
             body += "active="+source+";\n";
         } else {
-            DefinePredicate(dst);
+            DefinePredicate(dst,NonemptySource(src));
             body += Mask(dst)+"="+source+";\n";
         }
         return true;
@@ -561,8 +583,9 @@ bool Emitter::Instruction(UINT op)
         const auto source=PredicateSource(op&255);
         const auto target=dst==126 ? std::string("active") : Mask(dst);
         body+=target+"=(WaveActiveBallot("+source+").x&(15u<<(WaveGetLaneIndex()&28u)))!=0u;\n";
-        if (dst==126) WriteExec();
-        else DefinePredicate(dst);
+        const auto proof=NonemptySource(op&255);
+        if (dst==126) WriteExec(false,proof);
+        else DefinePredicate(dst,proof);
         body+="scc="+target+";\n";
         state.scc=true;
         state.uniformScc=false;
@@ -691,8 +714,12 @@ bool Emitter::Instruction(UINT op)
         CodeIndexRange::Bounds bounds;
         if (fn==0 && state.codeFacts && IsPredicate(op&255))
             bounds=state.codeFacts->range.Predicate(op&255);
-        DefinePredicate(dst);
-        WriteExec(fn==0);
+        const auto oldExec=NonemptySource(126);
+        State::Nonempty nextExec;
+        if (fn==1) nextExec=oldExec.Union(NonemptySource(op&255));
+        if (fn==9) nextExec=oldExec;
+        DefinePredicate(dst,fn<10 ? oldExec : nextExec);
+        WriteExec(fn==0,nextExec);
         if (fn==0 && state.codeFacts) {
             auto& range=state.codeFacts->range;
             range.inactive=range.scale;
@@ -706,7 +733,7 @@ bool Emitter::Instruction(UINT op)
     }
     if ((op>>23)==0x160) {
         const UINT dst=(op>>16)&127;
-        if (dst>=106) return false;
+        if (dst>=106 || state.pendingScalar[dst]) return false;
         const auto bits=static_cast<UINT>(static_cast<int16_t>(op&65535));
         state.SetConstant(dst,bits);
         body += S(dst)+"="+Bits(bits)+";\n";
@@ -796,6 +823,7 @@ bool Emitter::Instruction(UINT op)
     }
     if ((op&0xff80ff00)==0xbe800300) {
         const UINT dst = (op>>16)&127, src = op&255;
+        if (dst<106 && state.pendingScalar[dst]) return false;
         if (waveSize==32 && (src==126 || IsPredicate(src) || dst==106 || dst==126)) {
             if (dst>106 && dst!=126) return false;
             UINT bits=0;
@@ -804,10 +832,10 @@ bool Emitter::Instruction(UINT op)
             const auto value=immediate ? "(("+Bits(bits)+">>(lane&31u))&1u)!=0u" : PredicateSource(src);
             if (!valid) return false;
             if (dst==126) {
-                WriteExec();
+                WriteExec(false,NonemptySource(src));
                 body+="active="+value+";\n";
             } else {
-                DefinePredicate(dst);
+                DefinePredicate(dst,NonemptySource(src));
                 body+=Mask(dst)+"="+value+";\n";
             }
             return true;
@@ -840,7 +868,6 @@ bool Emitter::Instruction(UINT op)
         }
         if (dst>=106) return false;
         if (RootWordAt(src,0) || RootWordAt(src,1) || RootWordAt(src,2)) {
-            if (state.pendingScalar[dst]) return false;
             RequireIdentity(src,1);
             state.s[dst]=state.s[src];
             state.descriptorDefined[dst]=pc;

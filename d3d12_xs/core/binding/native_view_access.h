@@ -15,9 +15,14 @@ struct NativeTableAccess {
 // alternate view or typed buffer must never satisfy the atomic contract.
 constexpr bool ValidNativeAtomicView(const translated_shader_cache::NativeView& view) noexcept
 {
-    return (!view.scalarUintUav && !view.atomic64) ||
-           (view.scalarUintUav!=view.atomic64 && view.kind==translated_shader_cache::NativeView::Kind::Surface &&
-            !view.uint4 && !view.alternateUav && !view.floatChannels);
+    using Kind=translated_shader_cache::NativeView::Kind;
+    if (!view.scalarUintUav && !view.atomic64) return true;
+    if (view.scalarUintUav==view.atomic64 || view.uint4 || view.alternateUav || view.floatChannels) return false;
+    // Typed 64-bit image support currently proves a two-DWORD 2D texel.
+    // R32_UINT atomics additionally accept the other reflected UAV shapes.
+    if (view.atomic64) return view.kind==Kind::Surface;
+    return view.kind==Kind::Line || view.kind==Kind::Surface ||
+           view.kind==Kind::SurfaceArray || view.kind==Kind::Volume;
 }
 
 constexpr NativeTableAccess ClassifyNativeTableView(translated_shader_cache::NativeView::Kind kind) noexcept
