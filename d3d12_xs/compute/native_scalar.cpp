@@ -171,6 +171,13 @@ bool Emitter::Instruction(UINT op)
         return true;
     }
     if ((op>>16)==0xbf80 || (op>>16)==0xbfa0) return true;
+    if (op==0xba80f814 || op==0xba80f815) {
+        // Full-width writes to HW_REG_SHADER_FLAT_SCRATCH_LO/HI.
+        // No accepted instruction reads these registers. Keep rejecting
+        // FLAT, scratch memory and GETREG until their backing is modeled.
+        Next();
+        return valid;
+    }
     if ((op>>23)==0x17f) return Branch(op);
     if ((op&0xff80ffffu)==0xbe801f00u) {
         const UINT dst=(op>>16)&127, offset=schedule.CodeAddress(pc-1);

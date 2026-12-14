@@ -287,7 +287,10 @@ A structured UAV used exclusively for constant byte addresses in element
 zero can bind a RAW view covering the entire accessed byte range. Any
 indexed access, vector or scalar offset requires the declared stride.
 An unformatted DWORD load from a reflected four-byte buffer SRV requires
-a RAW alias with that exact original stride. Format loads remain separate.
+a RAW alias with that exact original stride. BUFFER_LOAD_FORMAT_X resolves
+that declaration to Buffer<uint> on first use. Close requires an R32_UINT
+SRV with default component mapping. A floating-point view or a RAW view
+cannot satisfy the formatted read. Reject mixed uses of the same handle.
 Buffer compare-exchange takes the replacement from the first data VGPR
 and the comparison from the second. Only the optional returned word
 becomes pending. The GPU test checks both a match and a mismatch.
@@ -327,7 +330,12 @@ length from the [stride table trailer](../d3d12_xs/descriptors/stride_layout.h)
 at t255, space 1. Temporary table leases also publish strides, but they
 remain outside that prefix. A dynamic structured read checks alignment,
 stride, field extent and element count before accessing the normalized RAW
-SRV. Missing live stride metadata rejects the dispatch or draw. No zero-filled
+SRV. OFFEN without IDXEN addresses the full view in bytes. Scalar loads
+snapshot the byte address before any writes and check each DWORD separately.
+An unclassified heap entry cannot establish a CBV binding. Full-width
+FLAT_SCRATCH_LO and HI writes consume their literal and have no effect
+on accepted instructions. Scratch reads and writes remain unsupported.
+Missing live stride metadata rejects the dispatch or draw. No zero-filled
 allocation can substitute for the active heap.
 
 An eight-word resource-heap load accepts 2D float SRVs. The live slot
@@ -349,8 +357,11 @@ the VM count once. The sampler ordinal is local to FSSM. The register and space 
 identify one compute-visible static sampler in the registered root. The
 four inline sampler words must agree with its filter, address modes, LOD
 and border. This sampler occupies no physical resource heap slot.
-Level-zero gathers use a single selected channel and signed six-bit
-texel offsets. Integer packing selects a UINT surface store. The recorder
+Gathers use a single selected channel and signed six-bit texel offsets.
+For explicit LOD, compute the level relative to the SRV, then read the
+four neighboring texels in GFX10 order. Each tap independently honors
+CLAMP or BORDER. The GPU tests use distinct 4x4 and 2x2 input levels.
+Integer packing selects a UINT surface store. The recorder
 requires a two- or four-component 32-bit UINT UAV for that store.
 Non-sequential coordinate words are checked
 before reading or overwriting any register. The recorder checks the leased SRV, UAV and CBV

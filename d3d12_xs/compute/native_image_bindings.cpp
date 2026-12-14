@@ -102,7 +102,7 @@ bool ReadImageBindings(const native_shader::Program& program, Bytes psv, Bytes r
                 // As in LARP's buffer lowering, an unformatted DWORD load
                 // reads bits, even when PSV declares a typed buffer. Keep
                 // the element stride for address arithmetic and require a
-                // RAW alias at Close. FORMAT loads need separate lowering.
+                // RAW alias at Close. A FORMAT load requires a typed view.
                 const bool dwordBuffer=type==3 && shape==10 && b[3]==4;
                 D3D12_DESCRIPTOR_RANGE_TYPE rangeType;
                 if ((constant || b[0]==0x302) && !b[3] && width==4 && type==2 && shape==13) {
@@ -111,7 +111,7 @@ bool ReadImageBindings(const native_shader::Program& program, Bytes psv, Bytes r
                     access=kShaderTableAccessCbv;
                 } else if (b[0]==0x300 && width==4 &&
                            ((type==5 && structured) || (type==4 && raw) || dwordBuffer)) {
-                    view.kind=Kind::Structured;
+                    view.kind=dwordBuffer ? Kind::DwordSrv : Kind::Structured;
                     view.stride=b[3];
                     rangeType=D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
                     access=kShaderTableAccessBufferSrv;

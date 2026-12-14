@@ -297,26 +297,34 @@ static bool MatchesNativeViews(
         const auto address=handle+i*sizeof(Token);
         ComPtr<ID3D12Resource> resource;
         Token token{};
-        if ((view.kind==Kind::Constants || view.kind==Kind::Structured || view.kind==Kind::Texture2D) &&
+        const bool bufferSrv=view.kind==Kind::Structured || view.kind==Kind::UintSrv;
+        if ((view.kind==Kind::Constants || bufferSrv || view.kind==Kind::Texture2D) &&
             !binding_detail::CopyTitleTableBytes(&token,reinterpret_cast<const void*>(address),sizeof(token)))
             return false;
         if (view.kind == Kind::Constants) {
             if (!ScarlettDescriptorBridge::IsValidCbvMirrorToken(token) ||
                 token.cbv.titleSize < view.bytes) return false;
-        } else if (view.kind == Kind::Structured) {
+        } else if (bufferSrv) {
             // Preserve the original element size even though the physical
             // SRV is raw. Lazy slots carry the stride on the resolved token.
             auto resolved = token;
             if (ScarlettDescriptorBridge::IsPendingRawToken(token) &&
                 !bridge.ResolvePendingRawTokenForExternal(token, resolved)) return false;
             D3D12_SHADER_RESOURCE_VIEW_DESC desc{};
-            if (resolved.view.encodedStride != view.stride ||
-                bridge.InspectCpuMirrorBufferSrvEx(resolved, desc, resource) !=
+            if (bridge.InspectCpuMirrorBufferSrvEx(resolved, desc, resource) !=
                     ScarlettDescriptorBridge::BufferSrvInspectStatus::ResolvedBuffer ||
                 !resource || desc.ViewDimension != D3D12_SRV_DIMENSION_BUFFER ||
-                desc.Format != DXGI_FORMAT_R32_TYPELESS ||
-                !(desc.Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW) ||
                 UINT64{desc.Buffer.NumElements} * 4 < view.bytes) return false;
+            if (view.kind==Kind::UintSrv) {
+                // A four-byte stride alone cannot distinguish FLOAT from
+                // UINT. Match the actual view and the component mapping.
+                if (desc.Format!=DXGI_FORMAT_R32_UINT || desc.Buffer.StructureByteStride ||
+                    desc.Buffer.Flags!=D3D12_BUFFER_SRV_FLAG_NONE ||
+                    desc.Shader4ComponentMapping!=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING ||
+                    (resolved.view.encodedStride&0x3fffffffu)!=view.stride) return false;
+            } else if (resolved.view.encodedStride!=view.stride ||
+                       desc.Format!=DXGI_FORMAT_R32_TYPELESS ||
+                       !(desc.Buffer.Flags&D3D12_BUFFER_SRV_FLAG_RAW)) return false;
             if (lease) {
                 const auto& summary = lease->ResourceAccessSummary();
                 if (!summary || std::none_of(summary->bufferEntries.begin(), summary->bufferEntries.end(),
@@ -398,18 +406,22 @@ bool TryRecordTranslatedComputeOptimized(
 {
     using Rec = pc_compat::scarlett_compute::ComputeCommandRecording;
     using Outcome = Rec::DispatchOutcome;
-    if (!self || !self->desktop) {
-        return false;
-    }
+    // Report why recording could not start, separately from a rejected
+    // view during recording. Preserve the original failure HRESULT.
+    const auto unavailable=[&](const char* reason) {
+        outReport={Outcome::StrictRejected,E_FAIL,reason};
+        return true;
+    };
+    if (!self || !self->desktop) return unavailable("translated-no-command-list");
     // Own the entries for the full recording operation, including resource callbacks.
     const auto activePso = self->computeRecording.ActivePso();
     const auto activeRoot = self->computeRecording.ActiveRoot();
-    if (!activePso || activePso->pendingTranslation || !activePso->pipeline ||
-        !activePso->translatedPlan || !activePso->translatedRoot ||
-        !activeRoot || !activeRoot->root ||
-        !activePso->root || activePso->root.Get() != activeRoot->root.Get()) {
-        return false;
-    }
+    if (!activePso || activePso->pendingTranslation || !activePso->pipeline)
+        return unavailable("translated-no-pipeline");
+    if (!activePso->translatedPlan || !activePso->translatedRoot || !activePso->root)
+        return unavailable("translated-incomplete-plan");
+    if (!activeRoot || !activeRoot->root) return unavailable("translated-no-bound-root");
+    if (activePso->root.Get()!=activeRoot->root.Get()) return unavailable("translated-root-mismatch");
 
     ID3D12GraphicsCommandList* const desktop = self->desktop.Get();
     const pc_compat::ScarlettDescriptorBridge* const descriptors = self->descriptors.get();
@@ -492,9 +504,7 @@ bool TryRecordTranslatedComputeOptimized(
     }
 
     OptComputeListState* const statePtr = AcquireOptComputeListState(self, desktop);
-    if (!statePtr) {
-        return false;
-    }
+    if (!statePtr) return unavailable("translated-no-list-state");
     OptComputeListState& state = *statePtr;
     RefreshOptComputeHeapState(state, activeDesktopHeaps);
     if (!state.viewHeap) {

@@ -5,6 +5,7 @@
 #include "tests/fixtures/guard_clock_fixture.h"
 #include "tests/fixtures/native_compute_fixture.h"
 #include "tests/fixtures/native_texture_fixture.h"
+#include "tests/fixtures/native_mip_gather_fixture.h"
 #include "tests/fixtures/native_raw_buffer_read_fixture.h"
 #include "tests/fixtures/native_vector_round_fixture.h"
 #include "tests/fixtures/native_wide_views_fixture.h"
@@ -5890,14 +5891,23 @@ bool RunWideTableGpuReadback(TestRunState& s)
     if (FAILED(desktop->CreateCommittedResource(&props,D3D12_HEAP_FLAG_NONE,&td,
             D3D12_RESOURCE_STATE_UNORDERED_ACCESS,nullptr,IID_PPV_ARGS(&output)))) return false;
     td.Flags = D3D12_RESOURCE_FLAG_NONE;
+    td.MipLevels = 2;
     if (FAILED(desktop->CreateCommittedResource(&props,D3D12_HEAP_FLAG_NONE,&td,
             D3D12_RESOURCE_STATE_COPY_DEST,nullptr,IID_PPV_ARGS(&input))) || FAILED(copy.BeginRecording())) return false;
+    td.MipLevels = 1;
     // Use the existing canary upload at a 256-byte pitch. The 16 texels
     // have distinct bit patterns in each of their four channels.
     dst.PlacedFootprint.Footprint = {td.Format,4,4,1,256};
     src.pResource = input.Get();
     dst.pResource = uploadPool.Get();
     copy.List()->CopyTextureRegion(&src,0,0,0,&dst,nullptr);
+    // Use distinct texels at mip 1. A gather accidentally sampling the
+    // base level cannot produce the expected four neighboring values.
+    auto mipSrc=src, mipDst=dst;
+    mipSrc.SubresourceIndex=1;
+    mipDst.PlacedFootprint.Offset=1024;
+    mipDst.PlacedFootprint.Footprint={td.Format,2,2,1,256};
+    copy.List()->CopyTextureRegion(&mipSrc,0,0,0,&mipDst,nullptr);
     const auto inputBarrier = TransitionBarrier(input.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
                                                 D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     copy.List()->ResourceBarrier(1,&inputBarrier);
@@ -5905,7 +5915,7 @@ bool RunWideTableGpuReadback(TestRunState& s)
     D3D12_SHADER_RESOURCE_VIEW_DESC readView{};
     readView.Format = td.Format;
     readView.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-    readView.Texture2D.MipLevels = 1;
+    readView.Texture2D.MipLevels = 2;
     readView.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
     createSRV(titleDeviceVoid,input.Get(),&readView,slotHandle(kRewriteSlot));
     image.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
@@ -5989,6 +5999,8 @@ bool RunWideTableGpuReadback(TestRunState& s)
     if (!check(CheckNativeTexture(createStore,sampleReadback,pixels.Get(),mapped,canaries.data()),
                "native 2D zero LOD, NSA and sparse DMASK")) return false;
     std::puts("PASS: zero LOD, packed half coordinates and sparse sample writes");
+    if (!check(CheckNativeMipGather(createStore,sampleReadback,pixels.Get(),mapped,canaries.data()),
+               "native explicit mip gathers, clamp")) return false;
     if (!check(createStore(GatherShader(128))==DXGI_ERROR_UNSUPPORTED && !pso &&
                createStore(GatherShader(193,3))==DXGI_ERROR_UNSUPPORTED && !pso &&
                createStore(GatherShader(193,7,32))==DXGI_ERROR_UNSUPPORTED && !pso &&
@@ -6012,6 +6024,14 @@ bool RunWideTableGpuReadback(TestRunState& s)
     pixels->Unmap(0,nullptr);
     if (!check(exact,"offset gather order, carry, relative reads and integer stores")) return false;
     std::puts("PASS: native offset gather and bounded integer pack, all 64 UINT4 texels");
+    td.Format=DXGI_FORMAT_R32G32B32A32_FLOAT;
+    samplers[1].AddressU=samplers[1].AddressV=samplers[1].AddressW=D3D12_TEXTURE_ADDRESS_MODE_BORDER;
+    if (!check(SUCCEEDED(s.api.serialize(&rootDesc,rootBlob.ReleaseAndGetAddressOf(),nullptr)) &&
+               SUCCEEDED(titleDevice->CreateRootSignature(0,rootBlob->GetBufferPointer(),
+                    rootBlob->GetBufferSize(),IID_PPV_ARGS(root.ReleaseAndGetAddressOf()))) &&
+               CheckNativeMipGather(createStore,sampleReadback,pixels.Get(),mapped,canaries.data(),true),
+               "native explicit mip gathers, transparent border")) return false;
+    std::puts("PASS: explicit mip, signed offset, NSA ordering, clamp and transparent border");
     D3D12_ROOT_PARAMETER multi[3]{};
     multi[0].DescriptorTable={1,&ranges[0]};
     multi[1].DescriptorTable={1,&ranges[1]};
@@ -6083,12 +6103,25 @@ bool RunWideTableGpuReadback(TestRunState& s)
     };
     if (!check(CheckNativeVectorRound(createStore,checkPair),"native vector floor and modifiers")) return false;
     if (!check(createStore(NativeRawBufferRead(8))==DXGI_ERROR_UNSUPPORTED && !pso &&
-               createStore(NativeRawBufferRead(4,0xe0002000u))==DXGI_ERROR_UNSUPPORTED && !pso &&
+               createStore(NativeRawBufferRead(4,0xe0102000u))==DXGI_ERROR_UNSUPPORTED && !pso &&
                SUCCEEDED(createStore(NativeRawBufferRead())) && pso && recordMulti(20,false)==E_NOTIMPL,
                "DWord SRV requires matching RAW stride and unformatted load")) return false;
     inputDesc.Buffer.StructureByteStride=4;
     createSRV(titleDeviceVoid,pool.Get(),&inputDesc,slotHandle(kRewriteSlot));
     if (!check(checkPair(NativeRawBufferRead(),canaries[1],1),"typed declaration with a RAW DWORD alias")) return false;
+    // FORMAT_X cannot read through the RAW alias. The shader is valid,
+    // but Close must reject the wrong view before any GPU work runs.
+    const auto typedRead=NativeRawBufferRead(4,0xe0002000u);
+    if (!check(SUCCEEDED(createStore(typedRead)) && pso && recordMulti(20,false)==E_NOTIMPL,
+               "reject RAW alias for FORMAT_X")) return false;
+    inputDesc.Buffer.StructureByteStride=0;
+    inputDesc.Format=DXGI_FORMAT_R32_FLOAT;
+    createSRV(titleDeviceVoid,pool.Get(),&inputDesc,slotHandle(kRewriteSlot));
+    if (!check(recordMulti(20,false)==E_NOTIMPL,"reject float alias for UINT SRV")) return false;
+    inputDesc.Format=DXGI_FORMAT_R32_UINT;
+    createSRV(titleDeviceVoid,pool.Get(),&inputDesc,slotHandle(kRewriteSlot));
+    if (!check(checkPair(typedRead,canaries[1],1),"R32_UINT formatted SRV")) return false;
+    inputDesc.Format=DXGI_FORMAT_UNKNOWN;
     inputDesc.Buffer.StructureByteStride=16;
     createSRV(titleDeviceVoid,pool.Get(),&inputDesc,slotHandle(kRewriteSlot));
     if (!check(createStore(BufferCompareSwap(0xbf800000))==DXGI_ERROR_UNSUPPORTED && !pso &&
@@ -6138,6 +6171,13 @@ bool RunWideTableGpuReadback(TestRunState& s)
                checkPair(DirectStructuredLoad(UINT_MAX),canaries[0],0),
                "direct SRV stride, overwritten operands, invalid element and sampler heap")) return false;
     std::puts("PASS: direct heap SRV index and live stride");
+    if (!check(createStore(DirectScalarLoad(0xba800241))==DXGI_ERROR_UNSUPPORTED && !pso &&
+               createStore(DirectScalarLoad(0xba80f814,0xbf800000))==DXGI_ERROR_UNSUPPORTED && !pso &&
+               checkPair(DirectScalarLoad(),canaries[0]+canaries[7],0) &&
+               checkPair(DirectStructuredLoad(16,5,0xbf8cc07f,0xe0341004),canaries[0]+canaries[5],canaries[6]) &&
+               checkPair(DirectStructuredLoad(0xfffffffcu,5,0xbf8cc07f,0xe0341004),canaries[0],0),
+               "scratch setup, direct SMEM extent, byte offset and wrap")) return false;
+    std::puts("PASS: direct scalar and byte-addressed vector heap reads");
     if (!check(createStore(DirectImageLoad(0xbf800000))==DXGI_ERROR_UNSUPPORTED && !pso &&
                checkPair(DirectImageLoad(),canaries[0]+1,0),
                "reject pending descriptor and guard non-image slots")) return false;

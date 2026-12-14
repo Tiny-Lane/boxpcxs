@@ -2,11 +2,46 @@
 
 namespace pc_compat::compute_detail::rdna {
 
+// Desktop Gather has no explicit LOD. Reconstruct the four taps in the
+// selected mip's texel grid. Dimensions are relative to the leased SRV,
+// including views whose first visible mip is not the resource's mip 0.
+static std::string MipGather(const std::string& texture, const std::string& xy,
+                             const std::string& level, const std::string& offset, UINT channel,
+                             const translated_shader_cache::StaticSamplerSpec& spec, std::string& body)
+{
+    // GetDimensions at level 0 supplies the mip count and the base extent.
+    // Clip to the sampler range, round to nearest even, then clip to the
+    // visible mip count. A non-power-of-two mip chain rounds extents down.
+    body+="uint gw,gh,gn;"+texture+".GetDimensions(0u,gw,gh,gn);"
+          "uint gm=min(max(gn,1u)-1u,uint(round(clamp(asfloat("+level+"),0.0f,asfloat("+
+          to_string(std::bit_cast<UINT>(spec.maxLod))+"u)))));"
+          "float2 extent=float2(max(uint2(gw,gh)>>gm,1u));"
+          "float2 p0=floor("+xy+"*extent-0.5f)+"+offset+",p1=p0+1.0f;"
+          "int2 g0=int2(clamp(p0,0.0f,extent-1.0f)),g1=int2(clamp(p1,0.0f,extent-1.0f));\n";
+    const bool borderX=spec.address[0]==D3D12_TEXTURE_ADDRESS_MODE_BORDER;
+    const bool borderY=spec.address[1]==D3D12_TEXTURE_ADDRESS_MODE_BORDER;
+    const bool white=spec.border==D3D12_STATIC_BORDER_COLOR_OPAQUE_WHITE ||
+        (spec.border==D3D12_STATIC_BORDER_COLOR_OPAQUE_BLACK && channel==3);
+    const auto tap=[&](UINT x, UINT y) {
+        // Clamp the actual load in either mode. Border substitution must
+        // be per tap: a footprint can straddle the edge in just one axis.
+        std::string outside;
+        if (borderX) outside="p"+to_string(x)+".x<0||p"+to_string(x)+".x>=extent.x";
+        if (borderX && borderY) outside+="||";
+        if (borderY) outside+="p"+to_string(y)+".y<0||p"+to_string(y)+".y>=extent.y";
+        const auto value=texture+".Load(int3(g"+to_string(x)+".x,g"+to_string(y)+".y,gm))["+
+                         to_string(channel)+"]";
+        return outside.empty() ? value : "("+outside+"?"+(white ? "1.0f:" : "0.0f:")+value+")";
+    };
+    return "float4("+tap(0,1)+","+tap(1,1)+","+tap(1,0)+","+tap(0,0)+")";
+}
+
 bool Emitter::Sample2D(UINT op, UINT arg)
 {
     const UINT coord=arg&255, dst=(arg>>8)&255, base=((arg>>16)&31)*4, ss=((arg>>21)&31)*4;
     const UINT channel=(op>>8)&15, opcode=op&~0x00000f02u;
-    const bool zeroLod=opcode==0xf09c0008, gather=(opcode&~0x00400000u)==0xf11c0008;
+    const bool zeroLod=opcode==0xf09c0008, explicitGather=(opcode&~0x00400000u)==0xf1100008;
+    const bool gather=explicitGather || (opcode&~0x00400000u)==0xf11c0008;
     const bool separate=(op&2)!=0, packed=(arg&0x40000000)!=0;
     // For gather DMASK selects one source component, not the result width.
     const UINT width=gather ? 4u : std::popcount(channel);
@@ -52,24 +87,38 @@ bool Emitter::Sample2D(UINT op, UINT arg)
     } else {
         const bool offset=(op&0x400000)!=0;
         if (!std::has_single_bit(channel) || spec.minLod!=0) return false;
-        if (nsa>>(offset ? 16 : 8)) return false;
-        const UINT x=offset ? (separate ? nsa&255 : coord+1) : coord;
-        const UINT y=separate ? nsa>>(offset ? 8 : 0) : x+1;
+        // Address operands are [offset,] X, Y [,LOD]. NSA names all
+        // operands after the first, one byte per register.
+        const UINT first=offset ? 1u : 0u;
+        if (nsa>>(8*(first+1+explicitGather))) return false;
+        const auto operand=[&](UINT i) {
+            return Read(256+(separate && i ? (nsa>>(8*(i-1)))&255 : coord+i),0);
+        };
+        const auto xy="asfloat(uint2("+operand(first)+","+operand(first+1)+"))";
         // GFX10 encodes signed six-bit offsets in the low bits of two
         // bytes. Gather returns (lo,hi), (hi,hi), (hi,lo), (lo,lo).
-        constexpr const char* channels[]{"Red","Green","Blue","Alpha"};
-        sample=texture+".Gather"+channels[std::countr_zero(channel)]+"(samp,asfloat(uint2("+
-               Read(256+x,0)+","+Read(256+y,0)+"))";
+        std::string delta="int2(0,0)";
         if (offset) {
-            const auto word=Read(256+coord,0);
-            sample+=",int2(asint("+word+"<<26)>>26,asint("+word+"<<18)>>26)";
+            const auto word=operand(0);
+            delta="int2(asint("+word+"<<26)>>26,asint("+word+"<<18)>>26)";
         }
-        sample+=")";
+        const UINT component=std::countr_zero(channel);
+        if (explicitGather) {
+            for (UINT axis=0;axis<2;++axis)
+                if (spec.address[axis]!=D3D12_TEXTURE_ADDRESS_MODE_CLAMP &&
+                    spec.address[axis]!=D3D12_TEXTURE_ADDRESS_MODE_BORDER) return false;
+            body+="{";
+            sample=MipGather(texture,xy,operand(first+2),delta,component,spec,body);
+        } else {
+            constexpr const char* channels[]{"Red","Green","Blue","Alpha"};
+            sample=texture+".Gather"+channels[component]+"(samp,"+xy+(offset ? ","+delta : "")+")";
+        }
     }
     // Snapshot all coordinates before a possibly overlapping destination.
     // Each MIMG issue advances vmcnt once, regardless of selected channels.
     body += "uint4 "+name+"=asuint("+sample+");\n";
     PublishLoad(dst,width,gather ? name : name+"."+SwizzleMask(channel));
+    if (explicitGather) body+="}\n";
     sampled=true;
     return valid;
 }

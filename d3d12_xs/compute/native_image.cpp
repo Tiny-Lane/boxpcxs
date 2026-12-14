@@ -195,6 +195,10 @@ bool Emitter::Run(UINT config, UINT wave)
     const bool heapRead=out.directBufferRead || out.directTextureRead;
     if (heapRead) out.source+="ByteAddressBuffer heapStrides:register(t255,space1);\n"
         "uint directCount(){return heapStrides.Load("+Bits(stride_layout::directCountOffset)+");}\n";
+    if (out.directBufferRead) out.source+=
+        "bool isRawBuffer(uint o){if((o&31u)||(o>>5)>=directCount())return false;"
+        "uint stride=heapStrides.Load((o>>5)*4u);"
+        "return stride==1u||(stride>=4u&&stride<=2048u&&(stride&3u)==0u);}\n";
     if (out.directTextureRead) out.source+=
         "bool isTexture(uint o){if((o&31u)||(o>>5)>=directCount())return false;"
         "return heapStrides.Load((o>>5)*4u)=="+Bits(stride_layout::texture2D)+";}\n"
@@ -214,9 +218,10 @@ bool Emitter::Run(UINT config, UINT wave)
         const auto type=out.views[i].kind;
         const auto input=std::find_if(out.inputs.begin(),out.inputs.end(),
             [&](const auto& arg){return arg.slot==out.views[i].table;});
-        if (input==out.inputs.end() || type==Kind::None) return false;
+        if (input==out.inputs.end() || type==Kind::None || type==Kind::DwordSrv) return false;
         out.source += type==Kind::Constants ? "ConstantBuffer<Constants> " :
                       type==Kind::Structured ? "ByteAddressBuffer " :
+                      type==Kind::UintSrv ? "Buffer<uint> " :
                       type==Kind::BufferUav ? "RWByteAddressBuffer " :
                       type==Kind::UintUav ? "RWBuffer<uint> " :
                       type==Kind::Line ? "RWTexture1D<float4> " :

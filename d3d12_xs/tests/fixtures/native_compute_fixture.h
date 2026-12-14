@@ -455,13 +455,27 @@ inline std::vector<uint8_t> OutlinedLoads(UINT add=0x4a0c0806, UINT tail=0xbf82f
 
 // The heap slot is a root constant. The descriptor overwrites its offset
 // SGPR and the two-word load overwrites its own element index.
-inline std::vector<uint8_t> DirectStructuredLoad(UINT index=1, UINT heapKind=5, UINT wait=0xbf8cc07f)
+inline std::vector<uint8_t> DirectStructuredLoad(UINT index=1, UINT heapKind=5, UINT wait=0xbf8cc07f,
+                                                 UINT load=0xe0342004)
 {
     return TwoTableProgram({
         0xf4200606,0xfa000000,0xbe880307,0x8f148506,0xf4080504,0x28000000,wait,
-        0x7e0002ff,index,0xe0342004,0x80050000,0xbf8c3f70,0x4a000018,
+        0x7e0002ff,index,load,0x80050000,0xbf8c3f70,0x4a000018,
         0xe0740000,0x80040000
     },9,1,0,0,heapKind);
+}
+
+// The scratch-register literal looks like END, but is not executable.
+// The dynamic 8-DWORD SMEM load starts at byte 20 of a 32-byte view
+// and overwrites its own descriptor. Only the first three words fit.
+inline std::vector<uint8_t> DirectScalarLoad(UINT setup=0xba80f814, UINT wait=0xbf8cc07f)
+{
+    return TwoTableProgram({
+        setup,0xbf810000,0xba80f815,0x400,
+        0xf4200706,0xfa000000,0xbe880307,0x8f148506,0xf4080504,0x28000000,0xbf8cc07f,
+        0xf42c050a,0x0c000000,wait,0x7e000216,0x4a00001c,0x7e020217,
+        0xe0740000,0x80040000
+    },9,1,0,0,5);
 }
 
 // A heap-selected Texture2D reports its width both as a descriptor

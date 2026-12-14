@@ -183,7 +183,9 @@ struct Emitter {
     static int HeapWord(UINT first, UINT component, bool texture);
     bool ScalarLoad(UINT op);
     void PublishLoad(UINT data, UINT width, const std::string& value);
-    bool DirectBufferLoad(UINT base, UINT data, UINT addr, UINT width, UINT offset);
+    bool DirectDescriptor(UINT base);
+    bool DirectBufferLoad(UINT base, UINT data, UINT addr, UINT width, UINT offset,
+                          bool indexed, bool byteOffset);
     bool Buffer(UINT op);
     bool Sample2D(UINT op, UINT arg);
     std::string Lanes(UINT reg);

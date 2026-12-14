@@ -45,6 +45,9 @@ class ComputeSchedule {
     Index Length(Index i) const
     {
         const UINT op=words[i], tag=op>>26, a=op&255, b=(op>>8)&255;
+        // GFX10 SOPK S_SETREG_IMM32_B32 always consumes a literal,
+        // even when the write has no observable host effect.
+        if ((op>>23)==0x175) return 2;
         if (tag==0x35 || op>>16==0xcc20) {
             if (i+1>=words.size()) return 0;
             const UINT arg=words[i+1];

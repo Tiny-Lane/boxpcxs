@@ -660,7 +660,11 @@ struct TranslatedPageDirectoryBinding {
 // A native table lookup names a physical slot, not the logical register
 // of the guest root. Keep enough type information to check the staged view.
 struct NativeView {
-    enum class Kind : uint8_t { None, Constants, Structured, Texture2D, Line, Surface, Volume, BufferUav, UintUav };
+    enum class Kind : uint8_t {
+        None, Constants, Structured, Texture2D, Line, Surface, Volume, BufferUav, UintUav,
+        DwordSrv, // Reflected buffer, specialized to RAW or UINT on first use.
+        UintSrv
+    };
     Kind kind = Kind::None;
     uint8_t table = 0;
     uint16_t ordinal = 0;
