@@ -650,7 +650,7 @@ __declspec(noinline) void LogDeviceFatalFailureSlow(
     static std::atomic<bool> s_deviceRemovedLogged{false};
     const HRESULT removedReason = desktopDevice ? desktopDevice->GetDeviceRemovedReason() : S_OK;
     const bool deviceRemoved = FAILED(removedReason) ||
-        (desktopDevice && IsFatalDeviceFailureHr(hr) && hr != E_OUTOFMEMORY);
+        (desktopDevice && queue_state_detail::IsDeviceRemovedOrOutOfMemoryHResult(hr) && hr != E_OUTOFMEMORY);
     const bool firstRemoval = deviceRemoved &&
         !s_deviceRemovedLogged.exchange(true, std::memory_order_acq_rel);
     const uint32_t idx = s_deviceFailLines.fetch_add(1u, std::memory_order_relaxed);

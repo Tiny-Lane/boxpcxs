@@ -19,6 +19,12 @@ inline bool IsDeviceRemovedHResult(HRESULT hr) noexcept
            hr == DXGI_ERROR_DRIVER_INTERNAL_ERROR;
 }
 
+// Inclusive variant: base device-removed set plus E_OUTOFMEMORY.
+inline bool IsDeviceRemovedOrOutOfMemoryHResult(HRESULT hr) noexcept
+{
+    return hr == E_OUTOFMEMORY || IsDeviceRemovedHResult(hr);
+}
+
 inline bool IsDeviceRemovedObserved(HRESULT* outReason = nullptr) noexcept
 {
     const HRESULT reason = g_observedDeviceRemovedReason.load(std::memory_order_acquire);

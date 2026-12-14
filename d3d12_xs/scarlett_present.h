@@ -541,7 +541,6 @@ private:
         UINT64 presentEntryTicks) noexcept;
 
     static HRESULT WaitForAllCopiesCallback(void* userData) noexcept;
-    static bool IsDeviceLostHr(HRESULT hr) noexcept;
     static BOOL CALLBACK FindWindow(HWND window, LPARAM context);
 
     static bool ValidatePresentPlaneDesc(const D3D12_RESOURCE_DESC& desc) noexcept;

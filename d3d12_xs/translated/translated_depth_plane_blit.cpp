@@ -3,6 +3,7 @@
 #if defined(PC_COMPAT_ENABLE_OWNED_DEPTH_BLIT_IR)
 #include "compute_shader_compiler.h"
 #include "depth_blit_shader_ir.h"
+#include "../core/queue_state/queue_state_internal.h"
 #endif
 
 #include <algorithm>
@@ -21,13 +22,6 @@ namespace owned_sdk = translated_shader_cache::owned_cpp_compute;
 
 std::atomic<std::uint32_t> g_ownedDepthBlitPsoBuilds{0};
 
-bool IsUnavailableDevice(HRESULT hr) noexcept
-{
-    return hr == E_OUTOFMEMORY || hr == DXGI_ERROR_DEVICE_REMOVED ||
-        hr == DXGI_ERROR_DEVICE_RESET || hr == DXGI_ERROR_DEVICE_HUNG ||
-        hr == DXGI_ERROR_DRIVER_INTERNAL_ERROR;
-}
-
 // S_FALSE is an optional decline, before any recording. Leave the original
 // descriptor untouched so the caller can use exactly its legacy shader pair.
 HRESULT TryCreateOwnedFloatD24Blit(ID3D12Device& device,
@@ -35,7 +29,7 @@ HRESULT TryCreateOwnedFloatD24Blit(ID3D12Device& device,
 {
     D3D12_FEATURE_DATA_SHADER_MODEL model{D3D_SHADER_MODEL_6_0};
     HRESULT hr = device.CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &model, sizeof(model));
-    if (IsUnavailableDevice(hr)) return hr;
+    if (d3d12_internal::queue_state_detail::IsDeviceRemovedOrOutOfMemoryHResult(hr)) return hr;
     if (hr != S_OK || model.HighestShaderModel < D3D_SHADER_MODEL_6_0) return S_FALSE;
 
     owned_depth::DepthBlitShaderText text;
@@ -46,7 +40,7 @@ HRESULT TryCreateOwnedFloatD24Blit(ID3D12Device& device,
     }
     owned_sdk::SignedDepthBlitStages stages;
     hr = owned_sdk::CompileDepthBlitStages(text.vertex, text.pixel, stages);
-    if (IsUnavailableDevice(hr)) return hr;
+    if (d3d12_internal::queue_state_detail::IsDeviceRemovedOrOutOfMemoryHResult(hr)) return hr;
     if (hr != S_OK || stages.vertex.empty() || stages.pixel.empty()) return S_FALSE;
 
     auto desc = legacy;
@@ -592,7 +586,7 @@ ID3D12PipelineState* ScarlettDepthPlaneBlitPass::GetOrCreatePso(
     HRESULT hr = kind == BlitPsoKind::OwnedD24Float
         ? TryCreateOwnedFloatD24Blit(*device_.Get(), desc, pso) : S_FALSE;
     const bool fromOwnedIr = hr == S_OK;
-    if (IsUnavailableDevice(hr)) return nullptr;
+    if (d3d12_internal::queue_state_detail::IsDeviceRemovedOrOutOfMemoryHResult(hr)) return nullptr;
     if (hr == S_FALSE) {
         hr = device_->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(pso.GetAddressOf()));
     } else if (!fromOwnedIr) {

@@ -1,4 +1,5 @@
 #include "scarlett_present.h"
+#include "core/queue_state/queue_state_internal.h"
 
 #include <utility>
 
@@ -21,7 +22,7 @@ HRESULT ScarlettPresenter::Present(
     planeTelemetry.presentAttempts.fetch_add(1ull, std::memory_order_relaxed);
     std::lock_guard lock(mutex_);
     if (FAILED(queueStatus_)) {
-        if (IsDeviceLostHr(queueStatus_) ||
+        if (d3d12_internal::queue_state_detail::IsDeviceRemovedHResult(queueStatus_) ||
             (device_ && FAILED(device_->GetDeviceRemovedReason()))) {
             planeTelemetry.preSubmitFailures.fetch_add(1ull, std::memory_order_relaxed);
             return queueStatus_;
@@ -433,7 +434,7 @@ HRESULT ScarlettPresenter::Present(
     }
     const UINT64 callStartTicks = QueryPerfCounterNow();
     HRESULT present = swapchain_->Present(syncInterval_, flags);
-    if (FAILED(present) && flags == DXGI_PRESENT_ALLOW_TEARING && !IsDeviceLostHr(present)) {
+    if (FAILED(present) && flags == DXGI_PRESENT_ALLOW_TEARING && !d3d12_internal::queue_state_detail::IsDeviceRemovedHResult(present)) {
         presentTearingEnabled_ = false;
         present = swapchain_->Present(0u, 0u);
     }

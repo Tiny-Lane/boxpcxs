@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../d3d12_xs_internal.h"
+#include "../queue_state/queue_state_internal.h"
 #include "../../compute/rdna2_detile_cs.h"
 #include "../../scarlett_compute_translation.h"
 #include "../../translated/compute_shader_compiler.h"
@@ -133,15 +134,6 @@ std::shared_ptr<const RootSigFastRecord> LookupRootSignatureFastRecord(
 
 bool TryReclaimVramOnOom(ScarlettDevice* self) noexcept;
 
-inline bool IsFatalDeviceFailureHr(HRESULT hr) noexcept
-{
-    return hr == E_OUTOFMEMORY ||
-           hr == DXGI_ERROR_DEVICE_REMOVED ||
-           hr == DXGI_ERROR_DEVICE_HUNG ||
-           hr == DXGI_ERROR_DEVICE_RESET ||
-           hr == DXGI_ERROR_DRIVER_INTERNAL_ERROR;
-}
-
 __declspec(noinline) void LogDeviceFatalFailureSlow(
     ID3D12Device* desktopDevice,
     const pc_compat::PhysicalMemoryAccount* vramBudget,
@@ -157,7 +149,7 @@ inline void MaybeLogDeviceFatalFailure(
     void* callerReturnAddr,
     bool retriedAfterOom = false) noexcept
 {
-    if (FAILED(hr) && IsFatalDeviceFailureHr(hr)) [[unlikely]] {
+    if (FAILED(hr) && queue_state_detail::IsDeviceRemovedOrOutOfMemoryHResult(hr)) [[unlikely]] {
         LogDeviceFatalFailureSlow(
             self ? self->desktop.Get() : nullptr,
             self ? self->vramBudget.get() : nullptr,

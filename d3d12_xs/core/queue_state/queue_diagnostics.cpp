@@ -769,11 +769,7 @@ void LogDeviceRemovedOnce(
         reason = dev->GetDeviceRemovedReason();
     }
     const bool isDeviceRemoved =
-        FAILED(reason) ||
-        opHr == DXGI_ERROR_DEVICE_REMOVED ||
-        opHr == DXGI_ERROR_DEVICE_HUNG ||
-        opHr == DXGI_ERROR_DEVICE_RESET ||
-        opHr == DXGI_ERROR_DRIVER_INTERNAL_ERROR;
+        FAILED(reason) || IsDeviceRemovedHResult(opHr);
     if (!isDeviceRemoved) {
         return;
     }

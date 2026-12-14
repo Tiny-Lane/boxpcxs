@@ -1,4 +1,5 @@
 #include "../scarlett_srv_backing.h"
+#include "../core/queue_state/queue_state_internal.h"
 #include "srv_backing_placed_heap_order.h"
 #include "../scarlett_gpu_written_tracker.h"
 #include "../../common/pc_compat_hash.h"
@@ -1001,7 +1002,7 @@ HRESULT PlacedUmaTextureHeapPool::TryCreatePlacedTexture(
             Microsoft::WRL::ComPtr<ID3D12Heap> newHeap;
             const HRESULT heapHr = device->CreateHeap(&hd, IID_PPV_ARGS(newHeap.GetAddressOf()));
             if (FAILED(heapHr) || !newHeap) {
-                if (IsDeviceRemovedHr(heapHr)) MarkDeviceRemoved(device);
+                if (d3d12_internal::queue_state_detail::IsDeviceRemovedHResult(heapHr)) MarkDeviceRemoved(device);
                 else if (heapHr == E_OUTOFMEMORY) {
                     if (auto* e = ensureDev()) e->heapCreateOomCooldownUntilMs.store(nowMs + kPlacedHeapOomCooldownMs, std::memory_order_release);
                 }
@@ -1041,7 +1042,7 @@ HRESULT PlacedUmaTextureHeapPool::TryCreatePlacedTexture(
             nullptr, IID_PPV_ARGS(created.GetAddressOf()));
         if (FAILED(resHr) || !created) {
             chosenHeap->Free(chosenOffset, alignedSize);
-            if (IsDeviceRemovedHr(resHr)) MarkDeviceRemoved(device);
+            if (d3d12_internal::queue_state_detail::IsDeviceRemovedHResult(resHr)) MarkDeviceRemoved(device);
             else if (resHr == E_INVALIDARG && useSmall4k) {
                 if (auto* e = ensureDev()) e->small4kRejected.store(true, std::memory_order_release);
                 continue;

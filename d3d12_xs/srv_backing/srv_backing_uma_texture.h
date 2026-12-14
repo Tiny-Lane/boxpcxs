@@ -899,14 +899,6 @@ inline constexpr UINT64 kL1CommittedOomCooldownMs = 1500ull;
 inline constexpr UINT64 kUmaOomPanicTrimCooldownMs = 1000ull;
 inline constexpr UINT64 kOomCooldownResetFreedBytes = 16ull * 1024ull * 1024ull;
 
-inline bool IsDeviceRemovedHr(HRESULT hr) noexcept
-{
-    return hr == DXGI_ERROR_DEVICE_REMOVED ||
-           hr == DXGI_ERROR_DEVICE_HUNG ||
-           hr == DXGI_ERROR_DEVICE_RESET ||
-           hr == DXGI_ERROR_DRIVER_INTERNAL_ERROR;
-}
-
 bool IsDepthStencilOrPlanarOrVideoFormat(DXGI_FORMAT fmt) noexcept;
 bool IsValidUmaTextureNativeDesc(const D3D12_RESOURCE_DESC& desc) noexcept;
 

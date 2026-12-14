@@ -1,6 +1,7 @@
 #include "../../scarlett_present.h"
 #include "../../scarlett_fence_wait.h"
 #include "../d3d12_xs_internal.h"
+#include "queue_state_internal.h"
 
 #include "../../memory/scarlett_physical_budget.h"
 #include "../../overlay/f1_control_panel.h"
@@ -407,14 +408,6 @@ HRESULT ScarlettPresenter::WaitForAllCopiesCallback(void* userData) noexcept
         return S_OK;
     }
     return self->WaitForAllCopies();
-}
-
-bool ScarlettPresenter::IsDeviceLostHr(HRESULT hr) noexcept
-{
-    return hr == DXGI_ERROR_DEVICE_REMOVED ||
-           hr == DXGI_ERROR_DEVICE_RESET ||
-           hr == DXGI_ERROR_DEVICE_HUNG ||
-           hr == DXGI_ERROR_DRIVER_INTERNAL_ERROR;
 }
 
 BOOL CALLBACK ScarlettPresenter::FindWindow(HWND window, LPARAM context)
@@ -1813,7 +1806,7 @@ HRESULT ScarlettPresenter::PrepareSwapchain(
             }
             DXGI_FORMAT resizedFormat = format;
             HRESULT hr = swapchain_->ResizeBuffers(0, targetWidth, targetHeight, resizedFormat, swapchainFlags_);
-            if (FAILED(hr) && !IsDeviceLostHr(hr) && resizedFormat != DXGI_FORMAT_R8G8B8A8_UNORM) {
+            if (FAILED(hr) && !d3d12_internal::queue_state_detail::IsDeviceRemovedHResult(hr) && resizedFormat != DXGI_FORMAT_R8G8B8A8_UNORM) {
                 resizedFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
                 hr = swapchain_->ResizeBuffers(0, targetWidth, targetHeight, resizedFormat, swapchainFlags_);
             }
@@ -1834,9 +1827,9 @@ HRESULT ScarlettPresenter::PrepareSwapchain(
                 outputColorSpaceNeedsCheck_ = true;
                 return S_OK;
             }
-            if (IsDeviceLostHr(hr) || !factory) {
+            if (d3d12_internal::queue_state_detail::IsDeviceRemovedHResult(hr) || !factory) {
                 // Restore backbuffer views on the unchanged swapchain if still live.
-                if (!IsDeviceLostHr(hr) && device_ && clearView_) {
+                if (!d3d12_internal::queue_state_detail::IsDeviceRemovedHResult(hr) && device_ && clearView_) {
                     for (UINT i = 0u; i < kSwapchainBufferCount; ++i) {
                         if (SUCCEEDED(swapchain_->GetBuffer(i, IID_PPV_ARGS(backbuffers_[i].GetAddressOf())))) {
                             device_->CreateRenderTargetView(backbuffers_[i].Get(), nullptr, BackbufferRtv(i));
@@ -1893,7 +1886,7 @@ HRESULT ScarlettPresenter::PrepareSwapchain(
     }
     ComPtr<IDXGISwapChain1> created;
     HRESULT hr = factory->CreateSwapChainForHwnd(queue, window, &desc, nullptr, nullptr, created.GetAddressOf());
-    if (FAILED(hr) && !IsDeviceLostHr(hr) && desc.Format != DXGI_FORMAT_R8G8B8A8_UNORM) {
+    if (FAILED(hr) && !d3d12_internal::queue_state_detail::IsDeviceRemovedHResult(hr) && desc.Format != DXGI_FORMAT_R8G8B8A8_UNORM) {
         desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
         hr = factory->CreateSwapChainForHwnd(queue, window, &desc, nullptr, nullptr, created.GetAddressOf());
     }
