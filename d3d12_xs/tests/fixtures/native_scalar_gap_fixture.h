@@ -53,6 +53,38 @@ bool CheckNativeScalarGap(const Reject& reject, const CheckPair& checkPair, UINT
         !reject(guardedWord(true,false,0x88080908,0xbf800000,0xbf068014,0x8508807e,0xbf800000)) ||
         !reject(guardedWord(true,true,0x87080908,0xbf800000,0xbf068014))) return false;
 
+    // Arithmetic and SOPC consume the entire mask. EXEC selects only
+    // lane 0 before the MOVK, so none of bit 3, bit 7 or bit 31 can be
+    // recovered by a ballot restricted to active guest lanes.
+    const auto numericMask=[](UINT immediate,UINT lanes=32) {
+        return TwoTableProgram({
+            0xf4200506,0xfa000000,0xbf8cc07f,0x7da40080,
+            0xb06a0000u|immediate,0x93156a06,0x816ab66a,0x871d6a06,
+            0xbf06941d,0x85168015,0x8117b66a,
+            0x7e000216,0x4a000014,0x7e020217,0xe0740000,0x80040000
+        },9,lanes,0,0,0,1,6,true);
+    };
+    // Both 136 and -1 satisfy ((input+54)&20)==20. Ten does not.
+    if (!checkPair(numericMask(136),canary+2720u,244) ||
+        !checkPair(numericMask(0xffff),canary-20u,107) ||
+        !checkPair(numericMask(10),canary,118) ||
+        !reject(numericMask(136,31))) return false;
+
+    // Wave64 starts with VCC={~0,3}. FF1(20) writes 2 to the low
+    // word, then two in-place shifts produce {4,1}. Either word can
+    // select an SMEM byte address. An absent peer must not be invented.
+    const auto halfVcc=[](UINT offset,UINT predicate=0xd4c1006a,UINT wait=0xbf8cc07f) {
+        return TwoTableProgram({
+            predicate,256u|(162u<<9),0xbeea1306,0x906b816b,0x8f6a816a,
+            0xf4200506,offset,wait,0x8116856b,
+            0x7da40080,0x7e000214,0x7e020216,0xe0740000,0x80040000
+        },9,64);
+    };
+    if (!checkPair(halfVcc(0xd4000000),canary+1u,6) ||
+        !checkPair(halfVcc(0xd6000000),canary,6) ||
+        !reject(halfVcc(0xd4000000,0xd4c10018)) ||
+        !reject(halfVcc(0xd4000000,0xd4c1006a,0xbf800000))) return false;
+
     // S_SUB_U32 is SOP2 kind 1 and S_SUBB_U32 is kind 5, the subtract
     // counterparts of the handled S_ADD_U32/S_ADDC_U32 kinds 0/4. Both
     // publish the unsigned borrow in SCC; the kind 5 form consumes the

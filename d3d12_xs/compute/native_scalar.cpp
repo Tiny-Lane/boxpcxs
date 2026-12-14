@@ -20,6 +20,33 @@ std::string Emitter::ScalarWord(UINT src, UINT literal)
 }
 
 namespace {
+// A numeric SALU operand consumes the complete ballot even with EXEC
+// narrowed. Preserve the ordinary descriptor bit checks for every other
+// source. A tail wave cannot recover bits held by absent invocations.
+std::string NumericWord(Emitter& e, UINT src, UINT literal, UINT needed=UINT_MAX)
+{
+    if (!e.graphicsStage && src<e.state.s.size() && e.state.s[src]==Predicate &&
+        e.waveSize && e.threads && !(e.threads%e.waveSize))
+        return e.ScalarWord(src,literal);
+    return e.Read(src,literal,needed);
+}
+
+// VCC_LO is also an ordinary DWORD destination. In wave64 preserve
+// the untouched half only when the previous ballot is itself defined.
+bool CanWriteVccWord(const Emitter& e, UINT dst)
+{
+    if (e.graphicsStage || !e.threads || !e.waveSize || e.threads%e.waveSize) return false;
+    if (e.waveSize==32) return dst==106;
+    return e.waveSize==64 && (dst==106 || dst==107) && e.IsPredicate(106);
+}
+
+void WriteVccWord(Emitter& e, UINT dst, const std::string& word)
+{
+    e.DefinePredicate(106);
+    if (e.waveSize==64) e.body+="if((lane&32u)=="+e.Bits((dst-106)*32u)+")";
+    e.body+="mask[106]=((("+word+")>>(lane&31u))&1u)!=0u;\n";
+}
+
 // B64 always consumes an aligned pair. EXEC and VCC are a single
 // ballot with an empty high half in wave32. General SGPRs stay independent.
 bool ScalarPairWords(Emitter& e, UINT src, std::string& lo, std::string& hi)
@@ -72,8 +99,9 @@ bool Emitter::ScalarBinary(UINT op)
     // test, before we distribute its bits across a complete guest wave.
     const bool preservesScc=kind==36 || kind==38 || kind==53;
     if (dst<106 && state.pendingScalar[dst]) return false;
-    const bool numericVcc=dst==106 && !graphicsStage && waveSize==32 && threads && !(threads%32) &&
-        (kind==2 || kind==3 || preservesScc || ((a==255 || b==255) &&
+    const bool numericVcc=CanWriteVccWord(*this,dst) &&
+        (kind==2 || kind==3 || kind==30 || kind==32 || preservesScc ||
+         ((waveSize==64 || a==255 || b==255) &&
             (kind==14 || kind==16 || kind==18 || kind==20)));
     const bool mask32=!numericVcc && waveSize==32 && (kind==10 || kind==14 || kind==16 || kind==18 || kind==20) &&
         (dst==126 || dst==106 || a==126 || b==126 || IsPredicate(a) || IsPredicate(b) ||
@@ -179,7 +207,8 @@ bool Emitter::ScalarBinary(UINT op)
         }
     }
     if (kind==14 && state.Constant(a,literal,control)) neededB=control;
-    const auto left=Read(a,literal,neededA), right=Read(b,literal,neededB);
+    const auto left=NumericWord(*this,a,literal,neededA);
+    const auto right=NumericWord(*this,b,literal,neededB);
     if (kind>=6 && kind<=9) {
         if (dst>=106) return false;
         // MIN/MAX publish whether SRC0 strictly won. Ties clear SCC,
@@ -236,7 +265,7 @@ bool Emitter::ScalarBinary(UINT op)
     }
     if (kind==31) {
         if (dst>=105 || a>=105 || ((dst|a)&1) || state.pendingScalar[dst+1]) return false;
-        const auto high=Read(a+1,0);
+        const auto high=NumericWord(*this,a+1,0);
         // Snapshot both source words before an in-place shift.
         body+="{uint lo="+left+",hi="+high+",n="+right+"&63u;"+
             S(dst)+"=n<32u?lo<<(n&31u):0u;"+
@@ -337,8 +366,7 @@ bool Emitter::ScalarBinary(UINT op)
         body += "scc="+target+"!=0;\n";
     }
     if (numericVcc) {
-        DefinePredicate(dst);
-        body+=Mask(dst)+"=(("+target+">>(lane&31u))&1u)!=0u;\n";
+        WriteVccWord(*this,dst,target);
     } else if (dst==124) {
         state.hasM0=true;
         state.m0.reset();
@@ -461,26 +489,31 @@ bool Emitter::Instruction(UINT op)
         // BCNT0 counts the zero bits of the B32/B64 source. Like BCNT1
         // it publishes the nonzero test of its result in SCC.
         const bool countZero=sop1==0xbe800d00 || sop1==0xbe800e00;
-        if (dst>=106 || state.pendingScalar[dst]) return false;
+        const bool numericVcc=CanWriteVccWord(*this,dst);
+        if ((dst>=106 && !numericVcc) || state.pendingScalar[dst]) return false;
         std::string lo,hi;
         if (!wide) {
             lo=ScalarWord(src,src==255 ? Next() : 0);
         } else if (!ScalarPairWords(*this,src,lo,hi)) return false;
         if (!valid) return false;
+        // FF1/FF0 preserve SCC. BCNT updates it from the whole result
+        // before distributing the word across a possible VCC destination.
+        const auto target=numericVcc ? "vccWord"+to_string(temp++) : S(dst);
+        if (numericVcc) body+="uint "+target+";\n";
         if (count || countZero) {
-            body+=S(dst)+"=";
+            body+=target+"=";
             if (countZero) body+=wide ? "64u-(" : "32u-";
             body+="countbits("+lo+")";
             if (wide) body+="+countbits("+hi+")";
             if (countZero && wide) body+=")";
-            body+=";scc="+S(dst)+"!=0u;\n";
+            body+=";scc="+target+"!=0u;\n";
             state.scc=state.uniformScc=true;
             state.knownScc=-1;
         } else {
             // FF1 on zero yields UINT_MAX and preserves SCC. FF0 is
             // the same search on the complemented words, so an
             // all-ones source yields UINT_MAX.
-            body+=S(dst)+"=";
+            body+=target+"=";
             if (wide) {
                 const auto scanLo=firstZero ? "~("+lo+")" : lo;
                 const auto scanHi=firstZero ? "~("+hi+")" : hi;
@@ -489,8 +522,9 @@ bool Emitter::Instruction(UINT op)
             } else body+="asuint(firstbitlow("+(firstZero ? "~("+lo+")" : lo)+"))";
             body+=";\n";
         }
-        state.s[dst]=Data;
-        return true;
+        if (numericVcc) WriteVccWord(*this,dst,target);
+        else state.s[dst]=Data;
+        return valid;
     }
     if ((op&0xff80ff00)==0xbe800700) {
         // S_NOT_B32 reads the old word even if it aliases the destination.
@@ -762,8 +796,12 @@ bool Emitter::Instruction(UINT op)
     }
     if ((op>>23)==0x160) {
         const UINT dst=(op>>16)&127;
-        if (dst>=106 || state.pendingScalar[dst]) return false;
         const auto bits=static_cast<UINT>(static_cast<int16_t>(op&65535));
+        if (CanWriteVccWord(*this,dst)) {
+            WriteVccWord(*this,dst,Bits(bits));
+            return valid;
+        }
+        if (dst>=106 || state.pendingScalar[dst]) return false;
         state.SetConstant(dst,bits);
         body += S(dst)+"="+Bits(bits)+";\n";
         return true;
@@ -957,12 +995,15 @@ bool Emitter::Instruction(UINT op)
         };
         const bool matched=guardedWord(a) || guardedWord(b);
         const auto operand=[&](UINT src) {
-            const auto word=guardedWord(src) ? S(src) : Read(src,literal);
+            const auto word=guardedWord(src) ? S(src) : NumericWord(*this,src,literal);
             return signedCompare ? "asint("+word+")" : word;
         };
         constexpr const char* tests[]{"==","!=",">",">=","<","<="};
+        // Ballots may require a group rendezvous. Emit those before
+        // guarding the comparison of a conditionally available word.
+        const auto left=operand(a), right=operand(b);
         if (matched) body+="if(mask[106])";
-        body+="scc="+operand(a)+tests[kind%6]+operand(b)+";\n";
+        body+="scc="+left+tests[kind%6]+right+";\n";
         state.matchedScc=matched;
         state.scc=state.uniformScc=!matched;
         state.knownScc=-1;

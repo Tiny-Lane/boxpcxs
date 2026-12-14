@@ -209,10 +209,10 @@ bool Emitter::ScalarLoad(UINT op)
     if (dst+width>106) return false;
     // An incomplete final wave cannot reconstruct absent high bits. Take
     // the ballot before marking any overlapping destination pending.
-    const bool vccOffset=scalar==106 && !graphicsStage && waveSize==32 &&
-                         threads && !(threads%32) && IsPredicate(106);
+    const bool vccOffset=(scalar==106 || (scalar==107 && waveSize==64)) && !graphicsStage &&
+                         threads && waveSize && !(threads%waveSize) && IsPredicate(106);
     if (!fixed && !dynamic && !vccOffset) return false;
-    const auto scalarAddress=fixed ? std::string{} : vccOffset ? ScalarWord(106) : Read(scalar,0);
+    const auto scalarAddress=fixed ? std::string{} : vccOffset ? ScalarWord(scalar) : Read(scalar,0);
     if (!valid) return false;
     if (state.s[base]==HeapWord(base,0,false)) {
         if (!DirectDescriptor(base)) return false;
