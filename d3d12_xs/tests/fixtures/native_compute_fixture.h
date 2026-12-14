@@ -590,6 +590,20 @@ inline std::vector<uint8_t> SplitEntryTable(UINT branch=0xbf850004, UINT count=1
     });
 }
 
+// A scalar buffer word selects a pair of DWORDs in the counted trailer.
+// The vector load overwrites the address, so both words must use the old pair.
+inline std::vector<uint8_t> VectorTable(UINT shift=3, UINT high=0x01a81680, UINT wait=0xbf8c3f70)
+{
+    return TwoTableProgram({
+        0xf4200606,0xfa000000,0xbf8cc07f,
+        0xbe8a1f00,0x800aff0a,4u*(30u-12u),0x820b800b,
+        0x7e020218,0x36040281,0x34040480|shift,
+        0xd70f6a02,0x00001502,0xd5286a03,high,
+        0xdc348000,0x027d0002,wait,0xe0740000,0x80040200,
+        0xbf810000,0xbf810000,4,0x12345678,0x89abcdef,0x31578423,0xfcba8213
+    });
+}
+
 // Each lane exchanges with its eight-lane neighbour, then selects the
 // first sum from the other row of 16. Read the two host halves at lane 0.
 inline std::vector<uint8_t> RowExchange()

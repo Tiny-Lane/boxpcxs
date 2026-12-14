@@ -81,6 +81,31 @@ bool CheckNativeAluWidths(const Reject& reject, const CheckPair& checkPair, UINT
     };
     if (!checkPair(dynamic(true),canary,37) || !checkPair(dynamic(false),canary,67)) return false;
 
+    // A saved mask reloaded with READLANE is ordinary SGPR data. The
+    // single wave32 word may be odd. The two wave64 words deliberately
+    // disagree at bits 0 and 31, so repeating the low half cannot pass.
+    constexpr UINT selected=0x3a83126f;
+    const auto reloadedMask=[](bool w32, UINT mask, UINT firstLane, UINT lastLane,
+                               UINT highOp=0xd7600017, UINT highArg=0x00010103) {
+        return TwoTableProgram({
+            0xf4200506,0xfa000000,0xbf8cc07f,
+            0x7e040281,0x7e0602ff,0x80000000,0xbe980380,
+            0xd7600016,0x00010102,highOp,highArg,
+            0xd5010004,128u|(255u<<9)|(mask<<18),selected,0xbf8cc07f,
+            0xd7600018,260u|((128u+firstLane)<<9),
+            0xd7600019,260u|((128u+lastLane)<<9),
+            0x7da40080,0x7e000218,0x4a000014,0x7e020219,0xe0740000,0x80040000
+        },9,w32 ? 32 : 64,0,0,0,1,6,w32);
+    };
+    if (!checkPair(reloadedMask(true,23,0,31),canary,selected) ||
+        !checkPair(reloadedMask(false,22,31,63),canary,selected) ||
+        !checkPair(reloadedMask(false,22,0,32),canary+selected,0) ||
+        !reject(reloadedMask(false,22,0,32,0xd760001a)) || // missing high word
+        !reject(reloadedMask(false,22,0,32,0xf42005c6,0xfa000000)) || // pending high word
+        !reject(reloadedMask(true,23,0,31,0xf42005c6,0xfa000000)) ||
+        !reject(reloadedMask(false,23,0,32)) || !reject(reloadedMask(true,12,0,31)) ||
+        !reject(reloadedMask(true,128,0,31))) return false;
+
     // MADMK computes 2*3+4. MADAK computes 2*4+3.
     return checkPair(TwoTableProgram({
         0xf4200506,0xfa000000,0xbf8cc07f,0x7e0402f6,

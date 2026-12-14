@@ -129,12 +129,23 @@ bool Emitter::ScalarBinary(UINT op)
         if (dst>=106 || (kind==4 && !UniformScc())) return false;
         const auto tag=kind==0 ? CodeLow : CodeHigh;
         const bool address=(a<106 && state.s[a]==tag) || (b<106 && state.s[b]==tag);
+        int knownCarry=-1;
+        if (address && codeFacts) {
+            const bool fromLeft=a<106 && state.s[a]==tag;
+            const UINT base=codeFacts->scalar[fromLeft ? a : b];
+            UINT delta=0;
+            const bool exact=base!=UINT_MAX && state.Constant(fromLeft ? b : a,literal,delta) &&
+                (kind==0 || state.knownScc>=0);
+            const UINT64 sum=UINT64{base}+delta+UINT(kind==4 && state.knownScc==1);
+            codeFacts->scalar[dst]=exact ? static_cast<UINT>(sum) : UINT_MAX;
+            if (exact) knownCarry=int(sum>>32);
+        }
         // S_ADDC_U32 consumes SCC before publishing the outgoing carry.
         body+="{uint a="+left+",b="+right+",c="+(kind==4 ? "uint(scc)" : "0u")+
               ",sum=a+b; scc=sum<a||sum+c<sum;"+S(dst)+"=sum+c;}\n";
         state.s[dst]=address ? tag : Data;
         state.scc=state.uniformScc=true;
-        state.knownScc=-1;
+        state.knownScc=knownCarry;
         return valid;
     }
     if (kind==31) {
@@ -285,6 +296,9 @@ bool Emitter::Instruction(UINT op)
         if (!offset || !schedule.tableStart || dst>=105 || (dst&1)) return false;
         state.s[dst]=CodeLow;
         state.s[dst+1]=CodeHigh;
+        if (!codeFacts) codeFacts=std::make_unique<CodeFacts>();
+        codeFacts->scalar[dst]=offset;
+        codeFacts->scalar[dst+1]=0;
         body+=S(dst)+"="+Bits(offset)+";"+S(dst+1)+"=0u;\n";
         return true;
     }
@@ -542,6 +556,7 @@ bool Emitter::Instruction(UINT op)
     if (op>>26==0x38 || op>>26==0x3a) return Buffer(op);
     if (op>>16==0xd8d4 || op>>16==0xdacc) return Swizzle(op);
     if (op>>26==0x36) return LocalMemory(op);
+    if (op>>26==0x37) return GlobalCodeLoad(op);
     if (op>>26==0x3c) return Image(op);
     if (op>>26==0x35 || op>>26==0x33 || !(op>>31)) return Vector(op);
     return false;

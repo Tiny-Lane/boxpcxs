@@ -217,6 +217,26 @@ struct Emitter {
     UINT waveSize = 0, threads = 0, snapshots = 0;
     UINT localWords = 0;
     std::array<UINT,256> snapshot{};
+    // A global address can refer to the program's own counted data. Track
+    // the constant PC base separately from the bits a lane can add to it.
+    // These proofs are local to a single block and an unchanged EXEC.
+    struct CodeFacts {
+        struct VectorWord { UINT bits=UINT_MAX, base=UINT_MAX; };
+        std::array<VectorWord,256> v{};
+        std::array<UINT,106> scalar;
+        std::bitset<108> noCarry;
+        CodeFacts() { scalar.fill(UINT_MAX); }
+    };
+    std::unique_ptr<CodeFacts> codeFacts;
+    UINT PossibleBits(UINT reg, UINT literal) const
+    {
+        if (reg>=256) {
+            const auto& word=codeFacts->v[reg-256];
+            return word.base==UINT_MAX ? word.bits : UINT_MAX;
+        }
+        UINT value=0;
+        return state.Constant(reg,literal,value) ? value : UINT_MAX;
+    }
     bool sampled = false, readsCode = false, quadLanes = false;
     ViewSet imageReads, imageWrites, wideReads, halfAccess;
     size_t blockStart = 0;
@@ -274,6 +294,7 @@ struct Emitter {
     }
     void DefineVector(UINT dst, bool packed, bool laneWrite=false)
     {
+        if (codeFacts) codeFacts->v[dst]={};
         if (!laneWrite) state.OverwriteSpills(dst,masked);
         state.v.set(dst,!state.HasSpill(dst));
         state.conditional.reset(dst);
@@ -293,6 +314,7 @@ struct Emitter {
     bool UseView(UINT index, Kind expected);
     static int HeapWord(UINT first, UINT component, bool texture);
     bool ScalarLoad(UINT op);
+    bool GlobalCodeLoad(UINT op);
     void PublishLoad(UINT data, UINT width, const std::string& value, bool packed=false);
     void PublishBuffer(UINT data, UINT width, const std::string& value, UINT format, UINT channels);
     bool DirectDescriptor(UINT base);
@@ -329,6 +351,7 @@ struct Emitter {
     }
     void DefinePredicate(UINT reg)
     {
+        if (codeFacts) codeFacts->noCarry.reset(reg);
         state.wholeMask[reg]=0;
         if (reg==106) state.vccVote=0;
         state.s[reg]=Predicate;
@@ -336,6 +359,7 @@ struct Emitter {
     }
     void WriteExec()
     {
+        codeFacts.reset();
         masked=true;
         state.nonemptyExec=false;
     }

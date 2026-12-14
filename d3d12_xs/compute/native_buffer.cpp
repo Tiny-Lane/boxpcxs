@@ -185,6 +185,45 @@ bool Emitter::ScalarLoad(UINT op)
     return true;
 }
 
+// GLOBAL_LOAD_DWORD[X2/X3/X4] with a VGPR pair and no scalar base.
+// Only an address derived from GETPC can name this array. Do not treat
+// guest VA loads, the end marker or alignment padding as table data.
+bool Emitter::GlobalCodeLoad(UINT op)
+{
+    const UINT arg=Next(),addr=arg&255,dst=arg>>24;
+    constexpr UINT widths[]{1,2,4,3};
+    const UINT width=widths[(op>>18)&3];
+    const int displacement=int((op&4095)^2048)-2048;
+    if (!codeFacts || !schedule.tableStart || (op&~0x000c0fffu)!=0xdc308000 ||
+        (arg&0x00ffff00)!=0x007d0000 || addr==255 || dst+width>256) return false;
+    const auto lo=codeFacts->v[addr],hi=codeFacts->v[addr+1];
+    const auto first=schedule.tableStart;
+    UINT words=0;
+    if (lo.base==UINT_MAX || hi.base!=UINT_MAX || hi.bits ||
+        !ReadPod(program.code,(first-1)*4,words) || words>4096) return false;
+    const auto bias=int64_t{lo.base}+displacement-static_cast<int64_t>(first*4);
+    if (bias<0 || (bias&3) || (lo.bits&3) ||
+        bias+lo.bits+4*width>int64_t{words}*4) return false;
+    for (UINT i=0;i<width;++i) if (state.pendingBuffer[dst+i]) return false;
+    const auto low=Read(256+addr,0);
+    Read(257+addr,0);
+    if (!valid) return false;
+    // Snapshot both the address and all return words before publishing a
+    // destination that may overlap the address pair. One load ages vmcnt once.
+    readsCode=true;
+    const auto name="codeLoad"+to_string(temp++);
+    const auto type=width==1 ? std::string("uint") : "uint"+to_string(width);
+    body+="uint "+name+"Index=("+low+"-"+Bits(UINT(first*4)-UINT(displacement))+")>>2;"+
+        type+" "+name+"="+type+"(";
+    for (UINT i=0;i<width;++i) {
+        if (i) body+=",";
+        body+="codeWords["+name+"Index+"+Bits(i)+"]";
+    }
+    body+=");\n";
+    PublishLoad(dst,width,name);
+    return true;
+}
+
 void Emitter::PublishLoad(UINT data, UINT width, const std::string& value, bool packed)
 {
     for (auto& age:state.pendingBuffer) if (age && age<64) ++age;

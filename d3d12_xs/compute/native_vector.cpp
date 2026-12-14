@@ -474,6 +474,19 @@ bool Emitter::Vector(UINT op)
         auto left=Read(a,literal), right=Read(rhs,literal);
         if (kind==0x12a || kind==0x319) std::swap(left,right);
         const bool add=kind==0x128 || kind==0x30f;
+        CodeFacts::VectorWord address;
+        if (codeFacts && add) {
+            // A checked low sum proves both its range and its carry.
+            // A high sum needs two proven zero words and a clear carry.
+            const auto addressTag=carryIn ? CodeHigh : CodeLow;
+            const bool fromLeft=a<106 && state.s[a]==addressTag;
+            const UINT reg=fromLeft ? a : rhs;
+            if (reg<106 && state.s[reg]==addressTag) {
+                const UINT base=codeFacts->scalar[reg],bits=PossibleBits(fromLeft ? rhs : a,literal);
+                if (!carryIn && base!=UINT_MAX && bits<=UINT_MAX-base) address={bits,base};
+                if (carryIn && !base && !bits && codeFacts->noCarry[mask]) address.bits=0;
+            }
+        }
         // Snapshot the incoming mask before replacing either target.
         // When the result equals the left operand, only an incoming
         // carry/borrow can have wrapped the full DWORD.
@@ -482,6 +495,10 @@ bool Emitter::Vector(UINT op)
               (add ? "r<a" : "r>a")+"||(r==a&&cin!=0u));";
         DefinePredicate(target);
         Put(dst,"r",true);
+        if (codeFacts) {
+            codeFacts->v[dst]=address;
+            codeFacts->noCarry.set(target,address.base!=UINT_MAX);
+        }
         body+="}\n";
         return valid;
     }
@@ -602,6 +619,7 @@ bool Emitter::Vector(UINT op)
         // A relative write touches one word. Capture any overlapping
         // source once and retain the old value on every unselected lane.
         // It does not prove a previously undefined register initialized.
+        codeFacts.reset();
         const auto savedWord="relative"+to_string(temp++);
         body+="uint "+savedWord+"="+input+";\n";
         for (UINT i=dst;i<regs;++i) {
@@ -794,7 +812,10 @@ bool Emitter::Vector(UINT op)
         case 0x371: expr="("+first+"&"+second+")|"+third; break;
         case 0x372: expr=first+"|"+second+"|"+third; break;
         }
+        const auto bits=codeFacts && kind==0x371 ?
+            (PossibleBits(a,literal)&PossibleBits(b,literal))|PossibleBits(c,literal) : UINT_MAX;
         Put(dst,expr,true);
+        if (codeFacts) codeFacts->v[dst].bits=bits;
         return valid;
     }
     switch (kind) {
@@ -834,11 +855,17 @@ bool Emitter::Vector(UINT op)
         return valid;
     case 0x101: {
         const UINT mask = extended ? c : 106;
-        if (!IsPredicate(mask) || clamp || (absMask&4) || (neg&4) || scale) return false;
+        if (mask>106 || clamp || (absMask&4) || (neg&4) || scale) return false;
+        // READLANE restores numeric SGPR words, not a per-lane Boolean.
+        // As in LARP's console-mask CNDMASK path, select this guest
+        // lane's bit. PredicateSource validates both halves of a wave64
+        // pair and rejects a missing or still-pending scalar operand.
+        const auto condition=PredicateSource(mask);
+        if (!valid) return false;
         const auto packed = [&](UINT reg) {
             return reg>=256 ? state.packed[reg-256] : reg==255 || (reg>=128 && reg<=208);
         };
-        Put(dst,Mask(mask)+"?"+second+":"+first,!absMask && !neg &&
+        Put(dst,condition+"?"+second+":"+first,!absMask && !neg &&
             packed(a) && packed(extended ? b : 256+((op>>9)&255)));
         return valid;
     }
@@ -879,7 +906,7 @@ bool Emitter::Vector(UINT op)
         Put(dst,"asuint(asint("+second+")>>("+first+"&31u))",true);
         return valid;
     case 0x113: case 0x114: case 0x116: case 0x11a: case 0x11b: case 0x11c:
-    case 0x11d: case 0x125: case 0x126: case 0x127: case 0x169:
+    case 0x11d: case 0x125: case 0x126: case 0x127: case 0x169: {
         if (absMask || neg || clamp || scale || (extended && c)) return false;
         if (kind==0x113 || kind==0x114)
             expr=(kind==0x113 ? "min(" : "max(")+first+","+second+")";
@@ -888,8 +915,17 @@ bool Emitter::Vector(UINT op)
         else if (kind==0x126) expr=first+"-"+second;
         else expr=second+(kind==0x11b ? "&" : kind==0x11c ? "|" : kind==0x11d ? "^" :
                           kind==0x125 ? "+" : kind==0x169 ? "*" : "-")+first;
+        UINT bits=UINT_MAX,shift=0;
+        if (codeFacts && !selected) {
+            const auto xBits=PossibleBits(source0,literal),yBits=PossibleBits(source1,literal);
+            if (kind==0x11b) bits=xBits&yBits;
+            if (kind==0x11c || kind==0x11d) bits=xBits|yBits;
+            if (kind==0x11a && state.Constant(source0,literal,shift)) bits=yBits<<(shift&31);
+        }
         Put(dst,expr,true);
+        if (codeFacts) codeFacts->v[dst].bits=bits;
         return valid;
+    }
     case 0x11f:
     case 0x12b:
         if (!state.v[dst]) return false;

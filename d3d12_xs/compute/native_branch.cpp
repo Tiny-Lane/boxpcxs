@@ -159,6 +159,7 @@ bool Emitter::OpenLoop(size_t target)
 
 bool Emitter::Branch(UINT op)
 {
+    codeFacts.reset();
     const UINT kind = (op>>16)&127;
     if (op&0x8000) {
         // Expand loops with a constant SCC and resolved joins. Each

@@ -56,6 +56,7 @@ bool Emitter::Run(UINT config, UINT wave)
         if (!targets.empty() && targets.begin()->first<pc) return false;
         const auto next = targets.find(pc);
         if (next!=targets.end()) {
+            codeFacts.reset();
             // One edge can keep a mask in SGPRs while the fall-through
             // path spills it and restores both halves with READLANE.
             // Reconstruct the predicate inside the fall-through guard,

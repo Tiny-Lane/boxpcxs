@@ -324,6 +324,11 @@ header within the scheduler's block and word limits. GETPC keeps the
 original guest address in every copy. Reject jumps into literals,
 counted data, malformed trailers and graphs exceeding these limits. The
 emitter cross-checks how many words it consumed for each instruction.
+Vector GLOBAL loads use the original counted table only when the guest
+PC base, high word, carry, alignment and the full range of lane offsets
+are proven. Address facts expire at branches, joins and EXEC changes.
+The destination can overlap the address pair. A load of up to four
+words advances the VM counter once.
 Integer CMP and CMPX read both halves of 64-bit operands through the same
 pending-load checks. Only the high halves use signed ordering for I64.
 SDWA can select and extend either operand of a 32-bit integer comparison.
@@ -341,7 +346,9 @@ end and FFBL counts from the low end. Empty scans return all ones.
 WRITELANE can save an SGPR in an inactive lane. READLANE reads the
 updated value even if an earlier read cached a snapshot of the VGPR.
 Mask pairs saved this way are reconstructed from the two membership
-words before a join with a path that retained the predicate. Scalar
+words before a join with a path that retained the predicate. CNDMASK
+can also select a bit directly from restored numeric words. Wave64
+requires an aligned pair with both halves ready. Scalar
 bit-field extraction accepts a register holding both offset and width.
 V_FLOOR_F32 applies source modifiers before rounding and output scaling afterwards.
 For renamed root constants, require matching slot, space and word count,

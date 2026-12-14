@@ -6507,7 +6507,13 @@ bool RunWideTableGpuReadback(TestRunState& s)
                checkPair(SplitEntryTable(),0xabcdef01u,5) &&
                checkPair(SplitEntryTable(0xbf840004),0xabcdef01u,4),
                "two-entry loop, PC-relative data, invalid count and branch into trailer")) return false;
-    std::puts("PASS: split loop entries retain the original PC-relative constant table");
+    if (!check(createStore(VectorTable(4))==DXGI_ERROR_UNSUPPORTED && !pso &&
+               createStore(VectorTable(3,0x01a81681))==DXGI_ERROR_UNSUPPORTED && !pso &&
+               createStore(VectorTable(3,0x01a81680,0xbf8c3f71))==DXGI_ERROR_UNSUPPORTED && !pso &&
+               checkPair(VectorTable(),canaries[0]&1 ? 0x31578423u : 0x12345678u,
+                                       canaries[0]&1 ? 0xfcba8213u : 0x89abcdefu),
+               "bounded global code load, high address, range and vmcnt")) return false;
+    std::puts("PASS: split loop entries and bounded global loads retain the original PC-relative constant table");
     if (!check(createStore(WriteInactiveLane(0x00018018))==DXGI_ERROR_UNSUPPORTED && !pso &&
                checkPair(WriteInactiveLane(),canaries[0],63) &&
                checkPair(RestoreLaneMask(),canaries[0]+63,canaries[0]) &&
