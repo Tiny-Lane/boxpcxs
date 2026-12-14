@@ -20,7 +20,16 @@ inline bool PixelExecution::SelectedCounter(Emitter& e,size_t edge) const
         armSaveEnd || e.state.spills || e.pixelPaths.size()!=flow.arms.size()) return false;
     for (const auto& arm:flow.arms) if (!arm.selected) return false;
     for (UINT i=0;i<256;++i) if (e.state.PendingVector(i)) return false;
-    std::bitset<106> written,increment,bounded;
+    std::bitset<106> written,increment,bounded,cleared;
+    // Store source+1 for the index and one-hot bit of an unmodified
+    // loop input. XOR with that very bit removes one set bit per pass.
+    // For zero FF1 returns ~0u, so the masked shift sets bit 31 and
+    // the next pass removes it. A zero exit is finite in either case.
+    std::array<UINT,106> first{},oneHot{};
+    const auto boundedOperand=[&](UINT src) {
+        UINT value=0;
+        return src<106 ? bounded[src] : InlineBits(src,value) && value<=65535;
+    };
     bool compared=false;
     for (size_t pc=e.pc;pc<edge;) {
         UINT words[2]{};
@@ -43,10 +52,11 @@ inline bool PixelExecution::SelectedCounter(Emitter& e,size_t edge) const
             if (!ok) return false;
             continue;
         }
-        if (op>>16==0xbf09) {
-            UINT limit=0;
-            if (compared || a>=106 || !increment[a] ||
-                !(b<106 ? bounded[b] : InlineBits(b,limit) && limit<=65535)) return false;
+        if (op>>16==0xbf09 || op>>16==0xbf06) {
+            const bool consumed=(a<106 && cleared[a] && b==128) ||
+                                (b<106 && cleared[b] && a==128);
+            if (compared || (op>>16==0xbf06 ? !consumed :
+                a>=106 || !increment[a] || !boundedOperand(b))) return false;
             compared=true;
             continue;
         }
@@ -61,16 +71,30 @@ inline bool PixelExecution::SelectedCounter(Emitter& e,size_t edge) const
                 written.set(i);
                 increment.reset(i);
                 bounded.reset(i);
+                cleared.reset(i);
+                first[i]=oneHot[i]=0;
             }
             continue;
         }
         const UINT dst=(op>>16)&127, kind=op>>23;
-        if (dst>=106 || (kind!=0x100 && kind!=0x102 && kind!=0x10e && kind!=0x110 &&
-            kind!=0x11e && kind!=0x120 && kind!=0x16f)) return false;
+        const bool ff1=(op&0xff80ff00u)==0xbe801300u;
+        if (dst>=106 || (!ff1 && kind!=0x100 && kind!=0x102 && kind!=0x107 && kind!=0x109 &&
+            kind!=0x10e && kind!=0x110 && kind!=0x112 && kind!=0x11e && kind!=0x120 &&
+            kind!=0x16f)) return false;
         UINT shift=0;
+        const UINT index=ff1 && a<106 && !written[a] ? a+1 :
+            kind==0x10e && b==159 && a<106 ? first[a] :
+            kind==0x10e && a==159 && b<106 ? first[b] : 0;
+        cleared.set(dst,kind==0x112 && !written[dst] &&
+            ((a==dst && b<106 && oneHot[b]==dst+1) || (b==dst && a<106 && oneHot[a]==dst+1)));
+        oneHot[dst]=kind==0x11e && a==129 && b<106 ? first[b] : 0;
+        first[dst]=index;
         increment.set(dst,!written[dst] && (kind==0x16f ? (op&65535)==1 :
             (kind==0x100 || kind==0x102) && ((a==dst && b==129) || (b==dst && a==129))));
-        bounded.set(dst,kind==0x120 && InlineBits(b,shift) && (shift&31)>=16);
+        // Unsigned MIN needs one bounded input, MAX needs both.
+        bounded.set(dst,kind==0x107 ? boundedOperand(a) || boundedOperand(b) :
+                        kind==0x109 ? boundedOperand(a) && boundedOperand(b) :
+                        kind==0x120 && InlineBits(b,shift) && (shift&31)>=16);
         written.set(dst);
     }
     return compared;
@@ -255,10 +279,21 @@ inline bool PixelCollectiveRegion(const PixelExecution::Emitter& e,const PixelEx
 {
     if (!ps.flow.Open()) return true;
     if (quad || !ps.flow.Selected() || !ps.flow.loops.empty() || ps.repeat ||
-        !ps.parents.empty() || ps.armSaveEnd || ps.armPartition!=UINT_MAX ||
+        ps.armSaveEnd || ps.armPartition!=UINT_MAX || e.pc>ps.join ||
         e.pixelPaths.size()!=ps.flow.arms.size()) return false;
+    // READFIRSTLANE can vote on a smaller EXEC inside a uniform arm.
+    // Walk the actual saved predicates back to the outer EXECZ. Each
+    // child must restore its own parent before the parent can rejoin.
+    // A full-EXEC reduction still rejects nesting in LowerPixelReduction.
+    size_t outer=ps.join;
+    for (auto it=ps.parents.rbegin();it!=ps.parents.rend();++it) {
+        if (it->sharedRestore || it->join<=outer || it->mask>=106 ||
+            !it->predicates[it->mask] || ps.Mask(e,it->mask)!=PixelExecution::Scope::Selected)
+            return false;
+        outer=it->join;
+    }
     for (const auto& arm:ps.flow.arms)
-        if (!arm.selected || e.pc>arm.end || arm.end>ps.join) return false;
+        if (!arm.selected || e.pc>arm.end || arm.end>outer) return false;
     return true;
 }
 
@@ -269,7 +304,7 @@ inline bool PixelFirstLane(PixelExecution::Emitter& e,PixelExecution& ps,UINT op
     if (e.waveSize!=32 || ps.drain || !PixelCollectiveRegion(e,ps,quad) ||
         (!quad && ps.beforeSelect!=Scope::Covered && ps.beforeSelect!=Scope::Surviving) ||
         !ps.CanSave(e,dst) || !ps.TemporaryWord(e,dst)) return false;
-    const auto end=ps.flow.Selected() ? ps.flow.arms.back().end : ps.join;
+    const auto end=ps.flow.Selected() ? (std::min)(ps.join,ps.flow.arms.back().end) : ps.join;
     if (op>>26==0x35 && ((op&0xff00) || e.pc>=end || e.Next()!=src)) return false;
     EmitPixelCollective(e,PixelCollective::First,quad,src-256,dst,"active");
     e.state.s[dst]=compute_detail::rdna::Data;

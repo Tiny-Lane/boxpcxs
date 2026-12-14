@@ -1664,6 +1664,7 @@ bool TestScarlettPipelineStream(void* device, const FARPROC* vtable, ID3DBlob* r
                        MeshCase::GuardedCounts,MeshCase::EarlyOverwrite,MeshCase::MaskOutsideExec,MeshCase::VoteOutsideExec,
                        MeshCase::VoteLoopClobber,MeshCase::MissingBypassWord,MeshCase::ChangedPredicateSave,
                        MeshCase::WrongVoteNz,MeshCase::WrongVoteZ,MeshCase::ChangedLaneShift,
+                       MeshCase::ChangedNestedRestore,MeshCase::EarlyLdsPair,
                        MeshCase::LooseCounts,MeshCase::VaryingCounts,
                        MeshCase::ExtraGuard,MeshCase::LooseExtraGuard,MeshCase::StaleGuard,
                        MeshCase::WaveTailCounts,MeshCase::WaveTailMismatch,MeshCase::PositionOnlyPS,

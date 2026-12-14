@@ -357,6 +357,10 @@ struct PixelFlow {
         bool scalar, masked;
         State entry;
         Predicates conditions;
+        // The host barycentrics stand in for guest v0:v1 only until
+        // overwritten. A latch meet can drop a body-only definition,
+        // but must never turn those VGPRs back into pristine inputs.
+        bool readsBary=false, writesBary=false;
     };
     std::vector<Loop> loops;
     UINT retries=0;
@@ -947,10 +951,10 @@ struct PixelExecution {
     // partial SGPR overwrite invalidates that equality.
     PixelFlow::Predicates selectedCopies;
     bool selectedVote=false;
-    // AND_SAVEEXEC against the current survivor mask removes every
-    // helper even inside a LiveQuad. Further narrowing preserves this
-    // subset. Restoring EXEC or switching partitions invalidates it.
-    bool selectedSurvivors=false;
+    // A selected EXEC can exclude helpers by intersecting either the
+    // original coverage before a kill, or the current survivors after it.
+    // Further narrowing preserves this fact; restores and siblings do not.
+    bool selectedCoverage=false;
     // Nested EXECZ regions have independent bypass states. While the
     // inner lanes run, the parent's definite assignments stay frozen.
     struct Parent {
@@ -1071,6 +1075,25 @@ struct PixelExecution {
 
     bool SelectedCounter(Emitter& e,size_t edge) const;
 
+    bool InlineMask(const Emitter& e, UINT op) const
+    {
+        // Without EXECZ the scalar logic executes even for empty EXEC.
+        // Only combine defined predicate words. The destination is local
+        // to this selection and cannot replace an enclosing EXEC restore.
+        const bool wide=e.waveSize==64;
+        const UINT kind=op>>23, dst=(op>>16)&127;
+        if ((kind&1)!=UINT(wide) || ((kind|1u)!=0x10f && (kind|1u)!=0x111 && (kind|1u)!=0x113) ||
+            scope!=Scope::Selected || join || survivors!=UINT_MAX || !parents.empty() ||
+            (!inlineRestore && !CanNarrowInline()) || dst>106 ||
+            dst==subset || dst==localSave || dst==expanded || Mask(e,dst)!=Scope::Unknown)
+            return false;
+        const auto ready=[&](UINT src) {
+            return e.IsPredicate(src) && !e.state.pendingScalar[src] &&
+                   (!wide || !e.state.pendingScalar[src+1]);
+        };
+        return ready(op&255) && ready((op>>8)&255);
+    }
+
     bool Begin(Emitter& e)
     {
         if (repeat && (e.pc<repeat->header || e.pc>repeat->edge)) return false;
@@ -1129,8 +1152,10 @@ struct PixelExecution {
                 op==((wide ? 0xbefe0400u : 0xbefe0300u)|parents.back().mask) &&
                 Mask(e,parents.back().mask)==Scope::Selected)
                 armPartition=UINT_MAX;
-            else if ((op>>31) && op>>26!=0x33 && op>>26!=0x35 && op!=restore && op!=opposite)
-                return false;
+            // A NOP or wait changes neither partition. The regular
+            // decoder still validates counters and retires any reads.
+            else if ((op>>31) && op>>26!=0x33 && op>>26!=0x35 && op!=restore && op!=opposite &&
+                     op>>16!=0xbf80 && op>>16!=0xbf8c) return false;
         }
         // Duplicate saves are valid only inside their owning scalar
         // arm. Do not let a sibling inherit these temporary identities.
@@ -1189,7 +1214,7 @@ struct PixelExecution {
             if (!compute_detail::ReadPod(e.code,e.pc*4,op)) return false;
             const bool move=(op&0xff80ff00u)==(e.waveSize==64 ? 0xbe800400u : 0xbe800300u) &&
                             ((op&255)==126 || ((op>>16)&127)==126);
-            if (!move && (op>>31) && op>>26!=0x33 && op>>26!=0x35 && op>>16!=0xbf80 &&
+            if (!move && !InlineMask(e,op) && (op>>31) && op>>26!=0x33 && op>>26!=0x35 && op>>16!=0xbf80 &&
                 op>>16!=0xbf8c) return false;
         }
         bool restoring=false;
@@ -1205,7 +1230,10 @@ struct PixelExecution {
             UINT bits=0;
             const bool literal=(op&0xff80ff00)==0xbe800300 && ((op>>16)&127)<106 &&
                 ((op&255)==255 || native_shader::InlineBits(op&255,bits));
-            if (!restoring && !literal && (op>>31) && op>>26!=0x33 && op>>26!=0x35) return false;
+            // NOP and WAITCNT do not modify the saved EXEC. The normal
+            // decoder still processes the wait on the current path.
+            if (!restoring && !literal && !InlineMask(e,op) && (op>>31) && op>>26!=0x33 && op>>26!=0x35 &&
+                op>>16!=0xbf80 && op>>16!=0xbf8c) return false;
         }
         while (restoring || (join && e.pc==join)) {
             // EXECZ may have bypassed every scalar descriptor write.
@@ -1391,6 +1419,16 @@ struct PixelExecution {
                (parent==Scope::Surviving || parent==Scope::LiveQuad);
     }
 
+    bool CoverageSource(const Emitter& e, UINT src) const
+    {
+        if (src>=106 || e.state.pendingScalar[src] ||
+            (e.waveSize==64 && e.state.pendingScalar[src+1])) return false;
+        if (survivors!=UINT_MAX) return src==survivors && Mask(e,src)==Scope::Surviving;
+        // Expand materializes !IsHelperLane() only for a saved mask
+        // observed as data. A later WQM copy has a different identity.
+        return beforeSelect==Scope::Quad && flow.maskInputs[src] && Mask(e,src)==Scope::Covered;
+    }
+
     bool Select(Emitter& e, UINT op, bool save=false)
     {
         // An EXEC split inside a live scalar loop is temporary. Either
@@ -1496,10 +1534,11 @@ struct PixelExecution {
                 // A reaching parent predicate may also select a subset.
                 // The emitter snapshots SRC before defining an aliasing
                 // destination and checks both halves for pending reads.
+                const bool coverage=CoverageSource(e,src);
                 if (!CanSave(e,dst) || !e.IsPredicate(src) || !e.Instruction(op)) return false;
                 // AND_SAVEEXEC also saves its immediate parent when
                 // there is no EXECZ before the complementary arm.
-                selectedSurvivors|=src==survivors && Mask(e,src)==Scope::Surviving;
+                selectedCoverage|=coverage;
                 flow.uniform.reset(dst);
                 saved[dst]=Scope::Selected;
                 liveParents.reset(dst);
@@ -1535,7 +1574,7 @@ struct PixelExecution {
         excluded=false;
         beforeSelect=scope;
         scope=Scope::Selected;
-        selectedSurvivors=save && (op&255)==survivors && Mask(e,survivors)==Scope::Surviving;
+        selectedCoverage=save && CoverageSource(e,op&255);
         if (!save) return e.Vector(op) && e.valid && e.masked;
         // AND_SAVEEXEC may use the same SGPR pair as source and
         // destination. The shared emitter snapshots SRC0 first.
@@ -1615,7 +1654,7 @@ struct PixelExecution {
     void FinishSelection(Emitter& e, bool opposite=false)
     {
         selectedQuads=false;
-        selectedSurvivors=false;
+        selectedCoverage=false;
         inlineNarrow=false;
         selectedCopies.reset();
         e.state.v&=incoming;
@@ -1699,7 +1738,7 @@ struct PixelExecution {
             e.state.zero&=restZero;
             firstArm=restFirst;
             if (!parents.empty()) parents.back().partition=restPartition;
-            selectedSurvivors=false;
+            selectedCoverage=false;
             e.body+="active="+e.Mask(src)+";\n";
             subset=UINT_MAX;
             saved[src]=Scope::Unknown;
@@ -2109,7 +2148,7 @@ struct PixelExecution {
     bool Complement(Emitter& e, UINT op)
     {
         selectedQuads=false;
-        selectedSurvivors=false;
+        selectedCoverage=false;
         selectedCopies.reset();
         // ANDN2 EXEC, saved, EXEC begins the opposite arm. Both direct
         // fallthrough and EXECZ must restore the exact saved parent.
@@ -2119,9 +2158,11 @@ struct PixelExecution {
             UINT next=0;
             size_t end=0;
             if (!compute_detail::ReadPod(e.code,e.pc*4,next) || !SiblingEnd(e,src,join,end)) return false;
-            if (src==armPartition && ((end==join && parents.empty()) ||
-                end>=flow.arms.back().end || next>>16==0xbf88))
-                return false;
+            // SiblingEnd proves an immediate EXECZ reaches this very
+            // partition's restore. It must not bypass into a shared
+            // parent restore or cross the enclosing scalar join.
+            if (src==armPartition && ((end==join && (parents.empty() || next>>16==0xbf88)) ||
+                end>=flow.arms.back().end)) return false;
             if (end<join) {
                 // Preserve the parent while proving the two arms'
                 // VGPR intersection. Only the sibling can be bypassed.
@@ -2586,7 +2627,7 @@ struct PixelExecution {
     {
         if (scope==Scope::Selected && (drain || flow.latches.contains(e.pc+1)))
             return DrainExec(e,op);
-        selectedSurvivors=false;
+        selectedCoverage=false;
         const UINT dst=(op>>16)&127, src=op&255;
         if (flow.Open() && survivors==UINT_MAX) {
             // In a conditional first kill the untaken path already owns
@@ -2860,7 +2901,7 @@ struct PixelExecution {
     // EXEC intersection. No selected values may escape via the bypass.
     bool GuardDiscard(Emitter& e, UINT op, size_t target)
     {
-        selectedSurvivors=false;
+        selectedCoverage=false;
         selectedCopies.reset();
         const bool quad=beforeSelect==Scope::LiveQuad;
         if ((!quad && beforeSelect!=Scope::Surviving) || !emptyPath || retiredSurvivors) return false;
@@ -2922,7 +2963,7 @@ struct PixelExecution {
     // that mask. Both converge on the original parent before further ALU.
     bool NestedKill(Emitter& e, UINT op)
     {
-        selectedSurvivors=false;
+        selectedCoverage=false;
         const bool wide=e.waveSize==64;
         const UINT inner=(op>>16)&127, predicate=op&255;
         const bool quad=beforeSelect==Scope::Quad || beforeSelect==Scope::LiveQuad;
@@ -3155,10 +3196,11 @@ struct PixelExecution {
         const bool buffer=op>>26==0x38 || op>>26==0x3a;
         if (!buffer && !image) return false;
         const auto parent=scope==Scope::Selected ? beforeSelect : scope;
-        const bool survivorSubset=scope==Scope::Selected && parent==Scope::LiveQuad &&
-            selectedSurvivors && survivors<106 && Mask(e,survivors)==Scope::Surviving &&
+        const bool coveredSubset=scope==Scope::Selected && selectedCoverage &&
+            ((parent==Scope::Quad && survivors==UINT_MAX) ||
+             (parent==Scope::LiveQuad && survivors<106 && Mask(e,survivors)==Scope::Surviving)) &&
             !testSurvivors && !nullPath && !excluded && expanded==UINT_MAX;
-        const bool writable=parent==Scope::Covered || parent==Scope::Surviving || survivorSubset;
+        const bool writable=parent==Scope::Covered || parent==Scope::Surviving || coveredSubset;
         e.body+="if(active){\n";
         if (!e.Instruction(op) || (e.hasStore && !writable)) return false;
         e.body+="}\n";

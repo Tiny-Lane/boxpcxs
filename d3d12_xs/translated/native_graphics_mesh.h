@@ -13,7 +13,6 @@ struct MeshExports {
     bool indices=false, distance=false;
     UINT localWords=0, firstLaneWords=0;
     bool localWrites=false;
-    std::bitset<256> pendingLocal;
     UINT exchangeWords=0;
     std::vector<UINT> exchangeSources;
     std::string exchangeReads;
@@ -215,8 +214,7 @@ struct MeshExports {
             (lanes%32 ? "k<"+e.Bits(lanes)+"?"+read+"min(k,"+e.Bits(lanes-1)+")]:0u" :
                         read+"k]")+";}\n";
         e.DefineVector(dst,e.state.packed[src]);
-        for (auto& age:e.state.pendingLocal) if (age && age<64) ++age;
-        e.state.pendingLocal[dst]=1;
+        e.state.IssueLocal(dst,1);
         UINT next=0;
         if ((flow.Full() || e.pc<flow.arms.back().end) &&
             compute_detail::ReadPod(e.code,e.pc*4,next) && next>>16==0xd8d4) return true;
@@ -361,35 +359,23 @@ struct MeshExports {
                 if (head!=0xbf08 && !sccLimits.Known()) compare(b,a,head==0xbf0a);
             }
         }
-        // DS uses LGKM, not the VM counter. Allow independent adjacent
-        // reads, but do not publish any result ahead of its LGKM wait.
-        if ((op&0xffff3f00)==0xbf8c0000) pendingLocal.reset();
-        else if (pendingLocal.any() && family!=0x36) return false;
-        // The LDS adapter owns a separate scoreboard. Drain any
-        // outstanding swizzles before crossing into that domain.
-        if (exchangeWords && family==0x36 && op>>16!=0xd8d4) {
-            const auto& pending=e.state.pendingLocal;
-            if (std::any_of(pending.begin(),pending.end(),[](auto age){return age!=0;})) return false;
-        }
         if (op==0xbf8a0000 && flow.Full() && !flow.Open()) localWrites=false;
         if (family==0x36) {
             if (!ReadPod(e.code,e.pc*4+4,arg)) return false;
             const UINT kind=(op>>18)&255, dest=arg>>24;
             if (op>>16==0xd8d4) {
-                if (pendingLocal.any()) return false;
                 group.Vector(dest,true);
                 vg[dest]={};
             } else if (!localWords) return false;
             else if (kind>=54 && kind<=56) {
                 const UINT width=kind==54 ? 1u : 2u;
-                if (localWrites || pendingLocal[arg&255] || dest+width>256) return false;
+                if (localWrites || e.state.PendingVector(arg&255) || dest+width>256) return false;
                 group.Vector(dest,true,width);
                 for (UINT i=dest;i<dest+width;++i) {
-                    if (pendingLocal[i] || e.state.pendingBuffer[i]) return false;
-                    pendingLocal.set(i);
+                    if (e.state.PendingVector(i)) return false;
                     vg[i]={};
                 }
-            } else if (kind>=13 && kind<=15 && !pendingLocal.any()) {
+            } else if (kind>=13 && kind<=15) {
                 // A subsequent cross-lane read needs a converged LDS
                 // barrier even when one guest wave spans two host waves.
                 localWrites=true;
@@ -871,7 +857,8 @@ struct MeshExports {
     bool Finish(Emitter& e,const GraphicsLinkage& link)
     {
         if (primitiveEnd || !allocated || !position || !indices || written!=link.slots || e.guarded ||
-            pendingLocal.any() || !exchangeSources.empty() ||
+            std::any_of(e.state.pendingLocal.begin(),e.state.pendingLocal.end(),[](auto age){return age!=0;}) ||
+            !exchangeSources.empty() ||
             localWords+firstLaneWords+exchangeWords+UINT(broadcast)+UINT(checkExports)>28672/4 ||
             distance!=bool(link.clipMask) ||
             !e.targets.empty() || !e.loops.empty() || (broadcast && (!nullPrim || !nullPos))) return false;

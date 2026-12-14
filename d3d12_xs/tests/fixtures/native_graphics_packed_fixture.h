@@ -51,7 +51,9 @@ enum class PackedCase { Gradient, Clipped, WidthMismatch, ReadPadding, BadClipMa
                         TailEnter, TailSkip, TailSibling, TailUndefined,
                         TailWaitFirst, TailWaitSecond, TailWaitMissing, TailWaitBypass,
                         InverseVoteTaken, InverseVoteFallthrough, InverseVoteLocal,
-                        CounterFirst32, CounterStalled32, CounterClobbered32, CounterUnbounded32 };
+                        CounterFirst32, CounterStalled32, CounterClobbered32, CounterUnbounded32,
+                        NestedFirst32, NestedFirstAlias32, DrainBits32, DrainBitsWrong32,
+                        PartitionWait, PartitionBadExit };
 
 // One PARAM carries a half3 and a half1. The third component ends a
 // dword early, so the following element starts in dword two. The same
@@ -297,6 +299,15 @@ inline std::vector<uint8_t> PackedVaryingShader(bool vertex,PackedCase mode)
                               mode==PackedCase::ArmParent ? 0xbefe040cu : 0xbefe040au,
                               0xbefe040a});
     }
+    if (!vertex && (mode==PackedCase::PartitionWait || mode==PackedCase::PartitionBadExit)) {
+        // Only the complementary arm uses EXECZ. A scheduler NOP and
+        // WAITCNT can intervene, but its bypass must reach the inner save.
+        ps.insert(ps.end()-3,{0x7e180304,0xbe8a047e,0x7c2208ff,0x3e800000,0xbf88000e,
+                              0x7e080280,0x7d840ef2,0x87ea6a7e,0xbf86000a,
+                              0x7c0218ff,0x3f000000,0xbe8c246a,0xbf800000,0xbf8cc07f,
+                              0x7e08030c,0x8afe7e0c,mode==PackedCase::PartitionWait ? 0xbf880001u : 0xbf880002u,
+                              0x7e08030c,0xbefe040c,0xbefe040a});
+    }
     if (!vertex && (mode==PackedCase::ArmPartition || mode==PackedCase::ArmPartitionStale)) {
         // A scalar arm contains two predicated ALU partitions, neither
         // with EXECZ. Both must restore the copied red before the vote
@@ -533,17 +544,37 @@ inline std::vector<uint8_t> PackedVaryingShader(bool vertex,PackedCase mode)
                               run ? 0xbe820380u : 0xbe8203f2u,0x06081802,0xbefe040a});
         if (mode==PackedCase::SccEscaped) ps.insert(ps.end()-3,{0xbf850001,0x7e080280});
     }
+    if (!vertex && (mode==PackedCase::NestedFirst32 || mode==PackedCase::NestedFirstAlias32)) {
+        // The child reads a nonzero red channel. Its READFIRSTLANE
+        // result must never overwrite the saved EXEC needed by MOV.
+        ps.insert(ps.end()-3,{0xbe8a037e,0x7c2208ff,0x3e800000,0xbf88000b,
+            0xbf068080,0xbf840009,0xbe8c037e,0x7c2208ff,0x3f000000,0xbf880004,
+            mode==PackedCase::NestedFirst32 ? 0x7e060504u : 0x7e180504u,
+            0xbf068003,0xbf840001,0x7e080280,0xbefe030c,0xbefe030a});
+    }
+    if (!vertex && (mode==PackedCase::DrainBits32 || mode==PackedCase::DrainBitsWrong32)) {
+        // A shifted red word is aligned, and becomes an ordinary DWORD
+        // after ADD. Count the three set bits in 41 by repeatedly
+        // clearing the lowest one. An unrelated shift is not progress.
+        ps.insert(ps.end()-3,{0xbe8a037e,0x7c2208ff,0x3e800000,0xbf880011,
+            0xbe8203a9,0xbe830380,0x7e0c0504,0x8f068406,0x80078106,0xbf098107,0xbf84000a,
+            0xbe841302,0x87049f04,mode==PackedCase::DrainBits32 ? 0x8f050481u : 0x8f050381u,
+            0x81038103,0x89020502,0xbf068002,0xbf84fff9,0xbf068303,0xbf850001,0x7e080280,0xbefe030a});
+    }
     if (!vertex && mode>=PackedCase::CounterFirst32 && mode<=PackedCase::CounterUnbounded32) {
         // Every selected red value is in (.25,1). Its top nibble is 3
         // regardless of how the rasterizer orders the lanes. Read the
         // first one and count to that dynamic limit inside an SCC arm.
         // The red channel survives only after exactly three increments.
-        ps.insert(ps.end()-3,{0xbe8a037e,0x7c2208ff,0x3e800000,0xbf88000c,
-            0x7e060504,0xbe820380,0xbf068003,0xbf850008,
+        ps.insert(ps.end()-3,{0xbe8a037e,0x7c2208ff,0x3e800000,0xbf88000e,
+            0x7e060504,0xbe820380,0xbf068003,0xbf85000a,
             mode==PackedCase::CounterStalled32 ? 0x81028002u : 0x81028102u,
             mode==PackedCase::CounterClobbered32 ? 0x81028002u : 0xbf800000u,
             mode==PackedCase::CounterUnbounded32 ? 0x90048003u : 0x90049c03u,
-            0xbf090402,0xbf84fffb,0xbf068302,0xbf850001,0x7e080280,0xbefe030a});
+            // MIN can clamp an unknown operand. MAX requires bounds
+            // on both inputs, so the unbounded negative keeps one raw.
+            mode==PackedCase::CounterUnbounded32 ? 0xbf800000u : 0x83848a04u,
+            0x84848204,0xbf090402,0xbf84fff9,0xbf068302,0xbf850001,0x7e080280,0xbefe030a});
     }
     if (!vertex && mode>=PackedCase::SelectWord32 && mode<=PackedCase::SelectLaneEscape) {
         // CMPK_EQ of -1 against 0xffff differs for U32 and I32.
@@ -875,7 +906,7 @@ inline std::vector<uint8_t> PackedVaryingShader(bool vertex,PackedCase mode)
     } else {
         r[5]=8u<<16;
         if (mode==PackedCase::SelectWord32 ||
-            (mode>=PackedCase::CounterFirst32 && mode<=PackedCase::CounterUnbounded32)) r[5]|=32;
+            (mode>=PackedCase::CounterFirst32 && mode<=PackedCase::DrainBitsWrong32)) r[5]|=32;
         const uint8_t entry[]{6,1,3,5,0,2,0,0x1a};
         std::memcpy(io+0x24/4,entry,sizeof(entry));
         io[0x124/4]=1; io[0x134/4]=2; io[0x13c/4]=15; io[0x148/4]=2;
@@ -1029,7 +1060,9 @@ inline bool CheckPackedVaryings(void* device,auto create,ID3D12RootSignature* ro
                    Case::TailEnter,Case::TailSkip,Case::TailSibling,Case::TailUndefined,
                    Case::TailWaitFirst,Case::TailWaitSecond,Case::TailWaitMissing,Case::TailWaitBypass,
                    Case::InverseVoteTaken,Case::InverseVoteFallthrough,Case::InverseVoteLocal,
-                   Case::CounterFirst32,Case::CounterStalled32,Case::CounterClobbered32,Case::CounterUnbounded32}) {
+                   Case::CounterFirst32,Case::CounterStalled32,Case::CounterClobbered32,Case::CounterUnbounded32,
+                   Case::NestedFirst32,Case::NestedFirstAlias32,Case::DrainBits32,Case::DrainBitsWrong32,
+                   Case::PartitionWait,Case::PartitionBadExit}) {
         const auto vs=PackedVaryingShader(true,mode), ps=PackedVaryingShader(false,mode);
         if (vs.empty() || ps.empty()) return false;
         const D3D12_SHADER_BYTECODE vertex{vs.data(),vs.size()}, pixel{ps.data(),ps.size()};
@@ -1073,6 +1106,7 @@ inline bool CheckPackedVaryings(void* device,auto create,ID3D12RootSignature* ro
                          mode==Case::SelectedSkip || mode==Case::SelectedRun || mode==Case::ScalarPair ||
                          mode==Case::SccSkip || mode==Case::SccRun ||
                          mode==Case::SelectWord32 || mode==Case::SelectWord64 || mode==Case::CounterFirst32 ||
+                         mode==Case::NestedFirst32 || mode==Case::PartitionWait || mode==Case::DrainBits32 ||
                          mode==Case::InnerFirst || mode==Case::InnerSecond || mode==Case::Remainder ||
                          mode==Case::DirectSave || mode==Case::VoteSave || mode==Case::ScheduledBypass ||
                          mode==Case::InnerNarrow || mode==Case::VoteCmp || mode==Case::VotePartition;

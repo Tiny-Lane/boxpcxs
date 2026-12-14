@@ -863,6 +863,9 @@ while later vector instructions retain the original per-lane VCC.
 Inside a loop this vote may run at the converged preheader only when
 the entry EXEC is unchanged and no path writes either source word.
 Complementary EXEC arms share the scalar memory scoreboard.
+Mesh DS reads and cross-lane exchanges share Compute's LGKM issue ages.
+READ2 retires both words together. An unrelated ALU instruction can run
+before the wait, but neither word can be consumed or overwritten early.
 A read-only descriptor loop can use
 the per-lane heap index when equality on one unchanged VGPR partitions
 the active lanes and the latch removes precisely the selected lanes.
@@ -971,6 +974,13 @@ result ends the proof. Flat pixel inputs can also prove agreement within
 one quad through register arithmetic and a fixed structured SRV read.
 This allows implicit gradients in a descriptor partition selected by
 complete quads. It cannot justify a wave-wide vote or first-lane read.
+Wave32 and Wave64 descriptor partitions require matching mask widths
+through WREXEC and the final restore. Resource and sampler keys may be
+captured in either order. A key SGPR may be reused only after the SMEM
+snapshot. A saved pre-WQM coverage mask can exclude helpers from a
+selected UAV store until its identity changes or a kill changes coverage.
+Loop-local pixel interpolation requires an intact primitive mask, a
+complete pair before the latch and unchanged barycentric inputs.
 For a bias sample over intact quads, a fixed sampler, a scalar resource
 and wave-uniform coordinates and bias establish the same result in every
 lane. This proof applies to each returned channel.

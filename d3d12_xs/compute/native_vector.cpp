@@ -187,14 +187,6 @@ bool Emitter::LocalMemory(UINT op)
         (!load && !atomic && !narrowStore && !narrowLoad && (kind<13 || kind>15))) return false;
     const auto arg=Next();
     const UINT addr=arg&255, first=(arg>>8)&255, second=(arg>>16)&255, dst=arg>>24;
-    // One DS instruction increments LGKM once, even for READ2 or
-    // WRITE2. A write advances older reads without producing a VGPR.
-    // Mesh tracks its own LDS dependencies in the stage adapter.
-    const auto issue=[&](UINT count) {
-        if (graphicsStage) return;
-        for (auto& age:state.pendingLocal) if (age && age<64) ++age;
-        for (UINT i=0;i<count;++i) state.pendingLocal[dst+i]=1;
-    };
     if (narrowStore || narrowLoad) {
         const bool halfword=kind==31 || kind==59 || kind==60 || kind==0xa1 || kind>=0xa6;
         const UINT offset=op&65535, bytes=halfword ? 2u : 1u;
@@ -230,7 +222,7 @@ bool Emitter::LocalMemory(UINT op)
             }
             Put(dst,value,kind>=0xa2,true);
         }
-        issue(narrowLoad ? 1u : 0u);
+        state.IssueLocal(dst,narrowLoad ? 1u : 0u);
         body+="}\n";
         return valid;
     }
@@ -296,7 +288,7 @@ bool Emitter::LocalMemory(UINT op)
                   Read(256+(i ? second : first),0)+";\n";
         }
     }
-    issue(load ? (pair ? 2u : 1u) : (returns ? 1u : 0u));
+    state.IssueLocal(dst,load ? (pair ? 2u : 1u) : (returns ? 1u : 0u));
     return valid;
 }
 

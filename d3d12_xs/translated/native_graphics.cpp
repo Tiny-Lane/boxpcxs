@@ -154,7 +154,11 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps,
         UINT bits=0;
         return src==255 || InlineBits(src,bits) ||
                (src<106 && !e.state.pendingScalar[src] &&
-                (e.state.s[src]==compute_detail::rdna::Data || e.state.Constant(src,0,bits)));
+                // A shifted DWORD is still numeric. A subsequent add can
+                // destroy its alignment and the scalar decoder then returns
+                // ordinary Data. Keep code addresses and descriptors out.
+                (e.state.s[src]==compute_detail::rdna::Data ||
+                 e.state.s[src]==compute_detail::rdna::Aligned16 || e.state.Constant(src,0,bits)));
     };
     // Uniformity belongs to the whole live parent, including helpers
     // in WQM. Selected writes can never claim that wider fact.
@@ -431,6 +435,23 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps,
         }
         return e.Instruction(op) && !e.reduces;
     }
+    if (ps && (salu==0x100 || salu==0x101 || salu==0x104 || salu==0x105)) {
+        // Unsigned ADD/SUB and their carry/borrow forms also compute
+        // ordinary SMEM offsets outside EXEC selections. A code address,
+        // descriptor or saved ballot is not an integer offset.
+        const UINT dst=(op>>16)&127, pair=e.waveSize==64 ? dst&~1u : dst;
+        const bool carry=salu>=0x104;
+        if (dst>=106 || e.state.pendingScalar[dst] || !numeric(op&255) || !numeric((op>>8)&255))
+            return false;
+        if (e.masked && !ps->Live())
+            return (!carry || ps->SelectedScc(e)) && ps->SelectedWord(e,op,true);
+        if ((carry && (!e.state.scc || !e.state.uniformScc)) ||
+            pair==ps->survivors || pair==ps->expanded || pair==ps->localSave) return false;
+        ps->saved[pair]=PixelExecution::Scope::Unknown;
+        ps->liveParents.reset(pair);
+        ps->flow.uniform.reset(pair);
+        return e.Instruction(op) && e.valid;
+    }
     if (op>>23==0x124) {
         // BFM takes numeric shift counts. A lane predicate must never
         // be materialized as an integer through a host wave ballot.
@@ -484,7 +505,7 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps,
                     (dst==ps->localSave || dst==ps->survivors || dst==ps->expanded ||
                      ps->Mask(e,dst)!=PixelExecution::Scope::Unknown)) return false;
                 if (e.masked && !ps->Live()) {
-                    if (!ps->join) return false;
+                    if (!ps->join && !ps->InlineMask(e,op)) return false;
                     ps->selectedPredicates.set(dst);
                     // XOR/OR can also set bits on unselected lanes.
                     if (dst==106) ps->selectedVote=(kind==15 && (a==126 || b==126)) ||
@@ -570,9 +591,6 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps,
             // result. Keep descriptor identities and mask words out of
             // this path, including the high half of a Wave64 predicate.
             if ((op&0xff80ff00)==0xbe800300 && numeric(op&255)) return ps->SelectedWord(e,op);
-            if ((scalar==0 || scalar==1 || scalar==4 || scalar==5) && (op>>30)==2 &&
-                numeric(op&255) && numeric((op>>8)&255))
-                return (scalar<4 || ps->SelectedScc(e)) && ps->SelectedWord(e,op,true);
             const auto effect=ScalarWordEffect(op);
             if (effect==ScalarEffect::None) return ps->SelectedLoad(e,op);
             return ps->SelectedWord(e,op,effect==ScalarEffect::WordAndScc);
@@ -604,9 +622,15 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps,
 bool PixelPartition(Emitter& e, PixelExecution& ps, GraphicsWaveFlow& wave, size_t edge, UINT op)
 {
     using Scope=PixelExecution::Scope;
-    if (e.waveSize!=64 || !ps.flow.loops.empty() || ps.outstanding.any() ||
+    const bool wide=e.waveSize==64;
+    const UINT saveExec=wide ? 0xbe80047eu : 0xbe80037eu;
+    const UINT moveExec=wide ? 0xbefe04u : 0xbefe03u;
+    if ((!wide && e.waveSize!=32) || !ps.flow.loops.empty() || ps.outstanding.any() ||
         ps.expanded!=UINT_MAX || ps.nullPath || ps.inlineRestore ||
-        (ps.emptyPath && edge+1>=ps.emptyPath)) return false;
+        // Alternate may already have decoded a complete EXP_NULL
+        // terminal laid out before this live arm. A pending empty
+        // edge still bounds both the latch and the restore.
+        (ps.emptyPath && !ps.nullExport && edge+1>=ps.emptyPath)) return false;
     const bool masked=e.masked, nonempty=e.state.nonemptyExec;
     const bool selected=ps.scope==Scope::Selected;
     if (selected) {
@@ -623,7 +647,7 @@ bool PixelPartition(Emitter& e, PixelExecution& ps, GraphicsWaveFlow& wave, size
     const auto quadOperands=selected && !ps.WholeQuads() ? ps.QuadOperands() : e.state.v;
     const auto parent=[&](UINT reg) {
         if (reg>=106 || !e.IsPredicate(reg) || e.state.pendingScalar[reg] ||
-            e.state.pendingScalar[reg+1]) return false;
+            (wide && e.state.pendingScalar[reg+1])) return false;
         if (selected) return ps.selectedCopies.test(reg) && ps.selectedPredicates.test(reg);
         if (ps.flow.Open() && reg!=ps.localSave && !ps.localCopies[reg]) return false;
         return ps.Mask(e,reg)==ps.scope && (!masked || ps.liveParents[reg]);
@@ -638,11 +662,11 @@ bool PixelPartition(Emitter& e, PixelExecution& ps, GraphicsWaveFlow& wave, size
     // sample, after it has evaluated the gradients on all four lanes.
     if (masked) e.body+="if(active){\n";
     while (e.pc<=edge) {
-        // The two EXECNZ loops need not issue the sampler SMEM on the
-        // same side of the inner header. Enter only at a decoded latch
-        // target with two copies of the current sampler class.
+        // The outer class can select either the sampler or the SRV.
+        // Enter only at a decoded latch target with two copies of the
+        // exact EXEC selected by the first key.
         if (const auto it=wave.partitions.find(e.pc-1);it!=wave.partitions.end() && it->second!=edge) {
-            if (it->second>=edge || innerCopies.count()!=2 || !group.SplitResource()) return false;
+            if (it->second>=edge || innerCopies.count()!=2 || !group.SplitKey()) return false;
             innerEdge=it->second;
         }
         if (innerEdge!=SIZE_MAX && e.pc>innerEdge) {
@@ -654,7 +678,7 @@ bool PixelPartition(Emitter& e, PixelExecution& ps, GraphicsWaveFlow& wave, size
                 if (!e.Instruction(op)) return false;
             } while (true);
             const UINT src=op&255;
-            if (op>>8!=0xbefe04 || src>=106 || !innerCopies[src] || !e.IsPredicate(src) ||
+            if (op>>8!=moveExec || src>=106 || !innerCopies[src] || !e.IsPredicate(src) ||
                 !e.Instruction(op)) return false;
             innerCopies.reset();
             innerEdge=SIZE_MAX;
@@ -662,19 +686,23 @@ bool PixelPartition(Emitter& e, PixelExecution& ps, GraphicsWaveFlow& wave, size
             op=e.Next();
             continue;
         }
-        if ((op&0xff80ffff)==0xbe80047e) {
+        if ((op&0xff80ffff)==saveExec) {
             const UINT dst=(op>>16)&127;
+            const auto occupied=[&](UINT reg) {
+                return group.writes[reg] && (reg!=group.scalar || !group.CapturedOffset(e,reg));
+            };
             if (!group.selected || group.samplerKey!=UINT_MAX || group.read ||
-                !ps.CanSave(e,dst) || group.writes[dst] || group.writes[dst+1] ||
+                !ps.CanSave(e,dst) || occupied(dst) || (wide && occupied(dst+1)) ||
                 innerCopies.count()>=2 || !e.Instruction(op)) return false;
             innerCopies.set(dst);
-            group.writes.set(dst).set(dst+1);
+            group.writes.set(dst);
+            if (wide) group.writes.set(dst+1);
             ps.saved[dst]=Scope::Unknown;
             ps.selectedCopies.reset(dst);
             op=e.Next();
             continue;
         }
-        if ((op&0xff80ff00)==0xbe803a00) {
+        if (GraphicsWaveFlow::Partition::Drains(e,op)) {
             const UINT remaining=(op>>16)&127;
             if (innerEdge!=SIZE_MAX) {
                 if (remaining>=106 || !innerCopies[remaining]) return false;
@@ -702,7 +730,7 @@ bool PixelPartition(Emitter& e, PixelExecution& ps, GraphicsWaveFlow& wave, size
     // forget the PS-specific tags for either half of an overwritten pair.
     const auto& writes=wave.partition->writes;
     for (UINT i=0;i<106;++i) if (writes[i]) {
-        const UINT pair=i&~1u;
+        const UINT pair=wide ? i&~1u : i;
         if (pair==ps.survivors || pair==ps.localSave || (selected && !ps.TemporaryWord(e,i))) return false;
         ps.saved[pair]=Scope::Unknown;
         ps.liveParents.reset(pair);
@@ -733,7 +761,7 @@ bool PixelPartition(Emitter& e, PixelExecution& ps, GraphicsWaveFlow& wave, size
             wave.pixelRestore.reset();
         } else if (e.pc>arm.end) return false;
     } else if (selected && e.pc>ps.join) return false;
-    if (!e.valid || (restore>>8)!=0xbefe04 || !parent(restore&255) ||
+    if (!e.valid || (restore>>8)!=moveExec || !parent(restore&255) ||
         !e.Instruction(restore)) return false;
     wave.restore.reset();
     if (!selected && ps.flow.Open()) {
@@ -805,8 +833,19 @@ bool Lower(Program& program, Stage stage, Bytes container, Bytes psv, std::strin
     while (e.pc<e.code.size()/4) {
         // A bypass cannot inherit a partial pair or the M0 loaded by
         // its sibling. Check before Begin consumes the join information.
-        if (pixel && (execution.join==e.pc || (!execution.flow.arms.empty() &&
+        if (pixel && (execution.join==e.pc || execution.flow.latches.contains(e.pc) || (!execution.flow.arms.empty() &&
             execution.flow.arms.back().end==e.pc)) && partialPair()) return false;
+        // Expire a local M0 proof before a latch can rewind the PC.
+        // A dominating load outside this loop retains its wider scope.
+        if (pixel && e.pc>=parameterEnd) parameterEnd=0;
+        if (pixel && !execution.flow.loops.empty()) {
+            const bool writes=partial[0] || partial[1] || e.state.v[0] || e.state.v[1] ||
+                              e.state.PendingVector(0) || e.state.PendingVector(1);
+            for (auto& loop:execution.flow.loops) {
+                loop.writesBary|=writes;
+                if (loop.readsBary && loop.writesBary) return false;
+            }
+        }
         // MODE is wave-wide. An EXECZ bypass may have kept the old
         // rounding direction. Require an explicit reset before using
         // another rounded half result after the first such join.
@@ -823,8 +862,9 @@ bool Lower(Program& program, Stage stage, Bytes container, Bytes psv, std::strin
         if (pixel && execution.scope==PixelExecution::Scope::Covered &&
             (op>>30)!=2 && (op>>26)!=0x3d && (op>>16)!=0xd580 && op!=0x7e000000)
             execution.coveredWrites=true;
-        if (execution.flow.Open() && (op==0xbf810000 || (op>>26)==0x3e ||
-            ((op>>8)==0xbefc03 && !execution.flow.loops.empty()))) return false;
+        if (execution.flow.Open() && (op==0xbf810000 || (op>>26)==0x3e)) return false;
+        if (pixel && !execution.flow.loops.empty() && (op>>8)==0xbefc03 &&
+            (!link.rows || (op&255)>=106)) return false;
         if (pixel && ((op>>16)==0xbf82 || (op>>18)==(0xbf84u>>2)) && partialPair()) return false;
         if (ended) {
             if (op!=0xbf9f0000) return false;
@@ -924,6 +964,7 @@ bool Lower(Program& program, Stage stage, Bytes container, Bytes psv, std::strin
             // reload never invalidates an earlier dominating definition.
             size_t end=execution.join ? execution.join : std::string::npos;
             if (!execution.flow.arms.empty()) end=std::min(end,execution.flow.arms.back().end);
+            if (!execution.flow.loops.empty()) end=std::min(end,execution.flow.loops.back().end);
             parameterEnd=std::max(parameterEnd,end);
             continue;
         }
@@ -947,7 +988,15 @@ bool Lower(Program& program, Stage stage, Bytes container, Bytes psv, std::strin
             // Interpolate uses Put for the completed value, preserving
             // inactive pixels. Only a bounded EXECZ region can use it.
             const bool local=execution.scope==PixelExecution::Scope::Selected && execution.join;
-            if (!execution.flow.loops.empty() || (e.masked && !execution.Live() && !local) ||
+            // A complete P1/P2 pair can execute on every iteration
+            // using the same primitive mask and untouched barycentrics.
+            if ((op>>26)!=0x32 || ((op>>16)&3)!=2) {
+                for (auto& loop:execution.flow.loops) {
+                    if (loop.writesBary) return false;
+                    loop.readsBary=true;
+                }
+            }
+            if ((e.masked && !execution.Live() && !local) ||
                 e.pc>parameterEnd || !link.Interpolate(e,op,partial)) return false;
             // Interpolate has checked MOV(P0) against the flat signature.
             if (op>>26==0x32 && ((op>>16)&3)==2 && execution.WholeQuads())

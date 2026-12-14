@@ -257,6 +257,7 @@ struct GraphicsWaveFlow {
         std::optional<LoopVote> candidate;
     };
     std::map<size_t,size_t> latches;
+    std::map<size_t,size_t> execExits;
     std::map<size_t,ContinueBlock> entries;
     std::vector<Loop> loops;
     UINT retries=0;
@@ -300,17 +301,40 @@ struct GraphicsWaveFlow {
         bool selected=false, keyOverwritten=false, read=false, drained=false, singleClass=false;
         std::optional<SamplerMatch> match;
 
-        // Splitting an existing sampler class by resource key is
-        // equivalent to grouping by the pair. Each class still has to
-        // use its own descriptor and consume both independent masks.
-        bool SplitResource()
+        // The mask width belongs to the guest program. B32 consumes
+        // exactly the named SGPR, including an odd register.
+        static bool Drains(const Emitter& e,UINT op)
         {
-            if (!selected || samplerKey!=UINT_MAX || descriptor!=UINT_MAX || read || drained)
-                return false;
+            return (op&0xff80ff00u)==(e.waveSize==32 ? 0xbe804700u : 0xbe803a00u);
+        }
+
+        // Once SMEM has captured an offset, its register can become a
+        // new key or a saved mask. Never reuse a live descriptor word.
+        bool CapturedOffset(const Emitter& e,UINT reg) const
+        {
+            if (reg>=106 || e.state.pendingScalar[reg]) return false;
+            const auto tag=e.state.s[reg];
+            return sampler!=UINT_MAX ? tag==compute_detail::rdna::Aligned16 :
+                descriptor!=UINT_MAX && !keyOverwritten &&
+                (tag==compute_detail::rdna::Data || tag==compute_detail::rdna::Aligned16);
+        }
+
+        // Both orders partition EXEC by the same pair. Park the first
+        // key until CMPX confirms the second equality. A resource-first
+        // split needs an actual outer SMEM use to identify its role.
+        void ResourceFirst()
+        {
+            std::swap(key,samplerKey);
+            std::swap(scalar,samplerScalar);
+        }
+        bool SplitKey()
+        {
+            if (!selected || samplerKey!=UINT_MAX || read || drained ||
+                (descriptor!=UINT_MAX && sampler!=UINT_MAX)) return false;
             samplerKey=key;
             samplerScalar=scalar;
             key=scalar=UINT_MAX;
-            selected=keyOverwritten=false;
+            selected=false;
             return true;
         }
     };
@@ -345,6 +369,7 @@ struct GraphicsWaveFlow {
             if (head==0xbf82 || (head>=0xbf84 && head<=0xbf89)) {
                 const auto delta=static_cast<int16_t>(words[i]);
                 if (delta>=0) lastTarget=(std::max)(lastTarget,i+length+size_t(delta));
+                if (head==0xbf88 && delta>0) execExits.emplace(i,i+length+size_t(delta));
             }
             if ((words[i]&0xfffe8000u)==0xbf848000u ||
                 (words[i]&0xfffe8000u)==0xbf868000u) {
@@ -677,12 +702,37 @@ struct GraphicsWaveFlow {
         }
     }
 
+    // Repeated intersections may all branch to a single MOV to EXEC.
+    // Only their innermost live lanes reach the tail. Meet the inactive
+    // edges now, leaving the current active definitions untouched.
+    void FoldSubsetExits(Emitter& e,size_t first)
+    {
+        if (first>=arms.size() || arms[first].branch!=Branch::Subset) return;
+        auto& root=arms[first];
+        for (size_t i=first+1;i<arms.size();++i)
+            if (arms[i].branch!=Branch::Subset || arms[i].end!=root.end || arms[i].inverse)
+                return;
+        while (arms.size()>first+1) {
+            const auto& child=arms.back();
+            root.incoming.Merge(child.incoming);
+            root.copies.Merge(child.copies);
+            root.uniformAtSplit&=child.uniformAtSplit;
+            root.scalarWrites|=child.scalarWrites;
+            root.writesM0|=child.writesM0;
+            for (size_t i=0;i<root.masks.size();++i)
+                if (root.masks[i]!=child.masks[i]) root.masks[i]={};
+            arms.pop_back();
+            e.body+="}\n";
+        }
+    }
+
     // Two scalar alternatives may each narrow EXEC, skip to one
     // restore on EXECZ and reach an earlier common block when active.
     // Meet the active edges first. The bypasses must not see the
     // common block's temporaries until the final EXEC restore.
     bool MergeSharedTail(Emitter& e,size_t outer)
     {
+        FoldSubsetExits(e,outer+1);
         // A uniform branch inside the second child may bypass the tail.
         // Its fallthrough reaches the same block as the first child.
         // Carry the taken edge across the join with its original state,
@@ -1066,10 +1116,27 @@ struct GraphicsWaveFlow {
         if (e.pc+delta>=e.code.size()/4) return false;
         size_t target=e.pc+delta;
         if (!loops.empty() && target>loops.back().edge) return ExitLoop(e,kind,target);
-        const bool inForward=!arms.empty() && arms.back().forward &&
-                             (loops.empty() || arms.size()>loops.back().depth);
+        bool inForward=!arms.empty() && arms.back().forward &&
+                       (loops.empty() || arms.size()>loops.back().depth);
+        if (inForward && kind>=0xbf84 && kind<=0xbf87 && target<arms.back().end) {
+            // Keep an inner scalar split structured when its EXECZ
+            // exits cross the sibling entry. Flattening that split into
+            // the enclosing block PC would lose its saved EXEC. The
+            // ordinary shared-tail checks still validate both arms.
+            for (auto it=execExits.lower_bound(e.pc);it!=execExits.end() && it->first<target;++it)
+                if (it->second>target && it->second<=arms.back().end) {
+                    inForward=false;
+                    break;
+                }
+        }
         if (kind==0xbf82) {
             if (inForward) return ForwardJump(e,target,nullptr);
+            if (!arms.empty() && arms.back().branch==Branch::Subset) {
+                size_t first=arms.size()-1;
+                while (first && arms[first-1].branch==Branch::Subset) --first;
+                if (first && arms[first-1].sharedRestore && arms[first-1].end==e.pc)
+                    FoldSubsetExits(e,first);
+            }
             // A nested uniform vote may branch over the entire sibling
             // to a block before the shared restore. Preserve the state
             // at that vote, not the state at either exit to the restore.
@@ -1711,10 +1778,8 @@ struct GraphicsWaveFlow {
         if ((op&0xfe01ff00)==0x7e000500) {
             const UINT dst=(op>>17)&255, key=op&255;
             if (group.key!=UINT_MAX || dst>=106 || e.state.pendingScalar[dst]) return false;
-            // Once the sampler offset is captured, the inner resource
-            // key may reuse its SGPR, never the live descriptor itself.
-            if (group.writes[dst] && (dst!=group.samplerScalar || group.sampler==UINT_MAX ||
-                e.state.s[dst]!=compute_detail::rdna::Aligned16)) return false;
+            if (group.writes[dst] && (dst!=group.samplerScalar || !group.CapturedOffset(e,dst)))
+                return false;
             // Every member has exactly the representative's bits. The
             // comparison below must select on this same unmodified VGPR.
             const auto word=e.Read(256+key,0);
@@ -1731,6 +1796,8 @@ struct GraphicsWaveFlow {
         if (op>>25==62 && ((op>>17)&255)==0xd2) {
             if (group.selected || group.key!=((op>>9)&255) || group.scalar!=(op&511) ||
                 !e.Vector(op)) return false;
+            if (group.samplerKey!=UINT_MAX && group.descriptor!=UINT_MAX)
+                group.ResourceFirst();
             group.selected=true;
             return e.valid;
         }
@@ -1743,6 +1810,13 @@ struct GraphicsWaveFlow {
             const UINT width=1u<<kind, scalar=arg>>25;
             if (dst+width>106) return false;
             group.inputs.set(base).set(base+1);
+            // Both SMEM reads may follow both key comparisons. Only
+            // the first keyed load can then identify their roles. The
+            // second load and image operands must agree with that choice.
+            if (group.samplerKey!=UINT_MAX && group.sampler==UINT_MAX && group.descriptor==UINT_MAX &&
+                ((scalar==group.scalar && e.state.s[base]==compute_detail::rdna::SamplerHeap) ||
+                 (scalar==group.samplerScalar && e.state.s[base]==compute_detail::rdna::ResourceHeap)))
+                group.ResourceFirst();
             const UINT samplerOffset=group.samplerKey==UINT_MAX ? group.scalar : group.samplerScalar;
             const bool keyedSampler=e.pixelShader && scalar==samplerOffset &&
                                     e.state.s[base]==compute_detail::rdna::SamplerHeap;
@@ -1817,13 +1891,13 @@ struct GraphicsWaveFlow {
             group.read=true;
             return true;
         }
-        if ((op&0xff80ff00)==0xbe803a00) {
+        if (Partition::Drains(e,op)) {
             const UINT dst=(op>>16)&127;
             // REMAINING = REMAINING & ~EXEC. Requiring the loop-carried
             // mask to start as this exact EXEC rules out dropped lanes.
             if (!group.read || dst>=106 || dst!=(op&255) || !e.IsPredicate(dst) ||
                 masks[dst]!=exec || !e.Instruction(op)) return false;
-            Invalidate(dst,2,true);
+            Invalidate(dst,e.waveSize==32 ? 1 : 2,true);
             masks[dst]={};
             group.drained=true;
             return e.valid;

@@ -295,6 +295,13 @@ struct State {
     bool hasM0=false;
     std::optional<UINT> m0;
     std::bitset<108> pendingScalar;
+    // A DS issue advances LGKM once, including a write with no result.
+    // Both words of READ2 and each cross-lane read retire by issue age.
+    void IssueLocal(UINT dst, UINT count)
+    {
+        for (auto& age:pendingLocal) if (age && age<64) ++age;
+        for (UINT i=0;i<count;++i) pendingLocal[dst+i]=1;
+    }
     void WaitCounters(UINT op)
     {
         const UINT lgkm=(op>>8)&63;
