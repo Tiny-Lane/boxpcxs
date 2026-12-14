@@ -62,7 +62,7 @@ inline bool LowerAmplification(const Program& program, Bytes psv, std::string& s
     s[2]={ArgsPage}; s[3]={PayloadPage}; s[4]={First}; s[5]={Group};
     Tag carry=Unknown;
     std::vector<Value> payload(bytes/4);
-    Value dispatch;
+    std::array<Value,4> launch{};
     std::string body;
     bool ended=false;
     size_t pc=0;
@@ -94,20 +94,18 @@ inline bool LowerAmplification(const Program& program, Bytes psv, std::string& s
             const UINT addr=extra&255, data=(extra>>8)&255;
             if (addr==255 || data+width>256) return false;
             const auto lo=v[addr], hi=v[addr+1];
-            if (lo.tag==ArgsLo && hi.tag==ArgsHi) {
-                // Console dispatch stores X, zero, then the payload VA
-                // in 16-byte units, high word first. Y and Z are one.
-                if (offset || width!=4 || dispatch.Data() || !v[data].Data() ||
-                    !v[data+1].Is(0) || v[data+2].tag!=TokenHi || v[data+3].tag!=TokenLo)
-                    return false;
-                dispatch=v[data];
-            } else {
-                const UINT first=(lo.bits+offset)/4;
-                if (lo.tag!=PayloadLo || hi.tag!=PayloadHi || first+width>payload.size()) return false;
-                for (UINT i=0;i<width;++i) {
-                    if (payload[first+i].Data() || !v[data+i].Data()) return false;
-                    payload[first+i]=v[data+i];
-                }
+            // Store width and issue order are independent of record layout.
+            // Snapshot each source before its VGPR can be reused. Neither
+            // record tolerates overlapping writes, including identical ones.
+            std::span<Value> record;
+            if (lo.tag==ArgsLo && hi.tag==ArgsHi) record=launch;
+            else if (lo.tag==PayloadLo && hi.tag==PayloadHi) record=payload;
+            else return false;
+            const UINT first=(lo.bits+offset)/4;
+            if (first+width>record.size()) return false;
+            for (UINT i=0;i<width;++i) {
+                if (record[first+i].tag!=Unknown || v[data+i].tag==Unknown) return false;
+                record[first+i]=v[data+i];
             }
             continue;
         }
@@ -156,10 +154,13 @@ inline bool LowerAmplification(const Program& program, Bytes psv, std::string& s
             s[dst]={savedCarry};
         } else if (kind==0x120 && x.tag==PayloadHi && y.Is(4)) {
             s[dst]={TokenHi};
-        } else if (kind==0x110 && x.tag==PayloadLo && y.tag==Constant &&
-                   !(y.bits&3) && y.bits<(1u<<std::countr_zero(stride|256u))) {
-            // OR is addition only below the guaranteed pointer alignment.
-            s[dst]={PayloadLo,x.bits|y.bits};
+        } else if (kind==0x110 && (x.tag==PayloadLo || x.tag==ArgsLo) && y.tag==Constant) {
+            // Page addresses are 256-byte aligned. A group's record keeps
+            // the alignment shared by its stride and the page base. Only
+            // those low bits can be set without changing the record index.
+            const UINT step=x.tag==PayloadLo ? stride : args;
+            if ((y.bits&3) || y.bits>=(1u<<std::countr_zero(step|256u))) return false;
+            s[dst]={x.tag,x.bits|y.bits};
         } else {
             if (!x.Data() || !y.Data()) return false;
             const char* symbol=nullptr;
@@ -181,8 +182,12 @@ inline bool LowerAmplification(const Program& program, Bytes psv, std::string& s
             body+="uint "+s[dst].Text()+"="+x.Text()+symbol+y.Text()+";\n";
         }
     }
-    // The single host X dimension must be legal for every input group.
-    if (!ended || !dispatch.Data() || dispatch.Upper()>65535) return false;
+    // Console dispatch stores X, zero, then the payload VA in 16-byte
+    // units, high word first. Validate all four words after the final
+    // store. The host X dimension must be legal for every input group.
+    const auto& dispatch=launch[0];
+    if (!ended || !dispatch.Data() || dispatch.Upper()>65535 || !launch[1].Is(0) ||
+        launch[2].tag!=TokenHi || launch[3].tag!=TokenLo) return false;
     // All active lanes wrote identical values. Publish once, synchronize,
     // then execute the single group-uniform DispatchMesh after reconvergence.
     body+="if(lane==0){\n";

@@ -6,7 +6,8 @@ namespace pc_compat::test_fixtures {
 
 enum class TaskCase {
     Render, Clip, NoChildren, MissingAs, BadStride, BadCarry, BadToken, MissingWord,
-    PayloadMismatch, MissingWait, OutOfBounds, MultiWord, BadWideToken, WideOob
+    PayloadMismatch, MissingWait, OutOfBounds, MultiWord, BadWideToken, WideOob,
+    SplitLaunch, OverlapLaunch, PartialLaunch, ShiftedLaunch
 };
 
 inline bool WideTaskPayload(TaskCase mode)
@@ -50,6 +51,19 @@ inline std::vector<uint8_t> NativeTaskShader(TaskCase mode)
              0x90808406,0x8104f205,0x90018407,0x7e0a0203,0x7e040201,0x7e060200,
              0x7e100204,0x7e080202,0x7e020280,0x7e000205,0x7e0e0207,
              0xdc708000,0x007d0806,0xdc788000,0x007d0004,0xbf810000};
+    }
+    if (mode==TaskCase::SplitLaunch || mode==TaskCase::OverlapLaunch ||
+        mode==TaskCase::PartialLaunch || mode==TaskCase::ShiftedLaunch) {
+        // Write the token first, using an offset in the instruction or
+        // in the launch pointer. Reuse v2 before writing the dimensions.
+        ops.erase(ops.end()-4,ops.end());
+        if (mode==TaskCase::ShiftedLaunch) {
+            // s6=s2|8, v[9:10]=s[6,3], GLOBAL_STORE_DWORDX2 v[9:10],v[2:3].
+            ops.insert(ops.end(),{0x88068802,0x7e120206,0x7e140203,0xdc748000,0x007d0209});
+        } else ops.insert(ops.end(),{0xdc748008,0x007d0204});
+        if (mode==TaskCase::OverlapLaunch) ops.insert(ops.end(),{0xdc708008,0x007d0204});
+        ops.insert(ops.end(),{0x7e040280,mode==TaskCase::PartialLaunch ? 0xdc708000u : 0xdc748000u,
+                              0x007d0004,0xbf810000,0xbf9f0000});
     }
     if (mode==TaskCase::Clip) ops[27]=0x7e1002f3; // W=-1 clips every vertex
     if (mode==TaskCase::BadCarry) ops[14]=0x82058003;
@@ -118,7 +132,8 @@ inline bool CheckNativeAmplification(void* device, auto create, std::array<unsig
     for (auto mode:{Case::Render,Case::Clip,Case::NoChildren,Case::MissingAs,Case::BadStride,
                     Case::BadCarry,Case::BadToken,Case::MissingWord,Case::PayloadMismatch,
                     Case::MissingWait,Case::OutOfBounds,Case::MultiWord,Case::BadWideToken,
-                    Case::WideOob,Case::Render}) {
+                    Case::WideOob,Case::SplitLaunch,Case::OverlapLaunch,Case::PartialLaunch,
+                    Case::ShiftedLaunch,Case::Render}) {
         const auto task=NativeTaskShader(mode), mesh=NativePayloadMesh(mode);
         if (task.empty() || mesh.empty()) return false;
         const D3D12_SHADER_BYTECODE as{task.data(),task.size()}, ms{mesh.data(),mesh.size()};
@@ -134,7 +149,8 @@ inline bool CheckNativeAmplification(void* device, auto create, std::array<unsig
         const D3D12_PIPELINE_STATE_STREAM_DESC stream{packed.size(),packed.data()};
         Microsoft::WRL::ComPtr<ID3D12PipelineState> pipeline;
         const auto hr=create(device,&stream,IID_PPV_ARGS(&pipeline));
-        const bool covered=mode==Case::Render || mode==Case::MultiWord;
+        const bool covered=mode==Case::Render || mode==Case::MultiWord ||
+                           mode==Case::SplitLaunch || mode==Case::ShiftedLaunch;
         const bool valid=covered || mode==Case::Clip || mode==Case::NoChildren;
         const UINT color=covered ? 0xff00ff00u : 0xffff0000u;
         if (packed!=original || (valid ?
@@ -144,7 +160,7 @@ inline bool CheckNativeAmplification(void* device, auto create, std::array<unsig
             return false;
         }
     }
-    std::puts("PASS: guest AS+MS payload, DWORDX4, clip and zero children, 8x8 readback, launch and payload rejection");
+    std::puts("PASS: guest AS+MS payload, DWORDX4, clip and zero children, 8x8 readback, split launch and payload rejection");
     return true;
 }
 
