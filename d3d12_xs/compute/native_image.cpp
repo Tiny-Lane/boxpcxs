@@ -97,21 +97,58 @@ void AppendHeapHelpers(const ImageProgram& out, std::string& source, UINT space)
                 "0xf2000000u|(slot&0xffffffu),prev);}\n";
     }
     if (out.directTextureRead) {
+        constexpr std::pair<UINT,const char*> formats[]{
+            {0u,"float"}, {stride_layout::textureUint,"uint"}, {stride_layout::textureSint,"int"}
+        };
         // SMEM does not encode a dimension. An explicit GET_RESINFO
         // must instead agree with the current SRV's published class.
         source+="uint textureTag(uint o){if((o&31u)||(o>>5)>=directCount())return 0u;"
-            "return heapStrides.Load((o>>5)*4u);}\n"
-            "uint4 measureImage(uint o,uint lod,uint expected){uint tag=textureTag(o);"
-            "if(expected!=0u&&tag!=expected)return 0u;";
+            "return heapStrides.Load((o>>5)*4u);}\n";
+        constexpr UINT numericBits=stride_layout::textureUint|stride_layout::textureSint;
+        if (out.directTextureLoadMask) {
+            // The existing null-read contract covers missing, non-image
+            // and wrong-dimension slots. A malformed image or a matching
+            // integer SRV used by a floating-point operation is a fault.
+            source+="bool invalidImage(uint tag,uint expected,bool fp){if((tag&"+
+                    Bits(stride_layout::kindBitsMask)+")!="+Bits(stride_layout::texture2D)+
+                    ")return false;uint fmt=tag&"+Bits(numericBits)+",dim=tag&~"+Bits(numericBits)+
+                    ";if(fmt=="+Bits(numericBits)+")return true;if(dim==expected)return fp&&fmt!=0u;";
+            for (const auto& shape:imageShapes) source+="if(dim=="+Bits(shape.heapTag)+")return false;";
+            source+="return true;}\n";
+            // Emit the diagnostic once. The caller keeps the lane parked
+            // across subsequent basic blocks and still reaches barriers.
+            if (out.registerFaults)
+                source+="bool checkImage(uint o,uint dim,bool fp,out uint tag,inout uint jump){"
+                    "tag=textureTag(o);if(!invalidImage(tag,dim,fp))return true;"
+                    "uint prev;registerFaults.InterlockedCompareExchange(0u,0u,"
+                    "0xf6000000u|((o>>5)&0xffffffu),prev);jump=~0u;return false;}\n";
+            for (const auto& shape:imageShapes) {
+                if (!(out.directTextureLoadMask&(1u<<shape.dim)) || shape.srv==Kind::TextureCube) continue;
+                // Select a typed SRV only after validating the complete
+                // live tag. D16 here packs floating-point components.
+                source+="uint4 loadImage"+to_string(shape.dim)+"(uint o,uint tag,int"+to_string(shape.coords+1)+" p){";
+                for (const auto& [numeric,type]:formats)
+                    source+="[branch]if(tag=="+Bits(shape.heapTag|numeric)+"){"+shape.texture+"<"+type+
+                        "4> t=ResourceDescriptorHeap[NonUniformResourceIndex(o>>5)];"
+                        "return asuint(t.Load(p));}";
+                source+="return 0u;}\n";
+            }
+        }
+        source+="uint4 measureImage(uint o,uint lod,uint expected){uint tag=textureTag(o);";
+        source+=out.directTextureLoadMask ? "if(expected!=0u&&(tag&~"+Bits(numericBits)+")!=expected)return 0u;" :
+                                            "if(expected!=0u&&tag!=expected)return 0u;";
         for (const auto& shape:imageShapes) {
             // Cube faces are selected by a direction, not an array index.
             // As in DXIL GetDimensions, missing axes contribute one.
-            source+="[branch]if(tag=="+Bits(shape.heapTag)+"){"+shape.texture+
-                "<float4> t=ResourceDescriptorHeap[NonUniformResourceIndex(o>>5)];"
-                "uint w,h=1u,d=1u,n;t.GetDimensions(lod,w";
-            if (shape.coords>=2) source+=",h";
-            if (shape.coords==3 && shape.srv!=Kind::TextureCube) source+=",d";
-            source+=",n);return uint4(w,h,d,n);}";
+            for (const auto& [numeric,type]:formats) {
+                if (numeric && !(out.directTextureLoadMask&(1u<<shape.dim))) continue;
+                source+="[branch]if(tag=="+Bits(shape.heapTag|numeric)+"){"+shape.texture+
+                    "<"+type+"4> t=ResourceDescriptorHeap[NonUniformResourceIndex(o>>5)];"
+                    "uint w,h=1u,d=1u,n;t.GetDimensions(lod,w";
+                if (shape.coords>=2) source+=",h";
+                if (shape.coords==3 && shape.srv!=Kind::TextureCube) source+=",d";
+                source+=",n);return uint4(w,h,d,n);}";
+            }
         }
         source+="return 0u;}\n";
     }

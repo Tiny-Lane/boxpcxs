@@ -3249,17 +3249,23 @@ private:
         if (desc->ViewDimension == D3D12_SRV_DIMENSION_BUFFER)
             return EncodeBufferSrvStride(desc->Format, desc->Buffer.StructureByteStride,
                                          (desc->Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW) != 0u);
-        // The same allocation can expose a cube and an array of faces.
-        // Publish the actual floating-point SRV class for heap indexing.
-        if (desc->Format == DXGI_FORMAT_UNKNOWN || IsStencilSrvViewFormat(desc->Format) ||
-            srv_backing::IsIntegerUmaSrvFormat(desc->Format))
+        // A typeless allocation can expose float and integer views, or
+        // both a cube and an array. Classify the reconciled view itself.
+        const DXGI_FORMAT format = desc->Format;
+        if (IsStencilSrvViewFormat(format) || IsDepthStencilDxgiFormat(format) ||
+            IsTypelessResourceFormat(format) ||
+            (!GetUncompressedDxgiFormatBytes(format) && !IsBlockCompressedDxgiFormat(format)))
             return 0u;
+        using Kind = srv_backing::IntegerFormatKind;
+        const auto kind = srv_backing::ClassifyIntegerUmaSrvFormat(format);
+        const UINT numeric = kind == Kind::Uint ? stride_layout::textureUint :
+                             kind == Kind::Sint ? stride_layout::textureSint : 0u;
         switch (desc->ViewDimension) {
-        case D3D12_SRV_DIMENSION_TEXTURE1D:      return stride_layout::texture1D;
-        case D3D12_SRV_DIMENSION_TEXTURE2D:      return stride_layout::texture2D;
-        case D3D12_SRV_DIMENSION_TEXTURE3D:      return stride_layout::texture3D;
-        case D3D12_SRV_DIMENSION_TEXTURECUBE:    return stride_layout::textureCube;
-        case D3D12_SRV_DIMENSION_TEXTURE2DARRAY: return stride_layout::texture2DArray;
+        case D3D12_SRV_DIMENSION_TEXTURE1D:      return stride_layout::texture1D | numeric;
+        case D3D12_SRV_DIMENSION_TEXTURE2D:      return stride_layout::texture2D | numeric;
+        case D3D12_SRV_DIMENSION_TEXTURE3D:      return stride_layout::texture3D | numeric;
+        case D3D12_SRV_DIMENSION_TEXTURECUBE:    return stride_layout::textureCube | numeric;
+        case D3D12_SRV_DIMENSION_TEXTURE2DARRAY: return stride_layout::texture2DArray | numeric;
         default: return 0u;
         }
     }

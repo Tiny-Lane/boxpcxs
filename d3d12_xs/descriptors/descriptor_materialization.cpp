@@ -1039,7 +1039,7 @@ void ScarlettDescriptorBridge::CommitPendingResultToNativeSlot(Heap& heap, UINT 
                     }
                 }
             }
-            heap.SetEncodedStride(slot, 0u);
+            heap.SetEncodedStride(slot, hasDeferredMat && deferredMatRes ? ViewStride(&deferredMatSrv) : 0u);
             heap.initialized_[slot].store(
                 (!hasDeferredMat && (!allowDeferredTexCreate || noAccessDeferredRetry))
                     ? Heap::kSlotStateDeferredPlaceholder : Heap::kSlotStateNative,
@@ -1099,7 +1099,8 @@ void ScarlettDescriptorBridge::CommitPendingResultToNativeSlot(Heap& heap, UINT 
                     copyVisible ? heap.RawTwinVisibleCpuAt(slot) : D3D12_CPU_DESCRIPTOR_HANDLE{},
                     nullptr, &rawTwinShadow);
             }
-            const UINT stride = res.encodedStride ? res.encodedStride : ViewStride(srvPtr);
+            const UINT stride = stride_layout::PublishedStride(
+                res.encodedStride ? res.encodedStride : ViewStride(srvPtr), natRes != nullptr);
             SetRawTwinShadowProjection(rawTwinShadow, slotShadow, res.Projection());
             displacedView = InstallResolvedSlotViewLocked(
                 heap, slot, natRes, nullptr, false, srvPtr, nullptr, {}, 0ull, 0u, 0ull, &slotShadow,
@@ -1780,7 +1781,8 @@ UINT ScarlettDescriptorBridge::UpgradeMaterializedLazySlotsInRange(Heap& heap, U
             const D3D12_CPU_DESCRIPTOR_HANDLE nativeSlot = heap.CpuAt(cand.slot);
             device_->CreateShaderResourceView(boundRes, effDesc, nativeSlot);
             if (commitLazyUpgradeLocked(cand.slot, /*isUav=*/false, boundRes, nullptr,
-                    effDesc, encodedStride, projection, unalignedShadowEntry)) {
+                    effDesc, stride_layout::PublishedStride(encodedStride, boundRes != nullptr),
+                    projection, unalignedShadowEntry)) {
                 ++upgraded;
             }
             continue;
@@ -2590,7 +2592,9 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
         }
         if (outProjection) *outProjection = projection;
         outRetainedRes = boundRes;
-        outEncodedStride = encodedStride;
+        // Cross-format backing can fail and install a typed null.
+        // It must not advertise the requested SRV as materialized.
+        outEncodedStride = stride_layout::PublishedStride(encodedStride, boundRes != nullptr);
         if (outOverflowMeta) {
             outOverflowMeta->resolvedKind = kCpuMirrorKindLazySrv;
             outOverflowMeta->isLazyAliasCandidate = aliasCandidate;
@@ -2975,7 +2979,7 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
         }
         if (outProjection) outProjection->titleVa = defTitleAddr;
         outRetainedRes = std::move(res);
-        outEncodedStride = 0u;
+        outEncodedStride = ViewStride(&srvDesc);
         if (outOverflowMeta) {
             outOverflowMeta->resolvedKind = kCpuMirrorKindDeferredUmaTex;
             outOverflowMeta->isDeferredUmaTex = true;
@@ -3319,7 +3323,7 @@ bool ScarlettDescriptorBridge::SyncDirectMirroredSlot(Heap& heap, UINT slot, con
                     WriteDeferredSrvToSlotLocked(heap, slot, preMatDeferredRes.Get(), preMatDeferredSrv);
                     retainedRes = std::move(preMatDeferredRes);
                     projection.titleVa = deferredTitleAddr;
-                    encodedStride = 0u;
+                    encodedStride = ViewStride(&preMatDeferredSrv);
                     cpuMirrorStats_.lazyMirrored.fetch_add(1ull, std::memory_order_relaxed);
                     materializedOk = true;
                 }

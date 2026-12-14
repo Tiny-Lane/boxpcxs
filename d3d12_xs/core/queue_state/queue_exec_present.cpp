@@ -4005,10 +4005,11 @@ static void ExecuteCommandListsImmediateImpl(ScarlettCommandQueue* self, UINT co
                                         // Values below 0xf0000000 encode (scheduled PC + 1, VGPR).
                                         // Other faults identify a missing lane output or a heap slot.
                                         const UINT kind=fault>>24;
-                                        if (kind>=0xf1 && kind<=0xf4) {
+                                        if ((kind>=0xf1 && kind<=0xf4) || kind==0xf6) {
                                             const char* reason=kind==0xf1 ? "uncovered mesh export" :
                                                 kind==0xf2 ? "invalid typed UAV" :
-                                                kind==0xf3 ? "invalid sampler" : "invalid buffer SRV";
+                                                kind==0xf3 ? "invalid sampler" :
+                                                kind==0xf4 ? "invalid buffer SRV" : "invalid texture SRV";
                                             pc_compat::Trace("[pc_compat] %s shader=%016llx index=%u",
                                                 reason,rb.registerFaultShader,fault&0xffffffu);
                                         } else {

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "buffer_readback_fixture.h"
 #include "native_compute_fixture.h"
 #include <algorithm>
 #include <array>
@@ -176,6 +177,42 @@ bool CheckNativeTexture(const Create& create, const Readback& sampleReadback,
            verify("view dimensions",ImageSizeShader(),[](UINT,UINT) {
                return std::array{0x40800000u,0x40800000u,0x41800000u,0x41000000u};
            },4);
+}
+
+// Read the same allocation through both integer classes. At (1,2)
+// the seeded red byte has its sign bit set. Swapping in alpha also
+// verifies that the live SRV mapping survives the direct-heap lookup.
+template<class BindAndRead>
+bool CheckNativeIntegerTexture(ID3D12Device* device, CommandQueueFixture& copy,
+                               ID3D12Resource* upload, const UINT* seed, const BindAndRead& read)
+{
+    const auto props=HeapProps(D3D12_HEAP_TYPE_DEFAULT);
+    const auto desc=Texture2DDesc(4,4,DXGI_FORMAT_R8G8B8A8_TYPELESS);
+    Microsoft::WRL::ComPtr<ID3D12Resource> resource;
+    if (FAILED(device->CreateCommittedResource(&props,D3D12_HEAP_FLAG_NONE,&desc,
+               D3D12_RESOURCE_STATE_COPY_DEST,nullptr,IID_PPV_ARGS(&resource))) ||
+        FAILED(copy.BeginRecording())) return false;
+    D3D12_TEXTURE_COPY_LOCATION dst{resource.Get(),D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+    D3D12_TEXTURE_COPY_LOCATION src{upload,D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
+    src.PlacedFootprint.Footprint={DXGI_FORMAT_R8G8B8A8_UINT,4,4,1,256};
+    copy.List()->CopyTextureRegion(&dst,0,0,0,&src,nullptr);
+    const auto barrier=TransitionBarrier(resource.Get(),D3D12_RESOURCE_STATE_COPY_DEST,
+                                         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    copy.List()->ResourceBarrier(1,&barrier);
+    if (FAILED(copy.SubmitAndWait())) return false;
+    D3D12_SHADER_RESOURCE_VIEW_DESC view{};
+    view.ViewDimension=D3D12_SRV_DIMENSION_TEXTURE2D;
+    view.Texture2D.MipLevels=1;
+    view.Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    const UINT word=seed[64*2+1], red=word&255u, alpha=word>>24;
+    const auto extend=[](UINT byte){return byte>=128 ? byte|0xffffff00u : byte;};
+    if (red<128 || red==alpha) return false;
+    view.Format=DXGI_FORMAT_R8G8B8A8_UINT;
+    if (!read(resource.Get(),view,red)) return false;
+    view.Format=DXGI_FORMAT_R8G8B8A8_SINT;
+    if (!read(resource.Get(),view,extend(red))) return false;
+    view.Shader4ComponentMapping=D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(3,1,2,0);
+    return read(resource.Get(),view,extend(alpha));
 }
 
 } // namespace pc_compat::test_fixtures

@@ -9,13 +9,17 @@ inline constexpr uint32_t primaryLimit = rawTwinBase - 1u;
 // t255 contains direct, leased and auxiliary slots. Only the prefix
 // recorded in the trailer can be addressed by a guest heap byte offset.
 // Resolved buffers use 00 (float/raw), 10 (UINT) or 11 (SINT) in bits
-// 31:30. Reserve 01 for sampled images. Keep bit 29 (typedSrv) clear
-// and preserve the original 1D/2D encodings when adding dimensions.
+// 31:30. Reserve 01 for images. Neither typed buffer access bit can
+// appear in an image tag, even when the view has an integer format.
 inline constexpr uint32_t texture2D = 1u << 30;
 inline constexpr uint32_t texture1D = texture2D | (1u << 28);
 inline constexpr uint32_t texture2DArray = texture2D | (1u << 27);
 inline constexpr uint32_t textureCube = texture2D | (1u << 26);
 inline constexpr uint32_t texture3D = texture2D | (1u << 25);
+// Within image tags, floating-point and normalized SRVs retain the
+// original dimension encoding. Integer SRVs also carry their signedness.
+inline constexpr uint32_t textureUint = 1u << 23;
+inline constexpr uint32_t textureSint = 1u << 22;
 // Bits 31:30 retain UINT/SINT. A typed SRV needs a separate bit:
 // an untagged float stride is indistinguishable from a RAW projection
 // of a structure of that size. UAVs never set this bit.
@@ -29,11 +33,20 @@ inline constexpr uint32_t elementBytes = typedUav-1;
 // The structured-stride field excludes the two numeric-class bits.
 inline constexpr uint32_t kindBitsMask = 0xC0000000u;
 inline constexpr uint32_t structuredStrideMask = ~kindBitsMask;
+static_assert(((texture1D | texture2D | texture2DArray | textureCube | texture3D |
+                textureUint | textureSint) &
+               (kindBitsMask | typedSrv | typedUav)) == texture2D);
 // Only resolved SRV/UAV metadata may use this test. Pending raw
 // descriptors store a heap identity in the same token field.
 constexpr bool IsBuffer(uint32_t encoded) noexcept
 {
     return encoded != 0 && (encoded >> 30) != 1u;
+}
+// A typed null or an unresolved lazy SRV cannot serve as an image.
+// Buffer projections retain their element stride independently of backing.
+constexpr uint32_t PublishedStride(uint32_t encoded, bool backed) noexcept
+{
+    return backed || IsBuffer(encoded) ? encoded : 0u;
 }
 // Decoding helpers for resolved buffer strides. ElementBytes keeps only
 // bits 23:0; the Without* variants clear exactly the named tag bits.

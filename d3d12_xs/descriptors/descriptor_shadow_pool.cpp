@@ -2586,7 +2586,8 @@ HRESULT ScarlettDescriptorBridge::WriteTrackedViewImpl(const Span& span,
                          BufferViewProjection projection, const UmaBackingSpan& umaBacking)
 {
     constexpr bool unordered = std::is_same_v<Desc, D3D12_UNORDERED_ACCESS_VIEW_DESC>;
-    const UINT encodedStride = encodedStrideOverride != 0u ? encodedStrideOverride : ViewStride(desc);
+    const UINT encodedStride = stride_layout::PublishedStride(
+        encodedStrideOverride != 0u ? encodedStrideOverride : ViewStride(desc), resource != nullptr);
     Desc rawConvertedDesc{};
     if constexpr (unordered) {
         if (!counter && !unalignedShadowEntry.shadowResource &&
@@ -2848,7 +2849,8 @@ HRESULT ScarlettDescriptorBridge::WriteLooseSrv(D3D12_CPU_DESCRIPTOR_HANDLE dest
     const D3D12_SHADER_RESOURCE_VIEW_DESC* desc, UavShadowEntry shadow, UINT encodedStrideOverride,
     UINT64 textureTitleAddr) noexcept
 {
-    const UINT encodedStride = encodedStrideOverride != 0u ? encodedStrideOverride : ViewStride(desc);
+    const UINT encodedStride = stride_layout::PublishedStride(
+        encodedStrideOverride != 0u ? encodedStrideOverride : ViewStride(desc), resource != nullptr);
     D3D12_SHADER_RESOURCE_VIEW_DESC rawConvertedDesc{};
     if (!shadow.shadowResource && !PrepareRawBufferView(resource, desc, rawConvertedDesc, shadow)) {
         return E_OUTOFMEMORY;

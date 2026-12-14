@@ -60,6 +60,10 @@ std::string Emitter::DimensionWord(UINT src, UINT needed)
         // together. Require the same heap selection at every loop edge.
         if (state.s[src-word]!=static_cast<int>(HeapTexture+src-word)) return {};
         RequireIdentity(src-word,4);
+        // SMEM can consume just the width or height, with no later MIMG
+        // to supply DIM. Measure the actual typed view in that case too.
+        if (!graphicsStage)
+            for (const auto& shape:imageShapes) out.directTextureLoadMask|=1u<<shape.dim;
         return S(src);
     }
     if (index>=out.views.size()) return {};
@@ -347,17 +351,28 @@ static void PublishImage(Emitter& e, UINT dst, UINT mask, bool d16, const std::s
 // Never construct a handle for an incompatible slot, including a cube
 // viewed as an array. SMEM snapshots the byte offset before any later SGPR
 // overwrite. A failed dimension, alignment or range check leaves zero.
-static std::string DirectReadBegin(const ImageShape& shape, const std::string& offset)
+static std::string DirectRead(const ImageShape& shape, const std::string& offset,
+                              const std::string& result, const std::string& expression,
+                              bool checked=false, const std::string& prefix={})
 {
-    return "[branch]if(textureTag("+offset+")=="+Emitter::Bits(shape.heapTag)+"){"+
+    const auto tag=checked ? "imageTag" : "textureTag("+offset+")";
+    return "[branch]if("+tag+"=="+Emitter::Bits(shape.heapTag)+"){"+
         shape.texture+"<float4> directImage=ResourceDescriptorHeap[NonUniformResourceIndex("+
-        offset+">>5)];";
+        offset+">>5)];"+prefix+result+"=asuint("+expression+");}\n";
 }
 
-static std::string DirectRead(const ImageShape& shape, const std::string& offset,
-                              const std::string& result, const std::string& expression)
+// Only compute has a general fault UAV. A rejected numeric class must
+// neither instantiate a resource handle nor publish a guest destination.
+static bool BeginImageCheck(Emitter& e, const ImageShape& shape, const std::string& offset,
+                            bool floatOnly)
 {
-    return DirectReadBegin(shape,offset)+result+"=asuint("+expression+");}\n";
+    if (!e.out.directTextureRead || e.out.directRegister!=UINT_MAX) return false;
+    e.out.directTextureLoadMask|=1u<<shape.dim;
+    e.out.registerFaults=true;
+    if (e.masked) e.body+="if(active)";
+    e.body+="{uint imageTag;[branch]if(checkImage("+offset+","+Emitter::Bits(shape.heapTag)+
+            (floatOnly ? ",true" : ",false")+",imageTag,jump)){";
+    return true;
 }
 
 // All predecessors must supply a complete, retired tuple. A joined tag
@@ -695,14 +710,13 @@ bool Emitter::SampleImage(UINT op, UINT arg, const ImageShape& shape,
     // Capture all coordinates before writing overlapping destination VGPRs.
     if (direct) {
         const auto heapAddress="heapOffset["+to_string(base/4)+"]";
-        if (explicitGather)
-            body+="uint4 "+name+"=0u;"+DirectReadBegin(shape,heapAddress)+gatherPrefix+
-                  name+"=asuint("+sample+");}\n";
-        else body+="uint4 "+name+"=0u;"+DirectRead(shape,heapAddress,name,sample);
+        if (!graphicsStage && !BeginImageCheck(*this,shape,heapAddress,true)) return false;
+        body+="uint4 "+name+"=0u;"+DirectRead(shape,heapAddress,name,sample,!graphicsStage,gatherPrefix);
     } else if (joined) {
         JoinedRead(*this,base,choices,name,[&](UINT i){return "asuint(r"+to_string(i)+sample+")";});
     } else body+="uint4 "+name+"=asuint("+sample+");\n";
     PublishImage(*this,dst,result,d16,name);
+    if (direct && !graphicsStage) body+="}}";
     if (dynamicSampler) {
         // A helper invocation can supply derivatives, but cannot report
         // a visible fault. Never form a handle for its invalid offset.
@@ -713,7 +727,7 @@ bool Emitter::SampleImage(UINT op, UINT arg, const ImageShape& shape,
     }
     if (quadInputs || dynamicSampler) body+="}";
     body+="}\n";
-    if (dynamicSampler && !pixelShader) {
+    if ((dynamicSampler || direct) && !graphicsStage) {
         // Park a faulting lane without returning before any LDS barriers.
         earlyExit=true;
         EndBlock();
@@ -743,18 +757,25 @@ bool Emitter::DirectImage(UINT op, UINT arg, UINT base, const ImageShape& shape)
     if (!address.Valid(query ? 1u : shape.coords+mip)) return false;
     const auto name="image"+to_string(temp++), offset="heapOffset["+to_string(base/4)+"]";
     const auto first=Read(256+x,0);
+    if (!graphicsStage && !BeginImageCheck(*this,shape,offset,d16)) return false;
     body+="uint4 "+name+"=0u;";
-    if (masked) body+="if(active){";
+    if (masked && graphicsStage) body+="if(active){";
     if (query) body+=name+"=measureImage("+offset+","+first+","+Bits(shape.heapTag)+");\n";
     else {
         auto position="int"+to_string(shape.coords+1)+"("+first;
         for (UINT i=1;i<shape.coords;++i) position+=","+Read(address.Source(i),0);
         position+=","+(mip ? Read(address.Source(shape.coords),0) : "0u")+")";
-        body+=DirectRead(shape,offset,name,"directImage.Load("+position+")");
+        if (graphicsStage) body+=DirectRead(shape,offset,name,"directImage.Load("+position+")");
+        else body+=name+"=loadImage"+to_string(shape.dim)+"("+offset+",imageTag,"+position+");\n";
     }
-    if (masked) body+="}\n";
+    if (masked && graphicsStage) body+="}\n";
     // Match table loads: compact DMASK before packing D16 pairs.
     PublishImage(*this,data,mask,d16,name);
+    if (!graphicsStage) {
+        body+="}}\n";
+        earlyExit=true;
+        EndBlock();
+    }
     return valid;
 }
 

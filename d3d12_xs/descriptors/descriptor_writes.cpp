@@ -537,7 +537,8 @@ HRESULT RecordLazyViewCommon(
             clearPendingRawSlot(span);
             invalidateWriteMemo(span);
             resetNativeView(span);
-            setEncodedStride(span, encodedStride);
+            // Keep the requested SRV in the mirror token until materialization.
+            setEncodedStride(span, stride_layout::PublishedStride(encodedStride, false));
             buildNativeView(span);
             copyNullRawTwin(span);
             if (cpuMirrorEnabled(span)) {

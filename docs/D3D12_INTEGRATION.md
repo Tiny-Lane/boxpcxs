@@ -499,8 +499,16 @@ allocation can substitute for the active heap.
 
 An eight-word resource-heap load uses the same image shape table as a
 descriptor table. The heap records the actual 1D, 2D, 2D array, 3D or
-cube SRV dimension. Only floating-point sample types qualify. Integer
-texel loads exclude cubes. Filtered cube reads use direction vectors.
+cube SRV dimension. Tags with bits 31:30 equal to 01 use bit 23 for UINT
+and bit 22 for SINT. A resolved view publishes its numeric class after
+materialization, including a replacement on the same typeless allocation.
+Compute LOAD, LOAD_MIP and dimension queries use the live SRV type.
+Texel loads exclude cubes. Filtered reads and D16 require a floating-point
+sample type. Compute reports an incompatible numeric class through the
+fault UAV before creating a handle. Out-of-range, non-image and wrong-shape
+reads retain the existing null-read behavior. Direct texture UAV writes
+still require resource lifetime and subresource tracking at submission.
+Filtered cube reads use direction vectors.
 Implicit compute gradients exclude the array slice and are evaluated
 before the heap guard. Direct heap gathers remain unsupported.
 A mip query uses the level relative to the bound SRV. Width minus one is

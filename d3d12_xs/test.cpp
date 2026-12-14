@@ -7113,13 +7113,18 @@ bool RunWideTableGpuReadback(TestRunState& s)
     if (!check(createStore(DirectImageLoad(0xbf800000))==DXGI_ERROR_UNSUPPORTED && !pso &&
                checkPair(DirectImageLoad(),canaries[0]+1,0),
                "reject pending descriptor and guard non-image slots")) return false;
+    if (!check(CheckNativeIntegerTexture(desktop,copy,uploadPool.Get(),canaries.data(),
+            [&](ID3D12Resource* texture,const D3D12_SHADER_RESOURCE_VIEW_DESC& view,UINT expected) {
+                createSRV(titleDeviceVoid,texture,&view,slotHandle(20));
+                return checkPair(DirectImageLoad(),canaries[0]+8,expected);
+            }),"direct UINT/SINT texture extension, swizzle and dimensions")) return false;
     createSRV(titleDeviceVoid,input.Get(),&readView,slotHandle(20));
     if (!check(createStore(DirectImageLoad(0xbf8cc07f,0x8f148506,true,true))==DXGI_ERROR_UNSUPPORTED && !pso &&
                checkPair(DirectImageLoad(0xbf8cc07f,0x8f148506,true),canaries[0]+8,canaries[132]) &&
                checkPair(DirectImageLoad(),canaries[0]+8,canaries[132]) &&
                checkPair(DirectImageLoad(0xbf8cc07f,0x8f149406),canaries[0]+1,0),
                "dynamic 2D descriptor dimensions, texel, and heap limit")) return false;
-    std::puts("PASS: direct 2D SRV, dimension fields, mip query and masked channels");
+    std::puts("PASS: direct 2D UINT/SINT/FLOAT SRV, live swizzle, dimension fields and mip query");
     if (!check(createStore(MultiLatchLoop(0xbf82fff1))==DXGI_ERROR_UNSUPPORTED && !pso &&
                checkPair(MultiLatchLoop(),canaries[0]+7,4) &&
                checkPair(MultiLatchLoop(0xbf84fff6),canaries[0]+7,4) &&

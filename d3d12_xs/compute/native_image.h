@@ -34,6 +34,8 @@ struct ImageProgram {
     std::array<UINT, 3> group{};
     UINT flags = 0;
     bool directBufferRead = false, directTextureRead = false;
+    // Only instantiate typed loads for dimensions used by the shader.
+    UINT directTextureLoadMask = 0;
     bool directTypedRead = false, directTypedStore = false;
     bool directBufferCount = false;
     bool dynamicSampler = false;

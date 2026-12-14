@@ -365,7 +365,8 @@ bool ScarlettDescriptorBridge::CommitCachedMirrorTokenToNativeSlot(Heap& heap, U
                 committed = false;
             }
             if (committed) {
-                heap.SetEncodedStride(slot, 0u);
+                heap.SetEncodedStride(slot,
+                    preMatDeferredOk && preMatDeferredRes ? ViewStride(&preMatDeferredSrv) : 0u);
                 heap.initialized_[slot].store(
                     (!preMatDeferredOk && (!allowDeferredTexCreate || noAccessDeferredRetry))
                         ? Heap::kSlotStateDeferredPlaceholder : Heap::kSlotStateNative,
@@ -717,7 +718,7 @@ try
                         displacedMirrorView = InstallResolvedSlotViewLocked(
                             heap, slot, matRes.Get(), nullptr, false, &matSrv,
                             nullptr, {}, 0ull, 0u, 0ull, nullptr, {}, UmaBackingSpan::FromBytes(deferredTitleAddr, deferredBackingBytes));
-                        heap.SetEncodedStride(slot, 0u);
+                        heap.SetEncodedStride(slot, ViewStride(&matSrv));
                         heap.initialized_[slot].store(Heap::kSlotStateNative, std::memory_order_release);
                         (void)heap.EnsureLastSyncedTokenSigs();
                         heap.StoreLastSyncedTokenSig(slot, mirrorSig, false, /*invalidateMirrorRo=*/false);
@@ -890,7 +891,7 @@ try
                     displacedView = InstallResolvedSlotViewLocked(
                         heap, slot, matRes.Get(), nullptr, false, &matSrv,
                         nullptr, {}, 0ull, 0u, 0ull, nullptr, {}, UmaBackingSpan::FromBytes(deferredTitleAddr, deferredBackingBytes));
-                    heap.SetEncodedStride(slot, 0u);
+                    heap.SetEncodedStride(slot, ViewStride(&matSrv));
                     heap.initialized_[slot].store(Heap::kSlotStateNative, std::memory_order_release);
                     PublishPendingMirrorSigLocked(heap, slot, tokSig, true);
                     ++syncedCount;
@@ -1444,7 +1445,7 @@ try
                                             displaced = InstallResolvedSlotViewLocked(
                                                 *targetHeap, slot, matRes.Get(), nullptr, false, &matSrv,
                                                 nullptr, {}, 0ull, 0u, 0ull, nullptr, {}, UmaBackingSpan::FromBytes(deferredTitleAddr, deferredBackingBytes));
-                                            targetHeap->SetEncodedStride(slot, 0u);
+                                            targetHeap->SetEncodedStride(slot, ViewStride(&matSrv));
                                             targetHeap->initialized_[slot].store(
                                                 Heap::kSlotStateNative, std::memory_order_release);
                                             PublishPendingMirrorSigLocked(*targetHeap, slot, tokSig, true);
