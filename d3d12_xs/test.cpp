@@ -6583,6 +6583,16 @@ bool RunWideTableGpuReadback(TestRunState& s)
                checkPair(VectorTable(),canaries[0]&1 ? 0x31578423u : 0x12345678u,
                                        canaries[0]&1 ? 0xfcba8213u : 0x89abcdefu),
                "bounded global code load, high address, range and vmcnt")) return false;
+    const auto checkTable=[&](const auto& shader) {
+        return checkPair(shader,canaries[0]&1 ? 0x31578423u : 0x12345678u,
+                               canaries[0]&1 ? 0xfcba8213u : 0x89abcdefu);
+    };
+    if (!check(createStore(JoinedVectorTable(8))==DXGI_ERROR_UNSUPPORTED && !pso &&
+               createStore(SelectedVectorTable(0x04860619))==DXGI_ERROR_UNSUPPORTED && !pso &&
+               createStore(LoopVectorTable(8))==DXGI_ERROR_UNSUPPORTED && !pso &&
+               checkTable(JoinedVectorTable()) && checkTable(SelectedVectorTable()) &&
+               checkTable(LoopVectorTable()),
+               "global code table address joins, loop-carried bases and pre-GETPC SDWA")) return false;
     std::puts("PASS: split loop entries and bounded global loads retain the original PC-relative constant table");
     if (!check(createStore(WriteInactiveLane(0x00018018))==DXGI_ERROR_UNSUPPORTED && !pso &&
                checkPair(WriteInactiveLane(),canaries[0],63) &&

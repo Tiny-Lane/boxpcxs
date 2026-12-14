@@ -39,6 +39,8 @@ enum Value : int {
 using ViewSet = std::bitset<ImageProgram::maxViews>;
 struct State {
     std::array<int, 108> s;
+    // CodeLow/CodeHigh use this same slot for an exact code-relative
+    // word. UINT_MAX loses the proof, not the runtime address or its tag.
     std::array<UINT,108> literals{};
     // If every incoming edge reloads a descriptor inside this loop, a
     // prior iteration need not carry that descriptor around the latch.
@@ -208,6 +210,10 @@ struct State {
                 }
             }
             descriptorDefined[i]=(std::min)(descriptorDefined[i],other.descriptorDefined[i]);
+            // A scalar code address survives an EXEC change or a diamond
+            // only if all incoming definitions agree on this word.
+            if (s[i]==other.s[i] && (s[i]==CodeLow || s[i]==CodeHigh) &&
+                literals[i]!=other.literals[i]) literals[i]=UINT_MAX;
             if (s[i] == other.s[i] && ((s[i]!=Immediate && s[i]!=LoopInput) ||
                                        literals[i]==other.literals[i])) continue;
             s[i] = word(s[i]) && word(other.s[i]) ? Data : Unknown;
@@ -271,17 +277,26 @@ struct Emitter {
     UINT waveSize = 0, threads = 0, snapshots = 0;
     UINT localWords = 0;
     std::array<UINT,256> snapshot{};
-    // A global address can refer to the program's own counted data. Track
-    // the constant PC base separately from the bits a lane can add to it.
-    // These proofs are local to a single block and an unchanged EXEC.
+    // A global address can refer to the program's own counted data.
+    // Only the per-lane offset and carry proofs require a single block
+    // and unchanged EXEC. The scalar PC base lives in the CFG state.
     struct CodeFacts {
         struct VectorWord { UINT bits=UINT_MAX, base=UINT_MAX; };
         std::array<VectorWord,256> v{};
-        std::array<UINT,106> scalar;
         std::bitset<108> noCarry;
-        CodeFacts() { scalar.fill(UINT_MAX); }
     };
     std::unique_ptr<CodeFacts> codeFacts;
+    void ResetVectorFacts()
+    {
+        if (codeFacts) *codeFacts=CodeFacts{};
+    }
+    UINT CodeWord(UINT reg)
+    {
+        // Code pointers inherited at loop entry must have the same
+        // provenance and numeric value when the latch re-enters.
+        RequireIdentity(reg,1);
+        return state.literals[reg];
+    }
     UINT PossibleBits(UINT reg, UINT literal) const
     {
         if (reg>=256) {
@@ -435,7 +450,7 @@ struct Emitter {
     }
     void WriteExec()
     {
-        codeFacts.reset();
+        ResetVectorFacts();
         masked=true;
         state.nonemptyExec=false;
     }

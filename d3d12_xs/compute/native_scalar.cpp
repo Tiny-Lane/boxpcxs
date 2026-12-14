@@ -144,14 +144,15 @@ bool Emitter::ScalarBinary(UINT op)
         const auto tag=kind==0 ? CodeLow : CodeHigh;
         const bool address=(a<106 && state.s[a]==tag) || (b<106 && state.s[b]==tag);
         int knownCarry=-1;
-        if (address && codeFacts) {
+        if (address) {
             const bool fromLeft=a<106 && state.s[a]==tag;
-            const UINT base=codeFacts->scalar[fromLeft ? a : b];
+            const UINT base=CodeWord(fromLeft ? a : b);
             UINT delta=0;
             const bool exact=base!=UINT_MAX && state.Constant(fromLeft ? b : a,literal,delta) &&
                 (kind==0 || state.knownScc>=0);
             const UINT64 sum=UINT64{base}+delta+UINT(kind==4 && state.knownScc==1);
-            codeFacts->scalar[dst]=exact ? static_cast<UINT>(sum) : UINT_MAX;
+            state.literals[dst]=exact ? static_cast<UINT>(sum) : UINT_MAX;
+            state.descriptorDefined[dst]=pc;
             if (exact) knownCarry=int(sum>>32);
         }
         // S_ADDC_U32 consumes SCC before publishing the outgoing carry.
@@ -314,9 +315,9 @@ bool Emitter::Instruction(UINT op)
         if (!offset || !schedule.tableStart || dst>=105 || (dst&1)) return false;
         state.s[dst]=CodeLow;
         state.s[dst+1]=CodeHigh;
-        if (!codeFacts) codeFacts=std::make_unique<CodeFacts>();
-        codeFacts->scalar[dst]=offset;
-        codeFacts->scalar[dst+1]=0;
+        state.literals[dst]=offset;
+        state.literals[dst+1]=0;
+        state.descriptorDefined[dst]=state.descriptorDefined[dst+1]=pc;
         body+=S(dst)+"="+Bits(offset)+";"+S(dst+1)+"=0u;\n";
         return true;
     }

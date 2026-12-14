@@ -60,7 +60,8 @@ bool Emitter::CloseLoop(size_t target, UINT kind)
         // A descriptor can already be pending on entry, then retire at
         // a wait in the loop. Check readiness at the consuming operation.
         if (state.s[i]!=loop.initial[i]) return false;
-        if (state.s[i]==LoopInput && state.literals[i]!=loop.literals[i]) return false;
+        if ((state.s[i]==LoopInput || state.s[i]==CodeLow || state.s[i]==CodeHigh) &&
+            state.literals[i]!=loop.literals[i]) return false;
     }
     // A lane used to restore a descriptor must still refer to the same
     // table word when the next iteration starts.
@@ -162,7 +163,7 @@ bool Emitter::OpenLoop(size_t target)
 
 bool Emitter::Branch(UINT op)
 {
-    codeFacts.reset();
+    ResetVectorFacts();
     const UINT kind = (op>>16)&127;
     if (op&0x8000) {
         // Expand loops with a constant SCC and resolved joins. Each

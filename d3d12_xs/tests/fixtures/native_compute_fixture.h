@@ -604,6 +604,51 @@ inline std::vector<uint8_t> VectorTable(UINT shift=3, UINT high=0x01a81680, UINT
     });
 }
 
+// Two different GETPC sites point to the same table. Changing one arm
+// must invalidate the common address even if this dispatch skips it.
+inline std::vector<uint8_t> JoinedVectorTable(UINT alternateOffset=0)
+{
+    return TwoTableProgram({
+        0xf4200606,0xfa000000,0xbf8cc07f,0xbf068006,0xbf850005,
+        0xbe8a1f00,0x800aff0a,4u*(37u-14u),0x820b800b,0xbf820004,
+        0xbe8a1f00,0x800aff0a,4u*(37u-19u)+alternateOffset,0x820b800b,
+        0x7e020218,0x36040281,0x34040483,
+        0xd70f6a02,0x00001502,0xd5286a03,0x01a81680,
+        0xdc348000,0x027d0002,0xbf8c3f70,0xe0740000,0x80040200,
+        0xbf810000,0xbf810000,4,0x12345678,0x89abcdef,0x31578423,0xfcba8213
+    });
+}
+
+// The SDWA byte selection drops bit 8 before scaling, and occurs before
+// GETPC. Selecting a half instead makes this table too small.
+inline std::vector<uint8_t> SelectedVectorTable(UINT select=0x00860619)
+{
+    return TwoTableProgram({
+        0xf4200606,0xfa000000,0xbf8cc07f,0x7e020218,0x360202ff,0x101,
+        0xbe990383,0x340402f9,select,
+        0xbe8a1f00,0x800aff0a,4u*(33u-18u),0x820b800b,
+        0xd70f6a02,0x00001502,0xd5286a03,0x01a81680,
+        0xdc348000,0x027d0002,0xbf8c3f70,0xe0740000,0x80040200,
+        0xbf810000,0xbf810000,4,0x12345678,0x89abcdef,0x31578423,0xfcba8213
+    });
+}
+
+// Read twice from an inherited scalar PC pair. A change after the first
+// load would invalidate its range proof when the loop repeats.
+inline std::vector<uint8_t> LoopVectorTable(UINT increment=0)
+{
+    return TwoTableProgram({
+        0xf4200606,0xfa000000,0xbf8cc07f,0xbe940380,
+        0xbe8a1f00,0x800aff0a,4u*(36u-13u),0x820b800b,
+        0x7e020218,0x36040281,0x34040483,
+        0xd70f6a02,0x00001502,0xd5286a03,0x01a81680,
+        0xdc348000,0x027d0002,0xbf8c3f70,
+        0x800a800au|(increment<<8),0x820b800b,
+        0x81148114,0xbf0a8214,0xbf85fff1,0xe0740000,0x80040200,
+        0xbf810000,0xbf810000,4,0x12345678,0x89abcdef,0x31578423,0xfcba8213
+    });
+}
+
 // Each lane exchanges with its eight-lane neighbour, then selects the
 // first sum from the other row of 16. Read the two host halves at lane 0.
 inline std::vector<uint8_t> RowExchange()

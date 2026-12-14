@@ -23,6 +23,17 @@ std::string SelectedWord(std::string input, UINT selector)
     return (selector&8 ? "asuint(asint("+bits+")>>" : "("+bits+">>")+Emitter::Bits(32-width)+")";
 }
 
+// Mirror SelectedWord on a mask of possible one bits. A selected sign
+// bit can fill every higher bit, even if the source mask was narrow.
+UINT SelectedBits(UINT input, UINT selector)
+{
+    const UINT select=selector&7;
+    if (select==6) return input;
+    const UINT width=select<4 ? 8 : 16, bit=width*(select<4 ? select : select-4);
+    const UINT mask=(1u<<width)-1, bits=(input>>bit)&mask;
+    return (selector&8) && (bits&(1u<<(width-1))) ? bits|~mask : bits;
+}
+
 struct WordPair { std::string lo, hi; };
 
 // An inline integer extends its sign, a 32-bit literal extends with zero,
@@ -594,7 +605,7 @@ bool Emitter::Vector(UINT op)
             const bool fromLeft=a<106 && state.s[a]==addressTag;
             const UINT reg=fromLeft ? a : rhs;
             if (reg<106 && state.s[reg]==addressTag) {
-                const UINT base=codeFacts->scalar[reg],bits=PossibleBits(fromLeft ? rhs : a,literal);
+                const UINT base=CodeWord(reg),bits=PossibleBits(fromLeft ? rhs : a,literal);
                 if (!carryIn && base!=UINT_MAX && bits<=UINT_MAX-base) address={bits,base};
                 if (carryIn && !base && !bits && codeFacts->noCarry[mask]) address.bits=0;
             }
@@ -722,7 +733,7 @@ bool Emitter::Vector(UINT op)
         // A relative write touches one word. Capture any overlapping
         // source once and retain the old value on every unselected lane.
         // It does not prove a previously undefined register initialized.
-        codeFacts.reset();
+        ResetVectorFacts();
         const auto savedWord="relative"+to_string(temp++);
         body+="uint "+savedWord+"="+input+";\n";
         for (UINT i=dst;i<regs;++i) {
@@ -845,7 +856,9 @@ bool Emitter::Vector(UINT op)
         if (clamp || scale || absMask || neg) return false;
         // A zero-filled word may be the other arm of a packed store.
         const bool zero=a==128 || (a>=256 && state.zero[a-256]);
+        const auto bits=codeFacts ? PossibleBits(a,literal) : UINT_MAX;
         Put(dst,first,zero || (a>=256 && state.packed[a-256]));
+        if (codeFacts) codeFacts->v[dst].bits=bits;
         state.zero.set(dst,zero);
         if (uniformInputs) state.uniform.set(dst);
         return valid;
@@ -970,8 +983,12 @@ bool Emitter::Vector(UINT op)
         const auto packed = [&](UINT reg) {
             return reg>=256 ? state.packed[reg-256] : reg==255 || (reg>=128 && reg<=208);
         };
+        // Each lane may choose either operand, so retain their union.
+        const UINT bits=codeFacts && !absMask && !neg ?
+            PossibleBits(source0,literal)|PossibleBits(source1,literal) : UINT_MAX;
         Put(dst,condition+"?"+second+":"+first,!absMask && !neg &&
             packed(a) && packed(extended ? b : 256+((op>>9)&255)));
+        if (codeFacts) codeFacts->v[dst].bits=bits;
         return valid;
     }
     case 0x103: expr=x+"+"+y; break;
@@ -1022,11 +1039,15 @@ bool Emitter::Vector(UINT op)
         else expr=second+(kind==0x11b ? "&" : kind==0x11c ? "|" : kind==0x11d ? "^" :
                           kind==0x125 ? "+" : kind==0x169 ? "*" : "-")+first;
         UINT bits=UINT_MAX,shift=0;
-        if (codeFacts && !selected) {
-            const auto xBits=PossibleBits(source0,literal),yBits=PossibleBits(source1,literal);
+        if (codeFacts) {
+            const auto xBits=SelectedBits(PossibleBits(source0,literal),select0);
+            const auto yBits=SelectedBits(PossibleBits(source1,literal),select1);
             if (kind==0x11b) bits=xBits&yBits;
             if (kind==0x11c || kind==0x11d) bits=xBits|yBits;
-            if (kind==0x11a && state.Constant(source0,literal,shift)) bits=yBits<<(shift&31);
+            if ((kind==0x116 || kind==0x11a) && state.Constant(source0,literal,shift)) {
+                shift=SelectedBits(shift,select0)&31;
+                bits=kind==0x116 ? yBits>>shift : yBits<<shift;
+            }
         }
         Put(dst,expr,true);
         if (codeFacts) codeFacts->v[dst].bits=bits;

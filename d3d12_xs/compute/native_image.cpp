@@ -97,13 +97,16 @@ bool Emitter::Run(UINT config, UINT wave)
     out.rejection={"schedule"};
     const bool waveLds=localWords && threads<=waveSize;
     if (!schedule.Arrange(code,waveLds)) return false;
+    // The compiler can compute a bounded lane offset before GETPC.
+    // Allocate the proof state only for programs with a counted trailer.
+    if (schedule.tableStart) codeFacts=std::make_unique<CodeFacts>();
     out.rejection={"control-flow"};
     while (pc<code.size()/4) {
         const auto start = pc;
         if (!targets.empty() && targets.begin()->first<pc) return false;
         const auto next = targets.find(pc);
         if (next!=targets.end()) {
-            codeFacts.reset();
+            ResetVectorFacts();
             // One edge can keep a mask in SGPRs while the fall-through
             // path spills it and restores both halves with READLANE.
             // Reconstruct the predicate inside the fall-through guard,
