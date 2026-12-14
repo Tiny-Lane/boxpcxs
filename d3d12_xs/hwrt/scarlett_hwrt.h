@@ -196,8 +196,8 @@ struct DynamicTlasBinding {
 };
 
 // Resolves and pins the exact TLAS version (including every BLAS slice in its
-// remap snapshot) on the recording before exposing its GPU VA. An unbuilt/zero
-// VA binds the empty TLAS, with no BLAS dependencies.
+// remap snapshot) on the recording before exposing its GPU VA. Only a null
+// VA selects the empty TLAS. An unresolved nonzero VA fails with cleared output.
 [[nodiscard]] bool ResolveTlasForShaderBind(
     ID3D12Device* device,
     uint64_t consoleTlasVa,

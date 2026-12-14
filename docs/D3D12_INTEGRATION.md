@@ -231,6 +231,10 @@ windows sized by native prebuild results. Each page uses the existing UAV
 bucket and stays in UAV state throughout its use. The recording retains
 the page through replay and submission retirement. Geometry buffers and
 TLAS builds use their own transitions and leases.
+Only an explicit null GPU address selects the empty TLAS. A nonzero address
+must resolve to a live top-level build on this device, directly or by alias.
+An unknown address, a BLAS or a retired allocation fails binding. A later
+build can publish that address, including a valid zero-instance scene.
 [HWRT scratch allocation](../d3d12_xs/hwrt/scarlett_hwrt.cpp)
 
 Releasing one wrapper leaves its siblings' native cache state usable. The
@@ -1207,7 +1211,9 @@ Registry replacement validates the exact old native binding and origin of each t
 
 The native submission helper accepts the physical layout leases used by a batch. It checks them while issuing the native queue calls. The XMem admission locks cover only enqueue, and the batch retains the leases through its fence and CPU completion callback. Submission gathers the original leases from retained native references, sealed prefixes, bounded descriptor tables including counters, and prepared UMA uploads. [Submission helper](../d3d12_xs/core/queue_state/scarlett_command_submission.cpp) · [Title queue](../d3d12_xs/core/queue_state/queue_exec_present.cpp) · [XMem admission contract](../xmem/xmem_region_metadata.h)
 
-Translated graphics and compute recordings identify heaps used for direct resource indexing. After any native-list replay wait, the title queue walks the reverse-index entries for migration-tracked allocations. It retains the current view resource, counter, shadow source and RAW twin references, then validates the captured shared layouts while holding the descriptor publication guard through native enqueue. The same snapshot captures queue use for independent buffers referenced only through the live heap. The guard reports contention without waiting for a bridge writer under the native queue lock. Shadow synchronization after a late descriptor replacement remains open. [Direct heap admission](../d3d12_xs/core/queue_state/queue_direct_heap_admission.h) · [Direct descriptor volatility](https://microsoft.github.io/DirectX-Specs/d3d/HLSL_SM_6_6_DynamicResources.html#descriptor-and-data-volatility)
+Translated graphics and compute recordings identify heaps used for direct resource indexing. After any native-list replay wait, the title queue holds the descriptor publication guard through native enqueue. It pins the current texture views in the direct prefix even if no writable buffers are tracked. A submission retains the immutable snapshot through its fence. Replays share unchanged groups of 4096 slots and rebuild only modified 64-slot pages.
+
+For migration-tracked buffers the queue walks the reverse index, retains the current resource, counter, shadow source and RAW twin references, and validates the captured shared layouts. It also captures independent buffers used only through the live heap. The guard reports contention without waiting for a bridge writer under the native queue lock. View lifetime alone cannot authorize dynamic UAV writes or synchronize a shadow after late replacement. [Direct heap admission](../d3d12_xs/core/queue_state/queue_direct_heap_admission.h) · [Direct descriptor volatility](https://microsoft.github.io/DirectX-Specs/d3d/HLSL_SM_6_6_DynamicResources.html#descriptor-and-data-volatility)
 
 The descriptor mirror maintains direct Buffer SRV candidate slots as views
 change. Each recording owns its deferred upload registrations independently.

@@ -3,6 +3,7 @@
 #include "../scarlett_translated_shader_cache.h"
 #include "../scarlett_resource_registry.h"
 #include "../memory/scarlett_writable_buffer_use.h"
+#include "../memory/scarlett_resource_pool_core.h"
 #include "../core/d3d12_xs_internal.h"
 
 namespace pc_compat {
@@ -1870,6 +1871,33 @@ void ScarlettDescriptorBridge::UnindexNativeViewLocked(Heap* heap, UINT slot, co
     RemoveNativeViewUmaTitleVaLocked(view.umaBacking, heap, slot);
 }
 
+void ScarlettDescriptorBridge::Heap::UpdateDirectTextureSlot(UINT index, bool present) noexcept
+{
+    // Publishers already hold the bridge and a stripe. This leaf lock only
+    // joins publishers on different stripes. Queue capture owns the bridge
+    // exclusively and never takes this lock or a stripe lock.
+    std::lock_guard lock(directTextureMutex_);
+    auto& group = directTextureGroups_[index >> 12u];
+    const UINT page = (index >> 6u) & 63u;
+    const uint64_t pageBit = 1ull << page;
+    const uint64_t bit = 1ull << (index & 63u);
+    auto& slots = group.liveSlots[page];
+    if (present) {
+        if (!(slots & bit)) ++directTextureCount_;
+        slots |= bit;
+        group.livePages |= pageBit;
+    } else {
+        if (slots & bit) --directTextureCount_;
+        slots &= ~bit;
+        if (!slots) group.livePages &= ~pageBit;
+    }
+    // The caller still owns the displaced view. No last resource reference
+    // can be released here, even with another publisher on the same page.
+    directTextureSnapshot_.Reset();
+    group.published.reset();
+    group.pages[page].reset();
+}
+
 auto ScarlettDescriptorBridge::CommitNativeViewSlotLocked(
     Heap& heap,
     UINT index,
@@ -1879,6 +1907,8 @@ auto ScarlettDescriptorBridge::CommitNativeViewSlotLocked(
     auto& stripe = heap.ViewStripe(index);
     std::shared_ptr<const NativeView> oldView = std::move(entry->second);
     const bool isDirectSlot = (index < heap.DirectVisibleCount());
+    const bool oldTexture = isDirectSlot && IsDirectTextureView(oldView.get());
+    const bool newTexture = isDirectSlot && IsDirectTextureView(newView.get());
     const bool oldIsDirectCbv = isDirectSlot && oldView && oldView->cbvSnapshot;
     const bool newIsDirectCbv = isDirectSlot && newView && newView->cbvSnapshot;
     const bool oldIsDirectTitleCbv = oldIsDirectCbv && oldView->cbvTitleAddr != 0ull && oldView->cbvTitleSize != 0u;
@@ -1915,6 +1945,7 @@ auto ScarlettDescriptorBridge::CommitNativeViewSlotLocked(
             } catch (const std::bad_alloc&) {
                 UnindexNativeViewLocked(&heap, index, *newView);
                 stripe.views.erase(entry);
+                if (oldTexture) heap.UpdateDirectTextureSlot(index, false);
                 if (oldIsDirectCbv) stripe.cbvSnapshotCount.fetch_sub(1u, std::memory_order_release);
                 if (oldIsDirectTitleCbv) {
                     for (size_t ti = 0u; ti < stripe.titleCbvSlots.size(); ++ti) {
@@ -1936,6 +1967,7 @@ auto ScarlettDescriptorBridge::CommitNativeViewSlotLocked(
             }
         }
     }
+    if ((oldTexture || newTexture) && oldView != newView) heap.UpdateDirectTextureSlot(index, newTexture);
     const NativeView* committedView = nullptr;
     if (newView) {
         entry->second = std::move(newView);
@@ -2024,6 +2056,7 @@ auto ScarlettDescriptorBridge::ResetNativeViewLocked(Heap& heap, UINT index) con
         removed = std::move(viewIt->second);
         stripe.views.erase(viewIt);
         if (removed) {
+            if (isDirect && IsDirectTextureView(removed.get())) heap.UpdateDirectTextureSlot(index, false);
             if (isDirect && removed->cbvSnapshot) {
                 stripe.cbvSnapshotCount.fetch_sub(1u, std::memory_order_release);
                 if (removed->cbvTitleAddr != 0ull && removed->cbvTitleSize != 0u) {
@@ -3954,6 +3987,56 @@ Microsoft::WRL::ComPtr<IUnknown> ScarlettDescriptorBridge::AcquireTitleHeapOwner
         }
     }
     return owner;
+}
+
+HRESULT ScarlettDescriptorBridge::AppendDirectHeapTextureReferences(
+    ID3D12DescriptorHeap* visibleHeap,
+    std::vector<ComPtr<IUnknown>>& retained) const
+{
+    // Called under TryLockDescriptorPublication after replay waits. An
+    // immutable root spans every page of this publication through enqueue.
+    auto* const heap = FindVisibleViewHeap(
+        heapsByType_[static_cast<size_t>(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)], visibleHeap);
+    if (!heap || !heap->directTextureCount_) return S_OK;
+    if (!heap->directTextureSnapshot_) {
+        struct Snapshot final : pool_core::RefCountedIUnknownBase<Snapshot> {
+            std::vector<std::shared_ptr<const Heap::TextureGroup>> groups;
+        };
+        ComPtr<Snapshot> snapshot;
+        snapshot.Attach(new Snapshot());
+        for (size_t i = 0; i < heap->directTextureGroups_.size(); ++i) {
+            auto& group = heap->directTextureGroups_[i];
+            if (!group.livePages) continue;
+            if (!group.published) {
+                auto block = std::make_shared<Heap::TextureGroup>();
+                block->reserve(std::popcount(group.livePages));
+                for (uint64_t pages = group.livePages; pages; pages &= pages - 1) {
+                    const UINT page = std::countr_zero(pages);
+                    if (!group.pages[page]) {
+                        auto pins = std::make_shared<Heap::TexturePage>();
+                        pins->reserve(std::popcount(group.liveSlots[page]));
+                        for (uint64_t bits = group.liveSlots[page]; bits; bits &= bits - 1) {
+                            const UINT slot = UINT(i) * 4096u + page * 64u + std::countr_zero(bits);
+                            if (slot >= heap->DirectVisibleCount()) return E_UNEXPECTED;
+                            const auto& views = heap->ViewStripe(slot).views;
+                            const auto it = views.find(slot);
+                            if (it == views.end() || !IsDirectTextureView(it->second.get())) return E_UNEXPECTED;
+                            // A NativeView also owns its counter and the source
+                            // of a shadow. No extra per-submit COM AddRefs.
+                            pins->push_back(it->second);
+                        }
+                        group.pages[page] = std::move(pins);
+                    }
+                    block->push_back(group.pages[page]);
+                }
+                group.published = std::move(block);
+            }
+            snapshot->groups.push_back(group.published);
+        }
+        heap->directTextureSnapshot_ = std::move(snapshot);
+    }
+    retained.push_back(heap->directTextureSnapshot_);
+    return S_OK;
 }
 
 void ScarlettDescriptorBridge::AppendDirectHeapBufferReferences(

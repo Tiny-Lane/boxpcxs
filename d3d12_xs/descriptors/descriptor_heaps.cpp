@@ -264,6 +264,7 @@ HRESULT ScarlettDescriptorBridge::CreateHeap(const D3D12_DESCRIPTOR_HEAP_DESC& d
         }
         if (desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV &&
             heap->IsShaderVisible() && heap->DirectVisibleCount() > 0u) {
+            heap->directTextureGroups_.resize(1u + (heap->DirectVisibleCount() - 1u) / 4096u);
             heap->visibleWorkEpochs_ = std::make_shared<Heap::VisibleWorkEpochs>();
             heap->directCbvPinTable_ = std::make_shared<DirectCbvPinTable>(heap->DirectVisibleCount());
         }

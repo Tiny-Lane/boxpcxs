@@ -2020,8 +2020,8 @@ public:
         out = {};
         if (!EnsureReady(device)) return false;
 
-        uint64_t aliasTlasVa = 0ull;
         if (consoleTlasVa != 0ull) {
+            uint64_t aliasTlasVa = 0ull;
             std::shared_lock<std::shared_mutex> lock(asMutex_);
             const auto* binding = FindAsBinding(device, consoleTlasVa, lock, &aliasTlasVa);
             if (binding && binding->tlasTitle.IsCurrent()) {
@@ -2049,9 +2049,21 @@ public:
                     return true;
                 }
             }
+            // A missing, stale or bottom-level binding is not a null SRV.
+            // Leave the key untouched so a later build can publish this VA.
+            if (lock.owns_lock()) lock.unlock();
+            const auto failed = tlasResolveFails_.fetch_add(1ull, std::memory_order_relaxed) + 1ull;
+            if (failed <= 8ull && pc_compat::TraceEnabled()) {
+                pc_compat::Trace(
+                    "[pc_compat][hwrt] ResolveTlas unavailable consoleVa=0x%llX aliasVa=0x%llX",
+                    static_cast<unsigned long long>(consoleTlasVa),
+                    static_cast<unsigned long long>(aliasTlasVa));
+            }
+            return false;
         }
 
-        // Fall back cleanly to the GPU-initialized 0-instance empty dummy TLAS.
+        // DXR defines GPUVA zero as a guaranteed miss. Both explicit null
+        // views and the dynamic map's empty slot use this zero-instance TLAS.
         std::lock_guard<std::mutex> lock(initMutex_);
         if (device_.Get() == device && EnsureDummyTlasLocked() && dummyTlas_ &&
             recording.RetainExternalObject(dummyTlas_.Get())) {
@@ -2061,23 +2073,7 @@ public:
                 tlasResolveFails_.fetch_add(1ull, std::memory_order_relaxed);
                 return false;
             }
-            const uint64_t missN = tlasResolveMisses_.fetch_add(1ull, std::memory_order_relaxed) + 1ull;
-            if (missN <= 8ull && pc_compat::TraceEnabled()) {
-                uint64_t liveTlasCount = 0ull;
-                {
-                    std::shared_lock<std::shared_mutex> asLock(asMutex_);
-                    for (const auto& [k, binding] : asMap_) {
-                        (void)k;
-                        if (binding.version && binding.version->isTlas) ++liveTlasCount;
-                    }
-                }
-                pc_compat::Trace(
-                    "[pc_compat][hwrt] ResolveTlas dummy fallback #%llu consoleVa=0x%llX aliasVa=0x%llX liveTlas=%llu",
-                    static_cast<unsigned long long>(missN),
-                    static_cast<unsigned long long>(consoleTlasVa),
-                    static_cast<unsigned long long>(aliasTlasVa),
-                    static_cast<unsigned long long>(liveTlasCount));
-            }
+            tlasResolveMisses_.fetch_add(1ull, std::memory_order_relaxed);
             return true;
         }
         tlasResolveFails_.fetch_add(1ull, std::memory_order_relaxed);

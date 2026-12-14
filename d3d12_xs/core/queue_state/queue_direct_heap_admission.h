@@ -26,8 +26,8 @@ public:
             },
             [](void* context) noexcept {
                 auto& self = *static_cast<DirectHeapAdmission*>(context);
-                self.bridgeLocks_.clear();
                 if (self.emptyUseIndexLock_.owns_lock()) self.emptyUseIndexLock_.unlock();
+                self.bridgeLocks_.clear();
             }};
     }
 
@@ -42,8 +42,6 @@ private:
     try {
         // Take the snapshot after any native-list replay wait. The bridge
         // guards stay held only through the native enqueue.
-        emptyUseIndexLock_ = LockWithoutWritableBufferUses();
-        if (emptyUseIndexLock_.owns_lock()) return S_OK;
         for (const auto& binding : heaps_) {
             if (std::any_of(bridgeLocks_.begin(), bridgeLocks_.end(),
                     [&](const auto& locked) { return locked.first == binding.bridge; })) continue;
@@ -51,6 +49,15 @@ private:
             if (!publicationLock.owns_lock()) return HRESULT_FROM_WIN32(ERROR_BUSY);
             bridgeLocks_.emplace_back(binding.bridge, std::move(publicationLock));
         }
+        // Texture pins are independent of writable buffer migrations.
+        // Capture before taking the buffer index lock to preserve the
+        // bridge -> resource index order used by descriptor publication.
+        for (const auto& binding : heaps_) {
+            const HRESULT hr = binding.bridge->AppendDirectHeapTextureReferences(binding.heap, retained);
+            if (FAILED(hr)) return hr;
+        }
+        emptyUseIndexLock_ = LockWithoutWritableBufferUses();
+        if (emptyUseIndexLock_.owns_lock()) return S_OK;
         const size_t first = retained.size();
         for (const auto& binding : heaps_) {
             binding.bridge->AppendDirectHeapBufferReferences(binding.heap, retained);

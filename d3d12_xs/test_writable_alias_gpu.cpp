@@ -5,6 +5,8 @@
 #include "core/cmdlist/cmdlist_core_internal.h"
 #include "core/device/device_internal.h"
 #include "core/queue_state/queue_state_internal.h"
+#include "core/queue_state/queue_direct_heap_admission.h"
+#include "memory/scarlett_resource_pool_core.h"
 #include "core/translated_gfx/translated_gfx_internal.h"
 #include "core/uma/uma_buffer_refresh.h"
 #include "hwrt/scarlett_hwrt.h"
@@ -2367,6 +2369,83 @@ bool RunBusyAdmissionOracle(FamilyFixture& fixture, Queue& consumer)
     return true;
 }
 
+// Exercise admission itself without a writable-buffer registration. The
+// lifetime tags observe exact destruction without querying driver refcounts.
+bool CheckDirectTextureAdmission(ID3D12Device& device)
+{
+    auto bridge = std::make_shared<ScarlettDescriptorBridge>(&device, ScarlettResourceAddressRegistry::Create());
+    std::unique_ptr<ScarlettDescriptorBridge::Heap> heap;
+    constexpr auto type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    const D3D12_DESCRIPTOR_HEAP_DESC heapDesc{type, 256u, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
+    CHECK(SUCCEEDED(bridge->CreateHeap(heapDesc, {}, heap)) && heap->DirectVisibleCount() > 64u &&
+          heap->DirectVisibleCount() < heapDesc.NumDescriptors);
+    const auto handle = [&](UINT slot) {
+        return D3D12_CPU_DESCRIPTOR_HANDLE{heap->CpuStart() + SIZE_T(slot) * device.GetDescriptorHandleIncrementSize(type)};
+    };
+    using Token = pool_core::ResourcePoolLeaseToken;
+    const auto publish = [&](UINT slot, bool write, ComPtr<Token>& lifetime) {
+        constexpr GUID key{0xeef38087, 0x7087, 0x4022, {0x89, 0xcb, 0x90, 0xfb, 0x22, 0x26, 0x49, 0xa2}};
+        const auto props = Heap(D3D12_HEAP_TYPE_DEFAULT);
+        const auto desc = test_fixtures::Texture2DDesc(1u, 1u, DXGI_FORMAT_R32_UINT,
+            1u, 1u, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        ComPtr<ID3D12Resource> texture;
+        lifetime.Attach(new Token());
+        CHECK(SUCCEEDED(device.CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE,
+            &desc, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(texture.GetAddressOf()))) &&
+            SUCCEEDED(texture->SetPrivateDataInterface(key, lifetime.Get())));
+        if (write) {
+            D3D12_UNORDERED_ACCESS_VIEW_DESC view{};
+            view.Format = desc.Format;
+            view.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+            CHECK(SUCCEEDED(bridge->CreateUnorderedAccessView(texture.Get(), nullptr, &view, handle(slot))));
+        } else {
+            D3D12_SHADER_RESOURCE_VIEW_DESC view{};
+            view.Format = desc.Format;
+            view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+            view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            view.Texture2D.MipLevels = 1u;
+            CHECK(SUCCEEDED(bridge->CreateShaderResourceView(texture.Get(), &view, handle(slot))));
+        }
+        return true;
+    };
+    const queue_state_detail::DirectDescriptorHeapBinding bindings[]{{bridge.get(), heap->NativeVisibleHeap()}};
+    queue_state_detail::DirectHeapAdmission admission(bindings);
+    const auto callbacks = admission.Callbacks();
+    using Pins = std::vector<ComPtr<IUnknown>>;
+    const auto capture = [&](Pins& pins) {
+        std::vector<PhysicalLayoutLease> layouts;
+        const HRESULT hr = callbacks.capture(callbacks.context, pins, layouts);
+        callbacks.release(callbacks.context);
+        return SUCCEEDED(hr) && layouts.empty();
+    };
+    ComPtr<Token> oldSrv, uav, newSrv, stagedOnly;
+    Pins first, replay, changed, cleared;
+    CHECK(publish(63u, false, oldSrv) && publish(64u, true, uav));
+    CHECK(capture(first) && first.size() == 1u);
+    CHECK(publish(heap->DirectVisibleCount(), false, stagedOnly) &&
+          capture(replay) && replay.size() == 1u && replay[0].Get() == first[0].Get());
+    CHECK(publish(63u, false, newSrv) && capture(changed) && changed.size() == 1u &&
+          changed[0].Get() != first[0].Get());
+    D3D12_SHADER_RESOURCE_VIEW_DESC nullView{};
+    nullView.Format = DXGI_FORMAT_R32_UINT;
+    nullView.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    nullView.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    nullView.Texture2D.MipLevels = 1u;
+    CHECK(SUCCEEDED(bridge->CreateShaderResourceView(nullptr, &nullView, handle(63u))) &&
+          SUCCEEDED(bridge->CreateShaderResourceView(nullptr, &nullView, handle(64u))) &&
+          capture(cleared) && cleared.empty());
+    heap.reset();
+    bridge.reset();
+    first.clear();
+    CHECK(stagedOnly->IsIdle() && !oldSrv->IsIdle() && !newSrv->IsIdle() && !uav->IsIdle());
+    // A later submission can retire first on a different queue.
+    changed.clear();
+    CHECK(!oldSrv->IsIdle() && newSrv->IsIdle() && !uav->IsIdle());
+    replay.clear();
+    CHECK(oldSrv->IsIdle() && uav->IsIdle());
+    return true;
+}
+
 bool RunDirectHeapQueueOracle(FamilyFixture& fixture, const char* compilerPath, bool standalone = false)
 {
     static constexpr char shader[] =
@@ -2374,7 +2453,8 @@ bool RunDirectHeapQueueOracle(FamilyFixture& fixture, const char* compilerPath, 
         "RWByteAddressBuffer result : register(u0);\n"
         "[numthreads(1,1,1)] void main() {\n"
         "    ByteAddressBuffer input = ResourceDescriptorHeap[0];\n"
-        "    result.Store(0, input.Load(offset));\n"
+        "    Texture2D<uint> tex = ResourceDescriptorHeap[1u + (offset & 1u)];\n"
+        "    result.Store(0, input.Load(offset) ^ tex.Load(int3(0,0,0)) ^ 0x7642bc1au);\n"
         "}\n";
     const HMODULE compiler = LoadLibraryExA(compilerPath, nullptr,
         LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
@@ -2423,7 +2503,7 @@ bool RunDirectHeapQueueOracle(FamilyFixture& fixture, const char* compilerPath, 
     const D3D12_DESCRIPTOR_HEAP_DESC heapDesc{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 4u,
         D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0u};
     std::unique_ptr<ScarlettDescriptorBridge::Heap> translated;
-    CHECK(SUCCEEDED(bridge->CreateHeap(heapDesc, {}, translated)) && translated->DirectVisibleCount() > 0u);
+    CHECK(SUCCEEDED(bridge->CreateHeap(heapDesc, {}, translated)) && translated->DirectVisibleCount() >= 2u);
     const D3D12_CPU_DESCRIPTOR_HANDLE slot{translated->CpuStart()};
     const std::unique_ptr<ScarlettDescriptorHeap, decltype(&ScarlettDescriptorHeap::Release)> heap(
         new ScarlettDescriptorHeap{GetScarlettDescriptorHeapVTable(), {}, 0u, {}, bridge, std::move(translated)},
@@ -2478,6 +2558,25 @@ bool RunDirectHeapQueueOracle(FamilyFixture& fixture, const char* compilerPath, 
     // from the live heap without any direct resource references in the list.
     auto* input = ScarlettResource::Unwrap(fixture.views[window].Get());
     CHECK(input && SUCCEEDED(bridge->CreateShaderResourceView(fixture.views[window].Get(), &srv, slot)));
+    {
+        // Like the buffer, the texture is published after Close. Drop the
+        // caller's reference before submission and verify its word on GPU.
+        const auto props = Heap(D3D12_HEAP_TYPE_DEFAULT);
+        const auto desc = test_fixtures::Texture2DDesc(1u, 1u, DXGI_FORMAT_R32_UINT);
+        ComPtr<ID3D12Resource> texture;
+        test_fixtures::CommandQueueFixture upload;
+        CHECK(SUCCEEDED(fixture.device.CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE,
+            &desc, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(texture.GetAddressOf()))) &&
+            SUCCEEDED(upload.Initialize(&fixture.device)) &&
+            test_fixtures::SeedTextureSubresourceU32(upload, texture.Get(), 0u, 0x7642bc1au));
+        D3D12_SHADER_RESOURCE_VIEW_DESC view{};
+        view.Format = desc.Format;
+        view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        view.Texture2D.MipLevels = 1u;
+        CHECK(SUCCEEDED(bridge->CreateShaderResourceView(texture.Get(), &view,
+            {slot.ptr + fixture.device.GetDescriptorHandleIncrementSize(heapDesc.Type)})));
+    }
     WritableBufferMigrationReservation reservation;
     ID3D12Resource* const inputs[]{input};
     WritableBufferFencePoint initialUpload{};
@@ -6275,7 +6374,15 @@ bool RunHwRtCompactionGpuOracle(ID3D12Device& device)
     constexpr UINT64 liveFrames = 87ull;
     hwrt::XboxBatchedBuildDesc2 unrelated{};
     unrelated.desc = {blas + 1536u, {0u, 0u, 0u, 0u, 0u}, 0u, 0u};
-    const auto beforeUnrelated = hwrt::SnapshotHwRtTelemetry().tlasBuilds;
+    // Only an explicit null SRV selects the empty sentinel. The same nonzero
+    // key must start resolving once its real zero-instance TLAS is built.
+    auto& recording = lifetime.list->computeRecording;
+    const auto beforeUnrelated = hwrt::SnapshotHwRtTelemetry();
+    D3D12_GPU_VIRTUAL_ADDRESS sentinel = 0ull, resolved = UINT64_MAX;
+    CHECK(hwrt::ResolveTlasForShaderBind(&device, 0ull, recording, sentinel) && sentinel);
+    CHECK(!hwrt::ResolveTlasForShaderBind(&device, unrelated.desc.destVa, recording, resolved) && !resolved);
+    resolved = sentinel;
+    CHECK(!hwrt::ResolveTlasForShaderBind(&device, blas, recording, resolved) && !resolved);
     ULONGLONG previousTick = GetTickCount64();
     for (UINT64 frame = 1ull; frame <= liveFrames; ++frame) {
         api->buildBatched2(lifetime.list.get(), 1u, &unrelated);
@@ -6283,13 +6390,16 @@ bool RunHwRtCompactionGpuOracle(ID3D12Device& device)
         hwrt::NotifyHwRtFramePresented(frame);
         previousTick = GetTickCount64();
     }
-    CHECK(hwrt::SnapshotHwRtTelemetry().tlasBuilds - beforeUnrelated == liveFrames);
-    D3D12_GPU_VIRTUAL_ADDRESS kept = 0ull, unmapped = 0ull;
-    CHECK(hwrt::ResolveTlasForShaderBind(&device, tlas, lifetime.list->computeRecording, kept) &&
-        kept == addresses[0]);
+    CHECK(hwrt::ResolveTlasForShaderBind(&device, unrelated.desc.destVa, recording, resolved) &&
+        resolved && resolved != sentinel);
+    CHECK(hwrt::ResolveTlasForShaderBind(&device, tlas, recording, resolved) && resolved == addresses[0]);
     hwrt::NotifyHwRtRangeUnmapped(tlas, 256ull);
-    CHECK(hwrt::ResolveTlasForShaderBind(&device, tlas, lifetime.list->computeRecording, unmapped) &&
-        unmapped != kept);
+    CHECK(!hwrt::ResolveTlasForShaderBind(&device, tlas, recording, resolved) && !resolved);
+    const auto afterUnrelated = hwrt::SnapshotHwRtTelemetry();
+    CHECK(afterUnrelated.tlasBuilds - beforeUnrelated.tlasBuilds == liveFrames &&
+        afterUnrelated.bindHits - beforeUnrelated.bindHits == 2u &&
+        afterUnrelated.bindDummyFallback - beforeUnrelated.bindDummyFallback == 1u &&
+        afterUnrelated.bindFails - beforeUnrelated.bindFails == 3u);
     CHECK(lifetime.Close() && submit(lifetime));
     std::puts("PASS: address-only TLAS survived unrelated active builds and retired on explicit unmap");
     std::printf("PASS: HWRT replay gate used %llu B before retirement and compact BLAS used %llu B afterward; TLAS decode and BLAS remap verified\n",
@@ -9867,6 +9977,7 @@ std::vector<CaseSpec> BuildCaseRegistry()
     // Opt-in external dxcompiler.dll cases (excluded from default & --group all).
     cases.push_back(makeCompilerAlias("direct-heap", "Direct descriptor heap queue oracle (requires dxcompiler.dll)",
         [](SuiteFixtureState& s) {
+            if (!CheckDirectTextureAdmission(*s.device.Get())) return false;
             return RunSeededAliasCase(s, [path = s.compilerPath.c_str()](FamilyFixture& f, Queue&, Queue&) {
                 return RunDirectHeapQueueOracle(f, path, false);
             });

@@ -426,6 +426,16 @@ private:
 
     static constexpr UINT kNativeViewStripeCount = 512u;
 
+    static bool IsDirectTextureView(const NativeView* view) noexcept
+    {
+        if (!view || !view->resource || view->cbvSnapshot) return false;
+        // A null descriptor argument selects the resource's default view.
+        // Keep those references too, even when the stored dimension is UNKNOWN.
+        return view->unordered ? view->uav.ViewDimension != D3D12_UAV_DIMENSION_BUFFER :
+            view->srv.ViewDimension != D3D12_SRV_DIMENSION_BUFFER &&
+            view->srv.ViewDimension != D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE;
+    }
+
     static bool IsDirectBufferSrvView(const NativeView& view) noexcept
     {
         return !view.unordered &&
@@ -2330,6 +2340,24 @@ public:
         UINT tableBlockMutGenCount_ = 0u;
         std::vector<std::atomic<uint64_t>> slotQuickKeys_;
         std::unique_ptr<NativeViewStripe[]> viewStripes_;
+
+        // The direct prefix is live until queue admission. Share unchanged
+        // pages between submissions rather than walking the descriptor heap.
+        // Each group indexes 64 pages of 64 slots. Only occupied pages own
+        // storage, and only the current generation is cached on the heap.
+        using TexturePage = std::vector<std::shared_ptr<const NativeView>>;
+        using TextureGroup = std::vector<std::shared_ptr<const TexturePage>>;
+        struct DirectTextureGroup {
+            uint64_t livePages = 0;
+            std::array<uint64_t, 64> liveSlots{};
+            std::array<std::shared_ptr<const TexturePage>, 64> pages{};
+            std::shared_ptr<const TextureGroup> published;
+        };
+        std::vector<DirectTextureGroup> directTextureGroups_;
+        std::mutex directTextureMutex_;
+        ComPtr<IUnknown> directTextureSnapshot_;
+        UINT directTextureCount_ = 0;
+        void UpdateDirectTextureSlot(UINT index, bool present) noexcept;
         UINT initializedCount_ = 0;
         std::unique_ptr<std::atomic<uint64_t>[]> metaBits_;
         UINT metaWordCount_ = 0;
@@ -3000,6 +3028,9 @@ public:
     {
         return std::unique_lock(mutex_, std::try_to_lock);
     }
+    [[nodiscard]] HRESULT AppendDirectHeapTextureReferences(
+        ID3D12DescriptorHeap* visibleHeap,
+        std::vector<ComPtr<IUnknown>>& retained) const;
     void AppendDirectHeapBufferReferences(
         ID3D12DescriptorHeap* visibleHeap,
         std::vector<ComPtr<IUnknown>>& retained) const;
