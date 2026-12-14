@@ -1209,11 +1209,7 @@ struct GraphicsWaveFlow {
             if (!compute_detail::ReadPod(e.code,e.pc*4,arg)) return false;
             Invalidate(arg>>24,widths[(op>>18)&3],false);
         }
-        else if (family==0x3c) {
-            UINT arg=0;
-            if (!compute_detail::ReadPod(e.code,e.pc*4,arg)) return false;
-            Invalidate((arg>>8)&255,4,false);
-        } else if (op>>30==2) {
+        else if (op>>30==2) {
             if (tag!=0x17e && tag!=0x17f && !(tag>=0x163 && tag<=0x16e) && tag!=0x175) {
                 // Width is that of the destination. B64 reductions, for
                 // example, consume two words but produce just one.
@@ -1250,6 +1246,29 @@ struct GraphicsWaveFlow {
                 Invalidate(ext ? op&255 : (op>>17)&255,1,kind==0x182 || kind==0x360);
             }
         }
+        return true;
+    }
+
+    void InvalidatePublished(const State& state,UINT dst)
+    {
+        // PublishLoad first ages all older writes, then marks only the
+        // returned DWORDs as age one. This already accounts for DMASK
+        // compaction, Gather taps, D16 packing and returning atomics.
+        const auto& pending=state.pendingBuffer;
+        UINT count=0;
+        while (dst+count<pending.size() && pending[dst+count]==1) ++count;
+        if (count) Invalidate(dst,count,false);
+    }
+
+    bool ImageInstruction(Emitter& e,UINT op)
+    {
+        // Capture VDATA before Image consumes any NSA words. A store
+        // or non-returning atomic reads VDATA (requiring retirement)
+        // and does not publish a new vector result.
+        UINT arg=0;
+        if (!compute_detail::ReadPod(e.code,e.pc*4,arg) || !e.Instruction(op) || !e.valid)
+            return false;
+        InvalidatePublished(e.state,(arg>>8)&255);
         return true;
     }
 
@@ -1503,18 +1522,13 @@ struct GraphicsWaveFlow {
             if (image && e.pixelShader) {
                 if ((op&0x1000) || !quadOperands || !e.Image(op,quadOperands) || !e.valid) return false;
             } else if (!e.Instruction(op) || !e.valid) return false;
-            // PublishLoad ages earlier results and marks exactly the new
-            // DWORDs as age 1. Use its validated DMASK, D16 packing,
-            // gather taps and extra results instead of assuming XYZW.
             // A later guest trip must still be able to read its key.
             const auto& pending=e.state.pendingBuffer;
             if (pending[dst]!=1 || (group.key<256 && pending[group.key]==1) ||
                 (group.samplerKey!=UINT_MAX && pending[group.samplerKey]==1)) return false;
             if (group.match) for (UINT i=0;i<4;++i)
                 if (pending[group.match->first+i]==1) return false;
-            UINT count=1;
-            while (dst+count<pending.size() && pending[dst+count]==1) ++count;
-            Invalidate(dst,count,false);
+            InvalidatePublished(e.state,dst);
             group.read=true;
             return true;
         }
@@ -1771,6 +1785,7 @@ struct GraphicsWaveFlow {
             return (Full() || !arms.empty()) && e.Instruction(op) && !e.reduces;
         if (family==0x38 || family==0x3a) return BufferInstruction(e,op);
         if (e.waveSize!=64) { handled=false; return true; }
+        if (family==0x3c) return ImageInstruction(e,op);
         // Scalar and descriptor writes made by a subset are local to
         // this guard. Join kills them before other lanes can read them.
         if (exec.kind==Kind::Subset && (family==0x3e || head==0xbf90)) return false;

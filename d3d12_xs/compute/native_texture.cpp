@@ -292,18 +292,15 @@ static std::string MipGather(const std::string& texture, const std::string& xy,
     return "float4("+tap(0,1)+","+tap(1,1)+","+tap(1,0)+","+tap(0,0)+")";
 }
 
-// The longest supported address is a 3D gradient pair plus XYZ. NSA
+// A 3D gradient pair plus XYZ and a LOD clamp takes ten addresses. NSA
 // keeps the first VGPR in VADDR and packs the rest low byte first.
 struct ImageAddress {
     UINT first, nsa;
-    uint64_t extra=0;
+    std::array<UINT,3> extra{};
 
     ImageAddress(Emitter& e, UINT op, UINT coord) : first(coord), nsa((op>>1)&3)
     {
-        if (nsa && nsa<=2) {
-            extra=e.Next();
-            if (nsa==2) extra|=uint64_t(e.Next())<<32;
-        }
+        for (UINT i=0;i<nsa;++i) extra[i]=e.Next();
     }
 
     bool Valid(UINT count) const
@@ -311,12 +308,14 @@ struct ImageAddress {
         if (!nsa) return first+count<=256;
         // Do not eat an instruction as an extra address word, or accept
         // a nonzero padding byte as part of a shorter operand list.
-        return count>=2 && count<=9 && nsa==(count+2)/4 &&
-               (count==9 || !(extra>>(8*(count-1))));
+        if (count<2 || count>10 || nsa!=(count+2)/4) return false;
+        const UINT tail=(count-1)%4;
+        return !tail || !(extra[nsa-1]>>(8*tail));
     }
     UINT Source(UINT i) const
     {
-        return 256+(nsa && i ? UINT(extra>>(8*(i-1)))&255 : first+i);
+        if (!nsa || !i) return 256+first+i;
+        return 256+((extra[(i-1)/4]>>(8*((i-1)%4)))&255);
     }
 };
 
@@ -396,7 +395,11 @@ bool Emitter::SampleImage(UINT op, UINT arg, const ImageShape& shape,
                           const std::bitset<256>* quadInputs)
 {
     const UINT coord=arg&255, dst=(arg>>8)&255, base=((arg>>16)&31)*4, ss=((arg>>21)&31)*4;
-    const UINT channel=(op>>8)&15, opcode=op&~0x00000f3eu;
+    const UINT channel=(op>>8)&15, raw=op&~0x00000f3eu;
+    // CL follows its base opcode, including B (0x25) -> B_CL (0x26).
+    // It adds a minimum mip operand without changing the derivative mode.
+    const bool lodClamp=raw==0xf0840000 || raw==0xf08c0000 || raw==0xf0980000 || raw==0xf0a40000;
+    const UINT opcode=lodClamp ? raw-0x40000u : raw;
     const bool implicit=opcode==0xf0800000, query=opcode==0xf1800000;
     const bool bias=opcode==0xf0940000, compareImplicit=opcode==0xf0a00000;
     const bool quadSample=implicit || bias;
@@ -536,7 +539,7 @@ bool Emitter::SampleImage(UINT op, UINT arg, const ImageShape& shape,
     const UINT first=gradient ? 2*components : UINT(offset || compare || bias);
     // CalculateLOD takes spatial coordinates only, never an array slice.
     const UINT coordsCount=shape.coords-UINT(query && array);
-    const UINT count=coordsCount+(opcode==0xf0900000 || explicitGather);
+    const UINT count=coordsCount+(lodClamp || opcode==0xf0900000 || explicitGather);
     if (!address.Valid(first+(packed ? (count+1)/2 : count))) return false;
     const auto component=[&](UINT i) {
         if (!packed) return "asfloat("+operand(first+i)+")";
@@ -549,6 +552,13 @@ bool Emitter::SampleImage(UINT op, UINT arg, const ImageShape& shape,
         coords+=")";
     }
     if (cube) coords="cubeDirection("+coords+")";
+    // DXIL samples take the minimum LOD after the spatial offset.
+    // Cubes omit that argument and array slices have no offset or gradient.
+    std::string finish=")";
+    if (lodClamp) {
+        finish=cube ? "," : components==1 ? ",0," : components==2 ? ",int2(0,0)," : ",int3(0,0,0),";
+        finish+=component(shape.coords)+")";
+    }
     std::string sample;
     // MipGather emits its dimension and tap setup into the body. For a
     // direct heap handle that setup must stay inside the tag guard below,
@@ -651,14 +661,14 @@ bool Emitter::SampleImage(UINT op, UINT arg, const ImageShape& shape,
                    ",0):face==5u?float3(-"+u+",-"+v+",0):float3(0,-"+v+",-"+u+"))";
         };
         if (cube) body+="uint face=uint("+component(2)+");\n";
-        sample=texture+".SampleGrad("+sampler+","+coords+","+derivative(0)+","+derivative(components)+")";
+        sample=texture+".SampleGrad("+sampler+","+coords+","+derivative(0)+","+derivative(components)+finish;
     } else if (compareImplicit || (bias && pixelShader && !pixelGrad)) {
-        sample=texture+(bias ? ".SampleBias(" : ".SampleCmp(")+sampler+","+coords+","+leadingFloat()+")";
+        sample=texture+(bias ? ".SampleBias(" : ".SampleCmp(")+sampler+","+coords+","+leadingFloat()+finish;
     } else if (quadSample && pixelShader && !pixelGrad) {
-        sample=texture+".Sample("+sampler+","+coords+")";
+        sample=texture+".Sample("+sampler+","+coords+finish;
     } else if (quadSample) {
         scaleGradients();
-        sample=texture+".SampleGrad("+sampler+","+(pixelShader ? coords : "coord")+",gx,gy)";
+        sample=texture+".SampleGrad("+sampler+","+(pixelShader ? coords : "coord")+",gx,gy"+finish;
     } else if (compare) {
         sample=texture+".SampleCmpLevelZero("+sampler+","+coords+",asfloat("+operand(0)+"))";
     } else if (!gather) {

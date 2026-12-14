@@ -56,17 +56,25 @@ struct PixelRegion {
                 // Inverting it or moving the restore changes helper lanes.
                 const bool two=b.taken!=b.parent;
                 if (two && (b.branch>>16)>=0xbf88) return false;
+                // Two arms can select disjoint EXEC subsets and share
+                // one MOV EXEC. Keep each save, its EXECZ bypass and its
+                // matching restore on the same edge. Each reaching save
+                // is then validated independently by PixelExecution.
+                const bool restore=two && !depth && b.parent+1==exit &&
+                    (words[b.parent]>>8==0xbefe03 || words[b.parent]>>8==0xbefe04);
+                const auto join=restore ? exit : b.parent;
                 const auto split=result.size();
                 result.push_back(b.branch&0xffff0000u);
-                if (!Emit(b.next,b.parent,depth+1)) return false;
+                if (!Emit(b.next,join,depth+1)) return false;
                 if (two) result.push_back(0xbf820000);
                 if (result.size()-split>32768) return false;
                 result[split]|=static_cast<UINT>(result.size()-split-1);
                 if (two) {
                     const auto other=result.size();
-                    if (!Emit(b.taken,b.parent,depth+1) || result.size()-other>32767) return false;
+                    if (!Emit(b.taken,join,depth+1) || result.size()-other>32767) return false;
                     result[other-1]|=static_cast<UINT>(result.size()-other);
                 }
+                if (restore) return true;
             }
             pc=b.parent;
         }
@@ -328,7 +336,11 @@ struct PixelFlow {
                 // The shared suffix is then reached by both a fallthrough
                 // and an earlier taken edge. Preserve the EXECZ restore
                 // boundary and let the region builder prove a single exit.
-                if (branch>0xbf87 || target<=at+1 || target>firstEnd) continue;
+                if (branch>0xbf88 || target<=at+1 || target>firstEnd) continue;
+                // EXECZ may cross a scalar diamond only when it jumps
+                // directly to a decoded MOV EXEC, never to a literal.
+                if (branch==0xbf88 && (target>=firstEnd ||
+                    (words[target]>>8!=0xbefe03 && words[target]>>8!=0xbefe04))) continue;
                 size_t start=at, exit=target;
                 bool shared=false;
                 for (const auto& [from,to]:edges) {
@@ -346,6 +358,10 @@ struct PixelFlow {
                 if (!shared) continue;
                 for (auto it=edges.lower_bound(start);it!=edges.end() && it->first<exit;++it)
                     exit=(std::max)(exit,it->second);
+                if (branch==0xbf88) {
+                    if (exit!=target) continue;
+                    ++exit; // Include the restore in the single-entry region.
+                }
                 if (exit>firstEnd) continue;
                 PixelRegion region{words,{}, {},(std::min)(4*(exit-start),budget-words.size()+exit-start)};
                 if (!region.Build(edges,start,exit)) continue;
@@ -769,8 +785,8 @@ struct PixelExecution {
     std::bitset<256> incomingPacked, incomingZero, incomingQuad;
     std::bitset<106> temporaryScalars;
     // A uniform value on selected pixels is not uniform on their parent.
-    // Only proven arithmetic with no EXEC or control change extends this
-    // interval. Any other instruction ends it, including a masked rewrite.
+    // Only proven arithmetic and scalar scheduling instructions with
+    // unchanged EXEC can extend this interval.
     std::bitset<256> selectedUniform, oppositeUniform;
     size_t uniformEnd=0;
     UINT inlineRestore=0;
@@ -879,6 +895,15 @@ struct PixelExecution {
             }
         }
         if (e.pc!=uniformEnd || e.pc==join || flow.Selected()) selectedUniform.reset();
+        else if (selectedUniform.any() && e.pc<join && !flow.latches.contains(e.pc)) {
+            // Keep the selected VGPR proof across scalar scheduling
+            // gaps. The regular decoder still executes waits and checks
+            // the NULL source; a literal is never a second instruction.
+            UINT op=0;
+            if (!compute_detail::ReadPod(e.code,e.pc*4,op)) return false;
+            if (op>>16==0xbf80 || op>>16==0xbf8c ||
+                (op>>8==0xbefd03 && (op&255)!=255)) uniformEnd=e.pc+1;
+        }
         // A local EXEC copy must be consumed and paired before its
         // scalar arm ends. The bypass never ran the corresponding MOV.
         if (armSaveEnd && e.pc>=armSaveEnd) return false;
@@ -1924,8 +1949,17 @@ struct PixelExecution {
             }
             if (op>>26==0x3d) {
                 const UINT kind=(op>>18)&255;
-                if (kind<8 || kind>12) return false;
-                width=1u<<(kind-8);
+                if (kind==2 || kind==3) {
+                    // A fixed descriptor table can be reloaded each trip.
+                    // ScalarLoad still verifies the full binding and wait
+                    // lifetime. Never propagate the temporary to the exit.
+                    const UINT base=(op&63)*2;
+                    if (base>=105 || e.state.s[base]>Table || words[1]>>25!=125) return false;
+                    width=1u<<kind;
+                } else {
+                    if (kind<8 || kind>12) return false;
+                    width=1u<<(kind-8);
+                }
                 dst=(op>>6)&127;
                 if (dst+width>106) return false;
             } else if (op>>25==62 || op>>26==0x35) {

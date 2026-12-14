@@ -516,6 +516,11 @@ sampling requires explicit level or gradient information. Pixel shaders
 can use rasterizer derivatives for bias and LOD queries. Cube coordinates
 use the same face-to-direction conversion across stages. Explicit cube
 gradients project the two face tangents onto the corresponding XYZ axes.
+The CL variants of ordinary, gradient, bias and comparison samples take
+a trailing minimum mip. A16 packs it with the final coordinate when a
+half-word is available. NSA validates the full address count and padding.
+VS and MS invalidate register facts for exactly the returned DWORDs,
+including compacted channels, packed results and returning atomics.
 For a biased sample under a divergent resource guard, evaluate spatial
 differences before the guard and scale both gradients by the lane's
 power-of-two LOD bias. Implicit compute samples
@@ -840,9 +845,13 @@ to order both paths before the join. Guards sharing an ELSE arm each
 contribute to the intersection of bypass states. A wait in that arm
 retires reads only on paths that execute it. A zero guard can defer a
 scalar read until a uniform vote excludes every undefined path.
+When two branches share a terminal MOV EXEC, each branch must prove its
+own save and restore. Scheduling instructions that preserve EXEC and
+VGPRs retain a selected lane's uniform values. Waits still retire normally.
 Pixel loops with a shrinking EXEC preserve the last VGPR values of
 exiting lanes. The induction step must progress to a proven exit before
-wraparound. Loop-local scalars cannot escape. Selected fixed-trip SCC
+wraparound. Fixed descriptor reloads must pass binding and wait checks
+on each trip. Loop-local scalars cannot escape. Selected fixed-trip SCC
 loops use the same bounded expansion as compute programs.
 VS and MS keep scalar edges into shared tails separate from EXECZ
 bypasses until the join. Complementary partitions preserve parent

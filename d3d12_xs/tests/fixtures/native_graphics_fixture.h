@@ -217,6 +217,7 @@ enum class NativeLinkCase {
     HeapPendingDescriptor, HeapPendingBias, HeapVaryingBias, HeapVaryingBackEdge, HeapIncompleteJoin,
     HeapWrongPartitionKey, HeapWrongScalarRestore, HeapWrongContinueMask,
     VertexSamplerGroup, VertexSamplerWord, VertexSamplerCompare, VertexSamplerSaved,
+    VertexSampleNeighbor, VertexSampleOverlap,
     Loop32, Loop64, VaryingLatch, BadBackEdge, MaskedImage, PendingImage,
     RootSrvStatic, RootSrvOffen, RootSrvWrongSpace, RootSrvWrongRegister, RootSrvBadStride,
     RootSrvMissingScalarWait, RootSrvMissingVectorWait,
@@ -325,7 +326,8 @@ inline bool UsesVertexSamplerGroup(NativeLinkCase link)
 {
     using Case=NativeLinkCase;
     return link==Case::VertexSamplerGroup || link==Case::VertexSamplerWord ||
-           link==Case::VertexSamplerCompare || link==Case::VertexSamplerSaved;
+           link==Case::VertexSamplerCompare || link==Case::VertexSamplerSaved ||
+           link==Case::VertexSampleNeighbor || link==Case::VertexSampleOverlap;
 }
 
 inline bool UsesPixelSampler(NativeLinkCase link)
@@ -391,7 +393,19 @@ inline std::vector<uint8_t> NativeGraphicsShader(bool vertex, bool green, bool c
     std::vector<uint32_t> ps{
         mov(4,242), mov(5,128), 0xffffffff, 0xffffffff, 0xbf810000
     };
-    if (samplerGroup) {
+    if (vertex && (link==Case::VertexSampleNeighbor || link==Case::VertexSampleOverlap)) {
+        // U is zero or two. Clamp selects the red or green texel, so
+        // clip X = 4 * green - 1 reproduces the full-screen triangle.
+        // DMASK=G compacts to v6 and leaves the local vote in v7 intact.
+        // DMASK=RG replaces v7 with varying green and cannot drive VCCNZ.
+        vs.insert(vs.end()-3,{
+            0xbe890380,0xbe8c030b,0xbe8d0380,0xf4080406,0xfa000000,
+            0xf40c0004,0xfa000000,0xbf8cc07f,mov(4,257),mov(5,240),
+            0xbe94047e,0x7da416f2,0xbf88000a,mov(7,242),
+            link==Case::VertexSampleNeighbor ? 0xf09c0208u : 0xf09c0308u,
+            0x00800604,0xbf8c3f70,0xd54b0008,fma(6,246,243),
+            0x7d840ef2,0x87ea6a7e,0xbf870001,mov(11,128),0xbefe0414});
+    } else if (samplerGroup) {
         // The existing red/green SRV and wrap/clamp sampler heap drive
         // vertex positions as well as pixel colors. At U=1.25 only the
         // wrapped vertex (ID 1) sees red. Broadcasting either sampler
@@ -1845,7 +1859,7 @@ inline bool CheckNativeVaryings(void* device, auto create, ID3D12RootSignature* 
                       Case::HeapVaryingBackEdge, Case::HeapIncompleteJoin, Case::HeapWrongPartitionKey,
                       Case::HeapWrongScalarRestore, Case::HeapWrongContinueMask,
                       Case::VertexSamplerGroup, Case::VertexSamplerWord, Case::VertexSamplerCompare,
-                      Case::VertexSamplerSaved,
+                      Case::VertexSamplerSaved, Case::VertexSampleNeighbor, Case::VertexSampleOverlap,
                       Case::RootSrvStatic, Case::RootSrvOffen, Case::RootSrvWrongSpace,
                       Case::RootSrvWrongRegister, Case::RootSrvBadStride, Case::RootSrvMissingScalarWait,
                       Case::RootSrvMissingVectorWait, Case::MovedParameter, Case::ClobberedParameter,
@@ -1917,7 +1931,8 @@ inline bool CheckNativeVaryings(void* device, auto create, ID3D12RootSignature* 
                            link==Case::SparseTargets || link==Case::Quad || link==Case::MovedParameter ||
                            link==Case::SdwaVote || link==Case::QuadCoverage ||
                            link==Case::Discard32 || link==Case::Discard64 || link==Case::IndexedCbv ||
-                           link==Case::RootSampler || link==Case::VertexSamplerGroup || link==Case::DynamicSampler ||
+                           link==Case::RootSampler || link==Case::VertexSamplerGroup ||
+                           link==Case::VertexSampleNeighbor || link==Case::DynamicSampler ||
                            link==Case::StaticAndHeap || link==Case::BiasVote || link==Case::SpillImage || link==Case::IndexedStructured ||
                            link==Case::TypedHeap || link==Case::PixelCounter || link==Case::ImageCounter ||
                            link==Case::SelectedCounter || link==Case::NullCounter || link==Case::NullCounterLate ||

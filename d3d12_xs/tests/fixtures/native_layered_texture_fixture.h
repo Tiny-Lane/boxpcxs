@@ -118,12 +118,15 @@ inline std::vector<uint8_t> ArraySampleShader(UINT op, UINT tail=0x7e000000,
                                               UINT last=0x3f800000)
 {
     const bool a16=(extra&0x40000000)!=0;
-    const bool bias=((op>>18)&127)==0x25;
+    const UINT opcode=(op>>18)&127;
+    const bool bias=opcode==0x25 || opcode==0x26;
     const uint32_t words[]{
         0xbe850380,0xf40c0202,0xfa000000,0xf40c0402,0xfa000040,
         0xb0000092,0xbe8103ff,0x100000,0xbe8203ff,0x04000000,0xbe830380,
         0x7e080d00,0x7e0a0d01,0x060808f0,0x060a0af0,
         0x0e0808ff,0x3e800000,0x0e0a0aff,0x3e800000,0x7e0c0d02,0x7e0e02ff,last,
+        // Only B_CL initializes v8. Other forms test reads of undefined v8.
+        opcode==0x26 ? 0x7e1002f2u : 0xbf800000u,
         // A16 packs XY into v4 and the array slice into low v5.
         // Leave high v5 nonzero to detect a full-word slice read.
         a16 ? 0x7e081504u : 0xbf800000u,a16 ? 0xd58a4004u : 0xbf800000u,
@@ -131,7 +134,7 @@ inline std::vector<uint8_t> ArraySampleShader(UINT op, UINT tail=0x7e000000,
         0xbf8cc07f,op,extra|(bias ? 0x00020407u : (op&2) ? 0x00020405u : 0x00020404u),tail,
         0xbf8c3f70,store,0x00040400u|(extra&0x80000000u),0xbf810000
     };
-    return TwoViewShader(words,4,true,true,true,7);
+    return TwoViewShader(words,4,true,true,true,7,0,false,5,9);
 }
 
 // Seven addresses span two NSA words. X and Y are transposed, slice
@@ -140,6 +143,7 @@ inline std::vector<uint8_t> ArrayGradientShader(bool coarse, UINT tail=0x0000060
                                                 UINT op=0xf0880f2c, bool a16=false)
 {
     const bool cube=((op>>3)&7)==3;
+    const bool lodClamp=((op>>18)&127)==0x23;
     const uint32_t words[]{
         0xbe850380,0xf40c0202,0xfa000000,0xf40c0402,0xfa000040,
         0xb0000092,0xbe8103ff,0x100000,0xbe8203ff,0x04000000,0xbe830380,
@@ -147,19 +151,23 @@ inline std::vector<uint8_t> ArrayGradientShader(bool coarse, UINT tail=0x0000060
         0x0e0808ff,0x3e800000,0x0e0a0aff,0x3e800000,0x7e0c0d02,
         0x7e0e02ff,coarse ? 0x3f000000u : 0x3e800000u,
         0x7e100280,0x7e1202ff,0x3e800000,
+        // Fine gradients must honor a floor of one. Coarse gradients
+        // must still choose mip one when the floor is zero.
+        coarse ? 0x7e140280u : 0x7e1402f2u,
         // Cube coordinates start at one. The coarser read addresses
         // faces 2..5, exercising both signs of all three major axes.
         cube ? 0x060808f2u : 0xbf800000u,cube ? 0x060a0af2u : 0xbf800000u,
-        cube && coarse ? 0x060c0cf4u : 0xbf800000u,
-        // A16 packs only the position. Keep the four gradients at
-        // full precision and drop the unused high half of the slice.
+        cube && (coarse || lodClamp) ? 0x060c0cf4u : 0xbf800000u,
+        // A16 pairs the slice with the minimum mip in v5, leaving
+        // the four gradients at full precision.
         a16 ? 0x7e081504u : 0xbf800000u,a16 ? 0xd58a4004u : 0xbf800000u,
         a16 ? 0x00000105u : 0xbf800000u,a16 ? 0x7e0a1506u : 0xbf800000u,
+        a16 && lodClamp ? 0xd58a4005u : 0xbf800000u,a16 && lodClamp ? 0x0000010au : 0xbf800000u,
         0xbf8cc07f,op,a16 ? 0x40020407u : 0x00020407u,
         a16 ? 0x04090808u : 0x05090808u,tail, // (v7,v8), (v8,v9), position
         0xbf8c3f70,0xf0201f28,0x00040400,0xbf810000
     };
-    return TwoViewShader(words,4,true,true,true,7,cube ? 5 : 7);
+    return TwoViewShader(words,4,true,true,true,7,cube ? 5 : 7,false,5,11);
 }
 
 // The 1D load and sample supply RG and BA respectively. A cube sample
@@ -290,6 +298,8 @@ bool CheckNativeLayeredTexture(ID3D12Device* device, CommandQueueFixture& copy,
         create(ArrayGradientShader(true,0x00000604,0xf0880f2a))!=DXGI_ERROR_UNSUPPORTED ||
         create(ArrayGradientShader(true,0x00001e04))!=DXGI_ERROR_UNSUPPORTED ||
         create(ArrayGradientShader(true,0x00010604,0xf0880f1c))!=DXGI_ERROR_UNSUPPORTED ||
+        create(ArrayGradientShader(false,0x010a0604,0xf08c0f2c))!=DXGI_ERROR_UNSUPPORTED ||
+        create(ArrayGradientShader(false,0x000b0604,0xf08c0f2c))!=DXGI_ERROR_UNSUPPORTED ||
         create(ArrayGradientShader(true,0x00000605,0xf0880f2c,true))!=DXGI_ERROR_UNSUPPORTED ||
         create(ArraySampleShader(0xf11c0328))!=DXGI_ERROR_UNSUPPORTED ||
         create(DirectLayerShader(slot,0xf0001718,true))!=DXGI_ERROR_UNSUPPORTED ||
@@ -469,12 +479,19 @@ bool CheckNativeLayeredTexture(ID3D12Device* device, CommandQueueFixture& copy,
            SUCCEEDED(create(ArrayGradientShader(false,0x604,0xf0880f1c))) && verify(15,true,0,Source::Cube) &&
            SUCCEEDED(create(ArrayGradientShader(true,0x604,0xf0880f1c))) && verify(15,true,1,Source::Cube) &&
            SUCCEEDED(create(ArrayGradientShader(true,5,0xf0880f1c,true))) && verify(15,false,1,Source::Cube) &&
+           SUCCEEDED(create(ArrayGradientShader(false,0xa0604,0xf08c0f2c))) && verify(15,true,1) &&
+           SUCCEEDED(create(ArrayGradientShader(true,0xa0604,0xf08c0f2c))) && verify(15,true,1) &&
+           SUCCEEDED(create(ArrayGradientShader(false,5,0xf08c0f2c,true))) && verify(15,false,1) &&
+           SUCCEEDED(create(ArrayGradientShader(false,0xa0604,0xf08c0f1c))) && verify(15,true,1,Source::Cube) &&
            // The 4 consecutive X lanes give mip 1 before bias. A16
            // takes -1 from the low half of v7, not its positive FP32
            // interpretation. The following NSA words still start at U.
            SUCCEEDED(create(ArraySampleShader(0xf0940f2a,0x00060504))) && verify(15,false,1) &&
            SUCCEEDED(create(ArraySampleShader(0xf0940f2a,0x00060504,0xf0201f28,0,0xbf800000))) &&
            verify(15,false,0) &&
+           SUCCEEDED(create(ArraySampleShader(0xf0980f2a,0x08060504,0xf0201f28,0,0xbf800000))) &&
+           verify(15,false,1) &&
+           SUCCEEDED(create(ArraySampleShader(0xf0840f28,0x7e000000,0xf0201f28,0,0))) && verify(15,false,1) &&
            SUCCEEDED(create(ArraySampleShader(0xf0940f2a,0x00000504,0xf0201f28,0x40000000,0x3f80bc00))) &&
            verify(15,false,0) &&
            SUCCEEDED(create(ArraySampleShader(0xf09c0f28))) && verify(15,false,0) &&

@@ -13,6 +13,7 @@ enum class PackedCase { Gradient, Clipped, WidthMismatch, ReadPadding, BadClipMa
                         DelayedVote, DelayedInverseVote, ReplacedVote,
                         ConditionalKill, LostCoverage, LiveParent, StaleParent,
                         SharedTail, SharedForward, SharedUndefined, SharedLiteral,
+                        RestoreFirst, RestoreSecond, RestoreMissing,
                         QuadVote, QuadRemove, QuadVarying, QuadClobber, NarrowBypass, DifferentBypass,
                         NarrowComplement, PartialComplement,
                         SelectedSkip, SelectedRun, SelectedMissing, SelectedVarying,
@@ -213,6 +214,18 @@ inline std::vector<uint8_t> PackedVaryingShader(bool vertex,PackedCase mode)
             mode==PackedCase::DiamondColor ? 0xf800180fu : 0xf8001890u,0u,0xbf810000,
             mode==PackedCase::DiamondMissing ? 0xbf800000u : first ? 0xbe8203f2u : 0xbe820380u,
             0x06080802,0xbefe040e});
+    }
+    if (!vertex && mode>=PackedCase::RestoreFirst && mode<=PackedCase::RestoreMissing) {
+        // Both EXECZ exits jump to a single physical MOV EXEC. Only the
+        // chosen scalar arm restores red. A different save in the other
+        // arm must fail even when this invocation takes the first arm.
+        const bool second=mode==PackedCase::RestoreSecond;
+        ps.insert(ps.end()-3,{0x7e180304,0x7e080280,second ? 0xbf068180u : 0xbf068080u,0xbf840006,
+                              0xbe8a047e,0x7c2218ff,0xbf800000,0xbf880007,
+                              second ? 0x7e080280u : 0x7e08030cu,0xbf820005,
+                              mode==PackedCase::RestoreMissing ? 0xbe8c047eu : 0xbe8a047eu,
+                              0x7c2218ff,0xbf800000,0xbf880001,
+                              second ? 0x7e08030cu : 0x7e080280u,0xbefe040a});
     }
     if (!vertex && mode>=PackedCase::SharedTail && mode<=PackedCase::SharedLiteral) {
         // Three exits share the final read of v13. The middle pair also
@@ -495,7 +508,7 @@ inline std::vector<uint8_t> PackedVaryingShader(bool vertex,PackedCase mode)
         // and yields zero. Choosing the wrong word adds 1.0 to red instead.
         const bool word32=mode==PackedCase::SelectWord32;
         ps.insert(ps.end()-3,{0x7e180304,0x7e1a0280,word32 ? 0xbe8a037eu : 0xbe8a047eu,
-                              0x7c2208ff,0x3e800000,0xbf88000b,0xbe8303c1,
+                              0x7c2208ff,0x3e800000,0xbf88000e,0xbe8303c1,
                               mode==PackedCase::SelectWordMissing ? 0xbf800000u :
                                   word32 ? 0xb483ffffu : 0xb183ffffu,
                               mode==PackedCase::SelectWordSave ? 0x850bf203u :
@@ -503,6 +516,7 @@ inline std::vector<uint8_t> PackedVaryingShader(bool vertex,PackedCase mode)
                               0x7e1a0203,0xbe840303,
                               0x361a1a04,
                               mode==PackedCase::SelectLaneVarying ? 0x061a0880u : 0x061c0880u,
+                              0xbefd0380,0xbf8c3f70,0xbf800000,
                               0x7e08050d,0x80048104,0x8203c104,0x06081803,
                               word32 ? 0xbefe030au : 0xbefe040au});
         if (mode==PackedCase::SelectWordEscape) ps.insert(ps.end()-3,{0x06080803});
@@ -782,6 +796,7 @@ inline bool CheckPackedVaryings(void* device,auto create,ID3D12RootSignature* ro
                    Case::DelayedVote,Case::DelayedInverseVote,Case::ReplacedVote,
                    Case::ConditionalKill,Case::LostCoverage,Case::LiveParent,Case::StaleParent,
                    Case::SharedTail,Case::SharedForward,Case::SharedUndefined,Case::SharedLiteral,
+                   Case::RestoreFirst,Case::RestoreSecond,Case::RestoreMissing,
                    Case::QuadVote,Case::QuadRemove,Case::QuadVarying,Case::QuadClobber,Case::NarrowBypass,Case::DifferentBypass,
                    Case::NarrowComplement,Case::PartialComplement,Case::CrossingTaken,Case::CrossingFallthrough,Case::CrossingMissing,
                    Case::SelectedSkip,Case::SelectedRun,
@@ -839,6 +854,7 @@ inline bool CheckPackedVaryings(void* device,auto create,ID3D12RootSignature* ro
                          mode==Case::Coverage || mode==Case::Complement || mode==Case::DirectArm ||
                          mode==Case::LocalMask || mode==Case::ProducerClip || mode==Case::ProducerClipNegative ||
                          mode==Case::NestedBypass || mode==Case::SharedTail || mode==Case::SharedForward ||
+                         mode==Case::RestoreFirst || mode==Case::RestoreSecond ||
                          mode==Case::QuadRemove || mode==Case::NarrowBypass || mode==Case::NarrowComplement ||
                          mode==Case::CrossingTaken || mode==Case::CrossingFallthrough ||
                          mode==Case::SelectedSkip || mode==Case::SelectedRun || mode==Case::ScalarPair ||
