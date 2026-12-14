@@ -9,6 +9,12 @@ std::string Emitter::PredicateSource(UINT src)
     if (src==193) return "true";
     if (src<=106 && !(src&1) && state.s[src]==Predicate && state.s[src+1]==Predicate)
         return Mask(src);
+    if (src<105 && !(src&1) && waveSize==64) {
+        // A mask restored by two READLANEs is two scalar DWORDs again.
+        // Select its half by guest lane, independent of the host wave size.
+        const auto lo=Read(src,0), hi=Read(src+1,0);
+        return "(((((lane&32u)?"+hi+":"+lo+")>>(lane&31u))&1u)!=0u)";
+    }
     valid=false;
     return {};
 }
@@ -41,6 +47,39 @@ bool Emitter::ScalarBinary(UINT op)
     if (dst>=106 && dst!=124) return false;
     const UINT literal = a==255 || b==255 ? Next() : 0;
     const auto left=Read(a,literal), right=Read(b,literal);
+    if (kind==0 || kind==4) {
+        if (dst>=106 || (kind==4 && (!state.scc || !state.uniformScc))) return false;
+        const auto tag=kind==0 ? CodeLow : CodeHigh;
+        const bool address=(a<106 && state.s[a]==tag) || (b<106 && state.s[b]==tag);
+        // S_ADDC_U32 consumes SCC before publishing the outgoing carry.
+        body+="{uint a="+left+",b="+right+",c="+(kind==4 ? "uint(scc)" : "0u")+
+              ",sum=a+b; scc=sum<a||sum+c<sum;"+S(dst)+"=sum+c;}\n";
+        state.s[dst]=address ? tag : Data;
+        state.scc=state.uniformScc=true;
+        state.knownScc=-1;
+        return valid;
+    }
+    if (kind==31) {
+        if (dst>=105 || a>=105 || ((dst|a)&1)) return false;
+        const auto high=Read(a+1,0);
+        // Snapshot both source words before an in-place shift.
+        body+="{uint lo="+left+",hi="+high+",n="+right+"&63u;"+
+            S(dst)+"=n<32u?lo<<(n&31u):0u;"+
+            S(dst+1)+"=n>=32u?lo<<(n&31u):((hi<<n)|(n?lo>>((32u-n)&31u):0u));"+
+            "scc=("+S(dst)+"|"+S(dst+1)+")!=0;}\n";
+        state.s[dst]=state.s[dst+1]=Data;
+        state.scc=state.uniformScc=true;
+        state.knownScc=-1;
+        return valid;
+    }
+    if (kind==34) {
+        if (dst>=106) return false;
+        body+=S(dst)+"=asuint(asint("+left+")>>("+right+"&31u));scc="+S(dst)+"!=0;\n";
+        state.s[dst]=Data;
+        state.scc=state.uniformScc=true;
+        state.knownScc=-1;
+        return valid;
+    }
     if (kind==10) {
         if (dst>=106 || !state.scc || !state.uniformScc) return false;
         body+=S(dst)+"=scc?"+left+":"+right+";\n";
@@ -48,16 +87,18 @@ bool Emitter::ScalarBinary(UINT op)
         return valid;
     }
     if (kind==39 || kind==40) {
-        UINT field=0;
-        if (dst==124 || !state.Constant(b,literal,field)) return false;
-        const UINT shift=field&31, width=(std::min)(32-shift,(field>>16)&127u);
-        std::string extract="0u";
-        if (width) {
-            const auto aligned="("+left+"<<"+Bits(32-shift-width)+")";
-            extract=kind==40 ? "asuint(asint("+aligned+")>>"+Bits(32-width)+")" :
-                               "("+aligned+">>"+Bits(32-width)+")";
-        }
-        body+=S(dst)+"="+extract+";scc="+S(dst)+"!=0;\n";
+        if (dst==124) return false;
+        // S_BFE packs offset and width into one SGPR. Snapshot both
+        // inputs before writing an aliased destination. Shifts stay in
+        // 0..31 even for an empty or full-width field (LARP bfe).
+        body+="{uint field="+right+",w=(field>>16)&127u,n=(32u-w)&31u;";
+        if (kind==40)
+            body+="int x=asint("+left+")>>(field&31u);"+S(dst)+
+                  "=w==0u?0u:asuint(w>=32u?x:asint(asuint(x)<<n)>>n);";
+        else
+            body+="uint x="+left+">>(field&31u);"+S(dst)+
+                  "=w>=32u?x:x&((1u<<(w&31u))-1u);";
+        body+="scc="+S(dst)+"!=0;}\n";
         state.s[dst]=Data;
         state.scc=state.uniformScc=true;
         state.knownScc=-1;
@@ -131,6 +172,14 @@ bool Emitter::Instruction(UINT op)
     }
     if ((op>>16)==0xbf80 || (op>>16)==0xbfa0) return true;
     if ((op>>23)==0x17f) return Branch(op);
+    if ((op&0xff80ffffu)==0xbe801f00u) {
+        const UINT dst=(op>>16)&127, offset=schedule.CodeAddress(pc-1);
+        if (!offset || !schedule.tableStart || dst>=105 || (dst&1)) return false;
+        state.s[dst]=CodeLow;
+        state.s[dst+1]=CodeHigh;
+        body+=S(dst)+"="+Bits(offset)+";"+S(dst+1)+"=0u;\n";
+        return true;
+    }
     if ((op&0xff80ff00)==0xbe801000) {
         const UINT dst=(op>>16)&127;
         if (dst>=106) return false;
@@ -143,14 +192,17 @@ bool Emitter::Instruction(UINT op)
     }
     if ((op&0xff80ff00)==0xbe800400) {
         const UINT dst = (op>>16)&127, src = op&255;
-        if (src==126 && dst<106 && !(dst&1)) {
-            state.s[dst]=state.s[dst+1]=Predicate;
-            body += Mask(dst)+"=active;\n";
-        } else if (dst==126 && src<106 && !(src&1) &&
-                   state.s[src]==Predicate && state.s[src+1]==Predicate) {
+        // SGPR mask pairs and VCC can move without changing EXEC.
+        if (dst&1 || (dst>106 && dst!=126)) return false;
+        const auto source=PredicateSource(src);
+        if (!valid) return false;
+        if (dst==126) {
             masked = true;
-            body += "active="+Mask(src)+";\n";
-        } else return false;
+            body += "active="+source+";\n";
+        } else {
+            state.s[dst]=state.s[dst+1]=Predicate;
+            body += Mask(dst)+"="+source+";\n";
+        }
         return true;
     }
     if ((op&0xff80ff00)==0xbe801b00 || (op&0xff80ff00)==0xbe801d00) {

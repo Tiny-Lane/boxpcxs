@@ -43,6 +43,7 @@ struct ProvidedRootBinding {
     UINT slot = UINT_MAX;
     bool firstInTable = false;
     UINT constantCount = 0;
+    UINT64 tableOffset = UINT64_MAX;
 };
 
 struct RequiredShaderRange {
@@ -172,6 +173,7 @@ bool ParseComputeRootSigProvided(
                                                static_cast<UINT64>(numRanges) * rangeStride)) {
                 return false;
             }
+            UINT64 append=0;
             for (UINT r = 0u; r < numRanges; ++r) {
                 const size_t ro = static_cast<size_t>(rangesOffset) + static_cast<size_t>(r) * rangeStride;
                 UINT rangeType = 0u;
@@ -192,12 +194,14 @@ bool ParseComputeRootSigProvided(
                 }
                 UINT offset = 0;
                 if (!compute_detail::ReadPod(rts, ro + rangeStride - 4, offset)) return false;
+                const UINT64 first=offset==D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND ? append : offset;
+                append=first+numDesc;
                 if (!outProvided.push_back(ProvidedRootBinding{
                         static_cast<D3D12_DESCRIPTOR_RANGE_TYPE>(rangeType),
                         baseReg,
                         numDesc,
                         regSpace,
-                        true, i, offset == 0 || (!r && offset == D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND)})) {
+                        true, i, first==0, 0, first})) {
                     return false;
                 }
             }
@@ -450,6 +454,50 @@ bool HasComputeTableRanges(std::span<const uint8_t> root,
     SmallBuf<ProvidedRootBinding, 128> provided;
     UINT flags = 0;
     if (ranges.empty() || !ParseComputeRootSigProvided(root, provided, flags, sampler)) return false;
+    // LARP user() binds native arguments by physical slot and DWORD.
+    // A renamed root layout must be evidenced independently by its tables.
+    // Require a unique, type-correct range at every used physical ordinal.
+    // A mismatched constant register alone never establishes a remap.
+    const auto provesRemap=[&](const NativeTableRange& constant) {
+        // An isolated register mismatch can just be a wrong root. Require
+        // an unchanged anchor and a renamed binding of the same class
+        // in the same physical table, not two unrelated singletons.
+        bool anchored=false;
+        std::array<bool,128> moved{};
+        if (ranges.size()>moved.size()) return false;
+        for (const auto& view:ranges) {
+            if (view.rootConstant!=UINT_MAX) continue;
+            if (view.ordinal==UINT_MAX || view.reflectedRegister==UINT_MAX) return false;
+            bool assigned=false;
+            for (size_t j=0;j<provided.size();++j) {
+                const auto& table=provided.data()[j];
+                if (!table.isDescriptorTable || table.slot!=view.slot || view.ordinal<table.tableOffset ||
+                    view.ordinal-table.tableOffset>=table.numDescriptors) continue;
+                if (assigned || table.rangeType!=view.type || table.space!=view.space) return false;
+                assigned=true;
+                const auto reg=table.baseReg+(view.ordinal-table.tableOffset);
+                if (reg>=UINT_MAX) return false;
+                const size_t index=&view-ranges.data();
+                moved[index]=reg!=view.reflectedRegister;
+                for (size_t k=0;k<index && !anchored;++k) {
+                    const auto& other=ranges[k];
+                    if (other.rootConstant==UINT_MAX && other.type==view.type &&
+                        other.slot==view.slot && other.space==view.space && moved[k]!=moved[index])
+                        anchored=true;
+                }
+            }
+            if (!assigned) return false;
+        }
+        if (!anchored) return false;
+        // Do not reinterpret a CBV that the root actually maps elsewhere.
+        for (size_t j=0;j<provided.size();++j) {
+            const auto& b=provided.data()[j];
+            if (b.rangeType==D3D12_DESCRIPTOR_RANGE_TYPE_CBV && b.space==constant.space &&
+                constant.rootConstant>=b.baseReg && constant.rootConstant-b.baseReg<b.numDescriptors)
+                return false;
+        }
+        return true;
+    };
     for (const auto& range : ranges) {
         bool found = false;
         for (size_t i = 0; i < provided.size(); ++i) {
@@ -459,7 +507,8 @@ bool HasComputeTableRanges(std::span<const uint8_t> root,
             if (range.rootConstant != UINT_MAX) {
                 if (range.constantCount && b.constantCount==range.constantCount &&
                     b.slot==range.slot && b.space==range.space &&
-                    b.rangeType==D3D12_DESCRIPTOR_RANGE_TYPE_CBV && b.baseReg==range.rootConstant) {
+                    b.rangeType==D3D12_DESCRIPTOR_RANGE_TYPE_CBV &&
+                    (b.baseReg==range.rootConstant || provesRemap(range))) {
                     found=true;
                     break;
                 }

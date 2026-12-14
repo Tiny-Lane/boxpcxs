@@ -503,6 +503,24 @@ inline std::vector<uint8_t> MultiLatchLoop(UINT edge=0xbf82fff6)
     });
 }
 
+// The two external edges enter opposite sides of the same loop. Starting
+// with +2 gives 2,3,5. Starting with +1 gives 1,3,4. PC-relative data
+// must keep its original address when the loop body is cloned.
+inline std::vector<uint8_t> SplitEntryTable(UINT branch=0xbf850004, UINT count=1)
+{
+    return TwoTableProgram({
+        0xf4200606,0xfa000000,0xbf8cc07f,0xb0140000,
+        0xbf069406,branch,
+        0x81148114,0xbf0a8414,0xbf840005,0xbf820000,
+        0x81148214,0xbf0a8414,0xbf85fff9,0xbf800000,
+        // GETPC is at word 22 (including the eight-word table setup).
+        0xbe961f00,0x8016ff16,4u*(36u-23u),0x82178017,
+        0xf400064b,0xfa000000,0xbf8cc07f,
+        0x7e000219,0x7e020214,0xe0740000,0x80040000,
+        0xbf810000,0xbf810000,count,0xabcdef01
+    });
+}
+
 // Each lane exchanges with its eight-lane neighbour, then selects the
 // first sum from the other row of 16. Read the two host halves at lane 0.
 inline std::vector<uint8_t> RowExchange()
@@ -513,6 +531,59 @@ inline std::vector<uint8_t> RowExchange()
         0xd760001a,0x00014101,0x7da40080,0x4a000418,0x7e02021a,
         0xe0740000,0x80040000
     },9,64);
+}
+
+// Compare the first output word with input[1], replace it with the
+// root constant, then store the pre-CAS word at byte offset four.
+inline std::vector<uint8_t> BufferCompareSwap(UINT wait=0xbf8c3f70)
+{
+    return TwoTableProgram({
+        0xf4200506,0xfa000004,0xbf8cc07f,0x7e000206,0x7e020214,
+        0xe0c44000,0x80040000,wait,0xe0700004,0x80040000
+    });
+}
+
+// Keep a snapshot of lane 63, then overwrite it while only lane zero
+// is active. READLANE must observe both sides of that write.
+inline std::vector<uint8_t> WriteInactiveLane(UINT args=0x00017e18)
+{
+    return TwoTableProgram({
+        0xf4200606,0xfa000000,0xbf8cc07f,0x7e040300,0xd7600019,0x00017f02,
+        0x7da40080,0xd7610002,args,0xd760001a,0x00017f02,
+        0x7e00021a,0x7e020219,0xe0740000,0x80040000
+    },9,64);
+}
+
+// Park the two halves of a lane-63 predicate in lanes 5 and 6 of v2.
+// Restore into a different SGPR pair and use it as the execution mask.
+inline std::vector<uint8_t> RestoreLaneMask(UINT skip=0xbf850008)
+{
+    return TwoTableProgram({
+        0xf4200606,0xfa000000,0xbf8cc07f,0x7d8400bf,0xbe94046a,
+        0xbe9a046a,0xbf068006,skip,
+        0xd7610002,0x00010a14,0xd7610002,0x00010c15,
+        0xd760001a,0x00010b02,0xd760001b,0x00010d02,
+        0xbefe041a,0x4a000018,0x7e020218,0xe0740000,0x80040000
+    },9,64);
+}
+
+// Dynamic offset from the root, width eight from bit 19. The signed
+// extraction aliases its own field descriptor, not the source word.
+inline std::vector<uint8_t> DynamicBitField(UINT wait=0xbf8cc07f)
+{
+    return TwoTableProgram({
+        0xf4200606,0xfa000000,wait,0xbe861d93,0xbe9403ff,0xabc00000,
+        0x93960618,0x94060614,0x7e000216,0x7e020206,0xe0740000,0x80040000
+    });
+}
+
+// Extract the high half and the top byte before converting to binary32.
+inline std::vector<uint8_t> SelectedBytes()
+{
+    return TwoTableProgram({
+        0xf4200606,0xfa000000,0xbf8cc07f,0x7e0402ff,0x91a01234,
+        0x7e000cf9,0x00050602,0x7e022902,0xe0740000,0x80040000
+    });
 }
 
 // Clear the sign bit and set bit 33 modulo 32 in different SGPRs.

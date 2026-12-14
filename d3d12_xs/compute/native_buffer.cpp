@@ -36,6 +36,19 @@ bool Emitter::ScalarLoad(UINT op)
     const bool fixed = scalar==125 || (scalar<106 && state.Constant(scalar,0,addend));
     if (fixed) offset+=addend;
     if (offset%4) return false;
+    if (kind==0 && state.s[base]==CodeLow && state.s[base+1]==CodeHigh) {
+        if (!fixed || dst>=106 || !schedule.tableStart) return false;
+        // Use the original code-relative byte address, never a host VA.
+        // LARP code_dword clamps an out-of-range index to the last word.
+        const auto first=schedule.tableStart, count=program.code.size()/4-first;
+        if (!count || count>4096) return false;
+        readsCode=true;
+        body+=S(dst)+"=codeWords[min(("+Read(base,0)+"+"+Bits(offset)+
+              "-"+Bits(static_cast<UINT>(first*4))+")>>2,"+Bits(static_cast<UINT>(count-1))+")];\n";
+        state.s[dst]=Data;
+        state.pendingScalar.set(dst);
+        return valid;
+    }
     if (kind == 2 || kind == 3) {
         if (state.s[base]==ResourceHeap) {
             const UINT width=1u<<kind;
@@ -150,7 +163,9 @@ bool Emitter::Buffer(UINT op)
 {
     const UINT arg=Next(), data=(arg>>8)&255, base=((arg>>16)&31)*4;
     const UINT addr=arg&255, opcode=(op>>18)&127;
-    const bool load=opcode>=12 && opcode<=15, atomic=opcode==50 || opcode==54 || opcode==58;
+    const bool load=opcode>=12 && opcode<=15;
+    const bool compareSwap=opcode==0x31;
+    const bool atomic=compareSwap || opcode==50 || opcode==54 || opcode==58;
     const bool store=opcode>=28 && opcode<=31;
     const bool indexEnabled=(op&0x2000)!=0, offsetEnabled=(op&0x1000)!=0;
     const bool returns=atomic && (op&0x4000);
@@ -158,35 +173,58 @@ bool Emitter::Buffer(UINT op)
     const UINT width=atomic ? 1 : widths[opcode&3], offset=op&4095, end=offset+4*width;
     UINT index=0;
     if ((arg&0xe00000) || (op&0x38000) || (!atomic && (op&0x4000)) ||
-        (offset&3) || data+width>256 ||
+        (offset&3) || data+width>256 || (compareSwap && data==255) ||
         (!indexEnabled && !offsetEnabled && addr)) return false;
-    if (op==0xe0100000 || op==0xe01c0000) {
+    if (op==0xe0002000 || op==0xe0000000 || op==0xe0100000 || op==0xe01c0000 ||
+        op==0xe0102000 || op==0xe01c2000) {
         // Format stores use the bound channel count. R32_UINT consumes
         // only X, even for an XYZW instruction. Validate the whole source.
-        const UINT components=op==0xe0100000 ? 1 : 4;
+        const UINT components=opcode==7 ? 4 : 1;
         if (arg>>24!=128 || data+components>256 || !Descriptor(base,4,Kind::UintUav,index)) return false;
+        auto& view=out.views[index];
+        const auto r="r"+to_string(index), id=to_string(temp++);
+        const auto element=indexEnabled ? Read(256+addr,0) : "0u";
+        view.variableAddress|=indexEnabled;
+        view.bytes=4;
+        // Format operations address elements. Snapshot the index before
+        // publishing a result that can alias the address VGPR.
+        body+="uint count"+id+";"+r+".GetDimensions(count"+id+");\n";
+        const auto guard="if("+std::string(masked ? "active&&" : "")+element+"<count"+id+") ";
+        if (opcode==0) {
+            const auto word="typed"+id;
+            body+="uint "+word+"=0u;"+guard+word+"="+r+"["+element+"];\n";
+            PublishLoad(data,1,word);
+            return valid;
+        }
         for (UINT i=0;i<components;++i) if (!state.v[data+i] || state.pendingBuffer[data+i]) return false;
-        out.views[index].bytes=4;
-        if (masked) body+="if(active) ";
-        body+="r"+to_string(index)+"[0]="+V(data)+";\n";
+        body+=guard+r+"["+element+"]="+V(data)+";\n";
         hasStore=true;
-        return true;
+        return valid;
     }
     if (!store && !load && !atomic) return false;
     if (base<106 && state.s[base]>=HeapBuffer)
         return load && indexEnabled && !offsetEnabled && (arg>>24)==128 &&
                DirectBufferLoad(base,data,addr,width,offset);
+    // As in LARP buffer_atomic, CMPSWAP consumes replacement then
+    // comparison, but DXIL compares first. Only one DWORD is addressed.
+    const auto atomicArgs=[&]() {
+        const auto operand=Read(256+data,0);
+        if (compareSwap) return Read(257+data,0)+","+operand;
+        return operand;
+    };
+    const std::string_view method=compareSwap ? "InterlockedCompareExchange" :
+        opcode==58 ? "InterlockedOr" : opcode==54 ? "InterlockedMin" : "InterlockedAdd";
     if (atomic && indexEnabled && !offsetEnabled && !offset && arg>>24==128 &&
         Descriptor(base,4,Kind::UintUav,index)) {
         auto& view=out.views[index];
         view.variableAddress=true;
         const auto r="r"+to_string(index), id=to_string(temp++);
-        const auto element=Read(256+addr,0), operand=Read(256+data,0);
+        const auto element=Read(256+addr,0);
         body+="uint count"+id+";"+r+".GetDimensions(count"+id+");\n";
-        if (returns) body+="uint old"+id+"=0u;\n";
+        if (returns || compareSwap) body+="uint old"+id+"=0u;\n";
         body+="if("+std::string(masked ? "active&&" : "")+element+"<count"+id+") "+
-            (opcode==58 ? "InterlockedOr(" : opcode==54 ? "InterlockedMin(" : "InterlockedAdd(")+r+"["+element+"],"+operand+
-            (returns ? ",old"+id : "")+");\n";
+            std::string(method)+"("+r+"["+element+"],"+atomicArgs()+
+            (returns || compareSwap ? ",old"+id : "")+");\n";
         if (returns) PublishLoad(data,1,"old"+id);
         hasStore=true;
         return valid;
@@ -236,17 +274,14 @@ bool Emitter::Buffer(UINT op)
         PublishLoad(data,width,value);
         return valid;
     }
-    if (returns) body+="uint old"+id+"=0u;\n";
+    if (returns || compareSwap) body+="uint old"+id+"=0u;\n";
     if (masked) condition=condition.empty() ? "active" : "active&&"+condition;
     if (!condition.empty()) body+="if("+condition+") ";
     if (atomic) {
-        body+=resource+(opcode==58 ? ".InterlockedOr(" : opcode==54 ? ".InterlockedMin(" : ".InterlockedAdd(")+address+","+Read(256+data,0);
-        if (returns) body+=",old"+id;
+        body+=resource+"."+std::string(method)+"("+address+","+atomicArgs();
+        if (returns || compareSwap) body+=",old"+id;
         body+=");\n";
-        if (returns) {
-            Put(data,"old"+id);
-            state.pendingBuffer[data]=1;
-        }
+        if (returns) PublishLoad(data,1,"old"+id);
     } else {
         body+=resource+".Store"+suffix+"("+address+",uint"+suffix+"(";
         for (UINT i=0;i<width;++i) body+=(i ? "," : "")+Read(256+data+i,0);

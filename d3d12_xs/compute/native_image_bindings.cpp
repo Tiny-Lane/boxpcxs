@@ -99,12 +99,18 @@ bool ReadImageBindings(const native_shader::Program& program, Bytes psv, Bytes r
                 const bool structured=b[3] && !(b[3]%4) &&
                     b[3]<=D3D12_REQ_MULTI_ELEMENT_STRUCTURE_SIZE_IN_BYTES && shape==12;
                 const bool raw=b[3]==1 && shape==11;
+                // As in LARP's buffer lowering, an unformatted DWORD load
+                // reads bits, even when PSV declares a typed buffer. Keep
+                // the element stride for address arithmetic and require a
+                // RAW alias at Close. FORMAT loads need separate lowering.
+                const bool dwordBuffer=type==3 && shape==10 && b[3]==4;
                 D3D12_DESCRIPTOR_RANGE_TYPE rangeType;
                 if ((constant || b[0]==0x302) && !b[3] && width==4 && type==2 && shape==13) {
                     view.kind=Kind::Constants;
                     rangeType=D3D12_DESCRIPTOR_RANGE_TYPE_CBV;
                     access=kShaderTableAccessCbv;
-                } else if (b[0]==0x300 && width==4 && ((type==5 && structured) || (type==4 && raw))) {
+                } else if (b[0]==0x300 && width==4 &&
+                           ((type==5 && structured) || (type==4 && raw) || dwordBuffer)) {
                     view.kind=Kind::Structured;
                     view.stride=b[3];
                     rangeType=D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
@@ -130,7 +136,8 @@ bool ReadImageBindings(const native_shader::Program& program, Bytes psv, Bytes r
                     access=kShaderTableAccessTextureUav;
                 } else continue;
                 required[numRequired++]={rangeType,space,UINT_MAX,slot,
-                                         constant ? lo : UINT_MAX,constant ? words : 0u};
+                                         constant ? lo : UINT_MAX,constant ? words : 0u,
+                                         constant ? UINT_MAX : UINT(view.ordinal),lo};
             }
             matched.set(j);
             resolved=true;

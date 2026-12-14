@@ -5,13 +5,20 @@ namespace pc_compat::compute_detail::rdna {
 bool Emitter::Sample2D(UINT op, UINT arg)
 {
     const UINT coord=arg&255, dst=(arg>>8)&255, base=((arg>>16)&31)*4, ss=((arg>>21)&31)*4;
+    const UINT channel=(op>>8)&15, opcode=op&~0x00000f02u;
+    const bool zeroLod=opcode==0xf09c0008, gather=(opcode&~0x00400000u)==0xf11c0008;
+    const bool separate=(op&2)!=0, packed=(arg&0x40000000)!=0;
+    // For gather DMASK selects one source component, not the result width.
+    const UINT width=gather ? 4u : std::popcount(channel);
     UINT index = 0;
-    if ((arg>>26) || dst>252 || ss>102 || out.samplers.size()!=1 ||
+    if ((!zeroLod && !gather && opcode!=0xf0900008) || (arg&0xbc000000) ||
+        (packed && (!zeroLod || separate)) || !channel || dst+width>256 ||
+        ss>102 || out.samplers.size()!=1 ||
         !Descriptor(base,8,Kind::Texture2D,index)) return false;
     // The inline SQ_IMG_SAMP words and the registered root sampler
     // must describe the same ordinary, non-comparison filter.
     for (UINT i=ss;i<ss+4;++i)
-        if (state.s[i]!=Zero && state.s[i]!=Immediate) return false;
+        if (state.pendingScalar[i] || (state.s[i]!=Zero && state.s[i]!=Immediate)) return false;
     const UINT a=state.literals[ss], lod=state.literals[ss+1];
     const UINT f=state.literals[ss+2], border=state.literals[ss+3];
     const auto& spec=out.samplers.front();
@@ -26,15 +33,25 @@ bool Emitter::Sample2D(UINT op, UINT arg)
     const auto name="sampled"+to_string(temp++);
     const auto texture="r"+to_string(index);
     std::string sample;
-    if (op==0xf0900f08) {
-        if (coord>253) return false;
-        sample=texture+".SampleLevel(samp,asfloat(uint2("+Read(256+coord,0)+","+
-               Read(257+coord,0)+")),asfloat("+Read(258+coord,0)+"))";
+    const UINT nsa=separate ? Next() : 0;
+    if (!gather) {
+        // IMAGE_SAMPLE_LZ has only XY. IMAGE_SAMPLE_L appends the LOD
+        // after Y. NSA encodes these extra register indices low byte first.
+        if (nsa>>(zeroLod ? 8 : 16)) return false;
+        const auto x=Read(256+coord,0);
+        std::string xy;
+        if (packed) {
+            // A16 packs normalized X and Y as low/high binary16 halves.
+            xy="float2(f16tof32("+x+"&65535u),f16tof32("+x+">>16))";
+        } else {
+            const UINT y=separate ? nsa&255 : coord+1;
+            xy="asfloat(uint2("+x+","+Read(256+y,0)+"))";
+        }
+        const auto level=zeroLod ? "0.0f" : "asfloat("+Read(256+(separate ? nsa>>8 : coord+2),0)+")";
+        sample=texture+".SampleLevel(samp,"+xy+","+level+")";
     } else {
-        const UINT channel=(op>>8)&15;
-        const bool offset=(op&0x400000)!=0, separate=(op&2)!=0;
+        const bool offset=(op&0x400000)!=0;
         if (!std::has_single_bit(channel) || spec.minLod!=0) return false;
-        const UINT nsa=separate ? Next() : 0;
         if (nsa>>(offset ? 16 : 8)) return false;
         const UINT x=offset ? (separate ? nsa&255 : coord+1) : coord;
         const UINT y=separate ? nsa>>(offset ? 8 : 0) : x+1;
@@ -49,8 +66,10 @@ bool Emitter::Sample2D(UINT op, UINT arg)
         }
         sample+=")";
     }
+    // Snapshot all coordinates before a possibly overlapping destination.
+    // Each MIMG issue advances vmcnt once, regardless of selected channels.
     body += "uint4 "+name+"=asuint("+sample+");\n";
-    for (UINT i=0;i<4;++i) Put(dst+i,name+"["+to_string(i)+"]");
+    PublishLoad(dst,width,gather ? name : name+"."+SwizzleMask(channel));
     sampled=true;
     return valid;
 }
@@ -94,7 +113,9 @@ bool Emitter::Image(UINT op)
 {
     const UINT arg = Next(), data = (arg>>8)&255, addr = arg&255, base = ((arg>>16)&31)*4;
     if (base<106 && state.s[base]>=HeapTexture) return DirectImage(op,arg,base);
-    if (op==0xf0900f08 || (op&~0x00400f02u)==0xf11c0008) return Sample2D(op,arg);
+    // Sampling and gather use normalized coordinates. Loads and stores
+    // below require UNORM (integer texel addresses).
+    if (!(op&0x1000)) return Sample2D(op,arg);
     UINT index = 0;
     const bool separate = (op&2)!=0;
     const bool mip = (op&0x40000)!=0;
@@ -102,7 +123,8 @@ bool Emitter::Image(UINT op)
         const UINT mask = (op>>8)&15;
         const bool packed = (arg>>30)!=0;
         const bool srv = Descriptor(base,8,Kind::Texture2D,index);
-        if (!mask || (!srv && (mip || !Descriptor(base,8,Kind::Surface,index))) ||
+        if (!mask || data+std::popcount(mask)>256 ||
+            (!srv && (mip || !Descriptor(base,8,Kind::Surface,index))) ||
             (packed && (separate || mip))) return false;
         if (!srv) {
             if (out.views[index].uint4) return false;
@@ -120,11 +142,7 @@ bool Emitter::Image(UINT op)
         // complete load once before publishing its packed components.
         const auto coords = srv ? "int3("+xy+","+lod+")" : xy;
         body += "uint4 "+name+"=asuint(r"+to_string(index)+".Load("+coords+"));\n";
-        UINT dst = data;
-        for (UINT i=0; i<4; ++i) if (mask & (1u<<i)) {
-            if (dst>=256) return false;
-            Put(dst++,name+"["+to_string(i)+"]");
-        }
+        PublishLoad(data,std::popcount(mask),name+"."+SwizzleMask(mask));
         return valid;
     }
     Kind target;

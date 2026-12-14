@@ -75,6 +75,7 @@ struct NativeTableRange {
     // FSSM layout SGPR count. The used-resource descriptor width and
     // PSV0 CBV reflection do not encode a root argument's length.
     UINT constantCount = 0;
+    UINT ordinal = UINT_MAX, reflectedRegister = UINT_MAX;
 };
 struct NativeStaticSampler {
     UINT reg = 0, space = 0;

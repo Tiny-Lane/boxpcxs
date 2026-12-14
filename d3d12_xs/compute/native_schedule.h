@@ -9,6 +9,17 @@
 
 namespace pc_compat::compute_detail {
 
+// After two consecutive S_ENDPGMs an optional counted data record
+// ends with its own S_ENDPGM. Payload words are not instructions.
+inline bool CountedTrailer(native_shader::Bytes code, size_t countWord, size_t& after)
+{
+    UINT count=0, end=0;
+    if (!ReadPod(code,countWord*4,count) || !count || count>=code.size()/4-countWord ||
+        !ReadPod(code,(countWord+1+count)*4,end) || end!=0xbf810000) return false;
+    after=countWord+2+count;
+    return true;
+}
+
 // A native loop can start halfway through its physical encoding and
 // return through several edges. Schedule each single-entry component
 // contiguously, with one latch. No edge may name an operand or literal.
@@ -24,6 +35,10 @@ class ComputeSchedule {
     std::vector<Step> order;
     std::vector<UINT> words, output;
     std::vector<bool> decoded;
+    // Preserve the guest byte address after GETPC even if a loop body
+    // moves or gets cloned. Only GETPC needs an origin lookup.
+    std::map<Index,UINT> nextPc;
+    Index blockBudget=0, wordBudget=0;
 
     // This reads instruction lengths only. The emitter checks the actual
     // opcode and operands and verifies that it consumed exactly this span.
@@ -54,7 +69,7 @@ class ComputeSchedule {
 
     bool Decode()
     {
-        const Index n=words.size();
+        Index n=words.size();
         std::map<Index,Index> starts{{0,0}};
         std::vector<Index> ends(n);
         for (Index i=0;i<n;) {
@@ -63,6 +78,19 @@ class ComputeSchedule {
             if (!length || length>n-i) return false;
             const Index end=i+length;
             ends[i]=end;
+            if (op==0xbf810000 && end+1<n && words[end]==0xbf810000) {
+                Index after=0;
+                const native_shader::Bytes bytes{reinterpret_cast<const uint8_t*>(words.data()),n*4};
+                if (CountedTrailer(bytes,end+1,after)) {
+                    // No branch may enter the trailer, including its
+                    // second end marker. Only alignment padding can follow.
+                    if (starts.rbegin()->first>=end) return false;
+                    for (Index k=after;k<n;++k) if (words[k]!=0xbf9f0000) return false;
+                    tableStart=end+2;
+                    n=end;
+                    break;
+                }
+            }
             if (Branch(op)) {
                 const auto dest=static_cast<int64_t>(end)+static_cast<int16_t>(op);
                 if (dest<0 || dest>=static_cast<int64_t>(n)) return false;
@@ -108,6 +136,42 @@ class ComputeSchedule {
         return true;
     }
 
+    // As in LARP's split_irreducible, the second entry needs a private
+    // path only until it reaches the loop header. Copies refer to the
+    // original validated instructions. No executable or exit is removed.
+    void SplitEntry(const std::vector<bool>& member, Index header, Index entry)
+    {
+        const Index initial=blocks.size();
+        std::vector<Index> copies(initial,SIZE_MAX), pending{entry}, originals;
+        Index cost=0;
+        while (!pending.empty()) {
+            const Index id=pending.back();
+            pending.pop_back();
+            if (copies[id]!=SIZE_MAX) continue;
+            cost+=blocks[id].end-blocks[id].begin;
+            if (cost>wordBudget || initial+originals.size()>=blockBudget) return;
+            copies[id]=initial+originals.size();
+            originals.push_back(id);
+            for (const Index next:blocks[id].next)
+                if (member[next] && next!=header) pending.push_back(next);
+        }
+        wordBudget-=cost;
+        for (const Index id:originals) {
+            Block clone=blocks[id];
+            for (auto& next:clone.next)
+                if (copies[next]!=SIZE_MAX) next=copies[next];
+            blocks.push_back(std::move(clone));
+        }
+        for (const Index prev:blocks[entry].prev) {
+            if (member[prev]) continue;
+            for (auto& next:blocks[prev].next) if (next==entry) next=copies[entry];
+        }
+        // Rebuild predecessor edges once, including cloned exits.
+        for (auto& b:blocks) b.prev.clear();
+        for (Index id=0;id<blocks.size();++id)
+            for (const Index next:blocks[id].next) blocks[next].prev.push_back(id);
+    }
+
     bool Schedule(const std::vector<Index>& region, unsigned depth)
     {
         if (depth>8) return false;
@@ -144,7 +208,10 @@ class ComputeSchedule {
                 for (auto i:component) {
                     if (i && std::all_of(blocks[i].prev.begin(),blocks[i].prev.end(),
                                          [&](Index j){return member[j];})) continue;
-                    if (header!=SIZE_MAX) return false;
+                    if (header!=SIZE_MAX) {
+                        SplitEntry(member,header,i);
+                        return false;
+                    }
                     header=i;
                 }
                 if (header==SIZE_MAX) return false;
@@ -188,6 +255,8 @@ class ComputeSchedule {
             const bool jump=Branch(op);
             for (Index i=b.begin;i<(jump ? b.last : b.end);) {
                 const Index length=Length(i);
+                if ((words[i]&0xff80ffffu)==0xbe801f00u)
+                    nextPc.emplace(output.size(),static_cast<UINT>((i+1)*4));
                 decoded.push_back(true);
                 decoded.insert(decoded.end(),length-1,false);
                 output.insert(output.end(),words.begin()+i,words.begin()+i+length);
@@ -208,6 +277,12 @@ class ComputeSchedule {
 
 public:
     std::map<Index,Index> loops;
+    Index tableStart=0;
+    UINT CodeAddress(Index start) const
+    {
+        const auto it=nextPc.find(start);
+        return it==nextPc.end() ? 0 : it->second;
+    }
     bool Active() const { return !output.empty(); }
     bool Consumed(Index start,Index end) const
     {
@@ -222,20 +297,38 @@ public:
     {
         // Simple fall-through programs and static M0 loops need no layout
         // change. This scan only selects candidates, never validates edges.
-        unsigned reverse=0;
+        unsigned reverse=0, unconditional=0;
+        bool getPc=false;
         for (Index i=0;i<code.size()/4;++i) {
             UINT op=0;
             if (!ReadPod(code,i*4,op)) return false;
-            if ((op&0xffff8000u)==0xbf828000u) ++reverse;
+            getPc|=(op&0xff80ffffu)==0xbe801f00u;
+            if (Branch(op) && (op&0x8000u)) {
+                ++reverse;
+                if (op>>16==0xbf82) ++unconditional;
+            }
         }
-        if (reverse<2) return true;
+        // A conditional latch and an unconditional latch can share
+        // the same header. A lone reverse jump can be an outlined
+        // epilogue, which requires separate LDS barrier handling.
+        if (!getPc && (!unconditional || reverse<2)) return true;
         if (code.size()%4) return false;
         words.resize(code.size()/4);
         std::memcpy(words.data(),code.data(),code.size());
         if (!Decode()) return false;
-        std::vector<Index> region;
-        for (Index i=0;i<blocks.size();++i) if (blocks[i].reachable) region.push_back(i);
-        if (!Schedule(region,0) || !Emit()) return false;
+        blockBudget=(std::min)(Index{1024},blocks.size()*4+64);
+        wordBudget=words.size()*3;
+        for (;;) {
+            const Index before=blocks.size();
+            std::vector<Index> region;
+            for (Index i=0;i<before;++i) if (blocks[i].reachable) region.push_back(i);
+            order.clear();
+            if (Schedule(region,0)) break;
+            // A split invalidates all previous component membership.
+            // Depth, budget or structural failures cannot trigger a retry.
+            if (blocks.size()==before) return false;
+        }
+        if (!Emit()) return false;
         code={reinterpret_cast<const uint8_t*>(output.data()),output.size()*sizeof(UINT)};
         return true;
     }

@@ -175,6 +175,23 @@ bool Emitter::Vector(UINT op)
         body+="}\n";
         return valid;
     }
+    if (kind==0x361) {
+        // V_WRITELANE_B32 is a scalar operation. It can save an SGPR
+        // in the inactive half of a guest wave. Like LARP's general lane
+        // write, select by guest lane and preserve every other word.
+        UINT lane=0;
+        if ((op&0xff00) || a>=106 || (arg>>18) || !native_shader::InlineBits(b,lane) ||
+            lane>=waveSize || threads%waveSize || state.pendingBuffer[dst]) return false;
+        // Masks are represented by one predicate per guest lane. A save
+        // of one SGPR needs its actual low or high 32 membership bits.
+        const auto value=state.s[a]==Predicate ?
+            CountMask(a&~1u)+(a&1 ? ".y" : ".x") : Read(a,0);
+        // VGPRs start at zero. A lane write invalidates both the uniform
+        // value and any snapshot taken by an earlier READLANE.
+        body+="if((lane&"+Bits(waveSize-1)+")=="+Bits(lane)+")"+V(dst)+"="+value+";\n";
+        DefineVector(dst,false);
+        return valid;
+    }
     if (kind==0x360) {
         UINT lane=0;
         if ((op&0xff00) || dst>=106 || a<256 || (arg>>18) ||
@@ -216,6 +233,17 @@ bool Emitter::Vector(UINT op)
     const UINT scale = extended ? (arg>>27)&3 : 0;
     if (extended && (op&0x7800)) return false;
     const bool single = unary || (kind>=0x180 && kind<0x200);
+    if (unary && a==249 && (kind==0x185 || kind==0x186)) {
+        // SDWA selects a byte or halfword before the integer-to-float
+        // conversion. Source extension and conversion signedness differ.
+        const UINT extra=Next(), select=(extra>>16)&7;
+        if ((extra&~0xf00ffu)!=0x600 || select>=6) return false;
+        const UINT width=select<4 ? 8 : 16, bit=width*(select<4 ? select : select-4);
+        const auto bits="("+Read(256+(extra&255),0)+"<<"+Bits(32-bit-width)+")";
+        const auto word=(extra&0x80000 ? "asuint(asint("+bits+")>>" : "("+bits+">>")+Bits(32-width)+")";
+        Put(dst,"asuint(float("+(kind==0x185 ? "asint("+word+")" : word)+"))");
+        return valid;
+    }
     if (unary && a==249 && (kind==0x187 || kind==0x188)) {
         // SDWA, DWORD source with DST_UNUSED_PAD. The selected byte
         // or halfword receives the low result bits, other bits clear.
@@ -435,21 +463,26 @@ bool Emitter::Vector(UINT op)
     case 0x157: expr="median3("+x+","+y+",asfloat("+value(c,4)+"))"; break;
     case 0x185: expr="float(asint("+first+"))"; break;
     case 0x186: expr="float("+first+")"; break;
+    case 0x191: case 0x192: case 0x193: case 0x194:
+        expr="float(("+first+">>"+Bits((kind-0x191)*8)+")&255u)";
+        break;
     case 0x187: case 0x188:
         if (clamp || scale) return false;
         Put(dst,kind==0x187 ? "uint("+x+")" : "asuint(int("+x+"))",true);
         if (uniformInputs) state.uniform.set(dst);
         return valid;
-    case 0x191: expr="float("+first+"&255u)"; break;
     case 0x1a0: expr="frac("+x+")"; break;
     case 0x1a1: expr="trunc("+x+")"; break;
     case 0x1a2: expr="ceil("+x+")"; break;
     case 0x1a3: expr="round("+x+")"; break;
+    // V_FLOOR_F32 rounds toward negative infinity before OMOD/CLAMP.
+    case 0x1a4: expr="floor("+x+")"; break;
     case 0x1a5: expr="exp2("+x+")"; break;
     case 0x1a7: expr="log2("+x+")"; break;
     case 0x1aa: case 0x1ab: expr="rcp("+x+")"; break;
     case 0x1ae: expr="rsqrt("+x+")"; break;
     case 0x1b3: expr="sqrt("+x+")"; break;
+    case 0x1b5: expr="sin(6.283185307179586f*"+x+")"; break;
     case 0x1b6: expr="cos(6.283185307179586f*"+x+")"; break;
     default: return false;
     }

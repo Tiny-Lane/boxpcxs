@@ -31,6 +31,7 @@ inline bool InlineBits(UINT src, UINT& bits) noexcept
     if (src >= 128 && src <= 192) bits = src - 128;
     else if (src >= 193 && src <= 208) bits = 192u - src;
     else if (src >= 240 && src < 248) bits = std::bit_cast<UINT>(values[src - 240]);
+    else if (src == 248) bits = 0x3e22f983u; // GFX10 inline 1/(2*pi)
     else return false;
     return true;
 }

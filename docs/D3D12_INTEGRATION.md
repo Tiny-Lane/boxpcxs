@@ -273,6 +273,7 @@ stage and HRESULT. The address is meaningful only within the same process
 and before reuse. For `instruction`, `word` indexes the guest code in DWORDs.
 For `scheduled-instruction`, it indexes the reordered code. Use `op` to
 inspect the rejected instruction. A word of -1 indicates a different stage.
+
 The [compute frontend](../d3d12_xs/compute/native_image.cpp) checks the
 physical FSSM layout against PSV0 and the registered root arguments in the
 [binding reader](../d3d12_xs/compute/native_image_bindings.cpp). One root
@@ -285,6 +286,11 @@ before multiplication. Out-of-range indices read zero or suppress the write.
 A structured UAV used exclusively for constant byte addresses in element
 zero can bind a RAW view covering the entire accessed byte range. Any
 indexed access, vector or scalar offset requires the declared stride.
+An unformatted DWORD load from a reflected four-byte buffer SRV requires
+a RAW alias with that exact original stride. Format loads remain separate.
+Buffer compare-exchange takes the replacement from the first data VGPR
+and the comparison from the second. Only the optional returned word
+becomes pending. The GPU test checks both a match and a mismatch.
 It snapshots addresses before writing aliased destinations. Scalar loads add
 a signed 21-bit displacement to a scalar register. Scalar waits are
 tracked per destination. For two ordered vector loads, vmcnt(1) retires
@@ -295,10 +301,23 @@ For multiple reverse jumps the [block scheduler](../d3d12_xs/compute/native_sche
 checks the operand boundaries, visits only reachable blocks and orders
 single-entry loop components. Each component funnels returns through one
 latch. A lane group exiting a loop keeps its own destination until the other
-groups finish. Reject jumps into literals and irreducible components. The
+groups finish. Split a second loop entry by copying its path up to the
+header within the scheduler's block and word limits. GETPC keeps the
+original guest address in every copy. Reject jumps into literals,
+counted data, malformed trailers and graphs exceeding these limits. The
 emitter cross-checks how many words it consumed for each instruction.
 DPP8, row shifts, row reversal and 16-lane selection use 32-lane host waves.
 The two halves of a guest wave still exchange through group memory.
+WRITELANE can save an SGPR in an inactive lane. READLANE reads the
+updated value even if an earlier read cached a snapshot of the VGPR.
+Mask pairs saved this way are reconstructed from the two membership
+words before a join with a path that retained the predicate. Scalar
+bit-field extraction accepts a register holding both offset and width.
+V_FLOOR_F32 applies source modifiers before rounding and output scaling afterwards.
+For renamed root constants, require matching slot, space and word count,
+a unique type-correct range at every accessed table ordinal, and both
+an unchanged and a renamed register of the same class within one table.
+Reject an isolated mismatch or a CBV already assigned elsewhere.
 Tests verify both
 words after an indexed store, a wrapping index, the old atomic value and
 64 additions with a lane-zero broadcast across two host waves. A resource heap pointer is distinct from a table or sampler pointer.
@@ -322,8 +341,11 @@ the address. Both images and buffers participate in the ordered VM wait.
 The frontend lowers forward branches,
 constant and structured scalar loads, vector arithmetic, 2D texture loads
 and 1D, 2D or 3D float4 stores. Image loads accept an explicit mip on SRVs
-and the selected mip on UAVs. Explicit-level 2D samples require a static
-sampler. Its ordinal is local to FSSM. The register and space in PSV0 must
+and the selected mip on UAVs. Explicit-level and level-zero 2D samples
+require a static sampler. Coordinates can occupy consecutive VGPRs or
+separately named VGPRs. A16 level-zero samples pack binary16 X and Y in
+one word. DMASK compacts the selected channels, and each sample advances
+the VM count once. The sampler ordinal is local to FSSM. The register and space in PSV0 must
 identify one compute-visible static sampler in the registered root. The
 four inline sampler words must agree with its filter, address modes, LOD
 and border. This sampler occupies no physical resource heap slot.

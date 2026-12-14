@@ -22,7 +22,7 @@ using Kind = View::Kind;
 enum Value : int {
     Unknown = -1, Data = -2, Zero = -4, Predicate = -5, Immediate = -6,
     ResourceHeap = -7, SamplerHeap = -8, Table = -64, HeapBuffer = ImageProgram::maxViews*8, HeapTexture = HeapBuffer+108,
-    HeapTextureTail = HeapTexture+108
+    HeapTextureTail = HeapTexture+108, CodeLow=HeapTextureTail+108, CodeHigh
 };
 struct State {
     std::array<int, 108> s;
@@ -102,7 +102,7 @@ struct Emitter {
     UINT waveSize = 0, threads = 0, snapshots = 0;
     UINT localWords = 0;
     std::array<UINT,256> snapshot{};
-    bool sampled = false;
+    bool sampled = false, readsCode = false;
     std::bitset<ImageProgram::maxViews> floatAccess;
     size_t blockStart = 0;
     UINT repeats = 0;
@@ -144,7 +144,8 @@ struct Emitter {
     std::string Read(UINT src, UINT literal)
     {
         if (src<106 && state.pendingScalar[src]) { valid=false; return {}; }
-        if (src < 106 && (state.s[src]==Data || state.s[src]==Zero || state.s[src]==Immediate)) return S(src);
+        if (src < 106 && (state.s[src]==Data || state.s[src]==Zero || state.s[src]==Immediate ||
+                          state.s[src]==CodeLow || state.s[src]==CodeHigh)) return S(src);
         if (src<106 && state.s[src]==static_cast<int>(HeapTexture+src)) {
             // The native image descriptor carries view-relative dimensions.
             // Never manufacture its guest base address, format or tile mode.
@@ -162,7 +163,7 @@ struct Emitter {
         valid = false;
         return {};
     }
-    void Put(UINT dst, std::string rhs, bool packed=false)
+    void DefineVector(UINT dst, bool packed)
     {
         state.v.set(dst);
         state.conditional.reset(dst);
@@ -170,6 +171,10 @@ struct Emitter {
         state.zero.reset(dst);
         snapshot[dst]=0;
         state.uniform.reset(dst);
+    }
+    void Put(UINT dst, std::string rhs, bool packed=false)
+    {
+        DefineVector(dst,packed);
         if (masked) body += "if(active) ";
         body += V(dst)+"="+rhs+";\n";
     }

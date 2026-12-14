@@ -58,6 +58,20 @@ bool Emitter::Run(UINT config, UINT wave)
         if (!targets.empty() && targets.begin()->first<pc) return false;
         const auto next = targets.find(pc);
         if (next!=targets.end()) {
+            // One edge can keep a mask in SGPRs while the fall-through
+            // path spills it and restores both halves with READLANE.
+            // Reconstruct the predicate inside the fall-through guard,
+            // before merging, so the bypassed wave keeps its original mask.
+            if (reachable && guarded && waveSize==64) {
+                const auto& incoming=next->second.s;
+                for (UINT i=0;i<106;i+=2) {
+                    if (incoming[i]!=Predicate || incoming[i+1]!=Predicate ||
+                        state.s[i]!=Data || state.s[i+1]!=Data ||
+                        state.pendingScalar[i] || state.pendingScalar[i+1]) continue;
+                    body+=Mask(i)+"="+PredicateSource(i)+";\n";
+                    state.s[i]=state.s[i+1]=Predicate;
+                }
+            }
             EndBlock();
             if (pc==epilogue.join && localWords)
                 body+="GroupMemoryBarrierWithGroupSync();\n";
@@ -74,10 +88,7 @@ bool Emitter::Run(UINT config, UINT wave)
             // Validate the terminator and its extent before skipping
             // any data, and never permit a branch into the trailer.
             if (op==0xbf810000) {
-                UINT count=Next(), end=0;
-                if (!valid || !count || count>boundaries.size()-pc ||
-                    !ReadPod(code,(pc+count)*4,end) || end!=0xbf810000) return false;
-                pc+=count+1;
+                if (!CountedTrailer(code,pc,pc)) return false;
                 continue;
             }
             if (op!=0xbf9f0000) return false;
@@ -146,6 +157,19 @@ bool Emitter::Run(UINT config, UINT wave)
         "GroupMemoryBarrierWithGroupSync();uint k=firstIndex[w];uint x=0;if(k<"+Bits(threads)+")"
         "x=firstWords[k];GroupMemoryBarrierWithGroupSync();return x;}\n";
     if (localWords) out.source+="groupshared uint lds["+to_string(localWords)+"];\n";
+    if (readsCode) {
+        // Only materialize the trailing table. Emitting the instruction
+        // stream as a per-thread array would multiply its size by group size.
+        const size_t first=schedule.tableStart;
+        out.source+="static const uint codeWords["+to_string(program.code.size()/4-first)+"]={";
+        for (size_t i=first;i<program.code.size()/4;++i) {
+            UINT word=0;
+            if (!ReadPod(program.code,i*4,word)) return false;
+            if (i!=first) out.source+=",";
+            out.source+=Bits(word);
+        }
+        out.source+="};\n";
+    }
     if (sampled) out.source += "SamplerState samp:register(s0);\n";
     if (snapshots) out.source += "groupshared uint lanes["+to_string(snapshots)+"]["+
                                  to_string(threads)+"];\n";
