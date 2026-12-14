@@ -17,6 +17,16 @@
 #include "tests/fixtures/native_graphics_fixture.h"
 #include "tests/fixtures/native_amplification_fixture.h"
 #include "tests/fixtures/native_graphics_packed_fixture.h"
+#include "tests/fixtures/native_scalar_gap_fixture.h"
+#include "tests/fixtures/native_scalar_sop1_gap_fixture.h"
+#include "tests/fixtures/native_vector_gap_fixture.h"
+#include "tests/fixtures/native_vector_sdwa_fixture.h"
+#include "tests/fixtures/native_branch_gap_fixture.h"
+#include "tests/fixtures/native_mixed_buffer_view_fixture.h"
+#include "tests/fixtures/native_graphics_atomic64_fixture.h"
+#include "tests/fixtures/native_dispatch_mesh_fixture.h"
+#include "tests/fixtures/native_root_index_gap_fixture.h"
+#include "tests/fixtures/native_stream_options_fixture.h"
 #include "translated/translated_root_indexed_views.h"
 
 #include <dxgi1_4.h>
@@ -1496,6 +1506,8 @@ bool TestScarlettPipelineStream(void* device, const FARPROC* vtable, ID3DBlob* r
         pipeline.Reset();
     }
     if (!pc_compat::test_fixtures::CheckPackedVaryings(device,create,root.Get(),bytes)) return false;
+    if (!pc_compat::test_fixtures::CheckNativeGraphicsAtomic64(device, create, root.Get(), bytes, createRoot, serialize)) return false;
+    if (!pc_compat::test_fixtures::CheckNativeStreamOptions(device, create, root.Get())) return false;
     const auto greenPs = NativeGraphicsShader(false,true);
     // Keep the guest stream ABI (MS tag 0x18). IA and empty tessellation
     // stages are absent from a mesh pipeline, even with zero elements.
@@ -1539,6 +1551,7 @@ bool TestScarlettPipelineStream(void* device, const FARPROC* vtable, ID3DBlob* r
         std::memcpy(meshBytes.data()+0x30,&ps,sizeof(ps));
         std::puts("PASS: guest DispatchMesh, position-only PS, static and bounded dynamic counts, 8x8 pixels and invalid exports");
         if (!CheckNativeAmplification(device,create,meshBytes,root.Get())) return false;
+        if (!CheckNativeDispatchMesh(device,create,meshBytes,root.Get())) return false;
     } else std::puts("SKIP: mesh output readback requires MeshShaderTier support");
     if (!pc_compat::test_fixtures::CheckNativeVaryings(device, create, root.Get(), bytes, createRoot, serialize)) return false;
     D3D12_INPUT_ELEMENT_DESC inputElement{"POSITION",0,DXGI_FORMAT_R32_FLOAT,
@@ -6466,6 +6479,14 @@ bool RunWideTableGpuReadback(TestRunState& s)
     if (!CheckNativePermutations(rejectNative,checkPair,check,canaries[0])) return false;
     if (!check(CheckNativeWaveOps(rejectNative,checkPair,canaries[0]),
                "wave32 scalar ballots, lane saves, prefix counts and odd registers")) return false;
+    if (!check(CheckNativeDppBinary(rejectNative,checkPair,canaries[0]),
+               "DPP8 floating and integer binary operations")) return false;
+    if (!check(CheckNativeSdwaBinary(rejectNative,checkPair,canaries[0]),
+               "SDWA binary forms")) return false;
+    if (!check(CheckNativeDppFmac(rejectNative,checkPair,canaries[0]),
+               "DPP FMAC accumulator snapshot")) return false;
+    if (!check(CheckNativeBranchGap(rejectNative,checkPair,canaries[0]),
+               "branch gap kinds remain rejected pending ISA evidence")) return false;
     if (!check(createStore(Wave32Predicates(false))==DXGI_ERROR_UNSUPPORTED && !pso &&
                checkPair(Wave32Predicates(),canaries[0],20),
                "single-word wave32 predicates and adjacent SGPR preservation")) return false;
@@ -6493,6 +6514,11 @@ bool RunWideTableGpuReadback(TestRunState& s)
     inputDesc.Format=DXGI_FORMAT_R32_UINT;
     createSRV(titleDeviceVoid,pool.Get(),&inputDesc,slotHandle(kRewriteSlot));
     if (!check(checkPair(typedRead,canaries[1],1),"R32_UINT formatted SRV")) return false;
+    if (!check(SUCCEEDED(createStore(NativeMixedBufferView(false))) && pso &&
+               SUCCEEDED(createStore(NativeMixedBufferView(true))) && pso,
+               "mixed typed and RAW accesses on one DwordSrv (translation)")) return false;
+    if (!check(CheckNativeMixedBufferView(createStore,checkPair,canaries[1],canaries[2]),
+               "mixed typed and RAW accesses on one DwordSrv")) return false;
     // CAS compares against the first DWORD left by the R32_UINT read above.
     inputDesc.Format=DXGI_FORMAT_UNKNOWN;
     inputDesc.Buffer.StructureByteStride=16;
@@ -6669,6 +6695,10 @@ bool RunWideTableGpuReadback(TestRunState& s)
     std::puts("PASS: RAW alias for fixed buffer addresses with stride and size checks");
     if (!check(checkPair(ScalarBitSet(),canaries[0]&0x7fffffffu,22),
                "scalar clear sign bit and wrap bit index")) return false;
+    if (!check(CheckNativeScalarGap(rejectNative,checkPair,canaries[0]),
+               "scalar unsigned subtract and borrow chain")) return false;
+    if (!check(CheckNativeScalarSop1Gap(rejectNative,checkPair,canaries[0]),
+               "SOP1 bcnt0, not64, brev64, flbit64, sext and abs")) return false;
     multi[2].Constants.Num32BitValues=4;
     if (!check(SUCCEEDED(s.api.serialize(&rootDesc,rootBlob.ReleaseAndGetAddressOf(),nullptr)) &&
                SUCCEEDED(titleDevice->CreateRootSignature(0,rootBlob->GetBufferPointer(),
@@ -7416,6 +7446,9 @@ int main(int argc, char** argv)
         {"root_indexed_base_prepare_coverage", "cpu", nullptr, kDepCpu, true, true, false,
          "Root-indexed base-table prepare coverage boundaries (255/256, 511/512, 1023/1024/1025, 700-slot)",
          [&](const CaseContext&) { return BoolResult(RunRootIndexedBasePrepareCoverage()); }},
+        {"root_indexed_gap_coverage", "cpu", nullptr, kDepCpu, true, true, false,
+         "Root-indexed gap coverage: unwritten constant, masked sub-index, wrapped shift-add, out-of-range target",
+         [&](const CaseContext&) { return BoolResult(pc_compat::test_fixtures::RunNativeRootIndexGapChecks()); }},
         {"wide_table_gpu_readback", "readback", nullptr, kDepGpu | kDepDll, true, true, false,
          "Wide (1024-slot) title descriptor table GPU dispatch readback incl. slot rewrite",
          [&](const CaseContext&) { return BoolResult(RunWideTableGpuReadback(state)); }},
