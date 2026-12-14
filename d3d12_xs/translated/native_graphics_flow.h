@@ -851,10 +851,10 @@ struct GraphicsWaveFlow {
         if (family==0x3d) Invalidate((op>>6)&127,1u<<((op>>18)&7),true);
         else if (family==0x36) {
             const UINT kind=(op>>18)&255;
-            if (kind>=54 && kind<=56) {
+            if (op>>16==0xd8d4 || (kind>=54 && kind<=56)) {
                 UINT arg=0;
                 if (!compute_detail::ReadPod(e.code,e.pc*4,arg)) return false;
-                Invalidate(arg>>24,kind==54 ? 1u : 2u,false);
+                Invalidate(arg>>24,kind<=54 ? 1u : 2u,false);
             }
         }
         else if ((op&~0x000c0fffu)==0xdc308000) {

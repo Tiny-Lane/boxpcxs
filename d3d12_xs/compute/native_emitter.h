@@ -530,6 +530,10 @@ struct Emitter {
     }
     void DefineVector(UINT dst, bool packed, bool laneWrite=false)
     {
+        // Mesh DS exchanges retire at LGKM waits. Check each real
+        // destination, including the second word of a pair and every
+        // compacted load component, before publishing a new definition.
+        if (graphicsStage && state.pendingLocal[dst]) valid=false;
         if (out.registerFaults)
             for (const auto& loop:loops) if (loop.unavailable[dst]) valid=false;
         if (state.codeFacts) {

@@ -675,7 +675,11 @@ SGPR, uses the low five bits of the bit index and preserves SCC. It cannot
 use a saved lane mask as a numeric word. At a converged mesh read of the first
 lane, each guest wave publishes one DWORD per instruction site before a
 group barrier. These words and mesh allocation scratch share the 28 KiB
-budget with guest LDS. Mesh exports snapshot
+budget with guest LDS and mesh DS_SWIZZLE exchanges. Independent
+swizzles share a group snapshot indexed by the guest thread number.
+Inactive sources contribute zero. The exchange requires converged
+barriers and consumers must observe the guest LGKM wait.
+Mesh exports snapshot
 positions, parameters and triangles before register reuse. The translator
 proves allocation limits and write coverage before emitting a single
 converged `SetMeshOutputCounts`. [Count checks](../d3d12_xs/translated/native_mesh_counts.h)

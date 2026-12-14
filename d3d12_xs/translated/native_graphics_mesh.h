@@ -14,6 +14,9 @@ struct MeshExports {
     UINT localWords=0, firstLaneWords=0;
     bool localWrites=false;
     std::bitset<256> pendingLocal;
+    UINT exchangeWords=0;
+    std::vector<UINT> exchangeSources;
+    std::string exchangeReads;
 
     bool Prepare(compute_detail::rdna::Emitter& e, Bytes psv)
     {
@@ -65,6 +68,63 @@ struct MeshExports {
     UINT written=0;
     size_t clipPc=0;
     UINT clipWords=0;
+
+    // DS_SWIZZLE reads the VGPR of another guest invocation, not LDS.
+    // In a mesh group SV_GroupIndex supplies the guest lane even when a
+    // wave spans two host waves. Snapshot a run of independent exchanges
+    // together, sharing a row across different selectors of one source.
+    template<class Flow> bool Swizzle(Emitter& e,UINT op,const Flow& flow)
+    {
+        const UINT arg=e.Next(), src=arg&255, dst=arg>>24;
+        if (!e.valid || (arg&0xffff00) || e.state.PendingVector(dst) ||
+            (e.waveSize!=32 && e.waveSize!=64) || primitiveEnd) return false;
+        // Only the outermost EXEC guard can be closed and reopened at a
+        // group rendezvous. An enclosing scalar arm may differ by wave.
+        if (!flow.Full()) {
+            if (!e.masked || !flow.Selected() || flow.arms.size()!=1 || !flow.loops.empty() ||
+                flow.partition || flow.deferredBarrier || flow.narrowing || flow.restore ||
+                flow.alternate || flow.arms.front().forward ||
+                (flow.arms.front().branch!=Flow::Branch::Exec &&
+                 flow.arms.front().branch!=Flow::Branch::Subset)) return false;
+            // A parked scalar in this scope has a local HLSL declaration.
+            for (const auto& save:flow.parked) if (save.depth) return false;
+        } else if (e.masked || flow.Open()) return false;
+        if (e.Read(256+src,0).empty() || !e.valid) return false;
+        const auto it=std::find(exchangeSources.begin(),exchangeSources.end(),src);
+        const UINT row=static_cast<UINT>(it-exchangeSources.begin());
+        if (it==exchangeSources.end()) exchangeSources.push_back(src);
+        exchangeWords=(std::max)(exchangeWords,(row+1)*lanes);
+        if (exchangeWords+localWords+firstLaneWords>28672/4) return false;
+        const auto pick=(op&0x8000) ?
+            "(lane&~3u)|(("+e.Bits(op&255)+">>((lane&3u)*2u))&3u)" :
+            "((lane&"+e.Bits((op&31)|~31u)+")|"+e.Bits((op>>5)&31)+")^"+e.Bits((op>>10)&31);
+        // Missing lanes of a partial group and lanes outside EXEC supply
+        // zero per the ISA. Clamp the actual index before the HLSL select.
+        const auto read="meshExchange["+e.Bits(row*lanes)+"+";
+        exchangeReads+="{uint k="+pick+";"+e.V(dst)+"="+
+            (lanes%32 ? "k<"+e.Bits(lanes)+"?"+read+"min(k,"+e.Bits(lanes-1)+")]:0u" :
+                        read+"k]")+";}\n";
+        e.DefineVector(dst,e.state.packed[src]);
+        for (auto& age:e.state.pendingLocal) if (age && age<64) ++age;
+        e.state.pendingLocal[dst]=1;
+        UINT next=0;
+        if ((flow.Full() || e.pc<flow.arms.front().end) &&
+            compute_detail::ReadPod(e.code,e.pc*4,next) && next>>16==0xd8d4) return true;
+        if (e.masked) e.body+="}\n";
+        for (UINT i=0;i<exchangeSources.size();++i)
+            e.body+="meshExchange["+e.Bits(i*lanes)+"+lane]="+
+                    (e.masked ? "active?"+e.V(exchangeSources[i])+":0u" : e.V(exchangeSources[i]))+";\n";
+        e.body+="GroupMemoryBarrierWithGroupSync();\n";
+        if (e.masked) e.body+="if(active){\n";
+        e.body+=exchangeReads;
+        if (e.masked) e.body+="}\n";
+        // Later runs may reuse the same rows only after all readers finish.
+        e.body+="GroupMemoryBarrierWithGroupSync();\n";
+        if (e.masked) e.body+="if(active){\n";
+        exchangeSources.clear();
+        exchangeReads.clear();
+        return e.valid;
+    }
 
     // VADDR may alias VDATA. Capture address agreement before the normal
     // MIMG decoder overwrites it. Only a fixed, read-only SRV can prove
@@ -210,11 +270,22 @@ struct MeshExports {
         // reads, but do not publish any result ahead of its LGKM wait.
         if ((op&0xffff3f00)==0xbf8c0000) pendingLocal.reset();
         else if (pendingLocal.any() && family!=0x36) return false;
+        // The LDS adapter owns a separate scoreboard. Drain any
+        // outstanding swizzles before crossing into that domain.
+        if (exchangeWords && family==0x36 && op>>16!=0xd8d4) {
+            const auto& pending=e.state.pendingLocal;
+            if (std::any_of(pending.begin(),pending.end(),[](auto age){return age!=0;})) return false;
+        }
         if (op==0xbf8a0000 && flow.Full() && !flow.Open()) localWrites=false;
         if (family==0x36) {
-            if (!localWords || !ReadPod(e.code,e.pc*4+4,arg)) return false;
+            if (!ReadPod(e.code,e.pc*4+4,arg)) return false;
             const UINT kind=(op>>18)&255, dest=arg>>24;
-            if (kind>=54 && kind<=56) {
+            if (op>>16==0xd8d4) {
+                if (pendingLocal.any()) return false;
+                group.Vector(dest,true);
+                vg[dest]={};
+            } else if (!localWords) return false;
+            else if (kind>=54 && kind<=56) {
                 const UINT width=kind==54 ? 1u : 2u;
                 if (localWrites || pendingLocal[arg&255] || dest+width>256) return false;
                 group.Vector(dest,true,width);
@@ -449,6 +520,7 @@ struct MeshExports {
             e.state.s[dst]=compute_detail::rdna::Data;
             return true;
         }
+        if (op>>16==0xd8d4) return Swizzle(e,op,flow);
         if ((op>>26)==0x36) return e.LocalMemory(op) && e.valid;
         if (op==0xbf900009) {
             if (allocated || !e.state.hasM0) return false;
@@ -647,7 +719,8 @@ struct MeshExports {
     bool Finish(Emitter& e,const GraphicsLinkage& link)
     {
         if (primitiveEnd || !allocated || !position || !indices || written!=link.slots || e.guarded ||
-            pendingLocal.any() || localWords+firstLaneWords+UINT(broadcast)+UINT(checkExports)>28672/4 ||
+            pendingLocal.any() || !exchangeSources.empty() ||
+            localWords+firstLaneWords+exchangeWords+UINT(broadcast)+UINT(checkExports)>28672/4 ||
             distance!=bool(link.clipMask) ||
             !e.targets.empty() || !e.loops.empty() || (broadcast && (!nullPrim || !nullPos))) return false;
         if (link.MeshBytes(maxVertices,maxPrimitives)>32768) {
@@ -698,6 +771,7 @@ struct MeshExports {
                 to_string(translated_shader_cache::kRegisterFaultUav)+",space"+
                 to_string(translated_shader_cache::kNativeRootBoundSpace)+");\n";
         if (firstLaneWords) text+="groupshared uint firstWords["+to_string(firstLaneWords)+"];\n";
+        if (exchangeWords) text+="groupshared uint meshExchange["+to_string(exchangeWords)+"];\n";
         if (localWords) text+="groupshared uint lds["+to_string(localWords)+"];\n";
         text+="struct Vertex{float4 pos:SV_Position;";
         for (UINT pending=linkage.rows;pending;pending&=pending-1)

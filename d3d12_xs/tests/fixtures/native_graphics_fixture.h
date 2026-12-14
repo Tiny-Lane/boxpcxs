@@ -11,7 +11,7 @@ namespace pc_compat::test_fixtures {
 // Four group lanes, three vertices, one triangle. The spare lane must
 // never index either output. A count past the record's limit is malformed.
 enum class MeshCase { Static, Dynamic, Duplicate, NoM0, NoIndices, NoPosition, NullOnly, Unbounded,
-                      PositionOnlyPS, GuardedCounts, LooseCounts, VaryingCounts, WaveTailCounts,
+                      PositionOnlyPS, GuardedCounts, EarlyOverwrite, LooseCounts, VaryingCounts, WaveTailCounts,
                       WaveTailMismatch, CheckedTail, MissingTail, Bitset, BitsetMask,
                       GuardedPrimitive, WrongPrimitiveGuard, EscapedPrimitive, ExtraGuard, LooseExtraGuard };
 inline std::vector<uint8_t> NativeMeshShader(bool overflow=false, MeshCase mode=MeshCase::Static)
@@ -57,7 +57,8 @@ inline std::vector<uint8_t> NativeMeshShader(bool overflow=false, MeshCase mode=
     const bool checked=guardedPrim || mode==MeshCase::CheckedTail || mode==MeshCase::MissingTail;
     const bool tail=mode==MeshCase::WaveTailCounts || mode==MeshCase::WaveTailMismatch || checked;
     const bool extra=mode==MeshCase::ExtraGuard || mode==MeshCase::LooseExtraGuard;
-    const bool guarded=extra || mode==MeshCase::GuardedCounts || mode==MeshCase::LooseCounts ||
+    const bool exchange=mode==MeshCase::GuardedCounts || mode==MeshCase::EarlyOverwrite;
+    const bool guarded=extra || exchange || mode==MeshCase::LooseCounts ||
                        mode==MeshCase::VaryingCounts || tail;
     if (guarded) {
         // Two guest waves. Read the group base into s0, form the group
@@ -95,8 +96,23 @@ inline std::vector<uint8_t> NativeMeshShader(bool overflow=false, MeshCase mode=
         // existing full-screen triangle instructions and recompute the
         // branch extent from that shared body.
         const auto first=ops.begin()+7,last=ops.end()-7;
-        program.push_back(0xbf880000u|static_cast<UINT>(last-first));
+        const auto skip=program.size();
+        program.push_back(0xbf880000u);
         program.insert(program.end(),first,last);
+        if (exchange) {
+            // The three active vertices select group lanes 2 and 3.
+            // Lane 3 holds index 3 outside EXEC, so the second exchange
+            // must supply zero. Check both address modes and partial
+            // LGKM retirement through the existing triangle readback.
+            program.insert(program.end(),{
+                0xd8d480aa,0x0d00000c,0xd8d4007c,0x0e00000c,
+                // Only v13 has retired at LGKM(1). Writing v14 here
+                // must fail even if the next instruction drains LGKM.
+                0xbf8cc17f,0x7e1e030d,mode==MeshCase::EarlyOverwrite ? 0x7e1c030du : 0xbf800000u,
+                0xbf8cc07f,0x4a1a1d0f,
+                0x7d841a82,0x02161680});
+        }
+        program[skip]|=static_cast<UINT>(program.size()-skip-1);
         program.insert(program.end(),{
             0xbefe0412,
             // Reject v==0 || v>s11 || p==0 || p>1. A bound of 4 must

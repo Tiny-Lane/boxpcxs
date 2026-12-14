@@ -1587,7 +1587,7 @@ bool TestScarlettPipelineStream(void* device, const FARPROC* vtable, ID3DBlob* r
         const auto positionPS=NativeGraphicsShader(false,false,false,1,NativeLinkCase::PositionOnly);
         for (auto mode:{MeshCase::Static,MeshCase::Dynamic,MeshCase::Duplicate,MeshCase::NoM0,
                        MeshCase::NoIndices,MeshCase::NoPosition,MeshCase::NullOnly,MeshCase::Unbounded,
-                       MeshCase::GuardedCounts,MeshCase::LooseCounts,MeshCase::VaryingCounts,
+                       MeshCase::GuardedCounts,MeshCase::EarlyOverwrite,MeshCase::LooseCounts,MeshCase::VaryingCounts,
                        MeshCase::ExtraGuard,MeshCase::LooseExtraGuard,
                        MeshCase::WaveTailCounts,MeshCase::WaveTailMismatch,MeshCase::PositionOnlyPS,
                        MeshCase::CheckedTail,MeshCase::MissingTail,MeshCase::Bitset,MeshCase::BitsetMask,
