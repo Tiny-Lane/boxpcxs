@@ -56,6 +56,46 @@ std::string Emitter::CountMask(UINT src)
     return name;
 }
 
+// The first predecessor fixes the representation of each live SGPR.
+// A later edge can carry the same mask as DWORDs after READLANE, or
+// still hold a predicate when the first edge restored the spill.
+// Convert only the arriving edge, while its jump guard is still open.
+void Emitter::AlignMasks(const State& incoming, size_t target)
+{
+    // Either conversion requires a complete guest wave. Converting
+    // DWORDs to a predicate in a short wave would discard high bits
+    // that a later scalar ballot (e.g. S_NOT_B64) can still observe.
+    if (!guarded || graphicsStage || !threads || threads%waveSize) return;
+    const UINT width=waveSize/32;
+    for (UINT i=0;i<106;i+=width) {
+        const int from=state.s[i], to=incoming.s[i];
+        if (!((from==Data && to==Predicate) || (from==Predicate && to==Data))) continue;
+        if (state.pendingScalar[i] || incoming.pendingScalar[i]) continue;
+        if (width==2 && (state.s[i+1]!=from || incoming.s[i+1]!=to ||
+                         state.pendingScalar[i+1] || incoming.pendingScalar[i+1])) continue;
+        // Restoring a fall-through spill already supplies an inexpensive
+        // predicate. Avoid ballots and jump-edge copies for dead words.
+        // A synthetic jump can have zero displacement. It remains a
+        // taken edge, even if its destination equals the following PC.
+        const bool fallthrough=target==SIZE_MAX;
+        if ((from==Predicate || !fallthrough) &&
+            !schedule.UsesMask(fallthrough ? pc : target,i,waveSize)) continue;
+        if (from==Data) {
+            body+=Mask(i)+"="+PredicateSource(i)+";\n";
+            DefinePredicate(i);
+        } else {
+            // CountMask places any cross-half rendezvous outside the guard.
+            const auto words=CountMask(i);
+            body+=S(i)+"="+words+".x;\n";
+            state.s[i]=Data;
+            if (width==2) {
+                body+=S(i+1)+"="+words+".y;\n";
+                state.s[i+1]=Data;
+            }
+        }
+    }
+}
+
 bool Emitter::OnlyTerminalTargets() const
 {
     if (earlyExit) return false;
@@ -80,6 +120,7 @@ bool Emitter::CloseLoop(size_t target, UINT kind)
         // A descriptor can already be pending on entry, then retire at
         // a wait in the loop. Check readiness at the consuming operation.
         if (state.s[i]!=loop.initial[i]) return false;
+        if (state.s[i]==LoopInput && state.pendingScalar[i]) return false;
         if ((state.s[i]==LoopInput || state.s[i]==CodeLow || state.s[i]==CodeHigh) &&
             state.literals[i]!=loop.literals[i]) return false;
     }
@@ -114,8 +155,23 @@ bool Emitter::CloseLoop(size_t target, UINT kind)
     // The scheduler funnels every backedge through this latch. A
     // pending exit can depend on the loop's incoming EXEC only if
     // the latch preserves that fact on all paths, including aliases.
-    for (auto& [exit,pending]:targets)
+    for (auto& [exit,pending]:targets) {
         pending.ResolveLoop(loops.size(),state.nonemptyExec);
+        // An exit can carry a sampler word to a later sibling loop.
+        // Even if this loop never sampled it, retain the literal proof
+        // only when every backedge preserves the entry value. Leave
+        // arithmetic as runtime data in both cases.
+        for (UINT i=0;i<106;++i) {
+            if (pending.s[i]!=LoopInput || loop.initial[i]!=LoopInput) continue;
+            if (state.s[i]!=LoopInput || state.pendingScalar[i] ||
+                state.literals[i]!=loop.literals[i]) pending.s[i]=Data;
+        }
+        if (pending.codeFacts && !pending.codeFacts->indices.splits.empty()) {
+            auto& indices=pending.EditCodeFacts().indices;
+            if (state.codeFacts) indices.CloseLoop(loops.size(),state.codeFacts->indices);
+            else indices={};
+        }
+    }
     loops.pop_back();
     reachable=false;
     return true;
@@ -139,6 +195,7 @@ bool Emitter::FoldScalarLoop(size_t edge)
     trial.code=code;
     trial.state=state;
     trial.temp=temp;
+    trial.indexSerial=indexSerial;
     trial.waveSize=waveSize;
     if (table) {
         trial.schedule=schedule;
@@ -207,8 +264,13 @@ bool Emitter::OpenLoop(size_t target)
     // first pass and reach their inputs on every subsequent pass.
     auto invariant=state.nonemptyExec;
     if (invariant.depth<=loops.size()) invariant.depth=uint8_t(loops.size()+1);
-    WriteExec(false,invariant);
-    state.nonemptyMasks.fill(false);
+    const auto written=schedule.WrittenScalars(target,waveSize);
+    WriteExec(false,invariant,written);
+    // A saved EXEC can predate a loop and be restored on every exit.
+    // Preserve its proof only when neither half can change on any pass.
+    for (UINT i=0;i<108;++i)
+        if (!IsPredicate(i) || written[i] || (waveSize==64 && written[i+1]))
+            state.nonemptyMasks[i]=false;
     // A definition in a later dynamic iteration cannot prove which
     // scalar words a previous iteration supplied to the header.
     state.path=state.vccVote=0;
@@ -218,6 +280,7 @@ bool Emitter::OpenLoop(size_t target)
     body+="bool repeat"+to_string(target)+";[loop] do{\n";
     // A register carried around the loop can change after its first
     // iteration. Refrain from folding its initial numeric value.
+    std::bitset<108> literalInputs;
     for (size_t i=0;i<state.s.size();++i) {
         // Zero is also the upper word of a table address. Preserve
         // that identity, but never fold a zero-initialized counter.
@@ -227,7 +290,10 @@ bool Emitter::OpenLoop(size_t target)
         // An incoming literal can still describe a static sampler.
         // LoopInput is a runtime word for arithmetic. A sampler relying
         // on it requires the same definition at every latch.
-        if (state.s[i]==Immediate || (state.s[i]==Zero && !tableHigh)) state.s[i]=LoopInput;
+        if (state.s[i]==Immediate || (state.s[i]==Zero && !tableHigh)) {
+            literalInputs.set(i);
+            state.s[i]=LoopInput;
+        }
     }
     // A loop can introduce its first sparse VGPR on a conditional
     // edge. Classify the otherwise undefined register before lowering
@@ -246,6 +312,7 @@ bool Emitter::OpenLoop(size_t target)
         state.EditSpills().emplace(reg*64+lane,Unknown);
     }
     loops.push_back({target,state.s,state.literals,{},state.spills});
+    loops.back().literalInputs=literalInputs;
     state.uniformScc=false;
     state.knownScc=-1;
     state.uniform.reset();
@@ -260,13 +327,13 @@ bool Emitter::Branch(UINT op)
     const UINT kind = (op>>16)&127;
     if (FallthroughSopp(op)) return true;
     if (op&0x8000) {
-        ResetVectorFacts();
         // Expand loops with a constant SCC and resolved joins. Each
         // pass re-evaluates the induction SGPR and any M0-relative reads.
         // All runtime backedges point at a scheduler-generated latch.
         const size_t delta=65536-(op&65535);
         if (delta>pc) return false;
         if (schedule.Active()) return CloseLoop(pc-delta,kind);
+        ResetVectorFacts();
         if ((kind!=4 && kind!=5) || state.knownScc<0) return false;
         if (state.knownScc==int(kind&1)) {
             // Bound each induction independently. A nested reduction
@@ -292,6 +359,36 @@ bool Emitter::Branch(UINT op)
         pc=target;
         return true;
     }
+    // Reconcile all taken predecessors, including a conditional jump
+    // to a target already reached by another jump. Retain the original
+    // representation on the fall-through path of a conditional branch.
+    const auto propagate=[&](State& taken, State& fall) {
+        if (kind>=8) {
+            taken.nonemptyExec=kind==9;
+            fall.nonemptyExec=kind==8;
+        } else if (kind==6 || kind==7) {
+            const int condition=kind==7 ? fall.vccVote : -fall.vccVote;
+            taken.Narrow(condition);
+            fall.Narrow(-condition);
+            // A nonempty subset implies a nonempty EXEC, even when
+            // the other branch can execute with no lanes selected.
+            if (fall.vccSubset) (kind==7 ? taken : fall).nonemptyExec=true;
+            (kind==7 ? fall : taken).NarrowEmptyVcc();
+        }
+    };
+    const bool guardVote=!targets.empty() || !loops.empty() || earlyExit;
+    auto [pending,fresh]=targets.try_emplace(target,state);
+    if (fresh) propagate(pending->second,state);
+    else if (kind==2) {
+        AlignMasks(pending->second,target);
+        pending->second.Merge(state);
+    } else {
+        State fall=state;
+        AlignMasks(pending->second,target);
+        propagate(state,fall);
+        pending->second.Merge(state);
+        state=std::move(fall);
+    }
     std::string test;
     if (kind>=4 && kind<=9) {
         if (kind<6 && !state.scc) return false;
@@ -309,31 +406,10 @@ bool Emitter::Branch(UINT op)
             const auto predicate=kind<6 ? "scc" : kind<8 ? "mask[106]" : "active";
             body+="bool "+vote+"=anyLane("+predicate+",lane);\n";
         }
-        if (!targets.empty() || !loops.empty() || earlyExit) body += "if(jump<="+to_string(pc-1)+"u) ";
+        if (guardVote) body += "if(jump<="+to_string(pc-1)+"u) ";
         test = kind&1 ? vote : "!"+vote;
     } else if (kind!=2) return false;
     blockStart=pc;
-    if (kind==8 || kind==9 || ((kind==6 || kind==7) &&
-        (state.vccVote || state.vccSubset || state.whenVccEmpty.any()))) {
-        State taken=state;
-        if (kind>=8) {
-            taken.nonemptyExec=kind==9;
-            state.nonemptyExec=kind==8;
-        } else {
-            const int condition=kind==7 ? state.vccVote : -state.vccVote;
-            taken.Narrow(condition);
-            state.Narrow(-condition);
-            // A nonempty subset implies a nonempty EXEC, even when
-            // the other branch can execute with no lanes selected.
-            if (state.vccSubset) (kind==7 ? taken : state).nonemptyExec=true;
-            (kind==7 ? state : taken).NarrowEmptyVcc();
-        }
-        auto [pending,fresh]=targets.try_emplace(target,std::move(taken));
-        if (!fresh) pending->second.Merge(taken);
-    } else {
-        auto [pending,fresh]=targets.try_emplace(target,state);
-        if (!fresh) pending->second.Merge(state);
-    }
     if (!test.empty()) body += "if ("+test+") ";
     body += "jump="+to_string(target)+"u;\n";
     EndBlock();

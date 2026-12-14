@@ -1097,8 +1097,9 @@ bool Emitter::Vector(UINT op)
             kind!=0x1a5 && kind!=0x1a7 && kind!=0x1aa && kind!=0x1ab && kind!=0x1ae &&
             kind!=0x1b3 && kind!=0x1b5 && kind!=0x1b6 && kind!=0x1b7 && kind!=0x1b8 &&
             kind!=0x1b9 && kind!=0x1ba && kind!=0x1bb) return false;
-        const bool integerField=!graphicsStage && (kind==0x113 || kind==0x114 || kind==0x116 ||
-            kind==0x118 || (kind>=0x11a && kind<=0x11e) || (kind>=0x125 && kind<=0x127));
+        const bool integerField=!graphicsStage && ((kind>=0x109 && kind<=0x10c) ||
+            kind==0x113 || kind==0x114 || kind==0x116 || kind==0x118 ||
+            (kind>=0x11a && kind<=0x11e) || (kind>=0x125 && kind<=0x127));
         if (!DecodeSdwa(Next(),single,source0,source1,select0,select1,
                         integerField ? &placement : nullptr)) return false;
     }
@@ -1563,6 +1564,9 @@ bool Emitter::Vector(UINT op)
         // addend and wrap the multiply/add at the DWORD boundary.
         expr=Product24(kind,first,second);
         if (kind>=0x140) expr+="+"+Read(c,literal);
+        // SDWA places the selected field after the low/high product,
+        // including when the old destination is itself a factor.
+        if (placement!=6) return putInteger(expr,UINT_MAX);
         Put(dst,expr,true);
         return valid;
     }

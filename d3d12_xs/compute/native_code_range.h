@@ -2,11 +2,163 @@
 
 #include <algorithm>
 #include <bit>
+#include <bitset>
 #include <cfloat>
 #include <cmath>
 #include <map>
+#include <vector>
 
 namespace pc_compat::compute_detail::rdna {
+
+// A saved EXEC can cover both the lanes selected by CMPX/AND_SAVEEXEC
+// and lanes that retained a prior index. Keep numeric bounds for that
+// complement only while every intervening EXEC is a subset of the
+// selected lanes. No address, carry, or nonzero proof is restored.
+struct MaskedIndexRanges {
+    using Masks=std::bitset<108>;
+    struct Word { UINT reg, bits, maximum; };
+    struct Split {
+        UINT id;
+        size_t depth;
+        Masks parent, inside, equal;
+        bool complete=true; // Current EXEC covers all selected lanes.
+        std::bitset<256> written;
+        std::vector<Word> prior;
+    };
+    Masks copies;
+    std::vector<Split> splits;
+
+    const Split* Find(UINT id) const
+    {
+        for (const auto& s:splits) if (s.id==id) return &s;
+        return nullptr;
+    }
+    void Prune()
+    {
+        std::erase_if(splits,[](const Split& s) { return s.parent.none(); });
+    }
+    void CopyExec(UINT reg)
+    {
+        copies.set(reg);
+        for (auto& s:splits) {
+            s.inside.set(reg);
+            s.equal.set(reg,s.complete);
+        }
+    }
+    void WritePredicate(UINT reg)
+    {
+        copies.reset(reg);
+        if (splits.empty()) return;
+        for (auto& s:splits) {
+            s.inside.reset(reg);
+            s.equal.reset(reg);
+            s.parent.reset(reg);
+        }
+        Prune();
+    }
+    void WriteVector(UINT reg, bool laneWrite)
+    {
+        // WRITELANE can reach an excluded lane even under empty EXEC.
+        if (laneWrite) splits.clear();
+        else for (auto& s:splits) s.written.set(reg);
+    }
+    // Before another narrowing or a loop header discards the current
+    // facts, join a complete write with the retained lanes. A scratch
+    // value with no bound remains dirty until a later complete write.
+    template<class Words>
+    void Capture(const Words& v, size_t depth)
+    {
+        for (auto& s:splits) if (s.depth==depth && s.complete && s.written.any()) {
+            for (auto& w:s.prior) if (s.written[w.reg]) {
+                const auto& active=v[w.reg];
+                if (active.base!=UINT_MAX || active.Upper()==UINT_MAX) continue;
+                w.bits|=active.bits;
+                w.maximum=(std::max)(w.maximum,active.Upper());
+                s.written.reset(w.reg);
+            }
+        }
+    }
+    template<class Words>
+    void Narrow(const Words& v, UINT& serial, size_t depth)
+    {
+        Capture(v,depth);
+        for (auto& s:splits) s.complete=false;
+        if (copies.none()) return;
+        Split next{++serial,depth,copies};
+        copies.reset();
+        for (UINT i=0;i<v.size();++i)
+            if (v[i].base==UINT_MAX && v[i].Upper()!=UINT_MAX)
+                next.prior.push_back({i,v[i].bits,v[i].Upper()});
+        if (!next.prior.empty()) splits.push_back(std::move(next));
+    }
+    template<class Words>
+    std::vector<Word> Restore(const Words& v, size_t depth, UINT source, UINT intersect)
+    {
+        Capture(v,depth);
+        copies.reset();
+        std::vector<Word> result;
+        for (auto& s:splits) {
+            // MOV restores an exact mask. AND and ANDN2 can only
+            // prove containment in a source, never equality.
+            const bool move=intersect==UINT_MAX && source<s.parent.size();
+            const bool parent=move && s.parent[source];
+            const auto contained=[&](UINT src) {
+                return src==126 || (src<s.inside.size() && s.inside[src]);
+            };
+            const bool inside=contained(source) || contained(intersect);
+            if ((parent || inside) && s.depth==depth) {
+                for (const auto& w:s.prior) if (!s.written[w.reg]) result.push_back(w);
+            }
+            s.complete=move && s.equal[source];
+            if (!inside) s.parent.reset();
+        }
+        Prune();
+        return result;
+    }
+    void Merge(const MaskedIndexRanges& other)
+    {
+        copies&=other.copies;
+        for (auto& s:splits) {
+            if (const auto* incoming=other.Find(s.id)) {
+                s.complete&=incoming->complete;
+                s.inside&=incoming->inside;
+                s.equal&=incoming->equal;
+                s.written|=incoming->written;
+                s.parent&=incoming->parent;
+                // The same split owns one immutable register list.
+                // Either side may have captured newer bounds.
+                for (size_t i=0;i<s.prior.size();++i) {
+                    auto& w=s.prior[i];
+                    w.bits|=incoming->prior[i].bits;
+                    w.maximum=(std::max)(w.maximum,incoming->prior[i].maximum);
+                }
+            } else s.parent.reset();
+        }
+        Prune();
+    }
+    void OpenLoop(const Masks& written)
+    {
+        // A previous iteration may have changed any mask written by
+        // this loop. No outer bound is consumed until its latch closes.
+        copies.reset();
+        for (auto& s:splits) {
+            s.complete=false;
+            s.inside&=~written;
+            s.equal&=~written;
+            s.parent&=~written;
+        }
+        Prune();
+    }
+    void CloseLoop(size_t depth, const MaskedIndexRanges& latch)
+    {
+        for (auto& s:splits) {
+            const auto* edge=latch.Find(s.id);
+            if (s.depth<depth && edge) s.written|=edge->written;
+            else s.parent.reset();
+        }
+        Prune();
+    }
+};
 
 // A scaled float can be range checked before another affine transform
 // of the same input is truncated into a table index. Keep one relation

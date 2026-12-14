@@ -196,7 +196,9 @@ bool Emitter::ScalarBinary(UINT op)
                 restore=state.codeFacts->range.inactive;
             State::Nonempty proof;
             if ((kind|1u)==17) proof=NonemptySource(a).Union(NonemptySource(b));
-            WriteExec(false,proof);
+            if ((kind|1u)==15 || (kind|1u)==21)
+                WriteExec(false,proof,a,(kind|1u)==15 ? b : 128u);
+            else WriteExec(false,proof);
             if (state.codeFacts) state.codeFacts->range.SetScale(restore);
         } else {
             CodeIndexRange::Bounds bounds;
@@ -315,21 +317,34 @@ bool Emitter::ScalarBinary(UINT op)
         state.knownScc=knownCarry;
         return valid;
     }
-    if (kind==31) {
+    if (kind==31 || kind==33 || kind==35) {
         if (dst>=105 || a>=105 || ((dst|a)&1) || state.pendingScalar[dst+1]) return false;
         const auto high=NumericWord(a+1,0);
-        // Snapshot both source words before an in-place shift.
-        body+="{uint lo="+left+",hi="+high+",n="+right+"&63u;"+
-            S(dst)+"=n<32u?lo<<(n&31u):0u;"+
-            S(dst+1)+"=n>=32u?lo<<(n&31u):((hi<<n)|(n?lo>>((32u-n)&31u):0u));"+
-            "scc=("+S(dst)+"|"+S(dst+1)+")!=0;}\n";
+        // Snapshot the pair and shift count before either destination
+        // word can alias them. SCC tests the entire 64-bit result.
+        body+="{uint lo="+left+",hi="+high+",n="+right+"&63u;";
+        if (kind==31) {
+            body+=S(dst)+"=n<32u?lo<<(n&31u):0u;"+
+                S(dst+1)+"=n>=32u?lo<<(n&31u):((hi<<n)|(n?lo>>((32u-n)&31u):0u));";
+        } else {
+            // Shift the high word arithmetically for ASHR. Its bottom
+            // bits enter the low word unchanged for counts below 32.
+            const std::string top=kind==35 ? "asuint(asint(hi)>>k)" : "hi>>k";
+            const std::string fill=kind==35 ? "asuint(asint(hi)>>31)" : "0u";
+            body+="uint k=n&31u,r=(32u-k)&31u;"+
+                S(dst)+"=n>=32u?"+top+":(lo>>k)|(k?hi<<r:0u);"+
+                S(dst+1)+"=n>=32u?"+fill+":"+top+";";
+        }
+        body+="scc=("+S(dst)+"|"+S(dst+1)+")!=0;}\n";
         state.scc=state.uniformScc=true;
         // A scaled scalar induction variable can supply both halves of
         // a PC-relative byte address. Capture aliased inputs together.
         UINT lo=0,hi=0,n=0;
         if (state.Constant(a,literal,lo) && state.Constant(a+1,literal,hi) &&
             state.Constant(b,literal,n)) {
-            const UINT64 shifted=((UINT64{hi}<<32)|lo)<<(n&63u);
+            const UINT64 input=(UINT64{hi}<<32)|lo;
+            const UINT64 shifted=kind==31 ? input<<(n&63u) : kind==33 ? input>>(n&63u) :
+                static_cast<UINT64>(static_cast<int64_t>(input)>>(n&63u));
             state.SetConstant(dst,static_cast<UINT>(shifted));
             state.SetConstant(dst+1,static_cast<UINT>(shifted>>32));
             state.knownScc=int(shifted!=0);
@@ -701,10 +716,11 @@ bool Emitter::Instruction(UINT op)
         const auto source=PredicateSource(src);
         if (!valid) return false;
         if (dst==126) {
-            WriteExec(false,NonemptySource(src));
+            WriteExec(false,NonemptySource(src),src);
             body += "active="+source+";\n";
         } else {
             DefinePredicate(dst,NonemptySource(src));
+            if (src==126) SaveExecIndexBounds(dst);
             body += Mask(dst)+"="+source+";\n";
         }
         return true;
@@ -874,6 +890,7 @@ bool Emitter::Instruction(UINT op)
         if (fn==1) nextExec=oldExec.Union(NonemptySource(op&255));
         if (fn==9) nextExec=oldExec;
         DefinePredicate(dst,fn<10 ? oldExec : nextExec);
+        if (fn==0) SaveExecIndexBounds(dst);
         WriteExec(fn==0,nextExec);
         if (fn==0 && state.codeFacts) {
             auto& range=state.codeFacts->range;
@@ -1003,10 +1020,11 @@ bool Emitter::Instruction(UINT op)
             const auto value=immediate ? "(("+Bits(bits)+">>(lane&31u))&1u)!=0u" : PredicateSource(src);
             if (!valid) return false;
             if (dst==126) {
-                WriteExec(false,NonemptySource(src));
+                WriteExec(false,NonemptySource(src),src);
                 body+="active="+value+";\n";
             } else {
                 DefinePredicate(dst,NonemptySource(src));
+                if (src==126) SaveExecIndexBounds(dst);
                 body+=Mask(dst)+"="+value+";\n";
             }
             return true;

@@ -93,6 +93,44 @@ inline std::vector<uint8_t> RemainderCodeTable(UINT multiplier=0xaaaaaaab, UINT 
     return TwoTableProgram(words);
 }
 
+// Lane zero reuses v2 as scratch for one or two iterations, then
+// replaces it under the saved narrow EXEC. Other lanes retain the old
+// index. The alternate form increments before the loop, which may
+// overwrite the index if its body changes. Return both lane lookups.
+inline std::vector<uint8_t> MaskedCodeTable(UINT prior=1, UINT selected=2,
+                                            UINT update=0xbf800000, bool increment=false)
+{
+    std::vector<UINT> words{
+        0xf4200606,0xfa000000,0xbf8cc07f,0xbe8a1f00,0x800aff0a,0,0x820b800b,
+        0x87098118,0x81098109,0xbe880380,
+        0x7e040280u|prior,0xbe9a037e,0x7da40080,0xbf880009,
+        0xbe9b037e,increment ? 0x4a040481u : 0xbf800000u,update,
+        increment ? 0xbf800000u : 0x7e040218u,0x81088108,0xbf0a0908,0xbf85fffb,
+        0xbefe031b,increment ? 0xbf800000u : 0x7e040280u|selected,0xbefe031a,
+        0x34040482,0xd70f6a02,0x00001502,0xd5286a03,0x01a81680,
+        0xdc308000,0x027d0002,0xbf8c3f70,0xd760001c,0x00010302,
+        0x7da40080,0x7e000302,0x7e02021c,0xe0740000,0x80040000
+    };
+    words[5]=4u*(UINT(words.size())+3-4);
+    words.insert(words.end(),{0xbf810000,0xbf810000,3,41,42,43});
+    return TwoTableProgram(words,9,32,0,0,0,1,6,true);
+}
+
+// Three waves exit the loop on iterations 1, 2 and 3. The final
+// wave can be a single thread. Return LDS[0] written before the loop
+// and the final counter written by thread 64 after reconvergence.
+inline std::vector<uint8_t> FullLdsWaveLoop(UINT threads=65, UINT granules=64)
+{
+    return TwoTableProgram({
+        0xf4200606,0xfa000000,0xbf8cc07f,0x34040082,0x7e020218,
+        0xd8340000,0x00000102,0xbf8cc07f,
+        0x2c060085,0x4a060681,0xbe880380,
+        0x81088108,0x7d840608,0xbf86fffd,
+        0x7e020208,0xd8340200,0x00000102,0xbf8cc07f,0xbf8a0000,
+        0x7da40080,0xd8dcc000,0x00000002,0xbf8cc07f,0xe0740000,0x80040000
+    },9,threads,granules*512u,granules,0,1,6,true);
+}
+
 // Save a GETPC pair across the v2:63 / v3:0 boundary, then change
 // the source and save its new high word. Even identical high bits
 // must not authorize a mixed pair from different address definitions.
@@ -113,7 +151,8 @@ inline std::vector<uint8_t> SpilledCodeTable(UINT highLane=0, UINT lowDst=2)
 
 // READFIRSTLANE broadcasts the two halves of the vector address to
 // s2:s3. Both the carry chain and the scalar wait must survive.
-inline std::vector<uint8_t> FirstLaneCodeTable(UINT high=0x01a81680, UINT wait=0xbf8cc07f)
+inline std::vector<uint8_t> FirstLaneCodeTable(UINT high=0x01a81680, UINT wait=0xbf8cc07f,
+                                               UINT loopWrite=0)
 {
     std::vector<UINT> words{
         0xf4200606,0xfa000000,0xbf8cc07f,0xbe8a1f00,0x800aff0a,0,0x820b800b,
@@ -124,6 +163,13 @@ inline std::vector<uint8_t> FirstLaneCodeTable(UINT high=0x01a81680, UINT wait=0
     };
     words[5]=4u*(UINT(words.size())+3-4);
     words.insert(words.end(),{0xbf810000,0xbf810000,4,0x12345678,0x89abcdef,0x31578423,0xfcba8213});
+    // Save EXEC in s[26:27], clear it and restore after two passes.
+    // Only the backedge runs loopWrite. The first possible exit alone
+    // cannot prove the saved mask is still nonempty on a later exit.
+    if (loopWrite) words.insert(words.begin(),{
+        0xbe9a047e,0xbe950380,0xbefe0480,0x81158115,0xbf068215,
+        0xbf850002,loopWrite,0xbf82fffb,0xbefe041a
+    });
     return TwoTableProgram(words);
 }
 

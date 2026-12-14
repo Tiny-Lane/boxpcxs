@@ -1,6 +1,7 @@
 #pragma once
 
 #include "native_compute_fixture.h"
+#include "native_raw_buffer_read_fixture.h"
 
 namespace pc_compat::test_fixtures {
 
@@ -100,6 +101,42 @@ bool CheckNativeBranchSoppGap(const Reject& reject, const CheckPair& checkPair, 
     };
     if (!checkPair(offsetPair(64),canary+1u,0x80000015u) ||
         !reject(offsetPair(63)) || !reject(offsetPair(64,0xbf800000))) return false;
+    // A predicate selects lane 0. The two numeric DWORDs select lane
+    // 33. Test either predecessor arriving first and a second jump to
+    // the same target. A missing high word cannot establish a full pair.
+    const auto maskJoin=[](bool numericFirst, bool first, UINT high=0x81899206,
+                           UINT threads=64, bool secondJump=true) {
+        std::vector<UINT> code{0xf4200506,0xfa000000,0xbf8cc07f,0x7d840080};
+        const auto define=[&](bool numeric) {
+            if (numeric) code.insert(code.end(),{0x81880606,high});
+            else code.push_back(0xbe88046a);
+        };
+        define(numericFirst);
+        code.push_back(first ? 0xbf069406u : 0xbf068106u);
+        const auto jump=code.size();
+        code.push_back(0xbf850000);
+        define(!numericFirst);
+        if (!numericFirst && secondJump) code.insert(code.end(),{0xbf069406,0xbf850001,0xbf800000});
+        code[jump]|=UINT(code.size()-jump-1);
+        if (threads==64) code.insert(code.end(),{0xbefe0408,0x7e020300});
+        // S_NOT_B64 reads the entire high DWORD. Lane 33 is absent in
+        // a short wave, so a per-lane predicate would return ~0, not ~2.
+        else code.insert(code.end(),{0xbe960808,0x7da40080,0x7e020217});
+        code.insert(code.end(),{0x7e000214,0xe0740000,0x80040000});
+        return TwoTableProgram(code,9,threads);
+    };
+    for (bool numericFirst:{false,true})
+        if (!checkPair(maskJoin(numericFirst,false),canary,numericFirst ? 0u : 33u) ||
+            !checkPair(maskJoin(numericFirst,true),canary,numericFirst ? 33u : 0u) ||
+            !reject(maskJoin(numericFirst,false,0xbf800000))) return false;
+    for (bool secondJump:{false,true})
+        if (!reject(maskJoin(false,false,0x81899206,32,secondJump))) return false;
+    // READFIRSTLANE requires a nonempty EXEC. A write to either half
+    // of its saved mask on the backedge invalidates the proof.
+    const auto savedExec=[](UINT op) { return FirstLaneCodeTable(0x01a81680,0xbf8cc07f,op); };
+    if (!checkPair(savedExec(0xbf800000),canary&1 ? 0x31578423u : 0x12345678u,
+                                        canary&1 ? 0xfcba8213u : 0x89abcdefu) ||
+        !reject(savedExec(0xbe9a0480)) || !reject(savedExec(0xbe9b0380))) return false;
     // Non-canonical immediates of the zero-only forms, a non-default
     // s_round_mode (round16 bits 3:2 = 3, the reference example
     // immediate 12), and s_denorm_mode (37), which stays rejected at

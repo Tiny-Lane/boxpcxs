@@ -152,6 +152,30 @@ bool CheckNativeAluWidths(const Reject& reject, const CheckPair& checkPair, UINT
     };
     if (!checkPair(masks(32),canary,0xc0000014u) || !reject(masks(31))) return false;
 
+    // Shift s[24:25] in place. Add the canary to the low result and
+    // s6 (20) to the high result only when either word set SCC. A
+    // pending high word must block the shift even for a count of zero.
+    const auto shiftPair=[](UINT op, UINT lo, UINT hi, UINT count, bool pending=false) {
+        std::vector<UINT> words{
+            0xf4200506,0xfa000000,0xbf8cc07f,0xbe9803ff,lo,0xbe9903ff,hi,0xbe9603ff,count
+        };
+        if (pending) words.insert(words.end(),{0xf4200646,0xfa000000});
+        words.insert(words.end(),{
+            op,0x85178006,0xbf8cc07f,0x7e000218,0x4a000014,0x7e020219,0x4a020217,
+            0xe0740000,0x80040000
+        });
+        return TwoTableProgram(words);
+    };
+    constexpr UINT lshr=0x90981618, ashr=0x91981618;
+    if (!checkPair(shiftPair(lshr,0x12345678,0x89abcdef,8),canary+0xef123456u,0x0089abcdu+20) ||
+        !checkPair(shiftPair(lshr,0,0x80000000,64),canary,0x80000000u+20) ||
+        !checkPair(shiftPair(lshr,1,0,32),canary,0) ||
+        !checkPair(shiftPair(lshr,0,0x80000000,63),canary+1,20) ||
+        !checkPair(shiftPair(ashr,0,0x80000001,68),canary+0x10000000u,0xf8000000u+20) ||
+        !checkPair(shiftPair(ashr,0,0x80000001,32),canary+0x80000001u,19) ||
+        !reject(shiftPair(lshr,0,1,0,true)) || !reject(shiftPair(ashr|1,0,1,8)) ||
+        !reject(shiftPair(lshr|0x10000,0,1,8))) return false;
+
     // SDWA compares the upper half of v2 with s6. The low half is -1
     // signed and 65535 unsigned, so the LT predicates must disagree.
     const auto compare16=[](UINT op) {
@@ -702,6 +726,24 @@ bool CheckNativeWaveOps(const Reject& reject, const CheckPair& checkPair, UINT c
         !checkPair(atomic(0xd82c0004),54,canary) ||
         !checkPair(atomic(0xd8140004,0x200,0x80000000),0x80000000,canary) ||
         !checkPair(atomic(0xd8180004,0x200,0xffffffff),20,canary)) return false;
+
+    // SDWA selects signed WORD_1 (-2) and truncates the other
+    // factor to 24 bits (3). WRXCHG returns the prior DWORD in its
+    // address register. The independent read must see the product.
+    const auto exchangeProduct=[](UINT selection, UINT wait=0xbf8cc07f, UINT exchange=0xd8b40400) {
+        return TwoTableProgram({
+            0xf4200506,0xfa000000,0xbf8cc07f,0x7e020214,0x7e0402ff,0xfffe0011,
+            0x7e0602ff,0xa0000003,0x120606f9,selection,0x7e0a0280,
+            0xd8340400,0x00000100,0xbf8cc07f,exchange,0x00000300,wait,
+            0x7e080300,0xd8d80400,0x01000005,0xbf8cc07f,0x7e000304,
+            0xe0740000,0x80040000
+        },9,1,1028,3);
+    };
+    if (!checkPair(exchangeProduct(0x060d0602),canary,0xfffffffau) ||
+        !checkPair(exchangeProduct(0x060d1502),canary,0xfffa0003u) ||
+        !reject(exchangeProduct(0x060f0602)) || !reject(exchangeProduct(0x060d1d02)) ||
+        !reject(exchangeProduct(0x060d0602,0xbf800000)) ||
+        !reject(exchangeProduct(0x060d0602,0xbf8cc07f,0xd8b40600))) return false;
 
     // DATA and VDST alias. Read the old value before issuing the next LDS
     // request so a missing LGKM wait cannot be hidden by the final wait.

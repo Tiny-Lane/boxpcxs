@@ -8,19 +8,25 @@ namespace pc_compat::test_fixtures {
 // The registered root has s3/space4 (clamp), then s3/space3 (border).
 // PSV lists them in the opposite order. Neither the FSSM ordinals nor
 // the address of the scalar tuple identify a host sampler register.
-enum class SamplerLoop { None, Wave32, Wave64, Changed, Aliased, Reordered, Gather };
+enum class SamplerLoop { None, Wave32, Wave64, Changed, Aliased, Reordered, Gather, Dictionary };
 inline std::vector<uint8_t> MultiSamplerShader(uint32_t secondSpace=4, uint32_t lastAddress=0x92,
                                                uint32_t secondOrdinal=1, SamplerLoop loop=SamplerLoop::None)
 {
     const bool aliases=loop==SamplerLoop::Aliased;
     const bool gather=loop==SamplerLoop::Gather;
-    const bool reordered=loop==SamplerLoop::Reordered || gather;
+    const bool dictionary=loop==SamplerLoop::Dictionary;
+    const bool reordered=loop==SamplerLoop::Reordered || gather || dictionary;
     std::vector<uint32_t> words{
         0xbe850380,0xf40c0202,0xfa000000,0xf40c0402,0xfa000020,
         0xb0000092,0xbe8103ff,0x100000,0xbe8203ff,0x04000000,0xbe830380,
         0x7e040d00,0x7e060d01,0x060404f0,0x060606f0,
         0x0e0404ff,0x3e800000,0x0e0606ff,0x3e800000,0xbf8cc07f,
     };
+    if (dictionary) {
+        // t7, t5, u6. The second texture supplies the green sample.
+        words[4]=0xfa000040;
+        words.insert(words.begin()+5,{0xf40c0602,0xfa000020});
+    }
     if (gather) {
         // Keep the upper-left red tap. Switch to the linear sampler
         // at the same texel center for GBA before the lane exchange.
@@ -28,7 +34,8 @@ inline std::vector<uint8_t> MultiSamplerShader(uint32_t secondSpace=4, uint32_t 
             0xbe8203ff,0x04500000,0xf09c0e08,0x00020502});
     } else {
         words.insert(words.end(),{0xf09c0108,0x00020402, // clamp R
-            aliases ? 0xb0000092u : reordered ? 0xb0000000u : 0xb00001b6u,0xf09c0208,0x00020502,
+            aliases ? 0xb0000092u : reordered ? 0xb0000000u : 0xb00001b6u,0xf09c0208,
+            dictionary ? 0x00060502u : 0x00020502u,
             0xb0000000u|lastAddress});                    // restore clamp
     }
     if (aliases || reordered) {
@@ -46,7 +53,8 @@ inline std::vector<uint8_t> MultiSamplerShader(uint32_t secondSpace=4, uint32_t 
     } else words.insert(words.end(),{0xf09c0c08,0x00020602,0xbf8c3f70});
     words.insert(words.end(),{0xf0201f08,0x00040400,0xbf810000});
     const auto length=UINT(words.size()*sizeof(uint32_t));
-    constexpr uint32_t layout=256, used=layout+4*20, code=used+4*20;
+    constexpr uint32_t layout=256;
+    const UINT used=layout+(dictionary ? 7u : 4u)*20, code=used+(dictionary ? 5u : 4u)*20;
     std::vector<uint32_t> raw((16+code+length)/4);
     raw[0]=0x4d535346;
     raw[1]=0x101;
@@ -66,13 +74,31 @@ inline std::vector<uint8_t> MultiSamplerShader(uint32_t secondSpace=4, uint32_t 
     r[30]=0x80a;
     r[31]=r[32]=8;
     r[33]=1;
+    if (dictionary) {
+        r[14]=7;
+        r[15]=5;
+        const uint32_t tables[]{
+            3,0,1,7,4, 3,8,1,5,4, 3,16,1,6,4,
+            4,0,0,4,0, 4,0,0,3,256, 4,0,0,5,512, 4,0,0,6,768,
+            0x300,0,7,4,0x408, 0x300,8,5,4,0x408, 0x303,16,6,4,0x408,
+            0x401,0,3,0,0x10004, 0x401,0,4,0,4
+        };
+        std::memcpy(p+layout/4,tables,sizeof(tables));
+        std::memcpy(p+code/4,words.data(),length);
+        const uint32_t reflection[]{
+            0x30565350,184,52,0,0,0,0,0,UINT32_MAX,5,0,0,8,8,1,0,
+            5,24, 1,3,3,3,14,0, 1,3,4,4,14,0,
+            3,3,7,7,2,0, 3,3,5,5,2,0, 6,3,6,6,2,0
+        };
+        return AttachComputePsv(PackNativeShader(raw,5),reflection);
+    }
     const UINT firstOrdinal=aliases || reordered ? 1u : 5u, secondReg=aliases || reordered ? 4u : 3u;
     const uint32_t tables[]{
         3,0,1,7,4, 3,8,1,6,4, 4,0,0,3,firstOrdinal<<8, 4,0,0,secondReg,secondOrdinal<<8,
         0x300,0,7,4,0x408, 0x303,8,6,4,0x408, 0x401,0,3,0,(firstOrdinal<<16)|4,
         0x401,0,secondReg,0,(secondOrdinal<<16)|4
     };
-    static_assert(sizeof(tables)==code-layout);
+    static_assert(sizeof(tables)==8*20);
     std::memcpy(p+layout/4,tables,sizeof(tables));
     std::memcpy(p+code/4,words.data(),length);
     const uint32_t reflection[]{
@@ -165,8 +191,39 @@ bool CheckNativeCompactSamplers(const Create& create, const Readback& readback, 
     states[1].MaxLOD=2;
     if (!stage(1,states) || !rejected(reordered())) return false;
     states[1].MaxLOD=1;
-    return stage(1,states) && rejected(reordered(0x49)) &&
-           SUCCEEDED(create(reordered())) && pso && readback();
+    if (!stage(1,states) || !rejected(reordered(0x49)) ||
+        FAILED(create(reordered())) || !pso || !readback()) return false;
+
+    // s4 WRAP, s3 CLAMP are used. s5 MIRROR and s6 BORDER are present
+    // only in the complete dictionary. PSV reverses the first two keys.
+    const auto dictionary=[&](uint8_t last=4,UINT address=0x92) {
+        const uint8_t data[]{
+            0xdc,0xe2,1,0,0,1,0,4, 0x3c,0,0x20,0,0xf4,0x10,0,0xc0,0,0,
+            0,0,0x11,0x11,1,24,24,32,0xc4, 0,0,0x33,0x13,1,24,24,32,0xc3,
+            0,0,0x22,0x12,1,24,24,32,0xc5,
+            0,0,uint8_t(last*17),uint8_t(16+last),1,24,24,32,0xc6,0,0
+        };
+        return AttachComputePriv(MultiSamplerShader(3,address,0,SamplerLoop::Dictionary),data);
+    };
+    D3D12_STATIC_SAMPLER_DESC mirror=clamp;
+    mirror.AddressU=mirror.AddressV=mirror.AddressW=D3D12_TEXTURE_ADDRESS_MODE_MIRROR;
+    D3D12_STATIC_SAMPLER_DESC subset[]{states[1],mirror};
+    // The public s3 names former s5. Duplicating its state destroys
+    // uniqueness even though the first-use states still look valid.
+    if (!stage(1,subset) || !rejected(dictionary(2)) || !rejected(dictionary(4,0x49)) ||
+        FAILED(create(dictionary())) || !pso || !readback(2)) return false;
+    D3D12_STATIC_SAMPLER_DESC expanded[]{mirror,states[1],mirror,clamp,mirror};
+    expanded[2].ShaderRegister=5;
+    expanded[3].ShaderRegister=6;
+    expanded[3].AddressU=expanded[3].AddressV=expanded[3].AddressW=D3D12_TEXTURE_ADDRESS_MODE_BORDER;
+    expanded[4].ShaderRegister=7;
+    // Each public resource class now has one name. The dropped sampler
+    // must cross a retained key and all other states must still match.
+    std::swap(expanded[0],expanded[1]);
+    if (!stage(1,expanded,true,true) || !rejected(dictionary())) return false;
+    std::swap(expanded[0],expanded[1]);
+    return stage(1,expanded,true,true) && rejected(dictionary(2)) && rejected(dictionary(4,0x49)) &&
+           SUCCEEDED(create(dictionary())) && pso && readback(2);
 }
 
 template<class Create, class Readback, class Pso>

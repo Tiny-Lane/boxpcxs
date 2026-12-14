@@ -50,7 +50,7 @@ bool RawRootSrvLayout(Bytes layout, UINT slot, UINT first, UINT reg) noexcept
 // anisotropy/border, three biased LOD values and a space/register key.
 // Bias and maximum LOD use eighths with a bias of 24. Only the zero
 // minimum form has a verified mapping to the four inline SQ words.
-static bool ReadCompactSampler(const uint8_t* p, translated_shader_cache::StaticSamplerSpec& spec)
+bool ReadCompactSampler(const uint8_t* p, translated_shader_cache::StaticSamplerSpec& spec) noexcept
 {
     spec.filter=p[0]|(UINT(p[1])<<8);
     if ((spec.filter&~0x1d5u) || ((spec.filter&0x40) && (spec.filter&0x55)!=0x55)) return false;

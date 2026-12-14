@@ -481,9 +481,14 @@ bool Emitter::SampleImage(UINT op, UINT arg, const ImageShape& shape,
         }
         if (state.s[i]==Zero || state.s[i]==Immediate) continue;
         if (state.s[i]!=LoopInput || loops.empty()) return false;
-        for (auto& loop:loops) {
-            if (loop.initial[i]!=LoopInput) return false;
-            loop.required.set(i);
+        // Each word may be materialized at a different nesting depth.
+        // Require the same word on every intervening backedge. If it
+        // predates all open headers, CloseLoop has already validated
+        // its passage through each preceding sibling.
+        for (auto it=loops.rbegin();it!=loops.rend();++it) {
+            if (it->initial[i]!=LoopInput || it->literals[i]!=state.literals[i]) return false;
+            it->required.set(i);
+            if (it->literalInputs[i]) break;
         }
     }
     UINT slot=0;

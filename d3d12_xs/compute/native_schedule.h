@@ -3,6 +3,7 @@
 #include "native_control_flow.h"
 
 #include <algorithm>
+#include <bitset>
 #include <map>
 #include <cstring>
 #include <vector>
@@ -374,9 +375,146 @@ class ComputeSchedule {
         return !output.empty();
     }
 
+    using Scalars=std::bitset<108>;
+    struct LiveIn { Scalars inputs; bool backedge=false; };
+    std::map<Index,LiveIn> liveInputs;
+
+    // Report scalar definitions first, then uses, so a backward walk
+    // sees an aliased source before the instruction replaces its value.
+    // VCC is implicit in many encodings and is never a candidate here.
+    template<class Write,class Read>
+    static void ScalarOperands(std::span<const UINT> stream,Index i,UINT waveSize,
+                               Write write,Read read)
+    {
+        const UINT op=stream[i], tag=op>>26, maskWords=waveSize/32;
+        if (op>>30==2) {
+            const UINT kind=op>>23, dst=(op>>16)&127, a=op&255, b=(op>>8)&255;
+            if (kind==0x17f) return;
+            if (kind==0x17d) {
+                const bool pair=b==4 || b==6 || b==8 || b==10 || b==12 || b==28 || b==30 ||
+                                b==31 || (b>=0x24 && b<=0x2b) || b==0x2d || (b>=0x37 && b<=0x3a);
+                if (!SetPc(op)) write(dst,pair ? 2 : 1);
+                if (b!=31) {
+                    read(a);
+                    if (pair || (b>=14 && b<=24 && !(b&1))) read(a+1);
+                }
+                if (b==5 || b==6 || (b>=27 && b<=30)) read(dst);
+            } else if (kind!=0x17e && op>>28==11) {
+                if (kind==0x160 || kind==0x16f || kind==0x170) write(dst,1);
+                if (kind!=0x160 && kind!=0x175) read(dst);
+            } else {
+                const UINT fn=kind&127;
+                const bool pair=fn==11 || (fn>=15 && fn<=35 && (fn&1));
+                if (kind!=0x17e) write(dst,pair ? 2 : 1);
+                read(a);
+                read(b);
+                if (pair || (op>>16==0xbf12 || op>>16==0xbf13)) {
+                    read(a+1);
+                    read(b+1);
+                }
+            }
+        } else if (tag==0x3d) {
+            const UINT kind=(op>>18)&255;
+            if (kind<=12 && (kind&7)<=4) write((op>>6)&127,1u<<(kind&7));
+            read((op&63)*2);
+            read(stream[i+1]>>25);
+        } else if (tag==0x35 || tag==0x33) {
+            const UINT kind=(op>>16)&1023, arg=stream[i+1];
+            const bool carry=kind>=0x128 && kind<=0x12a;
+            if (tag==0x35) {
+                if (kind<0x100 && !(kind&16)) write(op&255,maskWords);
+                else if (kind==0x182 || kind==0x360) write(op&255,1);
+                else if (carry || kind==0x30f || kind==0x310 || kind==0x319)
+                    write((op>>8)&127,maskWords);
+            }
+            read(arg&511);
+            if (tag==0x35 && kind>=0x180 && kind<0x200) return;
+            read((arg>>9)&511);
+            // VOP3 also encodes ternary arithmetic (including MAD,
+            // cube coordinates and MED3) with a real scalar SRC2.
+            if (tag==0x33 || kind==0x101 || carry || (kind>=0x140 && kind<=0x159) ||
+                (kind>=0x200 && kind<0x360) || (kind>=0x36d && kind<=0x378))
+                read((arg>>18)&511);
+        } else if (!(op>>31)) {
+            if (op>>25==0x3f) {
+                const UINT unary=(op>>9)&255;
+                if (!unary || unary==0x1b || unary==0x41) return;
+                if (unary==2) write((op>>17)&255,1);
+            }
+            if ((op&511)==249) {
+                const auto extra=stream[i+1];
+                if (op>>25==0x3e && (extra&0x8000)) write((extra>>8)&127,maskWords);
+                if (extra&0x800000) read(extra&255);
+                if (extra>>31) read((op>>9)&255);
+            } else read(op&511);
+        } else if (tag==0x38 || tag==0x3a) read(stream[i+1]>>24);
+    }
+
 public:
     std::map<Index,Index> loops, scalarEdges;
     Index tableStart=0;
+    // Include nested loops and every backedge. Skip operands and literals.
+    Scalars WrittenScalars(Index header,UINT waveSize) const
+    {
+        Scalars written;
+        const auto mark=[&](UINT reg,UINT count) {
+            for (UINT k=0;k<count && reg+k<written.size();++k) written.set(reg+k);
+        };
+        mark(106,2);
+        const auto end=loops.at(header);
+        for (Index i=header;i<end;++i)
+            if (decoded[i]) ScalarOperands(output,i,waveSize,mark,[](UINT){});
+        return written;
+    }
+
+    // Only a join between unlike mask representations needs liveness.
+    // Store results at jump targets, propagate across both successors
+    // and revisit backedges until the incoming sets stop growing.
+    bool UsesMask(Index target,UINT reg,UINT waveSize)
+    {
+        if (liveInputs.empty()) {
+            const auto& stream=Active() ? output : words;
+            const auto destination=[&](Index i,UINT op) {
+                return Branch(op) && (op&0x8000) ? i+1-(65536-(op&65535)) : ForwardTarget(i,op);
+            };
+            for (Index i=0;i<stream.size();++i) {
+                if (!decoded[i]) continue;
+                const UINT op=stream[i];
+                if (!Branch(op) && !SetPc(op)) continue;
+                const auto dest=destination(i,op);
+                liveInputs[dest].backedge|=dest<=i;
+            }
+            bool changed=false;
+            do {
+                changed=false;
+                Scalars live;
+                auto next=liveInputs.rbegin();
+                const auto kill=[&](UINT dst,UINT count) {
+                    for (UINT k=0;k<count && dst+k<106;++k) live.reset(dst+k);
+                };
+                const auto use=[&](UINT src) { if (src<106) live.set(src); };
+                for (Index i=stream.size();i-- && next!=liveInputs.rend();) {
+                    if (!decoded[i]) continue;
+                    const UINT op=stream[i];
+                    if (op==0xbf810000) live.reset();
+                    else if (Branch(op) || SetPc(op)) {
+                        if (op>>16==0xbf82 || SetPc(op)) live.reset();
+                        live|=liveInputs.at(destination(i,op)).inputs;
+                        if (SetPc(op)) use(op&255);
+                    } else ScalarOperands(stream,i,waveSize,kill,use);
+                    if (i==next->first) {
+                        // A forward edge always sees this pass's new
+                        // value. Only changed loop headers need a retry.
+                        changed|=next->second.backedge && next->second.inputs!=live;
+                        next->second.inputs=live;
+                        ++next;
+                    }
+                }
+            } while (changed);
+        }
+        const auto& live=liveInputs.at(target).inputs;
+        return live[reg] || (waveSize==64 && live[reg+1]);
+    }
     // Graphics keeps its original instruction order. Find a counted
     // trailer only on decoded boundaries and retain the full storage in
     // Program for loads. Pixel shaders may have several real exits.

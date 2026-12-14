@@ -411,7 +411,10 @@ end and FFBL counts from the low end. Empty scans return all ones.
 WRITELANE can save an SGPR in an inactive lane. READLANE reads the
 updated value even if an earlier read cached a snapshot of the VGPR.
 Mask pairs saved this way are reconstructed from the two membership
-words before a join with a path that retained the predicate. CNDMASK
+words before a join with a path that retained the predicate. On complete
+waves, incoming jump and fallthrough edges can also ballot a predicate
+into live numeric words. Neither conversion may consume pending loads.
+CNDMASK
 can also select a bit directly from restored numeric words. Wave64
 requires an aligned pair with both halves ready. Replacing one half with
 a numeric DWORD preserves the other half for individual SALU and VALU
@@ -419,7 +422,10 @@ reads on complete guest waves. A zero mask can prove a prior comparison
 covered EXEC when its bitwise derivation preserves every unmatched lane.
 Replacing the vote or changing EXEC invalidates that implication.
 Reusing a saved EXEC as evidence of active lanes requires agreement on
-every incoming edge, including the loop latch. Masked compute register
+every incoming edge, including the loop latch. The loop's write set must
+exclude both halves of an inherited Wave64 mask. Logical and arithmetic
+64-bit shifts snapshot both inputs and the count before updating either
+word. SCC tests both result words. Masked compute register
 updates use HLSL select to retain inactive lane values without adding
 a branch for each ALU operation. LDS reads, atomics and stores keep
 their access predicates. Scalar
@@ -465,6 +471,13 @@ direct CBVs and also checks the original byte extent for staged UMA CBVs.
 Alignment padding cannot extend a staged view.
 Ambiguous keys, unrelated tables and holes cannot establish that identity.
 On this path, missing static sampler keys require validated inline state.
+A shorter creation dictionary can reuse a sampler name when the complete
+state sequence has a unique ordered embedding in PRIV. A table with a
+single public name per resource run instead requires full reflection,
+matching class and space order, and independent evidence from the other
+sampler states. Sampling still validates every consumed physical state.
+Loop-carried sampler words must retain their literal value and identity
+at every intervening latch, including exits into sibling loops.
 An equal-width UAV table may describe a mixed physical table when all
 PRIV, FSSM and PSV entries agree at their exact offsets and an independent
 constant or sampler mapping establishes the slot. With a validated compact
@@ -642,6 +655,10 @@ scratch would exceed the limit, complete Wave64 groups on pinned Wave32
 can borrow one LDS word per thread for the duration of a collective.
 Group barriers separate saving the words in registers, publishing,
 reading and restoring them. Persistent lane snapshots cannot borrow LDS.
+For pinned Wave32 groups using all 32 KiB, a loop latch alone can borrow
+word zero. The first active lane of each host wave contributes its vote,
+including a partial final wave. Thread zero restores the word before the
+next guest instruction.
 Signed DWORD min and max retry an atomic compare-exchange on the raw
 bits. Returning forms preserve the old value even when it wins.
 Single,
@@ -679,6 +696,10 @@ inside the selected EXEC arm. The [interval check](../d3d12_xs/compute/native_co
 expands both endpoints for rounding and flush-to-zero. The final address
 proof includes the displacement, alignment and every loaded DWORD within
 the declared table. Masked lanes cannot issue table reads.
+A saved EXEC can also preserve a numeric index bound across narrowing.
+Restoration combines complete writes with the bounds of excluded lanes.
+An unrelated mask, a modified mask half or an unbounded partial write
+invalidates that proof. It never restores pointer provenance.
 Two nonnegative constant operands of MED3 bound its result. A validated
 load can supply another index when all reachable table words establish
 the bounds. Addition of a constant preserves that interval only when

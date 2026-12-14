@@ -65,6 +65,7 @@ bool RawRootSrvLayout(native_shader::Bytes layout, UINT slot, UINT first, UINT r
 
 // FSSM ordinals select the compact records. PSV supplies the distinct
 // logical keys and each consuming MIMG must still match a decoded state.
+bool ReadCompactSampler(const uint8_t* record, translated_shader_cache::StaticSamplerSpec& spec) noexcept;
 bool ResolveCompactSamplers(native_shader::Bytes container, UINT params, native_shader::Bytes declarations,
                             std::span<const UINT> slots, std::span<NativeStaticSampler> bindings,
                             native_shader::Stage stage);

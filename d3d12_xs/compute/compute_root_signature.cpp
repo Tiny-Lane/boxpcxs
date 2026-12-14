@@ -117,6 +117,8 @@ struct NativeRootInfo {
     bool missingSamplers = false;
     bool extendedSamplers = false;
     bool requireCompact = false;
+    // In the same order as visible static entries in the provided root.
+    SmallBuf<translated_shader_cache::StaticSamplerSpec,16> states;
 };
 
 // A renamed static sampler must preserve even inactive fields. Only
@@ -291,6 +293,7 @@ bool ParseComputeRootSigProvided(
                     UINT(desc.Filter), {UINT(desc.AddressU), UINT(desc.AddressV), UINT(desc.AddressW)},
                     desc.MipLODBias, desc.MaxAnisotropy, UINT(desc.ComparisonFunc), UINT(desc.BorderColor),
                     desc.MinLOD, desc.MaxLOD};
+                if (!native->compact.empty() && !native->states.push_back(spec)) return false;
                 // Preserve ordinary matching by PSV register and space.
                 // Independently record which embedded states really exist
                 // in that same space, including unreferenced root names.
@@ -646,7 +649,7 @@ static bool ProvesRenamedPrefix(const NativeRootLayout& layout,
     return constant && output && seen.count()==count;
 }
 
-enum class EmbeddedMatch { Remap, ExactHeap, SamplerShift, ProjectedTables };
+enum class EmbeddedMatch { Remap, ExactHeap, SamplerShift, ProjectedTables, CollapsedTable };
 
 // A creation root can reserve the entire output table as UAVs even when
 // its physical argument starts with SRVs. Never turn the public UAV into
@@ -858,6 +861,32 @@ static bool MatchEmbeddedTable(const NativeRootLayout& layout,
         // a lone coincident register cannot prove the permutation. Both
         // shifted keys must be unique in the full physical dictionary.
         if (shifted<2) return false;
+    } else if (match==EmbeddedMatch::CollapsedTable) {
+        // A registered table can collapse each physical run to one
+        // public name. Require one table, complete reflection and an
+        // order-preserving bijection of (space, class) runs. No name
+        // can survive at a different offset or belong to another run.
+        if (layout.count!=1 || tables!=1 || layout.heapFlags || ranges.size()!=total) return false;
+        UINT next=0, previous=UINT_MAX;
+        for (UINT key:tableKeys) {
+            const UINT type=key&3, space=(key>>2)&3, reg=key>>4;
+            if (type==D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER) return false;
+            if (type!=previous) ++next;
+            previous=type;
+            bool found=false;
+            for (const auto& b:bindings) {
+                if (b.rangeType==D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER) continue;
+                if (!b.isDescriptorTable || b.slot || b.space!=space || b.numDescriptors!=1)
+                    return false;
+                if (UINT(b.rangeType)!=type) continue;
+                if (found || b.baseReg==reg || b.tableOffset!=next-1)
+                    return false;
+                found=true;
+            }
+            if (!found) return false;
+        }
+        if (next<2 || next>=total || std::count_if(bindings.begin(),bindings.end(),
+            [](const auto& b){return b.isDescriptorTable;})!=next) return false;
     } else if (match==EmbeddedMatch::ExactHeap) {
         UINT64 declared=0;
         for (const auto& b:bindings)
@@ -904,6 +933,9 @@ static bool HasResourceHeapFeature(const NativeRootLayout& layout) noexcept
     return translated_shader_cache::detail::FindDxbcChunk(layout.container,"SFI0",sfi,true) &&
            sfi.size()==sizeof(features) && ReadPod(sfi,0,features) && (features&kSfiResourceHeapIndexing);
 }
+
+static bool ReorderedStaticSamplers(const NativeRootLayout&, const NativeRootInfo&,
+    std::span<const ProvidedRootBinding>, std::span<const NativeTableRange>, EmbeddedMatch) noexcept;
 
 // As in LARP user(), the word at each slot is either a table pointer or
 // part of a constant block. A shifted (type, space, register) in the same
@@ -993,44 +1025,91 @@ static bool HasPhysicalRemap(const NativeRootLayout& layout, NativeRootInfo& nat
                 [](const auto& b){return !b.isDescriptorTable;})) return false;
         return MatchEmbeddedTable(layout,bindings,ranges,EmbeddedMatch::ProjectedTables);
     }
-    return shifted || MatchEmbeddedTable(layout,bindings,ranges,
-        native.samplers.empty() ? EmbeddedMatch::Remap : EmbeddedMatch::SamplerShift,nullptr,&native);
+    if (shifted || MatchEmbeddedTable(layout,bindings,ranges,
+        native.samplers.empty() ? EmbeddedMatch::Remap : EmbeddedMatch::SamplerShift,nullptr,&native))
+        return true;
+    if (native.compact.empty() || native.missingSamplers || native.supported.count()==native.samplers.size())
+        return false;
+    native.requireCompact=ReorderedStaticSamplers(layout,native,bindings,ranges,EmbeddedMatch::CollapsedTable);
+    return native.requireCompact;
 }
 
 // A creation root can re-enumerate static samplers and drop a physical
 // state altogether. A changed descriptor alone is never evidence of this.
-// Require a complete shifted PRIV table, an unchanged used state in the
-// same space, and an actual reversal in the order of shared names for
-// every dropped state. Inserting or removing unrelated names cannot pass.
 static bool ReorderedStaticSamplers(const NativeRootLayout& layout, const NativeRootInfo& native,
-    std::span<const ProvidedRootBinding> bindings, std::span<const NativeTableRange> ranges) noexcept
+    std::span<const ProvidedRootBinding> bindings, std::span<const NativeTableRange> ranges,
+    EmbeddedMatch match) noexcept
 {
     std::span<const uint8_t> records;
     if (native.extendedSamplers ||
-        !MatchEmbeddedTable(layout,bindings,ranges,EmbeddedMatch::SamplerShift,&records)) return false;
+        !MatchEmbeddedTable(layout,bindings,ranges,match,&records)) return false;
     // PRIV encodes a 2-bit space and 6-bit register. Use one-based ranks
     // to distinguish absent keys from the first record in either root.
     std::array<UINT,256> original{}, registered{};
     for (size_t i=0;i<records.size();i+=9) original[records[i+8]]=UINT(i/9)+1;
+    std::array<UINT,128> keys{};
     UINT rank=0;
     for (const auto& b:bindings) {
         if (b.rangeType!=D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER) continue;
         if (b.isDescriptorTable || b.space>=4 || b.baseReg>=64) return false;
         auto& ordinal=registered[b.space*64+b.baseReg];
-        if (ordinal) return false;
+        if (ordinal || rank>=keys.size()) return false;
+        keys[rank]=b.space*64+b.baseReg;
         ordinal=++rank;
+    }
+    if (rank!=native.states.size()) return false;
+    // The compact bindings and the physical tail must describe the
+    // same dictionary before any ordinal comparison is meaningful.
+    for (const auto& s:native.compact) {
+        if (s.space>=4 || s.reg>=64) return false;
+        const UINT key=s.space*64+s.reg;
+        translated_shader_cache::StaticSamplerSpec spec{};
+        if (!original[key] || !registered[key] ||
+            !ReadCompactSampler(records.data()+9*(original[key]-1),spec) ||
+            !SameSamplerState(spec,s.spec)) return false;
+    }
+    const auto same=[&](size_t index,UINT dest) {
+        const auto* rec=records.data()+index*9;
+        translated_shader_cache::StaticSamplerSpec spec{};
+        return (UINT(rec[8])>>6)==(keys[dest]>>6) && ReadCompactSampler(rec,spec) &&
+            SameSamplerState(spec,native.states.data()[dest]);
+    };
+    const size_t count=records.size()/9;
+    if (match==EmbeddedMatch::CollapsedTable) {
+        // Without any shared table names, require every other physical
+        // sampler (including unused declarations) to retain its full key,
+        // exact state and relative order. The one displaced used name
+        // must cross retained names in the same space.
+        if (native.supported.count()+1!=native.compact.size() ||
+            count<3 || rank<=count || ranges.empty()) return false;
+        size_t index=0;
+        while (index<native.compact.size() && native.supported[index]) ++index;
+        if (index==native.compact.size()) return false;
+        const auto& dropped=native.compact[index];
+        if (dropped.space!=ranges.front().space) return false;
+        const UINT key=dropped.space*64+dropped.reg;
+        UINT last=0;
+        bool reversed=false;
+        for (size_t i=0;i<count;++i) {
+            const UINT other=records[i*9+8];
+            if (other==key) continue;
+            if ((other>>6)!=dropped.space || registered[other]<=last ||
+                !same(i,registered[other]-1)) return false;
+            last=registered[other];
+            reversed|=(original[other]<original[key])!=(last<registered[key]);
+        }
+        return reversed;
     }
     std::bitset<4> anchored;
     for (size_t i=0;i<native.compact.size();++i) {
         const auto& s=native.compact[i];
-        if (s.space>=4 || s.reg>=64) return false;
         if (SameSamplerState(s.spec,native.samplers[i].spec)) anchored.set(s.space);
     }
     for (size_t i=0;i<native.compact.size();++i) {
         if (native.supported[i]) continue;
         const auto& s=native.compact[i];
         const UINT base=s.space*64, key=base+s.reg;
-        if (!anchored[s.space] || !original[key] || !registered[key]) return false;
+        if (!anchored[s.space]) return false;
         bool reversed=false;
         for (UINT other=base;other<base+64;++other)
             if (original[other] && registered[other] &&
@@ -1038,7 +1117,24 @@ static bool ReorderedStaticSamplers(const NativeRootLayout& layout, const Native
                 reversed=true;
                 break;
             }
-        if (!reversed) return false;
+        if (reversed) continue;
+        // A smaller creation dictionary may reuse the dropped name
+        // without reversing it. Its *entire* sequence of states must be
+        // a unique subsequence of PRIV. Earliest and latest embeddings
+        // coincide iff each registered ordinal has exactly one source.
+        if (rank>=count) return false;
+        std::array<size_t,128> earliest{};
+        size_t cursor=0;
+        for (UINT j=0;j<rank;++j) {
+            while (cursor<count && !same(cursor,j)) ++cursor;
+            if (cursor==count) return false;
+            earliest[j]=cursor++;
+        }
+        cursor=count;
+        for (UINT j=rank;j--;) {
+            do { if (!cursor) return false; --cursor; } while (!same(cursor,j));
+            if (cursor!=earliest[j]) return false;
+        }
     }
     return true;
 }
@@ -1221,8 +1317,8 @@ bool HasComputeTableRanges(std::span<const uint8_t> root,
     if (ordinary && !changed) return true;
     if (!HasPhysicalRemap(layout,native,flags,bindings,ranges)) return ordinary;
     const bool renamed=changed && native.supported.count()==samplers.size();
-    if (changed && !renamed && !native.missingSamplers &&
-        ReorderedStaticSamplers(layout,native,bindings,ranges)) {
+    if (changed && !renamed && !native.missingSamplers && !native.requireCompact &&
+        ReorderedStaticSamplers(layout,native,bindings,ranges,EmbeddedMatch::SamplerShift)) {
         // The translated PSO owns independent static bindings. Keep the
         // exact PRIV states so SelectSampler must still match every one
         // against an actual inline SQ descriptor and its MIMG opcode.

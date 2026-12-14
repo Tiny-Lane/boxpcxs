@@ -70,6 +70,7 @@ struct CodeFacts {
     std::array<Carry,108> carries{};
     int firstAddress=0;
     CodeIndexRange range;
+    MaskedIndexRanges indices;
 
     void Merge(const CodeFacts& other)
     {
@@ -77,8 +78,10 @@ struct CodeFacts {
             if (v[i].base!=other.v[i].base) v[i]={};
             else {
                 const auto& incoming=other.v[i];
+                // Each edge may encode a tighter bound in its bit mask.
+                // Joining the bits first can invent a larger index.
+                v[i].maximum=(std::max)(v[i].Upper(),incoming.Upper());
                 v[i].bits|=incoming.bits;
-                v[i].maximum=(std::max)(v[i].maximum,incoming.maximum);
                 if (v[i].offset!=incoming.offset) v[i].offset=0;
                 if (v[i].address!=incoming.address) v[i].address=0;
             }
@@ -88,6 +91,7 @@ struct CodeFacts {
         if (firstAddress!=other.firstAddress) firstAddress=0;
         noCarry&=other.noCarry;
         range.Merge(other.range);
+        indices.Merge(other.indices);
     }
 };
 
@@ -482,6 +486,9 @@ struct Emitter {
     bool usesTruncation = false;
     bool selectWrites = false;
     UINT temp = 0;
+    // Mask identities are analysis-only. Allocating one must not
+    // renumber HLSL temporaries or change an existing cache key.
+    UINT indexSerial=0;
     UINT waveSize = 0, threads = 0, snapshots = 0;
     UINT localWords = 0;
     std::array<UINT,256> snapshot{};
@@ -527,6 +534,9 @@ struct Emitter {
         std::bitset<256> unavailable;
         // Parked waves may only bypass a UAV rendezvous by finishing.
         bool terminalBarrier=false;
+        // Newly promoted constants, distinct from LoopInput words
+        // inherited through an enclosing loop or an earlier sibling.
+        std::bitset<108> literalInputs;
     };
     std::vector<Loop> loops;
     bool runtimeLoop = false, firstActive = false;
@@ -593,6 +603,7 @@ struct Emitter {
             auto& facts=state.EditCodeFacts();
             facts.v[dst]={};
             facts.range.WriteVector(dst,laneWrite);
+            facts.indices.WriteVector(dst,laneWrite);
         }
         state.payloadLow.reset(dst);
         state.payloadHigh.reset(dst);
@@ -660,6 +671,7 @@ struct Emitter {
     void BeginBlock(size_t start);
     bool UniformScc();
     std::string CountMask(UINT src);
+    void AlignMasks(const State& incoming, size_t target=SIZE_MAX);
     std::string ScalarWord(UINT src, UINT literal=0);
     std::string NumericWord(UINT src, UINT literal, UINT needed=UINT_MAX);
     bool OnlyTerminalTargets() const;
@@ -713,6 +725,7 @@ struct Emitter {
             facts.noCarry.reset(reg);
             facts.carries[reg]={};
             facts.range.WritePredicate(reg);
+            facts.indices.WritePredicate(reg);
         }
         state.wholeMask[reg]=0;
         if (reg==106) {
@@ -722,14 +735,31 @@ struct Emitter {
         state.s[reg]=Predicate;
         if (waveSize==64) state.s[reg+1]=Predicate;
     }
-    void WriteExec(bool subset=false, State::Nonempty proof=false)
+    void SaveExecIndexBounds(UINT reg)
     {
-        // CMPX and AND_SAVEEXEC only remove active lanes. The surviving
-        // lanes still satisfy their old bounds. Any additional EXEC
-        // change prevents reconstructing a previously saved complement.
-        if (!subset) ResetVectorFacts();
+        if (!graphicsStage && state.codeFacts) state.EditCodeFacts().indices.CopyExec(reg);
+    }
+    void WriteExec(bool subset=false, State::Nonempty proof=false,
+                   UINT source=UINT_MAX, UINT intersect=UINT_MAX)
+    {
+        // Never recover an index using a numeric or partial SGPR in
+        // place of the original mask. Either operand can bound AND.
+        if (!subset && state.codeFacts && !state.codeFacts->indices.splits.empty() &&
+            source!=UINT_MAX) {
+            const auto mask=[&](UINT reg) {
+                return reg==126 || IsPredicate(reg) ? reg : 128u;
+            };
+            auto& facts=state.EditCodeFacts();
+            auto saved=std::move(facts.indices);
+            const auto bounds=saved.Restore(facts.v,loops.size(),mask(source),
+                intersect==UINT_MAX ? UINT_MAX : mask(intersect));
+            ResetVectorFacts();
+            facts.indices=std::move(saved);
+            for (const auto& w:bounds) facts.v[w.reg]={w.bits,UINT_MAX,w.maximum};
+        } else if (!subset) ResetVectorFacts();
         else if (state.codeFacts) {
             auto& facts=state.EditCodeFacts();
+            facts.indices.Narrow(facts.v,indexSerial,loops.size());
             facts.range.savedExec=UINT_MAX;
             // Two broadcasts must observe the same first active lane.
             facts.firstAddress=0;
@@ -739,6 +769,19 @@ struct Emitter {
         state.activeZero.reset();
         state.edges={};
         state.ResetVote();
+    }
+    void WriteExec(bool subset, State::Nonempty proof, const MaskedIndexRanges::Masks& written)
+    {
+        MaskedIndexRanges saved;
+        if (state.codeFacts && !state.codeFacts->indices.splits.empty()) {
+            saved=std::move(state.EditCodeFacts().indices);
+            saved.Capture(state.codeFacts->v,loops.size());
+            // A wave64 mask is named by its low word, but a write
+            // to either word destroys its identity at the header.
+            saved.OpenLoop(waveSize==64 ? written|(written>>1) : written);
+        }
+        WriteExec(subset,proof);
+        if (state.codeFacts) state.codeFacts->indices=std::move(saved);
     }
     void DefineMaskOperation(UINT dst, UINT kind, UINT a, UINT b)
     {

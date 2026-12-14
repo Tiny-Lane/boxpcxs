@@ -6287,8 +6287,8 @@ bool RunWideTableGpuReadback(TestRunState& s)
         copy.List()->CopyTextureRegion(&dst,0,0,0,&src,nullptr);
         return SUCCEEDED(copy.SubmitAndWait()) && SUCCEEDED(pixels->Map(0,nullptr,&mapped));
     };
-    const auto checkSampleLane=[&]() {
-        if (!sampleReadback(1)) return false;
+    const auto checkSampleLane=[&](UINT outputSlot=1) {
+        if (!sampleReadback(outputSlot)) return false;
         bool matches=true;
         for (UINT y=0; y<8; ++y) for (UINT x=0; x<8; ++x) {
             const UINT row = 64*(std::min)(y,3u), col = 4*(std::min)(x,3u);
@@ -6316,9 +6316,15 @@ bool RunWideTableGpuReadback(TestRunState& s)
         params[1].ParameterType=D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
         params[1].Constants={5,0,1};
         const auto stage=[&](UINT parameterCount=1, std::span<const D3D12_STATIC_SAMPLER_DESC> states={},
-                             bool shifted=true) {
+                             bool shifted=true, bool collapsed=false) {
             auto desc=rootDesc;
             if (shifted) desc.Desc_1_0={parameterCount,params,0,nullptr,D3D12_ROOT_SIGNATURE_FLAG_NONE};
+            D3D12_DESCRIPTOR_RANGE runs[]{
+                {D3D12_DESCRIPTOR_RANGE_TYPE_SRV,1,9,3,0},
+                {D3D12_DESCRIPTOR_RANGE_TYPE_UAV,1,8,3,1}};
+            D3D12_ROOT_PARAMETER table{};
+            table.DescriptorTable={2,runs};
+            if (collapsed) desc.Desc_1_0.pParameters=&table;
             desc.Desc_1_0.NumStaticSamplers=static_cast<UINT>(states.size());
             desc.Desc_1_0.pStaticSamplers=states.data();
             return SUCCEEDED(s.api.serialize(&desc,rootBlob.ReleaseAndGetAddressOf(),nullptr)) &&
@@ -6340,7 +6346,11 @@ bool RunWideTableGpuReadback(TestRunState& s)
                    createStore(SampleLaneShader(0x92,0x04000000,0xc0000000))==DXGI_ERROR_UNSUPPORTED && !pso &&
                    SUCCEEDED(createStore(SampleLaneShader())) && pso && checkSampleLane(),
                    "dense root remap, complete sampler ordinals and validated inline state")) return false;
-        if (!check(CheckNativeCompactSamplers(createStore,checkSampleLane,pso,stage,sampler),
+        const auto readCompact=[&](UINT outputSlot=1) {
+            if (outputSlot==2) createSRV(titleDeviceVoid,input.Get(),&readView,slotHandle(kRewriteSlot+1));
+            return checkSampleLane(outputSlot);
+        };
+        if (!check(CheckNativeCompactSamplers(createStore,readCompact,pso,stage,sampler),
                    "remapped static sampler aliases and relocated states")) return false;
         // The mixed physical table is t7,u6,u5. Only its dense t7,u6
         // prefix and compact s3 are used. b10 remains declared but dead.
@@ -7172,6 +7182,18 @@ bool RunWideTableGpuReadback(TestRunState& s)
                rejectNative(RemainderCodeTable(0xaaaaaaabu,0x7e020280)) &&
                checkPair(RemainderCodeTable(),41u+canaries[0]%3u,canaries[0]),
                "unsigned quotient bound, invalid reciprocal and clobbered dividend")) return false;
+    if (!check(rejectNative(MaskedCodeTable(3)) && rejectNative(MaskedCodeTable(1,3)) &&
+               rejectNative(MaskedCodeTable(1,2,0xbe9b0380)) &&
+               rejectNative(MaskedCodeTable(1,2,0xbefe03c1)) &&
+               rejectNative(MaskedCodeTable(2,2,0xbf800000,true)) &&
+               rejectNative(MaskedCodeTable(1,2,0x7e040218,true)) &&
+               checkPair(MaskedCodeTable(1,2,0xbf800000,true),43,42) &&
+               checkPair(MaskedCodeTable(),43,42),
+               "masked table indices, inactive lanes, clobbered mask and widened loop EXEC")) return false;
+    if (!check(rejectNative(FullLdsWaveLoop(65,65)) &&
+               checkPair(FullLdsWaveLoop(96),canaries[0],3u) &&
+               checkPair(FullLdsWaveLoop(),canaries[0],3u),
+               "full LDS wave32 loop, preserved guest word, partial final wave and allocation limit")) return false;
     if (!check(rejectNative(ScalarPcJump(2)) && rejectNative(ScalarPcJump(4)) &&
                rejectNative(ScalarPcJump(0,129)) &&
                checkPair(ScalarPcJump(),11u,0x13579bdfu) &&

@@ -222,20 +222,7 @@ bool Emitter::Run(UINT config, UINT wave)
         if (!targets.empty() && targets.begin()->first<pc) return false;
         const auto next = targets.find(pc);
         if (next!=targets.end()) {
-            // One edge can keep a mask in SGPRs while the fall-through
-            // path spills it and restores both halves with READLANE.
-            // Reconstruct the predicate inside the fall-through guard,
-            // before merging, so the bypassed wave keeps its original mask.
-            if (reachable && guarded) {
-                const auto& incoming=next->second.s;
-                for (UINT i=0;i<106;i+=waveSize/32) {
-                    if (incoming[i]!=Predicate || state.s[i]!=Data || state.pendingScalar[i]) continue;
-                    if (waveSize==64 && (incoming[i+1]!=Predicate || state.s[i+1]!=Data ||
-                                         state.pendingScalar[i+1])) continue;
-                    body+=Mask(i)+"="+PredicateSource(i)+";\n";
-                    DefinePredicate(i);
-                }
-            }
+            if (reachable) AlignMasks(next->second);
             EndBlock();
             // A single guest wave can span two host waves. At a join,
             // complete the LDS writes of either predecessor before a
@@ -386,6 +373,32 @@ bool Emitter::AppendGroupHelpers()
     const UINT ballotWords=ballots ? (pinned ? hostWaves : 2*waves) : 0;
     if (localWords+snapshots*threads+voteWords+ballotWords+(exchange ? threads : 0)+
         (firstActive ? waves+threads : 0)+UINT(groupLoop)>8192) {
+        // For pinned wave32 the loop latch alone can exceed a full LDS.
+        // Only thread zero borrows a word. Every host wave, including
+        // an incomplete last wave, contributes its live-lane vote once.
+        // All readers finish before the original word is restored.
+        if (pinned && wave==32 && groupLoop && localWords && !snapshots &&
+            !ballots && !exchange && !firstActive) {
+            out.source="groupshared uint lds["+to_string(localWords)+"];\n";
+            out.source+=R"(
+bool anyLane(bool p,uint i){return WaveActiveAnyTrue(p);}
+bool groupAny(bool p,uint i) {
+    bool vote=WaveActiveAnyTrue(p);
+    GroupMemoryBarrierWithGroupSync();
+    uint saved=0u;
+    if(i==0u) { saved=lds[0]; lds[0]=0u; }
+    GroupMemoryBarrierWithGroupSync();
+    if(vote && WaveIsFirstLane()) InterlockedOr(lds[0],1u);
+    GroupMemoryBarrierWithGroupSync();
+    bool result=lds[0]!=0u;
+    GroupMemoryBarrierWithGroupSync();
+    if(i==0u) lds[0]=saved;
+    GroupMemoryBarrierWithGroupSync();
+    return result;
+}
+)";
+            return true;
+        }
         if (!pinned || wave!=64 || threads%64 || localWords<threads || snapshots) return false;
         AppendBorrowedLds(out.source,localWords);
         return true;

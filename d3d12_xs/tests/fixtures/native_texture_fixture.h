@@ -30,6 +30,25 @@ inline std::vector<uint8_t> ZeroLodShader(uint32_t op=0xf09c050a, uint32_t nsa=8
     return TwoViewShader(words,4,true,true);
 }
 
+// S0 is invariant across both loops. S1:S3 are materialized only at
+// the outer header and S3 is free to change after the inner loop.
+// Keep the sample count in alpha so the readback observes both latches.
+inline std::vector<uint8_t> NestedSamplerShader(UINT inner=0xbf800000, UINT outer=0xbe830381)
+{
+    const uint32_t words[]{
+        0xbe850380,0xf40c0202,0xfa000000,0xf40c0402,0xfa000020,
+        0x7e040d00,0x7e060d01,0x060404f0,0x060606f0,
+        0x0e0404ff,0x3e800000,0x0e0606ff,0x3e800000,0xbf8cc07f,
+        0xb0000092,0xbe990382,0xbe9b0380,
+        0xbe8103ff,0x100000,0xbe8203ff,0x04000000,0xbe830380,0xbe9a0382,
+        0xf09c0708,0x00020402,0xbf8c3f70,inner,
+        0x811b811b,0x811ac11a,0xbf06801a,0xbf84fff8,
+        outer,0x8119c119,0xbf068019,0xbf84ffee,
+        0x7e0e021b,0xf0201f08,0x00040400,0xbf810000
+    };
+    return TwoViewShader(words,4,true,true);
+}
+
 // The four consecutive guest lanes are four adjacent X coordinates.
 // Their Y gradient (lane 2 minus lane 0) spans two texels, selecting
 // mip 1. A desktop 2x2 quad or a forced zero LOD selects mip 0.
@@ -151,6 +170,12 @@ bool CheckNativeTexture(const Create& create, const Readback& sampleReadback,
         return std::array{canaries[64+col],canaries[64+col+2],
                           canaries[row+col+1],canaries[2*64+4+3]};
     })) return false;
+    if (!pipeline("changed inner sampler",NestedSamplerShader(0xbe830381)) ||
+        !pipeline("changed inherited sampler",NestedSamplerShader(0xbf800000,0xb00001b6)) ||
+        !verify("nested sampler",NestedSamplerShader(),[&](UINT x,UINT y) {
+            const UINT texel=64*(std::min)(y,3u)+4*(std::min)(x,3u);
+            return std::array{canaries[texel],canaries[texel+1],canaries[texel+2],4u};
+        })) return false;
     for (bool half:{false,true}) {
         if (!verify(half ? "A16 explicit LOD" : "implicit LOD",QuadImageShader(half),[&](UINT x, UINT y) {
             const UINT u=half ? 0 : (std::min)(x/2,1u);
