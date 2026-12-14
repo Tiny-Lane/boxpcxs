@@ -493,6 +493,13 @@ separately rounded MAD products and a padded SDWA byte. Counted data
 after a double S_ENDPGM must end at another S_ENDPGM. Invalid loop
 targets, nontermination and incompatible views are negative cases.
 
+For GLOBAL loads from a counted code table, the low and high SGPRs
+carry the exact original PC-relative base across a branch only if both
+incoming paths agree. A loop must preserve the base on its back edge.
+Vector offsets and carry proofs expire at control transfers and EXEC
+changes. The final address proof includes the displacement, alignment
+and every loaded DWORD within the declared table.
+
 The [native program reader](../d3d12_xs/translated/native_program.cpp)
 checks the compressed length, stage directory, executable bounds and
 resource tables for compute, vertex, pixel, amplification and mesh shaders. Both frontends
@@ -537,7 +544,10 @@ remain live across driver retries. A vertex-only
 pass requires a depth format and zero color targets.
 
 [Vertex and mesh control flow](../d3d12_xs/translated/native_graphics_flow.h)
-tracks saved EXEC scopes across forward branches. A wave-wide test needs a
+tracks saved EXEC scopes across forward branches. At a scalar loop header
+the entry and back edge must agree on every assumption used by the body.
+Translation repeats the loop analysis when merging edges loses a definition
+or a uniform value. A wave-wide test needs a
 uniform predicate or a proven single participant. Complementary EXEC arms
 share the scalar memory scoreboard. At a converged mesh read of the first
 lane, each guest wave publishes one DWORD per instruction site before a
@@ -545,7 +555,10 @@ group barrier. These words and mesh allocation scratch share the 28 KiB
 budget with guest LDS. Mesh exports snapshot
 positions, parameters and triangles before register reuse. The translator
 proves allocation limits and write coverage before emitting a single
-converged `SetMeshOutputCounts`. An empty mesh requires evidence of both
+converged `SetMeshOutputCounts`. [Count checks](../d3d12_xs/translated/native_mesh_counts.h)
+prove positive bounded vertex and primitive counts on the surviving path.
+A bound on the allocating lane alone cannot prove that every producing
+wave supplies the required exports. An empty mesh requires evidence of both
 the disabled position and the culled primitive. Unbounded counts, missing
 exports and ambiguous merges fail translation.
 
@@ -562,9 +575,11 @@ identical payload sizes even when MS precedes AS in the stream.
 VS and MS emit position in the first host register. PS reserves that
 register when consuming position or user parameters. A position-only
 PS can therefore use either producer with additional outputs. For user
-parameters, linkage checks the original rows, component masks, packed
-half channels and clip distance row. Two equally wide rows cannot trade
-clip and ordinary semantics. Explicit half interpolation uses shader
+parameters, linkage checks the entire prefix up to the last PS row,
+including holes, component masks, packed half channels and clip semantics.
+The producer may append unconsumed rows. An extra POS1 still controls
+clipping when the PS omits the trailing clip parameter. Two equally wide
+rows cannot trade clip and ordinary semantics. Explicit half interpolation uses shader
 model 6.1 barycentrics and the original vertex values. VS and MS transport
 two half components per DWORD in logical row order. PS extracts the bits
 at each vertex before interpolation and preserves raw bits for flat inputs.
@@ -581,7 +596,10 @@ prove that all active lanes agree. Forward branches intersect incoming
 definitions. Nested loop headers retain only uniform values that stay
 uniform on the back edge. A changed assumption requires another lowering
 pass. An EXECZ arm can load an image under its lane mask, but a descriptor
-defined only inside the arm cannot be used after the join.
+defined only inside the arm cannot be used after the join. Complementary
+EXEC paths intersect definitions and packed-value metadata. A coverage-only
+pixel shader uses the guest kill predicate and a null export without
+inventing a color output.
 
 The graphics proxy retains a binding plan for shaders compiled against
 the guest root. PSO creation matches stage visibility, register, space, type and table
@@ -594,6 +612,24 @@ index the sampler heap with a root word scaled by the descriptor size
 (16 bytes) when SFI0 declares the heap. The host uses implicit pixel
 derivatives for ordinary samples. Indirect commands that change root
 arguments require additional validation and are rejected on this path.
+
+Graphics UAVs keep the original table register, space and ordinal. FSSM
+`0x303` requires matching UAV reflection. Each binding has one physical
+type, with no runtime alias selector. Recording validates the leased view
+before publishing the corresponding writer range. Only touched texture
+subresources enter temporary UAV state. The post-draw barrier orders
+writes before restoring temporary transitions. Explicit guest UAV state
+is preserved. Pixel writes require covered execution outside helper scopes.
+
+Integer image atomics use an R32_UINT 2D UAV. A 64-bit unsigned maximum
+uses a single interlocked operation on an R32G32_UINT view, with the low
+word first. This path requires a matching PSV atomic flag, SFI0 integer
+and typed atomic capabilities, Shader Model 6.6 and device support for
+typed 64-bit atomics. It cannot share a view with ordinary image accesses.
+The GPU readback checks a maximum whose high word increases while the
+low word decreases. Exactly one pixel must receive the original pair
+when GLC requests the old value. Separate buffer and texture counters
+check all 64 covered pixels.
 
 Root SRVs keep the two user SGPRs symbolic. The buffer decoder validates
 the reconstructed byte stride, record count and format. Recording resolves

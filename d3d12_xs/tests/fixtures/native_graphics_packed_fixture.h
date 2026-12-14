@@ -5,7 +5,10 @@
 namespace pc_compat::test_fixtures {
 
 enum class PackedCase { Gradient, Clipped, WidthMismatch, ReadPadding, BadClipMask, SwappedClipRow,
-                        BadMode, OtherHalfOp, LiveMode, ConditionalMode };
+                        BadMode, OtherHalfOp, LiveMode, ConditionalMode,
+                        Coverage, MissingKill, NullColor, NullDepth,
+                        Complement, MissingComplement, EscapedScalar, DirectArm, BadRestore,
+                        LocalMask, CrossedJoin, InnerRestore, ProducerClip, ProducerClipNegative };
 
 // One PARAM carries a half3 and a half1. The third component ends a
 // dword early, so the following element starts in dword two. The same
@@ -20,7 +23,7 @@ inline std::vector<uint8_t> PackedVaryingShader(bool vertex,PackedCase mode)
         // Both 0.0 and 2.0 have the same upper 16 bits in f32 as in
         // f16. Keep X in the high half, shift Y to the low half.
         0x2c180090,0x7e1a02ff,0x3c000000,
-        mode==PackedCase::Clipped ? 0x7e1c02f3u : 0x7e1c02f2u,
+        mode==PackedCase::Clipped || mode==PackedCase::ProducerClipNegative ? 0x7e1c02f3u : 0x7e1c02f2u,
         0xf80000cf,0x0b0a0908,0xf80008d1,14, // POS1 controls clipping
         0xf8000227,0x000c0d01,0xf8000211,11, // PARAM1 stays positive
         0xf8000231,10, // same width as the clip parameter, different semantic
@@ -47,7 +50,37 @@ inline std::vector<uint8_t> PackedVaryingShader(bool vertex,PackedCase mode)
         0x7d840cff,0x3c013c00,0xd5010006,242u|(128u<<9)|(106u<<18),
         0x7e0e02f2,0xffffffff,0xffffffff,0xbf810000
     };
-    const bool live=mode==PackedCase::LiveMode;
+    const bool coverage=mode==PackedCase::Coverage || mode==PackedCase::MissingKill ||
+                        mode==PackedCase::NullColor || mode==PackedCase::NullDepth;
+    const bool live=mode==PackedCase::LiveMode || coverage;
+    if (!vertex && (mode==PackedCase::LocalMask || mode==PackedCase::CrossedJoin ||
+                    mode==PackedCase::InnerRestore)) {
+        // Red > .25 includes five columns, but a second CMPX requiring
+        // red > 1 removes all of them. Writing zero would break the
+        // gradient if the narrower predicate were ignored.
+        ps.insert(ps.end()-3,{0x7e180304,0xbf068080,
+                              mode==PackedCase::CrossedJoin ? 0xbf840008u : 0xbf840009u,
+                              0xbe8a047e,0x7c2208ff,0x3e800000,0xbf880004,
+                              0xbe8c047e,0x7c2208ff,0x3f800000,0x7e180280,
+                              mode==PackedCase::InnerRestore ? 0xbefe040cu : 0xbefe040au,0x7e08030c});
+    }
+    if (!vertex && (mode==PackedCase::DirectArm || mode==PackedCase::BadRestore)) {
+        // A literal looking exactly like the restore must not terminate
+        // the short, branch-free ALU sequence. Another saved pair cannot
+        // substitute for the one used to construct the opposite mask.
+        ps.insert(ps.end()-3,{0xbe8a047e,0xbe8c047e,0x7c2208ff,0x3e800000,0x7e180304,
+                              0x8afe7e0a,0x7e2202ff,0xbefe040a,0x06180880,
+                              mode==PackedCase::BadRestore ? 0xbefe040cu : 0xbefe040au,0x7e08030c});
+    }
+    if (!vertex && (mode==PackedCase::Complement || mode==PackedCase::MissingComplement ||
+                    mode==PackedCase::EscapedScalar)) {
+        // Both partitions must define v12. Only the second partition
+        // sees s2, and EXECZ can bypass its scalar initialization.
+        ps.insert(ps.end()-3,{0xbe8a047e,0x7c2208ff,0x3e800000,0x7e180304,
+                              0x8afe7e0a,0xbf880003,0xbe8203ff,0u,
+                              mode==PackedCase::MissingComplement ? 0xbf800000u : 0x06180802u,
+                              0xbefe040a,mode==PackedCase::EscapedScalar ? 0x06081802u : 0x7e08030cu});
+    }
     if (!vertex && (live || mode==PackedCase::ConditionalMode)) {
         const auto at=std::find(ps.begin(),ps.end(),0xba800881u);
         if (at==ps.end()) return {};
@@ -89,6 +122,13 @@ inline std::vector<uint8_t> PackedVaryingShader(bool vertex,PackedCase mode)
         patch[0]=bytes/4-(live ? 7 : 3);
         if (live) io[0x138/4]=0x50;
         patch[91]=0xf800180f; patch[92]=0x07060504;
+        if (coverage) {
+            if (mode!=PackedCase::NullColor) io[0x13c/4]=0;
+            if (mode==PackedCase::MissingKill) io[0x138/4]=0x10;
+            if (mode==PackedCase::NullDepth) io[0x138/4]|=1;
+            patch[91]=0xf8001890;
+            patch[92]=0;
+        }
     }
     std::memcpy(p+code/4,vertex ? vs : ps.data(),bytes);
     constexpr char names[]="SV_Position\0TEXCOORD\0SV_ClipDistance";
@@ -106,8 +146,57 @@ inline std::vector<uint8_t> PackedVaryingShader(bool vertex,PackedCase mode)
     // can distinguish the interpolated clip value from TEXCOORD2.
     if (!vertex && mode==PackedCase::SwappedClipRow)
         std::swap(chunk[4+3*8+5],chunk[4+4*8+5]);
+    // The PS declares only position and the packed rows. The producer's
+    // POS1 still controls clipping even without a PS clip interpolator.
+    if (!vertex && (mode==PackedCase::ProducerClip || mode==PackedCase::ProducerClipNegative))
+        chunk[2]=3;
     std::memcpy(chunk+2+first/4,names,sizeof(names));
     return AttachComputePsv(PackNativeShader(raw,vertex ? 1 : 0),chunk);
+}
+
+// EXP_NULL writes no color. An occlusion query observes the surviving
+// samples, unlike an unchanged render target which also passes a no-op.
+inline bool CheckPackedCoverage(ID3D12Device* device,ID3D12PipelineState* pipeline,ID3D12RootSignature* root)
+{
+    using Microsoft::WRL::ComPtr;
+    ID3D12Pageable* unwrapped=nullptr;
+    CommandQueueFixture queue;
+    if (!scarlett_pipeline::GraphicsPipelineView::TryUnwrapPageable(pipeline,unwrapped) || !unwrapped ||
+        FAILED(queue.Initialize(device)) ||
+        FAILED(queue.BeginRecording(static_cast<ID3D12PipelineState*>(unwrapped)))) return false;
+    const D3D12_QUERY_HEAP_DESC query{D3D12_QUERY_HEAP_TYPE_OCCLUSION,1};
+    const D3D12_DESCRIPTOR_HEAP_DESC rtvs{D3D12_DESCRIPTOR_HEAP_TYPE_RTV,1};
+    const auto props=HeapProps(D3D12_HEAP_TYPE_DEFAULT);
+    const auto rt=Texture2DDesc(8,8,DXGI_FORMAT_R8G8B8A8_UNORM,1,1,D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+    ComPtr<ID3D12QueryHeap> queries;
+    ComPtr<ID3D12DescriptorHeap> heap;
+    ComPtr<ID3D12Resource> color, readback;
+    if (FAILED(device->CreateQueryHeap(&query,IID_PPV_ARGS(&queries))) ||
+        FAILED(device->CreateDescriptorHeap(&rtvs,IID_PPV_ARGS(&heap))) ||
+        FAILED(device->CreateCommittedResource(&props,D3D12_HEAP_FLAG_NONE,&rt,
+            D3D12_RESOURCE_STATE_RENDER_TARGET,nullptr,IID_PPV_ARGS(&color))) ||
+        FAILED(CreateCommittedBuffer(device,D3D12_HEAP_TYPE_READBACK,D3D12_RESOURCE_STATE_COPY_DEST,
+                                     sizeof(UINT64),readback))) return false;
+    const auto rtv=heap->GetCPUDescriptorHandleForHeapStart();
+    device->CreateRenderTargetView(color.Get(),nullptr,rtv);
+    auto* list=queue.List();
+    list->SetGraphicsRootSignature(root);
+    list->OMSetRenderTargets(1,&rtv,TRUE,nullptr);
+    const D3D12_VIEWPORT viewport{0,0,8,8,0,1};
+    const D3D12_RECT rect{0,0,8,8};
+    list->RSSetViewports(1,&viewport);
+    list->RSSetScissorRects(1,&rect);
+    list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    list->BeginQuery(queries.Get(),D3D12_QUERY_TYPE_OCCLUSION,0);
+    list->DrawInstanced(3,1,0,0);
+    list->EndQuery(queries.Get(),D3D12_QUERY_TYPE_OCCLUSION,0);
+    list->ResolveQueryData(queries.Get(),D3D12_QUERY_TYPE_OCCLUSION,0,1,readback.Get(),0);
+    void* mapped=nullptr;
+    if (FAILED(queue.SubmitAndWait()) || FAILED(readback->Map(0,nullptr,&mapped))) return false;
+    const UINT64 samples=*static_cast<const UINT64*>(mapped);
+    const D3D12_RANGE none{};
+    readback->Unmap(0,&none);
+    return samples==3*8; // red <= .25 in exactly the three leftmost columns
 }
 
 inline bool CheckPackedVaryings(void* device,auto create,ID3D12RootSignature* root,
@@ -124,7 +213,10 @@ inline bool CheckPackedVaryings(void* device,auto create,ID3D12RootSignature* ro
     using Case=PackedCase;
     for (auto mode:{Case::Gradient,Case::Clipped,Case::WidthMismatch,Case::ReadPadding,
                    Case::BadClipMask,Case::SwappedClipRow,Case::BadMode,Case::OtherHalfOp,
-                   Case::LiveMode,Case::ConditionalMode}) {
+                   Case::LiveMode,Case::ConditionalMode,Case::Coverage,Case::MissingKill,
+                   Case::NullColor,Case::NullDepth,Case::Complement,Case::MissingComplement,
+                   Case::EscapedScalar,Case::DirectArm,Case::BadRestore,
+                   Case::LocalMask,Case::CrossedJoin,Case::InnerRestore,Case::ProducerClip,Case::ProducerClipNegative}) {
         const auto vs=PackedVaryingShader(true,mode), ps=PackedVaryingShader(false,mode);
         if (vs.empty() || ps.empty()) return false;
         const D3D12_SHADER_BYTECODE vertex{vs.data(),vs.size()}, pixel{ps.data(),ps.size()};
@@ -133,16 +225,20 @@ inline bool CheckPackedVaryings(void* device,auto create,ID3D12RootSignature* ro
         const D3D12_PIPELINE_STATE_STREAM_DESC stream{bytes.size(),bytes.data()};
         Microsoft::WRL::ComPtr<ID3D12PipelineState> pipeline;
         const HRESULT hr=create(device,&stream,IID_PPV_ARGS(&pipeline));
-        const bool valid=mode==Case::Gradient || mode==Case::Clipped || mode==Case::LiveMode;
-        if (valid ? (FAILED(hr) || !pipeline ||
-                     !CheckNativeColor(pipeline.Get(),root,mode==Case::Clipped ? 0xffff0000u : 0u,
-                         mode==Case::LiveMode ? NativeLinkCase::Discard64 : NativeLinkCase::Single)) :
+        const bool valid=mode==Case::Gradient || mode==Case::Clipped || mode==Case::LiveMode ||
+                         mode==Case::Coverage || mode==Case::Complement || mode==Case::DirectArm ||
+                         mode==Case::LocalMask || mode==Case::ProducerClip || mode==Case::ProducerClipNegative;
+        if (valid ? (FAILED(hr) || !pipeline || !(mode==Case::Coverage ?
+                     CheckPackedCoverage(desktop.Get(),pipeline.Get(),root) :
+                     CheckNativeColor(pipeline.Get(),root,mode==Case::Clipped || mode==Case::ProducerClipNegative ?
+                         0xffff0000u : 0u,
+                         mode==Case::LiveMode ? NativeLinkCase::Discard64 : NativeLinkCase::Single))) :
                     (hr!=DXGI_ERROR_UNSUPPORTED || pipeline)) {
             std::fprintf(stderr,"FAIL: packed signature case %u hr=0x%08lX\n",UINT(mode),hr);
             return false;
         }
     }
-    std::puts("PASS: packed half interpolation, RTZ/RNE, 8x8 gradient, independent POS1 clip and invalid signatures");
+    std::puts("PASS: packed half interpolation, RTZ/RNE, 8x8 gradient, 24 live EXP_NULL samples, independent POS1 clip and invalid signatures");
     return true;
 }
 

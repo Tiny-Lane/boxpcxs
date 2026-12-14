@@ -1,6 +1,7 @@
 #pragma once
 
 #include "native_graphics_io.h"
+#include "native_mesh_counts.h"
 
 namespace pc_compat::native_shader {
 
@@ -30,10 +31,10 @@ struct MeshExports {
             !maxPrimitives || maxPrimitives>256 || topology!=2) return false;
         if (!psv.empty()) {
             UINT size=0, bounds=0;
-            std::array<UINT,3> group{};
+            std::array<UINT,3> groupSize{};
             if (!ReadPod(psv,0,size) || size<48 || !ReadPod(psv,16,bounds) ||
                 (bounds&65535)!=maxVertices || (bounds>>16)!=maxPrimitives ||
-                !ReadPod(psv,40,group) || group!=std::array<UINT,3>{lanes,1,1}) return false;
+                !ReadPod(psv,40,groupSize) || groupSize!=std::array<UINT,3>{lanes,1,1}) return false;
         }
         e.threads=lanes;
         e.localWords=localWords=lds/4;
@@ -45,19 +46,22 @@ struct MeshExports {
     // depended on its previous contents, even when the number is reused.
     using Emitter=compute_detail::rdna::Emitter;
     enum Tag { None, Wave, Low, Local, Lane, Selected, Shifted, Counts, Complement, Cull,
-               Masked, Positive };
+               Masked, Positive, FirstWord, RejectMask, RejectFlag };
     struct Fact {
         Tag tag=None;
         UINT v=UINT_MAX,p=UINT_MAX,mask=UINT_MAX;
         // Masked carries may-set bits and must-set bits. Positive
         // instead carries an inclusive numeric upper bound and min=1.
         UINT upper=UINT_MAX, required=0;
+        MeshCountLimits limits{};
     };
     std::array<Fact,256> vg{};
     std::array<Fact,128> sg{};
     Fact allocation;
+    MeshCountLimits sccLimits;
+    MeshGroupValues group;
     bool merged=true, uniform=true, allocated=false, broadcast=false, nullPos=false, nullPrim=false;
-    bool position=false;
+    bool position=false, uniformExports=true;
     UINT written=0;
 
     template<class Flow> bool Observe(Emitter& e,Flow& flow)
@@ -69,6 +73,9 @@ struct MeshExports {
         // path writes it. Never publish one arm's definition at the join.
         // Packing within the proven singleton is local to that same arm.
         const bool whole=flow.Full() && !flow.Open();
+        group.whole=whole;
+        if (whole) group.divergent=false;
+        else sccLimits={};
         const auto scalar=[&](UINT dst,Fact value=Fact{}) {
             if (!whole && value.tag!=None) {
                 const bool pack=value.tag==Shifted || value.tag==Counts;
@@ -77,15 +84,39 @@ struct MeshExports {
             }
             if (dst==3) merged=false;
             const auto invalidate=[&](Fact& x) {
-                if (x.v==dst || x.p==dst || x.mask==dst) x={};
+                if (x.v==dst || x.p==dst || x.mask==dst || x.limits.Uses(dst)) x={};
             };
             for (auto& x:sg) invalidate(x);
             for (auto& x:vg) invalidate(x);
             invalidate(allocation);
             invalidate(value);
+            if (sccLimits.Uses(dst)) sccLimits={};
             sg[dst]=value;
         };
         const UINT family=op>>26, dst=(op>>16)&127, a=op&255, b=(op>>8)&255;
+        if (op>>30==2) {
+            const UINT tag=op>>23,head=op>>16;
+            group.ScalarOp(op,(op&0xff80ffff)==0x9380ff03 && merged);
+            if (tag!=0x160 && tag!=0x10a && tag!=0x10b &&
+                !(tag==0x17d && (b==3 || b==4)) && head!=0xbf80 && head!=0xbf8c)
+                sccLimits={};
+            if (whole && (head==0xbf06 || head==0xbf08 || head==0xbf0a)) {
+                // For "x == 0" and "x > n", a false comparison proves
+                // x is positive and x <= n respectively. Accept swapped
+                // operands and constants materialized in an SGPR.
+                UINT literal=0;
+                if ((a==255 || b==255) && !ReadPod(e.code,e.pc*4+4,literal)) return false;
+                const auto compare=[&](UINT word,UINT limit,bool greater) {
+                    UINT bits=0;
+                    if (word>=106 || !e.state.Constant(limit,literal,bits)) return;
+                    if (greater) sccLimits.limits[0]={word,bits,false};
+                    else if (!bits) sccLimits.limits[0]={word,UINT_MAX,true};
+                    else if (bits==1 && sg[word].tag==RejectFlag) sccLimits=sg[word].limits;
+                };
+                if (head!=0xbf0a) compare(a,b,head==0xbf08);
+                if (head!=0xbf08 && !sccLimits.Known()) compare(b,a,head==0xbf0a);
+            }
+        }
         // DS uses LGKM, not the VM counter. Allow independent adjacent
         // reads, but do not publish any result ahead of its LGKM wait.
         if ((op&0xffff3f00)==0xbf8c0000) pendingLocal.reset();
@@ -97,6 +128,7 @@ struct MeshExports {
             if (kind>=54 && kind<=56) {
                 const UINT width=kind==54 ? 1u : 2u;
                 if (localWrites || pendingLocal[arg&255] || dest+width>256) return false;
+                group.Vector(dest,true,width);
                 for (UINT i=dest;i<dest+width;++i) {
                     if (pendingLocal[i] || e.state.pendingBuffer[i]) return false;
                     pendingLocal.set(i);
@@ -112,13 +144,27 @@ struct MeshExports {
             constexpr UINT widths[]{1,2,4,3};
             const UINT start=arg>>24, end=start+widths[(op>>18)&3];
             if (end>256) return false;
+            group.Vector(start,true,end-start);
             for (UINT i=start;i<end;++i) vg[i]={};
         } else if (family==0x3d) {
             const UINT k=(op>>18)&255, start=(op>>6)&127;
+            if (!ReadPod(e.code,e.pc*4+4,arg)) return false;
+            const UINT base=(op&63)*2;
+            bool varies=group.Varying(arg>>25);
+            for (UINT i=0;i<(k<8 ? 2u : 4u);++i) varies|=group.Varying(base+i);
+            group.Scalar(start,varies,1u<<(k&7));
             for (UINT i=0;i<(1u<<(k&7)) && start+i<128;++i) scalar(start+i);
         } else if (family==0x38 || family==0x3a || family==0x3c) {
             if (!ReadPod(e.code,e.pc*4+4,arg)) return false;
             const UINT start=(arg>>8)&255;
+            const UINT base=((arg>>16)&31)*4,addr=arg&255,kind=(op>>18)&255;
+            bool varies=family!=0x38 || (kind>3 && (kind<12 || kind>15)) ||
+                        group.Varying(arg>>24) || ((op&0x3000) && group.vector[addr]) ||
+                        ((op&0x3000)==0x3000 && (addr==255 || group.vector[addr+1]));
+            for (UINT i=0;i<4;++i) varies|=group.scalar[base+i];
+            constexpr UINT widths[]{1,2,4,3};
+            const UINT width=varies ? 4u : kind<4 ? kind+1 : widths[kind&3];
+            group.Vector(start,varies,width);
             for (UINT i=start;i<start+4 && i<256;++i) vg[i]={};
         } else if (op>>30==2 && (op>>23)<0x17e) {
             const auto left=a<128 ? sg[a] : Fact{}, right=b<128 ? sg[b] : Fact{};
@@ -135,6 +181,16 @@ struct MeshExports {
                 if (!ReadPod(e.code,e.pc*4+4,arg) || arg!=0x40018) return false;
                 result.tag=Wave;
                 uniform=false;
+            } else if ((op>>23)==0x10b && a==126 && b==128 && sccLimits.Known()) {
+                result.tag=RejectMask;
+                result.limits=sccLimits;
+            } else if ((op>>23)==0x111 && left.tag==RejectMask && right.tag==RejectMask) {
+                result.tag=RejectMask;
+                result.limits=left.limits.Intersect(right.limits);
+            } else if ((op>>23)==0x10e &&
+                       ((left.tag==RejectFlag && imm(b,bits)) ||
+                        (right.tag==RejectFlag && imm(a,bits))) && (bits&1)) {
+                result=left.tag==RejectFlag ? left : right;
             } else if ((op>>23)==0x10e && (imm(b,bits) || imm(a,bits))) {
                 result.tag=Masked;
                 result.upper=bits;
@@ -161,7 +217,9 @@ struct MeshExports {
             } else if ((op>>23)==0x113 && (a==193 || b==193))
                 result={Complement,UINT_MAX,UINT_MAX,a==193 ? b : a};
             scalar(dst,result);
-            if ((op>>23)==0x11f) {
+            const UINT tag=op>>23;
+            if (tag==0x11f || tag==0x10b || tag==0x10f || tag==0x111 || tag==0x113 ||
+                tag==0x115 || (tag==0x17d && (b==4 || b==0x24))) {
                 if (dst==127) return false;
                 scalar(dst+1);
             }
@@ -174,21 +232,57 @@ struct MeshExports {
             const UINT d=ext ? op&255 : (op>>17)&255;
             if ((op&0xfe01ff00)==0x7e000500) {
                 if (d>=106) return false;
-                if (a!=5 || e.state.v[5]) uniform=false;
-                scalar(d,(vg[a].tag==Selected || vg[a].tag==Positive) ? vg[a] : Fact{});
+                const bool launch=a==5 && !e.state.v[5];
+                if (!launch) uniform=false;
+                group.Scalar(d,!launch && group.vector[a]);
+                scalar(d,(vg[a].tag==Selected || vg[a].tag==Positive ||
+                          vg[a].tag==RejectFlag) ? vg[a] : Fact{});
+                // READFIRSTLANE is an identity if every lane of its
+                // guest wave agrees. Agreement across waves is a
+                // separate condition checked for the export domain.
+                if (whole && !launch && (!group.vector[a] || e.state.uniform[a]) && vg[a].tag==None)
+                    vg[a]={FirstWord,d};
             } else if (op>>25==62 || (family==0x35 && (op>>16)<0xd500)) {
                 // A comparison names the VGPR version at the compare,
                 // not a lane ID reconstructed later inside the branch.
                 const bool sdwa=!ext && (op&511)==249;
                 flow.laneCompare=!sdwa && vg[((ext ? arg : op)>>9)&255].tag==Lane;
+                if (whole && !ext && (op&511)>=256 && vg[a].tag==Lane &&
+                    vg[(op>>9)&255].tag==FirstWord) {
+                    flow.firstLaneCompare=true;
+                    flow.vectorPrefix=vg[(op>>9)&255].v;
+                }
                 uniform=false;
                 if (sdwa && !ReadPod(e.code,e.pc*4+4,arg)) return false;
                 // SDWA can redirect a predicate into an SGPR pair.
                 // Invalidate facts for both words before reusing a bound.
                 const UINT target=ext ? d : sdwa && (arg&0x8000) ? (arg>>8)&127 : 106;
-                if (target<128) scalar(target);
-                if (e.waveSize==64 && target<127) scalar(target+1);
+                const UINT kind=ext ? (op>>16)&255 : (op>>17)&255;
+                const bool varies=sdwa || (kind>=128 && (kind&32)) ||
+                    group.Varying((ext ? arg : op)&511) ||
+                    group.Varying(ext ? (arg>>9)&511 : 256+((op>>9)&255));
+                if (kind&16) group.divergent|=varies;
+                else {
+                    group.Scalar(target,varies,e.waveSize==64 ? 2u : 1u);
+                    if (target<128) scalar(target);
+                    if (e.waveSize==64 && target<127) scalar(target+1);
+                }
+            } else if (op>>16==0xd582) {
+                // A VOP3 READFIRSTLANE writes an SGPR, not VDST.
+                if (d>=106) return false;
+                uniform=false;
+                group.Scalar(d,group.Varying(arg&511));
+                scalar(d);
             } else {
+                const UINT kind=ext ? (op>>16)&1023 : 256+(op>>25);
+                if (family!=0x33 && ((kind>=0x128 && kind<=0x12a) ||
+                    kind==0x30f || kind==0x310 || kind==0x319)) {
+                    const UINT target=ext ? (op>>8)&127 : 106;
+                    group.Scalar(target,true,e.waveSize==64 ? 2u : 1u);
+                    scalar(target);
+                    if (e.waveSize==64 && target<127) scalar(target+1);
+                }
+                group.VectorOp(op,arg,d);
                 const UINT x=arg&511,y=(arg>>9)&511,z=(arg>>18)&511;
                 Fact result;
                 UINT bits=0;
@@ -203,6 +297,11 @@ struct MeshExports {
                     result.tag=Lane;
                 if ((op&0xffffff00)==0xd5010000 && !(arg>>27) && x<106 && y==129 && z<106)
                     result={Selected,x,UINT_MAX,z};
+                if ((op&0xffffff00)==0xd5010000 && !(arg>>27) && x==128 && y==129 &&
+                    z<106 && sg[z].tag==RejectMask) {
+                    result.tag=RejectFlag;
+                    result.limits=sg[z].limits;
+                }
                 if (!whole) result={};
                 if (flow.NullPath() && (op&0xfe01ffff)==0x7e007081) result.tag=Cull;
                 vg[d]=result;
@@ -245,9 +344,24 @@ struct MeshExports {
                 allocation=sg[124];
                 const auto& v=sg[allocation.v];
                 const auto& p=sg[allocation.p];
-                if (v.tag!=Positive || p.tag!=Positive || v.upper>maxVertices || v.upper>lanes ||
-                    p.upper>maxPrimitives || p.upper>lanes || !e.IsPredicate(allocation.mask))
+                const auto& reject=sg[allocation.mask];
+                if (!e.IsPredicate(allocation.mask)) return false;
+                const auto upper=[&](UINT reg,const Fact& value) {
+                    const UINT direct=value.tag==Positive ? value.upper : UINT_MAX;
+                    const UINT checked=reject.tag==RejectMask ? reject.limits.Upper(reg) : UINT_MAX;
+                    return (std::min)(direct,checked);
+                };
+                const UINT vMax=upper(allocation.v,v),pMax=upper(allocation.p,p);
+                if (vMax>maxVertices || vMax>lanes || pMax>maxPrimitives || pMax>lanes)
                     return false;
+                // Only group lane zero allocates. Its legal range says
+                // nothing about a different guest wave's EXP guards.
+                // For guarded bounds, either every output belongs to
+                // wave zero or both counts and the predicate must agree.
+                if (v.tag!=Positive || p.tag!=Positive || v.upper>vMax || p.upper>pMax)
+                    uniformExports=(vMax<=e.waveSize && pMax<=e.waveSize) ||
+                        (!group.scalar[allocation.v] && !group.scalar[allocation.p] &&
+                         !group.scalar[allocation.mask]);
                 broadcast=true;
             } else {
                 const auto& packed=sg[124];
@@ -325,7 +439,8 @@ struct MeshExports {
         }
         const bool prim=slot==20;
         if (broadcast) {
-            if (!nullPrim || allocation.tag!=Counts || flow.Filter()!=allocation.mask) return false;
+            if (!uniformExports || !nullPrim || allocation.tag!=Counts ||
+                flow.Filter()!=allocation.mask) return false;
             const UINT count=prim ? allocation.p : allocation.v;
             if (!flow.Prefix(flow.exec.lane,count)) {
                 // An immediate compare covers an SGPR count only when

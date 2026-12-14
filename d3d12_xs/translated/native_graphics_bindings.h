@@ -150,7 +150,11 @@ inline bool GraphicsBindings(compute_detail::rdna::Emitter& emitter, Bytes psv, 
             // the root SRV. The PSO also checks the complete guest root.
             if (rootSrv && kind==2 && bank==translated_shader_cache::kNativeRootBoundSpace &&
                 lo<=slot && slot<=hi) return false;
-            if (reg!=lo || lo!=hi || flags) continue;
+            if (reg!=lo || lo!=hi) continue;
+            // PSV UsedByAtomic64 is valid only on a typed 2D UAV here.
+            // DeclareImage also requires a wide atomic on this same view.
+            if (flags && !(flags==1 && type==0x303 && words==8 && step==4 && kind==6 && shape==2))
+                continue;
             if (sampler && kind==1 && shape==14) {
                 // The same register in multiple spaces is ambiguous
                 // here. The uniqueness check below applies to it too.
@@ -161,25 +165,29 @@ inline bool GraphicsBindings(compute_detail::rdna::Emitter& emitter, Bytes psv, 
                 view.stride=step;
             } else if (type==0x302 && words==4 && !step && kind==2 && shape==13) {
                 view.kind=Kind::Constants;
-            } else if (type==0x300 && words==4 && step==4 && kind==3 && shape==10) {
-                // PSV has no numeric class. As in compute, UseView must
-                // resolve every use to the same typed or RAW handle.
-                view.kind=Kind::DwordSrv;
+            } else if (words==4 && step==4 && shape==10 &&
+                       ((type==0x300 && kind==3) || (type==0x303 && kind==6))) {
+                // The low FSSM byte identifies the resource class and
+                // the next byte the root type. A table UAV (0x303)
+                // needs a UAV reflection even if tN and uN coincide.
+                view.kind=kind==6 ? Kind::UintUav : Kind::DwordSrv;
                 view.stride=step;
-            } else if (type==0x300 && words==4 && ((step==1 && kind==4 && shape==11) ||
-                       (step && !(step&3) && step<=D3D12_REQ_MULTI_ELEMENT_STRUCTURE_SIZE_IN_BYTES &&
-                        kind==5 && shape==12))) {
+            } else if (words==4 &&
+                       ((step==1 && shape==11 && ((type==0x300 && kind==4) || (type==0x303 && kind==7))) ||
+                        (step && !(step&3) && step<=D3D12_REQ_MULTI_ELEMENT_STRUCTURE_SIZE_IN_BYTES &&
+                         shape==12 && ((type==0x300 && kind==5) || (type==0x303 && kind==8))))) {
                 // A DWORD stride need not be a multiple of the RAW base
                 // alignment. Keep the guest stride for VMEM. The exact
                 // RAW view, including its start, is checked at draw time.
-                view.kind=Kind::Structured;
+                view.kind=type==0x303 ? Kind::BufferUav : Kind::Structured;
                 view.stride=step;
-            } else if (type==0x300 && words==8 && step==4 && kind==3) {
+            } else if (words==8 && step==4 && ((type==0x300 && kind==3) || (type==0x303 && kind==6))) {
                 // The shape table is shared with MIMG, including array
                 // and volume distinctions. No typed-to-raw alias here.
                 for (const auto& image : compute_detail::imageShapes)
-                    if (image.psv==shape) view.kind=image.srv;
+                    if (image.psv==shape) view.kind=kind==6 ? image.uav : image.srv;
                 if (view.kind==Kind::None) return false;
+                view.atomic64=flags==1;
             } else continue;
             if (match!=UINT_MAX || consumed[j]) return false;
             match=j;
@@ -282,19 +290,28 @@ inline bool FinishGraphicsBindings(compute_detail::rdna::Emitter& emitter,
 {
     using compute_detail::rdna::Kind;
     using std::to_string;
-    const auto& resources=emitter.out;
+    auto& resources=emitter.out;
     std::string measurements;
     if (resources.views.size()!=signature.registers.size() || !FinishStaticSamplers(resources,source,signature))
         return false;
     for (size_t id=0;id<resources.views.size();++id) {
-        const auto& view=resources.views[id];
+        auto& view=resources.views[id];
         const auto [reg,space]=signature.registers[id];
+        const auto name="r"+to_string(id);
+        char prefix='t';
+        bool imageUav=false;
         switch (view.kind) {
-        case Kind::Constants: source+="ConstantBuffer<Constants> "; break;
+        case Kind::Constants: prefix='b'; source+="ConstantBuffer<Constants> "; break;
         case Kind::RootSrv:
         case Kind::Structured: source+="ByteAddressBuffer "; break;
+        case Kind::BufferUav: prefix='u'; source+="RWByteAddressBuffer "; break;
+        case Kind::UintUav:
         case Kind::UintSrv:
             if (view.floatChannels>4) return false;
+            if (view.kind==Kind::UintUav) {
+                prefix='u';
+                source+="RW";
+            }
             if (!view.floatChannels) source+="Buffer<uint> ";
             else {
                 source+="Buffer<float";
@@ -302,18 +319,40 @@ inline bool FinishGraphicsBindings(compute_detail::rdna::Emitter& emitter,
                 source+="> ";
             }
             break;
-        case Kind::Texture1D: source+="Texture1D<float4> "; break;
-        case Kind::Texture2D: source+="Texture2D<float4> "; break;
-        case Kind::Texture3D: source+="Texture3D<float4> "; break;
-        case Kind::TextureCube: source+="TextureCube<float4> "; break;
-        case Kind::Texture2DArray: source+="Texture2DArray<float4> "; break;
-        default: return false; // Includes a DWORD SRV with no proven access.
+        default: {
+            const auto& shapes=compute_detail::imageShapes;
+            const auto shape=std::find_if(shapes.begin(),shapes.end(),[&](const auto& entry) {
+                return view.kind==entry.srv || view.kind==entry.uav;
+            });
+            if (view.kind==Kind::None || shape==shapes.end()) return false;
+            imageUav=view.kind==shape->uav;
+            if (imageUav) {
+                prefix='u';
+                source+="RW";
+            }
+            source+=shape->texture;
+            source+=view.atomic64 ? "<uint64_t> " : view.scalarUintUav ? "<uint> " :
+                view.uint4 ? "<uint4> " : "<float4> ";
+            break;
         }
-        source+="r"+to_string(id)+":register("+(view.kind==Kind::Constants ? "b" : "t")+
-                to_string(reg)+",space"+to_string(space)+");\n";
+        }
+        source+=name+":register("+prefix+to_string(reg)+",space"+to_string(space)+");\n";
+        // The original graphics root has no compute view-mask constants.
+        // Publish one exact type and require the same live view at Close.
+        if (prefix=='u') view.alternateUav=false;
+        if (view.kind==Kind::UintUav && !view.floatChannels && view.bytes==4) {
+            // A non-indexed FORMAT store uses element zero. Keep the same
+            // bounds guard as the dynamic path, without a RAW alias.
+            source+="void writeView"+to_string(id)+"(uint x){uint n;"+name+
+                    ".GetDimensions(n);if(n!=0u)"+name+"[0u]=x;}\n";
+        }
         if (view.kind==Kind::Structured) emitter.DeclareRecordCount(UINT(id),measurements);
-        else if (emitter.measured[id] && !emitter.DeclareImage(UINT(id),{},measurements)) return false;
+        else if ((imageUav || emitter.measured[id]) && !emitter.DeclareImage(UINT(id),name,measurements))
+            return false;
     }
+    // DeclareImage emits read/write helpers referencing the global uN
+    // declarations above, before main and outside guest control flow.
+    source+=resources.source;
     // Read each measured SRV once per invocation, before any guest
     // control flow. DimensionWord refers to the same view-relative data.
     if (!measurements.empty()) emitter.body.insert(0,measurements);

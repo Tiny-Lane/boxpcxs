@@ -83,24 +83,33 @@ bool Emitter::DeclareImage(UINT index, const std::string& handle, std::string& d
     const bool srv=type==shape->srv;
     const std::string texture=shape->texture;
     const std::string position=shape->coords==1 ? "uint" : "uint"+to_string(shape->coords);
-    const auto primary=(srv ? "" : "RW")+texture+(view.uint4 ? "<uint4>" : "<float4>");
+    if (view.scalarUintUav && (type!=Kind::Surface || view.uint4 || view.alternateUav ||
+        wideReads[index] || halfAccess[index] || imageWrites[index])) return false;
+    // No ordinary load/store or DWORD atomic accepts a flagged view.
+    // Thus a write here proves actual 64-bit use, even if the descriptor
+    // was previously accessed by a scalar dimension query.
+    if (view.atomic64 && (!graphicsStage || type!=Kind::Surface || view.uint4 || view.scalarUintUav ||
+        view.alternateUav || imageReads[index] || !imageWrites[index])) return false;
+    const auto primary=(srv ? "" : "RW")+texture+
+        (view.atomic64 ? "<uint64_t>" : view.scalarUintUav ? "<uint>" : view.uint4 ? "<uint4>" : "<float4>");
     const auto select="[branch]if((viewMask"+to_string(index/32)+"&"+Bits(1u<<(index%32))+")!=0u)";
     const auto access=[&](const std::string& main, const std::string& scalar) {
+        if (view.scalarUintUav) return primary+" t="+handle+";"+scalar;
         const auto normal=primary+" t="+handle+";"+main;
         if (!view.alternateUav) return normal;
         // Never instantiate an incompatible descriptor on the other arm.
         return select+"{RW"+texture+"<uint> t="+handle+";"+scalar+"}else{"+normal+"}";
     };
-    // Graphics SRVs already have a global register declaration. Only
-    // compute constructs a local typed handle from the descriptor heap.
-    if (srv && !graphicsStage) declarations+=primary+" r"+id+"="+handle+";\n";
+    // Graphics resources already have a global register declaration.
+    // Compute also needs a typed lvalue for Interlocked operations.
+    if ((srv || view.scalarUintUav) && !graphicsStage) declarations+=primary+" r"+id+"="+handle+";\n";
     if (imageReads[index]) {
         // Scalar UINT is selected only for an X-only read, so the other
         // three words are unreachable in the consuming DMASK.
         out.source+="uint4 readView"+id+"("+position+" p){"+
             access("return asuint(t.Load(p));","return uint4(t.Load(p),0u,0u,0u);")+"}\n";
     }
-    if (imageWrites[index]) {
+    if (imageWrites[index] && !view.atomic64) {
         out.source+="void writeView"+id+"("+position+" p,uint4 x){"+
             access(view.uint4 ? "t[p]=x;" : "t[p]=asfloat(x);","t[p]=x.x;")+"}\n";
     }
@@ -526,6 +535,67 @@ std::string Emitter::SwizzleMask(UINT mask)
     return channels;
 }
 
+// Match LARP's image_atomic rules. CMPSWAP uses two input words for a
+// single DWORD. The same DMASK on a binary operation means a 64-bit
+// texel, which cannot be implemented through an R32_UINT binding.
+static bool AtomicSurface(Emitter& e, UINT op, UINT arg, const ImageAddress& address)
+{
+    const UINT data=(arg>>8)&255, base=((arg>>16)&31)*4;
+    const bool returns=(op&0x2000u)!=0;
+    const UINT encoding=op&~0x2002u; // Only GLC and one NSA word may vary.
+    std::string_view method;
+    switch (encoding) {
+    case 0xf03c1108: method="InterlockedExchange"; break;
+    case 0xf0401308: method="InterlockedCompareExchange"; break;
+    case 0xf0441108:
+    case 0xf0481108: method="InterlockedAdd"; break;
+    case 0xf0541108: method="InterlockedMin"; break;
+    case 0xf05c1108:
+    case 0xf05c1308: method="InterlockedMax"; break;
+    case 0xf0601108: method="InterlockedAnd"; break;
+    case 0xf0641108: method="InterlockedOr"; break;
+    case 0xf0681108: method="InterlockedXor"; break;
+    default: return false;
+    }
+    const bool compare=encoding==0xf0401308;
+    const bool wide=encoding==0xf05c1308;
+    UINT index=0;
+    if ((arg&0xffe00000u) || ((compare || wide) && data==255) || !address.Valid(2) ||
+        !e.Descriptor(base,8,Kind::Surface,index)) return false;
+    auto& view=e.out.views[index];
+    if (view.atomic64!=wide || view.uint4 || e.wideReads[index] || e.halfAccess[index]) return false;
+    if (wide) {
+        if (!e.graphicsStage || view.scalarUintUav || e.imageReads[index]) return false;
+        e.imageWrites.set(index);
+    } else {
+        if (e.imageWrites[index]) return false;
+        view.scalarUintUav=true;
+    }
+    view.alternateUav=false;
+
+    // Read the complete address and replacement before publishing the
+    // old value. The guest may reuse VDATA as one of the coordinates.
+    const auto x=e.Read(address.Source(0),0), y=e.Read(address.Source(1),0);
+    auto value=e.Read(256+data,0);
+    if (compare) value=e.Read(257+data,0)+","+value;
+    // Little-endian VGPR pair. One typed 64-bit interlock preserves
+    // ordering between contenders even when their high words differ.
+    if (wide) value="(uint64_t("+value+")|(uint64_t("+e.Read(257+data,0)+")<<32u))";
+    if (encoding==0xf0481108) value="(0u-"+value+")";
+    if (!e.valid) return false;
+    const auto resource="r"+to_string(index), old="old"+to_string(e.temp++);
+    const bool needOld=returns || compare || encoding==0xf03c1108;
+    if (needOld) e.body+=(wide ? "uint64_t " : "uint ")+old+"=0u;\n";
+    if (e.masked) e.body+="if(active)";
+    e.body+="{uint2 pos=uint2("+x+","+y+");uint w,h;"+resource+".GetDimensions(w,h);"
+        "if(pos.x<w&&pos.y<h) "+std::string(method)+"("+resource+"[pos],"+value+
+        (needOld ? ","+old : "")+");}\n";
+    if (returns && wide) e.PublishLoad(data,2,"uint2(uint("+old+"),uint("+old+">>32u))",true);
+    else if (returns) e.PublishLoad(data,1,old,true);
+    e.hasStore=true;
+    return e.valid;
+}
+
 bool Emitter::Image(UINT op)
 {
     const UINT arg = Next(), data = (arg>>8)&255, addr = arg&255, base = ((arg>>16)&31)*4;
@@ -557,7 +627,8 @@ bool Emitter::Image(UINT op)
             !address.Valid(packed ? 1u : shape->coords+mip)) return false;
         if (!srv) {
             auto& view=out.views[index];
-            if (d16 && view.uint4) return false;
+            if (view.atomic64 || (d16 && view.uint4) || (view.scalarUintUav && (d16 || mask!=1)))
+                return false;
             imageReads.set(index);
             if (mask!=1) wideReads.set(index);
             if (d16) halfAccess.set(index);
@@ -577,6 +648,8 @@ bool Emitter::Image(UINT op)
         PublishImage(*this,data,mask,d16,name);
         return valid;
     }
+    const UINT opcode=(op>>18)&127;
+    if (opcode>=0x0f && opcode<=0x1f) return AtomicSurface(*this,op,arg,address);
     const Kind target=shape->uav;
     if ((op&~0x3au)!=0xf0201f00 || (arg&0x3fe00000) || data>(d16 ? 254u : 252u) ||
         !address.Valid(packed ? 1u : shape->coords)) return false;
@@ -611,6 +684,7 @@ bool Emitter::Image(UINT op)
         if (!UseView(i,target)) return false;
         --remaining;
         auto& view=out.views[i];
+        if (view.scalarUintUav || view.atomic64) return false;
         imageWrites.set(i);
         if (d16) halfAccess.set(i);
         view.uint4=view.uint4 || integer;

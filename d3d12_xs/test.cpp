@@ -1512,6 +1512,7 @@ bool TestScarlettPipelineStream(void* device, const FARPROC* vtable, ID3DBlob* r
         const auto positionPS=NativeGraphicsShader(false,false,false,1,NativeLinkCase::PositionOnly);
         for (auto mode:{MeshCase::Static,MeshCase::Dynamic,MeshCase::Duplicate,MeshCase::NoM0,
                        MeshCase::NoIndices,MeshCase::NoPosition,MeshCase::NullOnly,MeshCase::Unbounded,
+                       MeshCase::GuardedCounts,MeshCase::LooseCounts,MeshCase::VaryingCounts,
                        MeshCase::PositionOnlyPS}) {
             const bool gradient=mode==MeshCase::PositionOnlyPS;
             const D3D12_SHADER_BYTECODE selected=gradient ?
@@ -1525,7 +1526,8 @@ bool TestScarlettPipelineStream(void* device, const FARPROC* vtable, ID3DBlob* r
                 packed.insert(packed.end(),meshBytes.begin()+begin,meshBytes.begin()+end);
             const D3D12_PIPELINE_STATE_STREAM_DESC meshStream{packed.size(),packed.data()};
             const auto status=create(device,&meshStream,IID_PPV_ARGS(&pipeline));
-            const bool valid=mode==MeshCase::Static || mode==MeshCase::Dynamic || gradient;
+            const bool valid=mode==MeshCase::Static || mode==MeshCase::Dynamic ||
+                             mode==MeshCase::GuardedCounts || gradient;
             if (valid ? (FAILED(status) || !pipeline || !CheckNativeColor(pipeline.Get(),root.Get(),
                            gradient ? 0u : 0xff00ff00u,NativeLinkCase::Single,device,true)) :
                         (status!=DXGI_ERROR_UNSUPPORTED || pipeline)) {

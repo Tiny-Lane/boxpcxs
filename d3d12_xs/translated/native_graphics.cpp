@@ -23,7 +23,7 @@ using std::to_string;
 struct PixelExports {
     UINT slots=0, targets=0, depthKind=0;
     std::array<UINT,8> widths{}, masks{}, types{};
-    bool depth=false;
+    bool depth=false, coverageOnly=false, coverageExport=false;
 
     bool Prepare(Program& program, Bytes container)
     {
@@ -32,6 +32,9 @@ struct PixelExports {
         if (!ReadPod(io,0x13c,mask) || !ReadPod(io,0x138,db) ||
             !ReadPod(io,0x148,words) || words>10) return false;
         if (db&1) depthKind=65;
+        // With no color/depth outputs a kill-only PS can still affect
+        // coverage. Only KILL_ENABLE and the Z_ORDER field are modeled.
+        coverageOnly=!mask && (db&~0x30u)==0x40u;
         std::array<UINT,8> starts{};
         for (UINT i=0;i<8;++i) {
             masks[i]=(mask>>(4*i))&15;
@@ -78,7 +81,7 @@ struct PixelExports {
     {
         // Some compilers emit dense physical slots even for a sparse
         // logical signature. Decide once over all exports, never per slot.
-        if (!slots && !depth) return false;
+        if (!slots && !depth && !coverageExport) return false;
         if (depth!=bool(depthKind)) return false;
         if (slots!=targets && slots!=(1u<<std::popcount(targets))-1) return false;
         UINT remaining=slots;
@@ -107,9 +110,8 @@ struct PixelExports {
     }
 };
 
-// Graphics can share register ALU, descriptor SMEM and load operations.
-// Compute-only lane numbering, group barriers, EXEC control flow and stores
-// require different stage contracts and must never enter this straight line.
+// Share register ALU and memory decoding across stages. Pixel UAV writes
+// require covered EXEC. Stage-specific flow owns votes and group barriers.
 bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps)
 {
     const UINT family=op>>26;
@@ -207,7 +209,7 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps)
         }
         if (ps->join && (op>>17)==(0xbf86u>>1)) return ps->GuardDiscard(e,op);
         if ((op>>16)==0xbf82 || (op>>18)==(0xbf84u>>2))
-            return !ps->outstanding.any() && ps->flow.Branch(e,op,ps->Live());
+            return ps->localSave==UINT_MAX && !ps->outstanding.any() && ps->flow.Branch(e,op,ps->Live());
         // The latch checks the identity of every incoming SGPR. Keep
         // EXEC and the rasterizer's helper scope stable across this flow.
         if (!ps->flow.loops.empty() && family!=0x38 && family!=0x3c && family!=0x3d &&
@@ -221,6 +223,15 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps)
             }
             if (ps->LoadParameter(e,src))
                 return dst<106 && !e.state.pendingScalar[dst] && e.Instruction(op);
+            // EXECZ skips scalar MOVs too. Numeric literals may feed
+            // this arm, but cannot establish an identity past the join.
+            UINT bits=0;
+            if (ps->join && dst<106 && !e.state.pendingScalar[dst] &&
+                ps->saved[wide ? dst&~1u : dst]==PixelExecution::Scope::Unknown &&
+                (src==255 || InlineBits(src,bits))) {
+                ps->temporaryScalars.set(dst);
+                return e.Instruction(op);
+            }
             // A scalar write to NULL only consumes its source (and literal).
             if (dst==125) return (!e.masked || ps->Live()) && e.Instruction(op);
         }
@@ -228,10 +239,11 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps)
         // Uniform branches do not split a quad. Require retirement
         // before the branch joins and keep loop latches free of DS.
         if ((op>>16)==0xd8d4) return ps->flow.loops.empty() && ps->Swizzle(e,op);
-        if ((op>>16)==0xbf88) return allowScopeChange && ps->BranchEmpty(e,op);
+        if ((op>>16)==0xbf88) return (allowScopeChange || ps->localSave!=UINT_MAX) && ps->BranchEmpty(e,op);
+        if ((op>>8)==(wide ? 0x8afe7eu : 0x8a7e7eu)) return ps->Complement(e,op);
         if ((op>>23)==(wide ? 0x115u : 0x114u)) return allowScopeChange && ps->Exclude(e,op);
         if ((op&0xff80ff00)==(wide ? 0xbe800400u : 0xbe800300u) &&
-            ((op&255)==126 || ((op>>16)&127)==126)) return allowScopeChange && ps->Move(e,op);
+            ((op&255)==126 || ((op>>16)&127)==126)) return ps->Move(e,op);
         if (op==(wide ? 0xbefe0a7eu : 0xbefe097eu)) return allowScopeChange && ps->Expand(e);
         if ((op>>16)==(wide ? 0x87feu : 0x877eu)) return allowScopeChange && ps->Intersect(e,op);
         if ((op>>16)==0xbf8c && ps->outstanding.any()) ps->Wait(e,op);
@@ -255,7 +267,8 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps)
         ((op&0xff80ff00)==0xbe800300 && ((op>>16)&127)<106 && (op&255)!=126) ||
         (op&0xff80ff00)==0xbe800700 || (op>>23)==0x16f || (op>>23)==0x170 || (op>>23)==0x175 ||
         (op>>23)==0x160)
-        return e.Instruction(op) && !e.hasStore;
+        return e.Instruction(op) && (!ps || !e.hasStore ||
+            (ps->scope==PixelExecution::Scope::Covered && !e.masked && !ps->join && !ps->nullPath));
     return false;
 }
 
@@ -352,6 +365,16 @@ bool Lower(Program& program, Stage stage, Bytes container, Bytes psv, std::strin
             const UINT width=std::popcount(mask);
             if (!e.valid || (op&0x400) || !execution.Export(e,op)) return false;
             if (execution.nullPath) continue;
+            if (pixel && op==0xf8001890) {
+                // LARP's Target::Null carries no data. The live edge's
+                // discard is the complete observable result. Check both
+                // the declared outputs and the terminal instruction.
+                UINT end=0;
+                if (!outputs.coverageOnly || outputs.coverageExport || !execution.discarded ||
+                    extra || !ReadPod(e.code,e.pc*4,end) || end!=0xbf810000) return false;
+                outputs.coverageExport=true;
+                continue;
+            }
             if (!width || mask!=(1u<<width)-1) return false;
             if (vertex && (slot==13 || slot>=32)) {
                 if (slot==32 && mask==15 && !link.rows && !dummy) {
@@ -410,6 +433,10 @@ bool Lower(Program& program, Stage stage, Bytes container, Bytes psv, std::strin
                 !m0 || !link.Interpolate(e,op,partial)) return false;
             continue;
         }
+        // Inspect each pixel write in its own EXEC scope. A prior covered
+        // write must not turn a later quad load into a side effect. Mesh
+        // keeps the cumulative bit for its group-barrier validation.
+        if (pixel) e.hasStore=false;
         if (!link.AllowsRounding(op) || !RegisterInstruction(e,op,pixel ? &execution : nullptr)) return false;
         if (!e.valid) return false;
         // P1 values are deliberately absent from the definite-assignment
@@ -418,21 +445,21 @@ bool Lower(Program& program, Stage stage, Bytes container, Bytes psv, std::strin
     }
     if (!ended || execution.flow.Open() || waveFlow.Open() || e.accessed.count()!=resources.views.size() ||
         partialPair()) return false;
-    if (!resources.directSamplerSlots.empty()) {
+    // Validate the capabilities actually required by the lowered operations.
+    // A typed 64-bit atomic requires both Int64Ops and AtomicInt64OnTypedResource.
+    const bool directResources=resources.directBufferRead || resources.directTextureRead;
+    UINT required=(!resources.directSamplerSlots.empty() ? 0x04000000u : 0u) |
+                  (directResources ? 0x02000000u : 0u);
+    for (const auto& view:resources.views) if (view.atomic64) required|=0x00408000u;
+    if (required) {
         Bytes sfi;
         UINT features=0;
-        // Heap sampler visibility is a root flag for all graphics stages.
-        // The sampled slots still require validation at command recording.
         if (!translated_shader_cache::detail::FindDxbcChunk(container,"SFI0",sfi) ||
-            !ReadPod(sfi,0,features) || !(features&0x04000000u)) return false;
+            !ReadPod(sfi,0,features) || (features&required)!=required) return false;
     }
     // Heap bases can be carried by shared stage prologues. A direct
     // resource access additionally needs a validated runtime heap lease.
-    if (resources.directBufferRead || resources.directTextureRead) {
-        Bytes sfi;
-        UINT features=0;
-        if (!translated_shader_cache::detail::FindDxbcChunk(container,"SFI0",sfi) ||
-            !ReadPod(sfi,0,features) || !(features&0x02000000u)) return false;
+    if (directResources) {
         signature.directBufferRead=resources.directBufferRead;
         signature.directTextureRead=resources.directTextureRead;
         compute_detail::rdna::AppendHeapHelpers(resources,source,translated_shader_cache::kNativeRootBoundSpace);
@@ -525,8 +552,11 @@ try {
     GraphicsSignature io{};
     const bool supported = SUCCEEDED(hr) && Lower(program,stage,container,chunks.psv0Chunk,source,rows,io);
     // Cache deterministic rejections, never compiler or allocation failures.
-    if (supported && FAILED(Compile(std::move(source), stage,
-        !io.layout.samplers.empty() || io.directBufferRead || io.directTextureRead, code))) return false;
+    // Typed 64-bit texture atomics need SM 6.6 even on an ordinary
+    // descriptor table. Keep root heap flags independent of the target.
+    const bool needs66=!io.layout.samplers.empty() || io.directBufferRead || io.directTextureRead ||
+        std::any_of(io.layout.views.begin(),io.layout.views.end(),[](const auto& v){return v.atomic64;});
+    if (supported && FAILED(Compile(std::move(source), stage, needs66, code))) return false;
     if (bytes.size() + (code ? code->size() : 0) <= 8192) {
         Entry candidate{stage, std::string(bytes), code, rows, io};
         const std::lock_guard lock(bucket.mutex);

@@ -10,7 +10,8 @@ namespace pc_compat::test_fixtures {
 
 // Four group lanes, three vertices, one triangle. The spare lane must
 // never index either output. A count past the record's limit is malformed.
-enum class MeshCase { Static, Dynamic, Duplicate, NoM0, NoIndices, NoPosition, NullOnly, Unbounded, PositionOnlyPS };
+enum class MeshCase { Static, Dynamic, Duplicate, NoM0, NoIndices, NoPosition, NullOnly, Unbounded,
+                      PositionOnlyPS, GuardedCounts, LooseCounts, VaryingCounts };
 inline std::vector<uint8_t> NativeMeshShader(bool overflow=false, MeshCase mode=MeshCase::Static)
 {
     constexpr UINT record=112, code=record+84+0x45c;
@@ -40,6 +41,49 @@ inline std::vector<uint8_t> NativeMeshShader(bool overflow=false, MeshCase mode=
         ops.insert(ops.end()-3,{0x7e000501,0x7e020500,0x06161600,0x06161601});
         ops.insert(ops.end()-1,{0xf800020f,0x0b0a0001});
     }
+    const bool guarded=mode==MeshCase::GuardedCounts || mode==MeshCase::LooseCounts ||
+                       mode==MeshCase::VaryingCounts;
+    if (guarded) {
+        // Two guest waves. Read the group base into s0, form the group
+        // lane in v12, and broadcast the candidate counts into s16/17.
+        // Changing the input to v12 makes lane 64 disagree with lane 0.
+        std::vector<UINT> program{
+            0xbefe04c1,0x7e000505,0x9381ff03,0x00040018,
+            0xd7650000,0x000100c1,0xd7660000,0x000200c1,0xd746000c,0x04010c01,
+            0x7e0c0200,mode==MeshCase::VaryingCounts ? 0x4a0e1883u : 0x4a0e0c83u,
+            0x4a100c81,0x7e200507,0x7e220508,
+            0x7e0802ff,(1u<<10)|(2u<<20),0xbe92047e,0x7da20f0c
+        };
+        // Only the vertex prefix produces the position. Reuse the
+        // existing full-screen triangle instructions and recompute the
+        // branch extent from that shared body.
+        const auto first=ops.begin()+7,last=ops.end()-7;
+        program.push_back(0xbf880000u|static_cast<UINT>(last-first));
+        program.insert(program.end(),first,last);
+        program.insert(program.end(),{
+            0xbefe0412,
+            // Reject v==0 || v>3 || p==0 || p>1. A bound of 4 must
+            // fail statically even though dispatch group zero produces 3.
+            0xbf068010,0x8582807e,
+            mode==MeshCase::LooseCounts ? 0xbf088410u : 0xbf088310u,
+            0x8584807e,0x88820402,0xbf068011,0x8584807e,0x88820402,
+            0xbf088111,0x8584807e,0x88820402,
+            // Materialize the predicate as a bit and re-select 1/1 on
+            // rejection. The allocating group lane sends the packed M0.
+            0xd501000d,0x00090280,0x7e1c050d,0x870e810e,0xbf06810e,0x8582807e,
+            0xd5010006,0x00090210,0xd5010007,0x00090211,0x8984c102,
+            0x7e0c0506,0x7e0e0507,0xbe80047e,0x7da41880,0xbf88000d,
+            0x8f078c07,0x8aea027e,0x88060607,0xbefc0306,0xbf900009,
+            0xbf8c0000,0xbf870006,0xbf8a0000,0x7e0e7081,0xf80008c0,0,0xf8000941,7,
+            0xbf8cff0f,0xbefe0400,0xbf8a0000,
+            // Normal exports use the complement of the same rejection
+            // predicate and the original primitive/vertex count words.
+            0x7d881811,0x8780046a,0xbe862400,0xbf880002,0xf8000941,4,
+            0xbf8cff0f,0xbefe0406,0x7d881810,0x8780046a,0xbe802400,0xbf880002,
+            0xf80008cf,0x0b0a0908,0xbf810000
+        });
+        ops.swap(program);
+    }
     const UINT length=static_cast<UINT>(ops.size()*4);
     std::vector<UINT> raw((16+code+length)/4);
     raw[0]=0x4d535346; raw[1]=0x101; raw[2]=code+length;
@@ -50,7 +94,7 @@ inline std::vector<uint8_t> NativeMeshShader(bool overflow=false, MeshCase mode=
     auto* r=p+record/4;
     r[0]=code; r[2]=length; r[20]=12;
     auto* io=r+21;
-    io[0x448/4]=4u|(3u<<16);
+    io[0x448/4]=(guarded ? 128u : 4u)|(3u<<16);
     io[0x44c/4]=1u|(2u<<24);
     if (mode==MeshCase::PositionOnlyPS) {
         io[0x188/4]=1;
@@ -66,8 +110,9 @@ enum class NativeLinkCase {
     PixelPosition, InvalidFlatSource, OverlappingPatch, SparseTargets, Quad, MissingQuadWait,
     Discard32, Discard64, InvalidEmptyPath, IndexedCbv, MissingCbvWait,
     RootSampler, MisalignedSampler, IndexedStructured, VaryingFirstLane, InvalidStride,
+    PixelCounter, WrongCounterRoot, QuadCounter, ImageCounter, ImageMax64, MissingAtomic64Flag, MissingAtomic64Sfi,
     TypedHeap, HeapMissingFlag, HeapMissingFeature, HeapMetadataConflict,
-    HeapPendingDescriptor, HeapPendingBias, HeapVaryingBias,
+    HeapPendingDescriptor, HeapPendingBias, HeapVaryingBias, HeapVaryingBackEdge, HeapIncompleteJoin,
     Loop32, Loop64, VaryingLatch, BadBackEdge, MaskedImage, PendingImage,
     RootSrvStatic, RootSrvOffen, RootSrvWrongSpace, RootSrvWrongRegister, RootSrvBadStride,
     RootSrvMissingScalarWait, RootSrvMissingVectorWait,
@@ -104,7 +149,8 @@ inline bool UsesVertexTypedHeap(NativeLinkCase link)
     using Case=NativeLinkCase;
     return link==Case::TypedHeap || link==Case::HeapMissingFlag || link==Case::HeapMissingFeature ||
            link==Case::HeapMetadataConflict || link==Case::HeapPendingDescriptor ||
-           link==Case::HeapPendingBias || link==Case::HeapVaryingBias;
+           link==Case::HeapPendingBias || link==Case::HeapVaryingBias ||
+           link==Case::HeapVaryingBackEdge || link==Case::HeapIncompleteJoin;
 }
 
 inline bool UsesPixelSampler(NativeLinkCase link)
@@ -177,10 +223,24 @@ inline std::vector<uint8_t> NativeGraphicsShader(bool vertex, bool green, bool c
             vs={0xbe890380,0xf4080004,0xfa000000,0xbf8cc07f,
                 0xf4200100,0xfa000000,0xbf8cc07f,mov(6,4)};
         }
-        // READFIRSTLANE must prove a uniform bias. Fetch the packed
-        // position at bias + vertex ID, overwriting the index VGPR.
-        vs.insert(vs.end(),{link==Case::VaryingFirstLane ? 0x7e0a0500u : 0x7e0a0506u,
-            0x4a0c0005,typedHeap ? 0xe0002000u : 0xe0302000u,0x80000606,0xbf8c3f70,
+        vs.push_back(link==Case::VaryingFirstLane ? 0x7e0a0500u : 0x7e0a0506u);
+        if (link==Case::TypedHeap || link==Case::HeapVaryingBackEdge || link==Case::HeapIncompleteJoin) {
+            // The two live slots drive two and five trips respectively.
+            // s4 counts the trips, while s7 reads the previous v6 on every
+            // trip. Using vertex ID as the increment instead of one breaks
+            // READFIRSTLANE's uniformity proof only at the back edge.
+            vs.insert(vs.end(),{0xbe840380,mov(6,128),
+                0x7e0e0506,0x81048104,link==Case::HeapVaryingBackEdge ? 0x4a0c0d00u : 0x4a0c0c81u,
+                0xbf090504,0xbf84fffb});
+            // Crossing SCC edges select s7*2 for the short loop, s7+1
+            // for the long loop. Omitting s12 on one arm must invalidate
+            // the common index even when the other arm defines it.
+            vs.insert(vs.end(),{0xbf0a8305,0xbf850004,0xbf088405,0xbf850004,
+                0xbe8c0380,0xbf820003,link==Case::HeapIncompleteJoin ? 0x8f0d8107u : 0x8f0c8107u,
+                0xbf820001,0x810c8107,0xbe85030c});
+        }
+        // Fetch the packed position at the reconstructed bias + vertex ID.
+        vs.insert(vs.end(),{0x4a0c0005,typedHeap ? 0xe0002000u : 0xe0302000u,0x80000606,0xbf8c3f70,
             0x7e020cf9,0x00044606,0x7e000cf9,0x00054606,
             0xd54b0008,fma(1,244,243),0xd54b0009,fma(0,245,242),
             mov(10,128),mov(11,242),0xf80008cf,0x0b0a0908,0xbf810000});
@@ -384,16 +444,36 @@ inline std::vector<uint8_t> NativeGraphicsShader(bool vertex, bool green, bool c
                 0xd5690010,0x00022086,0x7d842910,0x02080880,0x020a0a80});
         }
     }
-    if (!vertex && link==Case::PositionOnly) {
+    const bool max64=link==Case::ImageMax64 || link==Case::MissingAtomic64Flag || link==Case::MissingAtomic64Sfi;
+    const bool surface=link==Case::ImageCounter || max64;
+    const bool counter=!vertex && (surface || link==Case::PixelCounter || link==Case::WrongCounterRoot ||
+                                  link==Case::QuadCounter);
+    if (!vertex && (link==Case::PositionOnly || counter)) {
         // Reconstruct the same gradient from the pixel center alone.
         // The VS or MS still exports parameters the PS does not consume.
         ps={0x0e0800ff,0x3e000000,0x0e0a02ff,0x3e000000,
             0x060808ff,0xbe800000,0xd5078004,0x208f4,
             mov(6,128),mov(7,242),0xffffffff,0xffffffff,0xbf810000};
+        // GLC returns the original pair. Encode low/64 and high/8 in BA
+        // to distinguish the winner without a half-step UNORM tie.
+        if (max64) {
+            ps.resize(8);
+            ps.insert(ps.end(),{0xbf8c3f70,0x7e0c0d08,0x7e0e0d09,
+                0x0e0c0cff,0x3c800000,0x0e0e0eff,0x3e000000,
+                0xffffffff,0xffffffff,0xbf810000});
+        }
+        // Count only actual rasterized pixels. Explicit WQM must not be
+        // translated as a covered write, even when this triangle is full.
+        if (surface) ps.insert(ps.begin(),{0xbe890380,0xf40c0004,0xfa000000,0xbf8cc07f,
+            mov(8,129),mov(9,130),mov(10,128),mov(11,128),
+            max64 ? 0xf05c3308u : 0xf0441108u,0x0000080a});
+        else if (counter) ps.insert(ps.begin(),{0xbe890380,0xf4080004,0xfa000000,0xbf8cc07f,
+            link==Case::QuadCounter ? 0xbefe0a7eu : 0xbf800000u,
+            mov(8,129),0xe0c80000,0x80000800});
     }
     const auto& words = vertex ? vs : ps;
     std::vector<uint32_t> raw((16+code)/4 + words.size() +
-                              (typedHeap ? 15 : cbv || structured || rootSrv ? 10 :
+                              (typedHeap ? 15 : cbv || structured || rootSrv || counter ? 10 :
                                sample ? (UsesStaticSampler(link) ? 35 : 25) : 0));
     raw[0]=0x4d535346; raw[1]=0x101; raw[2]=static_cast<uint32_t>(raw.size()*4-16);
     auto* p = raw.data()+4;
@@ -416,7 +496,8 @@ inline std::vector<uint8_t> NativeGraphicsShader(bool vertex, bool green, bool c
     if (!vertex) {
         if (link==Case::Loop32 || link==Case::ScalarMask32) r[5]|=32;
         if (sample) r[5]|=12u<<16; // s8:11 carry the table, constants and sampler heap.
-        if (link==Case::PositionOnly) {
+        if (link==Case::PositionOnly || counter) {
+            if (counter) r[5]|=10u<<16;
             io[0x134/4]=0x300;
         } else if (row) {
             r[5]|=8u<<16; // PS primitive mask starts immediately after user data.
@@ -523,6 +604,14 @@ inline std::vector<uint8_t> NativeGraphicsShader(bool vertex, bool green, bool c
                          1,24,4,1,3,3,11,0};
         return AttachComputePsv(PackNativeShader(raw,1),psv);
     }
+    if (counter) {
+        r[10]=code+r[2]; r[12]=r[10]+20; r[14]=r[15]=1;
+        const UINT binding[]{3,0,1,3,8, 0x303,0,3,4,surface ? 0x808u : 0x804u};
+        std::memcpy(p+r[10]/4,binding,sizeof(binding));
+        const UINT psv[]{0x30565350,88,52,0,0,0,0,0,UINT32_MAX,0,0,0,0,0,0,0,
+                         1,24,6,1,3,3,surface ? 2u : 10u,UINT(max64 && link!=Case::MissingAtomic64Flag)};
+        return withFeatures(psv,max64 && link!=Case::MissingAtomic64Sfi ? 0x00408000u : 0u);
+    }
     if (cbv || structured) {
         r[10]=code+r[2]; r[12]=r[10]+20; r[14]=r[15]=1;
         const UINT step=structured ? (link==Case::InvalidStride ? 2u : 4u) : 0u;
@@ -539,7 +628,8 @@ inline std::vector<uint8_t> NativeGraphicsShader(bool vertex, bool green, bool c
 // A blue clear survives if the registry loses the plan and drops the draw.
 inline bool RecordGuestTriangle(ID3D12Device* guest, ID3D12Device* desktop, ID3D12PipelineState* pso,
                                   ID3D12RootSignature* root, ID3D12Resource* input, ID3D12Resource* output,
-                                  ID3D12Resource* shortRoot=nullptr, bool mesh=false, bool typedHeap=false)
+                                  ID3D12Resource* shortRoot=nullptr, bool mesh=false, bool typedHeap=false,
+                                  bool counter=false)
 {
     using Microsoft::WRL::ComPtr;
     ComPtr<ID3D12DescriptorHeap> views,samplers,targets;
@@ -560,7 +650,7 @@ inline bool RecordGuestTriangle(ID3D12Device* guest, ID3D12Device* desktop, ID3D
     const bool buffer=!rootSrv && input && input->GetDesc().Dimension==D3D12_RESOURCE_DIMENSION_BUFFER;
     constexpr UINT typedSlots[]{3,13};
     if (typedHeap && !buffer) return false;
-    if (buffer) {
+    if (buffer || counter) {
         if (!makeHeap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,1024,views)) return false;
         if (typedHeap) {
             const auto step=guest->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
@@ -611,7 +701,7 @@ inline bool RecordGuestTriangle(ID3D12Device* guest, ID3D12Device* desktop, ID3D
     if (FAILED(guest->CreateCommandQueue(&direct,IID_PPV_ARGS(&queue))) ||
         FAILED(desktop->CreateCommandAllocator(desc.type,IID_PPV_ARGS(&allocator))) ||
         FAILED(desktop->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&fence)))) return false;
-    for (UINT attempt=buffer && !typedHeap ? 1u : input ? 0u : 2u;attempt<3;++attempt) {
+    for (UINT attempt=(buffer || counter) && !typedHeap ? 1u : input ? 0u : 2u;attempt<3;++attempt) {
         ComPtr<ID3D12GraphicsCommandList> list;
         if (FAILED(allocator->Reset()) ||
             FAILED(create(guest,&desc,allocator.Get(),nullptr,IID_PPV_ARGS(&list)))) return false;
@@ -627,7 +717,20 @@ inline bool RecordGuestTriangle(ID3D12Device* guest, ID3D12Device* desktop, ID3D
         using Word=void(STDMETHODCALLTYPE*)(void*,UINT,UINT,UINT);
         using Words=void(STDMETHODCALLTYPE*)(void*,UINT,UINT,const void*,UINT);
         using Indirect=void(STDMETHODCALLTYPE*)(void*,void*,UINT,void*,UINT64,void*,UINT64);
-        if (buffer && !typedHeap) {
+        if (counter) {
+            D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
+            uav.ViewDimension=D3D12_UAV_DIMENSION_BUFFER;
+            uav.Format=attempt==1 ? DXGI_FORMAT_R32_FLOAT : DXGI_FORMAT_R32_UINT;
+            uav.Buffer.NumElements=1;
+            if (!buffer) {
+                uav={};
+                uav.ViewDimension=D3D12_UAV_DIMENSION_TEXTURE2D;
+                uav.Format=input->GetDesc().Format;
+            }
+            // For a texture, the first attempt uses an uninitialized slot.
+            if (buffer || attempt==2)
+                guest->CreateUnorderedAccessView(input,nullptr,&uav,{cpu(views.Get())});
+        } else if (buffer && !typedHeap) {
             // Keep the byte range constant. The incompatible stride must
             // fail Close even though it converts to the same RAW view.
             D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
@@ -638,7 +741,7 @@ inline bool RecordGuestTriangle(ID3D12Device* guest, ID3D12Device* desktop, ID3D
             guest->CreateShaderResourceView(input,&srv,{cpu(views.Get())});
         }
         if (views && (!typedHeap || attempt))
-            std::bit_cast<Heaps>(slots[0x100/8])(list.Get(),buffer ? 1u : 2u,heaps);
+            std::bit_cast<Heaps>(slots[0x100/8])(list.Get(),buffer || counter ? 1u : 2u,heaps);
         list->SetPipelineState(pso);
         std::bit_cast<Root>(slots[0x110/8])(list.Get(),root);
         if (views && !typedHeap) std::bit_cast<Address>(slots[0x120/8])(list.Get(),0,gpu(views.Get()));
@@ -664,7 +767,7 @@ inline bool RecordGuestTriangle(ID3D12Device* guest, ID3D12Device* desktop, ID3D
                 if (attempt!=1) std::bit_cast<Word>(slots[0x130/8])(list.Get(),0,(typedSlots[i]-1)*32,0);
                 list->DrawInstanced(3,1,i*3,0);
             }
-        } else if (!input || buffer || rootSrv) {
+        } else if (!input || buffer || rootSrv || counter) {
             // All vertex paths produce the same interpolated gradient.
             const D3D12_RECT full{0,0,8,8};
             list->RSSetScissorRects(1,&full);
@@ -716,7 +819,10 @@ inline bool CheckNativeColor(ID3D12PipelineState* pipeline, ID3D12RootSignature*
     const bool structured=link==NativeLinkCase::IndexedStructured;
     const bool typedHeap=link==NativeLinkCase::TypedHeap;
     const bool rootSrv=UsesVertexRootSrv(link);
-    const bool guestDraw=mesh || sample || structured || typedHeap || rootSrv ||
+    const bool max64=link==NativeLinkCase::ImageMax64;
+    const bool image=link==NativeLinkCase::ImageCounter || max64;
+    const bool counter=link==NativeLinkCase::PixelCounter || image;
+    const bool guestDraw=mesh || sample || structured || typedHeap || rootSrv || counter ||
                          (guest && link==NativeLinkCase::Multiple);
     using Microsoft::WRL::ComPtr;
     ID3D12Pageable* unwrapped = nullptr;
@@ -739,7 +845,7 @@ inline bool CheckNativeColor(ID3D12PipelineState* pipeline, ID3D12RootSignature*
         FAILED(device->CreateCommittedResource(&props,D3D12_HEAP_FLAG_NONE,&texture,
             D3D12_RESOURCE_STATE_RENDER_TARGET,&clear,IID_PPV_ARGS(&color))) ||
         FAILED(CreateCommittedBuffer(device.Get(),D3D12_HEAP_TYPE_READBACK,
-            D3D12_RESOURCE_STATE_COPY_DEST,pitch*size*(sparse ? 2u : 1u),readback))) return false;
+            D3D12_RESOURCE_STATE_COPY_DEST,pitch*(size*(sparse ? 2u : 1u)+UINT(counter)),readback))) return false;
     const auto rtv = heap->GetCPUDescriptorHandleForHeapStart();
     device->CreateRenderTargetView(color.Get(),nullptr,rtv);
     auto* list = queue.List();
@@ -780,12 +886,35 @@ inline bool CheckNativeColor(ID3D12PipelineState* pipeline, ID3D12RootSignature*
         if (FAILED(CreateSeededUploadBuffer(title,data,sizeof(data),second)) ||
             FAILED(CreateSeededUploadBuffer(title,data,sizeof(data)-sizeof(UINT),shortRoot))) return false;
     }
+    constexpr UINT seed=37;
+    const auto counterFormat=max64 ? DXGI_FORMAT_R32G32_UINT : DXGI_FORMAT_R32_UINT;
+    const D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{0,{counterFormat,1,1,1,pitch}};
+    if (image) {
+        // The new low word is smaller. A pair of independent 32-bit maxima
+        // would incorrectly preserve the seed instead of replacing both words.
+        const UINT initial[pitch/4]{seed,1};
+        const auto desc=Texture2DDesc(1,1,counterFormat,1,1,D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        if (FAILED(device->CreateCommittedResource(&props,D3D12_HEAP_FLAG_NONE,&desc,
+                D3D12_RESOURCE_STATE_COPY_DEST,nullptr,IID_PPV_ARGS(&second))) ||
+            FAILED(CreateSeededUploadBuffer(device.Get(),initial,sizeof(initial),constants))) return false;
+        D3D12_TEXTURE_COPY_LOCATION from{constants.Get(),D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
+        from.PlacedFootprint=footprint;
+        D3D12_TEXTURE_COPY_LOCATION to{second.Get(),D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+        list->CopyTextureRegion(&to,0,0,0,&from,nullptr);
+        const auto ready=TransitionBarrier(second.Get(),D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_COMMON);
+        list->ResourceBarrier(1,&ready);
+    } else if (counter) {
+        if (FAILED(CreateCommittedBuffer(device.Get(),D3D12_HEAP_TYPE_DEFAULT,D3D12_RESOURCE_STATE_COMMON,
+                sizeof(UINT),second,D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)) ||
+            FAILED(CreateSeededUploadBuffer(device.Get(),&seed,sizeof(seed),constants))) return false;
+        list->CopyBufferRegion(second.Get(),0,constants.Get(),0,sizeof(seed));
+    }
     if (guestDraw) {
         auto ready=TransitionBarrier(color.Get(),D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_COMMON);
         list->ResourceBarrier(1,&ready);
         if (!guest || FAILED(queue.SubmitAndWait()) ||
             !RecordGuestTriangle(static_cast<ID3D12Device*>(guest),device.Get(),pipeline,root,
-                                   second.Get(),color.Get(),shortRoot.Get(),mesh,typedHeap) ||
+                                   second.Get(),color.Get(),shortRoot.Get(),mesh,typedHeap,counter) ||
             FAILED(queue.BeginRecording())) return false;
         list=queue.List();
     }
@@ -824,6 +953,14 @@ inline bool CheckNativeColor(ID3D12PipelineState* pipeline, ID3D12RootSignature*
     dst.PlacedFootprint.Footprint = {texture.Format,size,size,1,pitch};
     D3D12_TEXTURE_COPY_LOCATION src{color.Get(),D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
     list->CopyTextureRegion(&dst,0,0,0,&src,nullptr);
+    if (image) {
+        barrier=TransitionBarrier(second.Get(),D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_COPY_SOURCE);
+        list->ResourceBarrier(1,&barrier);
+        dst.PlacedFootprint=footprint;
+        dst.PlacedFootprint.Offset=pitch*size;
+        src.pResource=second.Get();
+        list->CopyTextureRegion(&dst,0,0,0,&src,nullptr);
+    } else if (counter) RecordCopyCommonBufferToReadback(list,readback.Get(),pitch*size,second.Get(),0,sizeof(UINT));
     if (sparse) {
         barrier=TransitionBarrier(second.Get(),D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_COPY_SOURCE);
         list->ResourceBarrier(1,&barrier);
@@ -835,6 +972,14 @@ inline bool CheckNativeColor(ID3D12PipelineState* pipeline, ID3D12RootSignature*
     void* pixels = nullptr;
     if (FAILED(readback->Map(0,nullptr,&pixels))) return false;
     bool ok = true;
+    if (counter) {
+        const auto* count=static_cast<const UINT*>(pixels)+pitch*size/sizeof(UINT);
+        ok=max64 ? count[0]==1 && count[1]==2 : count[0]==seed+size*size;
+        if (!ok) std::fprintf(stderr,"FAIL: pixel UAV case %u low=%u high=%u\n",UINT(link),count[0],max64 ? count[1] : 0);
+        else if (!max64) std::puts(image ? "PASS: PS image atomic, 64 increments and missing UAV rejection" :
+                    "PASS: guest PS typed UAV atomic, 64 increments and incompatible format rejection");
+    }
+    UINT winners=0;
     for (UINT y=0; y<size; ++y) for (UINT x=0; x<size; ++x) {
         // The oversized triangle covers all pixels. Quantize each channel
         // separately, matching the UNORM render target.
@@ -844,8 +989,13 @@ inline bool CheckNativeColor(ID3D12PipelineState* pipeline, ID3D12RootSignature*
                         link==NativeLinkCase::Quad && x>=4 ? unit(2*(y&~1u)+1) :
                         link==NativeLinkCase::VoteKeep && y>=4 ? 255 : 0;
         const UINT red=typedHeap ? unit(x<4 ? 0 : 12) : unit(4*x-6);
-        const UINT gradient = 0xff000000u | (blue<<16) | (unit(2*y+1)<<8) | red;
         const auto actual = static_cast<const UINT*>(pixels)[y*pitch/4+x];
+        UINT gradient = 0xff000000u | (blue<<16) | (unit(2*y+1)<<8) | red;
+        if (max64) {
+            const bool first=(actual>>16)==0x2093;
+            winners+=UINT(first);
+            gradient=(gradient&65535u)|(first ? 0x20930000u : 0x40040000u);
+        }
         const bool secondKill=link==NativeLinkCase::SecondDiscard32 || link==NativeLinkCase::SecondDiscard64 ||
                               link==NativeLinkCase::VoteRemove;
         const bool killed=secondKill ? (x>=3 || y>=4) :
@@ -859,6 +1009,10 @@ inline bool CheckNativeColor(ID3D12PipelineState* pipeline, ID3D12RootSignature*
     }
     const D3D12_RANGE none{};
     readback->Unmap(0,&none);
+    if (max64) {
+        if (winners!=1) return false;
+        if (ok) std::puts("PASS: PS 64-bit image UMAX, both result words and one winning GLC pair");
+    }
     if (ok && link==NativeLinkCase::RootSampler)
         std::puts("PASS: Scarlett Draw and ExecuteIndirect, root constant hole and unwritten sampler rejection, 32 clamp and 32 wrap pixels");
     return ok;
@@ -870,6 +1024,18 @@ inline bool CheckNativeVaryings(void* device, auto create, ID3D12RootSignature* 
 {
     using Case = NativeLinkCase;
     const auto base=bytes;
+    // On an older adapter the same guest shader must fail PSO creation.
+    Microsoft::WRL::ComPtr<ID3D12Device> adapter;
+    if (FAILED(root->GetDevice(IID_PPV_ARGS(&adapter)))) return false;
+    D3D12_FEATURE_DATA_D3D12_OPTIONS9 typed{};
+    D3D12_FEATURE_DATA_D3D12_OPTIONS1 integer{};
+    D3D12_FEATURE_DATA_SHADER_MODEL model{D3D_SHADER_MODEL_6_6};
+    const bool atomic64=SUCCEEDED(adapter->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS9,&typed,sizeof(typed))) &&
+        typed.AtomicInt64OnTypedResourceSupported &&
+        SUCCEEDED(adapter->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1,&integer,sizeof(integer))) &&
+        integer.Int64ShaderOps &&
+        SUCCEEDED(adapter->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL,&model,sizeof(model))) &&
+        model.HighestShaderModel>=D3D_SHADER_MODEL_6_6;
     const D3D12_PIPELINE_STATE_STREAM_DESC stream{bytes.size(),bytes.data()};
     const D3D12_DESCRIPTOR_RANGE range{D3D12_DESCRIPTOR_RANGE_TYPE_CBV,1,3,1,0};
     D3D12_ROOT_PARAMETER table{};
@@ -892,6 +1058,17 @@ inline bool CheckNativeVaryings(void* device, auto create, ID3D12RootSignature* 
         return false;
     // Reuse identical shader bytes with three roots to exercise register
     // and space validation independently of the stage translation cache.
+    D3D12_DESCRIPTOR_RANGE uav{D3D12_DESCRIPTOR_RANGE_TYPE_UAV,1,3,1,0};
+    table.ShaderVisibility=D3D12_SHADER_VISIBILITY_PIXEL;
+    Microsoft::WRL::ComPtr<ID3D12RootSignature> withCounter, wrongCounter;
+    for (bool valid:{false,true}) {
+        table.DescriptorTable={1,valid ? &uav : &srv};
+        auto& out=valid ? withCounter : wrongCounter;
+        if (FAILED(serialize(&desc,blob.ReleaseAndGetAddressOf(),nullptr)) ||
+            FAILED(createRoot(device,0,blob->GetBufferPointer(),blob->GetBufferSize(),IID_PPV_ARGS(&out))))
+            return false;
+    }
+    table.ShaderVisibility=D3D12_SHADER_VISIBILITY_VERTEX;
     table.ParameterType=D3D12_ROOT_PARAMETER_TYPE_SRV;
     Microsoft::WRL::ComPtr<ID3D12RootSignature> raw, wrongSpace, wrongRegister;
     const auto rootSrv=[&](UINT reg,UINT space,auto& result) {
@@ -960,6 +1137,7 @@ inline bool CheckNativeVaryings(void* device, auto create, ID3D12RootSignature* 
                       Case::IndexedStructured, Case::VaryingFirstLane, Case::InvalidStride,
                       Case::TypedHeap, Case::HeapMissingFlag, Case::HeapMissingFeature, Case::HeapMetadataConflict,
                       Case::HeapPendingDescriptor, Case::HeapPendingBias, Case::HeapVaryingBias,
+                      Case::HeapVaryingBackEdge, Case::HeapIncompleteJoin,
                       Case::RootSrvStatic, Case::RootSrvOffen, Case::RootSrvWrongSpace,
                       Case::RootSrvWrongRegister, Case::RootSrvBadStride, Case::RootSrvMissingScalarWait,
                       Case::RootSrvMissingVectorWait, Case::MovedParameter, Case::ClobberedParameter,
@@ -970,11 +1148,17 @@ inline bool CheckNativeVaryings(void* device, auto create, ID3D12RootSignature* 
                       Case::LostSurvivors, Case::VoteKeep, Case::VoteRemove, Case::VoteVarying,
                       Case::VoteOutside, Case::ArmInterpolation, Case::SplitInterpolation,
                       Case::ReenterQuad32, Case::ReenterQuad64, Case::UnprovenHelpers,
+                      Case::PixelCounter, Case::WrongCounterRoot, Case::QuadCounter,
+                      Case::ImageCounter, Case::ImageMax64, Case::MissingAtomic64Flag, Case::MissingAtomic64Sfi,
                       Case::QuadBeforeCoverage, Case::PositionOnly, Case::Multiple}) {
         bytes=base;
         auto* selectedRoot=(link==Case::IndexedCbv || link==Case::MissingCbvWait) ? withCbv.Get() : root;
         const bool sample=UsesPixelSampler(link);
         if (sample) selectedRoot=withSampler.Get();
+        if (link==Case::PixelCounter || link==Case::QuadCounter || link==Case::ImageCounter ||
+            link==Case::ImageMax64 || link==Case::MissingAtomic64Flag || link==Case::MissingAtomic64Sfi)
+            selectedRoot=withCounter.Get();
+        if (link==Case::WrongCounterRoot) selectedRoot=wrongCounter.Get();
         if (UsesStaticSampler(link))
             selectedRoot=link==Case::StaticAndHeap ? staticRoot.Get() :
                          link==Case::StaticWrongAddress ? badAddress.Get() : badVisibility.Get();
@@ -1005,7 +1189,8 @@ inline bool CheckNativeVaryings(void* device, auto create, ID3D12RootSignature* 
                            link==Case::SparseTargets || link==Case::Quad || link==Case::MovedParameter ||
                            link==Case::Discard32 || link==Case::Discard64 || link==Case::IndexedCbv ||
                            link==Case::RootSampler || link==Case::StaticAndHeap || link==Case::IndexedStructured ||
-                           link==Case::TypedHeap ||
+                           link==Case::TypedHeap || link==Case::PixelCounter || link==Case::ImageCounter ||
+                           (link==Case::ImageMax64 && atomic64) ||
                            link==Case::RootSrvStatic || link==Case::RootSrvOffen ||
                            link==Case::ScalarMask32 || link==Case::ScalarMask64 ||
                            link==Case::SecondDiscard32 || link==Case::SecondDiscard64 ||
@@ -1020,7 +1205,7 @@ inline bool CheckNativeVaryings(void* device, auto create, ID3D12RootSignature* 
         }
     }
     std::puts("PASS: vertex root SRV fixed SMEM and bounded OFFEN, short VA, missing binding, register, space, stride and wait rejection");
-    std::puts("PASS: dynamic typed heap VS, two slots and first vertices, 64 gradient pixels, root flag, SFI0, metadata, wait and uniformity rejection");
+    std::puts("PASS: dynamic typed heap VS, two slots and first vertices, SCC loops with 2 and 5 trips, crossing branches, 64 gradient pixels, root flag, SFI0, metadata, wait, incomplete join and varying back edge rejection");
     std::puts("PASS: sparse VS/PS rows, indexed CBV and structured SRV, uniform READFIRSTLANE, SDWA scaling, P0 and center interpolation, position, quad, wave32/64 loops, masked image, discard and MRT readback");
     return true;
 }

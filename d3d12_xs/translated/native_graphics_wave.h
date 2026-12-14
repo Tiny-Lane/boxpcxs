@@ -187,7 +187,10 @@ struct PixelExecution {
     enum class Scope : uint8_t { Unknown, Covered, Quad, Selected, Surviving, LiveQuad };
     Scope scope=Scope::Covered, beforeSelect=Scope::Unknown;
     std::array<Scope,107> saved{};
-    std::bitset<256> incoming, outstanding;
+    std::bitset<256> incoming, outstanding, firstArm;
+    std::bitset<256> incomingPacked, incomingZero;
+    std::bitset<106> temporaryScalars;
+    UINT inlineRestore=0;
     std::array<uint8_t,256> age{};
     size_t join=0;
     std::unique_ptr<compute_detail::rdna::State> bypass;
@@ -235,10 +238,35 @@ struct PixelExecution {
         if (!flow.arms.empty() && e.pc==flow.arms.back().end &&
             (outstanding.any() || localSave!=UINT_MAX)) return false;
         if (survivors!=UINT_MAX && (Mask(e,survivors)!=Scope::Surviving || !e.masked)) return false;
-        if (join && e.pc==join) {
+        bool restoring=false;
+        if (inlineRestore) {
+            // A short opposite arm may omit EXECZ entirely. Match the
+            // restore at an instruction boundary, never inside a literal.
+            UINT op=0;
+            if (!compute_detail::ReadPod(e.code,e.pc*4,op)) return false;
+            restoring=op==inlineRestore;
+            if (!restoring && (op>>31) && op>>26!=0x33 && op>>26!=0x35) return false;
+        }
+        if (restoring || (join && e.pc==join)) {
             // EXECZ may have bypassed every scalar descriptor write.
             // No such identity can escape the arm on its own.
-            e.state.Merge(*bypass);
+            // EXEC & P and EXEC & ~P partition the saved lanes. A new
+            // VGPR is defined at reconvergence only if both arms wrote it.
+            const auto common=firstArm & e.state.v;
+            const auto commonPacked=common & incomingPacked & e.state.packed;
+            const auto commonZero=common & incomingZero & e.state.zero;
+            if (!restoring) e.state.Merge(*bypass);
+            inlineRestore=0;
+            e.state.v|=common;
+            e.state.packed|=commonPacked;
+            e.state.zero|=commonZero;
+            incoming|=common;
+            firstArm.reset();
+            for (UINT i=0;i<temporaryScalars.size();++i) if (temporaryScalars[i]) {
+                e.state.s[i]=compute_detail::rdna::Unknown;
+                e.state.wordWhen[i]=0;
+            }
+            temporaryScalars.reset();
             e.state.conditional.reset();
             bypass.reset();
             join=0;
@@ -248,13 +276,25 @@ struct PixelExecution {
 
     bool Select(Emitter& e, UINT op, bool save=false)
     {
-        if (scope==Scope::Selected || outstanding.any() || discarded ||
-            (flow.Open() && (!save || scope!=Scope::LiveQuad || !flow.loops.empty())) ||
-            (survivors!=UINT_MAX && !Live())) return false;
+        if (outstanding.any() || discarded || !flow.loops.empty()) return false;
+        if (scope==Scope::Selected) {
+            // A second CMPX can only remove lanes. Keep the original
+            // join and parent; no inner restore or arm-defined value
+            // may escape. An opposite arm needs its full partition.
+            if (save || !join || firstArm.any() || survivors!=UINT_MAX) return false;
+            flow.uniform.reset();
+            selectedVote=false;
+            return e.Vector(op) && e.valid && e.masked;
+        }
+        if ((survivors!=UINT_MAX && !Live()) ||
+            (flow.Open() && (save ? localSave!=UINT_MAX ||
+             (survivors!=UINT_MAX && scope!=Scope::LiveQuad) : localSave==UINT_MAX))) return false;
         flow.uniform.reset();
         // VGPRs written on the selected edge become available to that
         // edge only. Restore the intersection once the old EXEC returns.
         incoming=e.state.v;
+        incomingPacked=e.state.packed;
+        incomingZero=e.state.zero;
         beforeSelect=scope;
         scope=Scope::Selected;
         if (!save) return e.Vector(op) && e.valid && e.masked;
@@ -275,10 +315,20 @@ struct PixelExecution {
         return src<saved.size() && e.IsPredicate(src) ? saved[src] : Scope::Unknown;
     }
 
-    void FinishSelection(Emitter& e)
+    void FinishSelection(Emitter& e, bool opposite=false)
     {
         e.state.v&=incoming;
         e.state.uniform&=incoming;
+        // A subsequent image store uses these facts for its typed view.
+        // The opposite arm starts with the parent's facts, then meets
+        // the first arm's results when both partitions return.
+        if (opposite) {
+            std::swap(e.state.packed,incomingPacked);
+            std::swap(e.state.zero,incomingZero);
+        } else {
+            e.state.packed&=incomingPacked;
+            e.state.zero&=incomingZero;
+        }
         // A skipped EXECZ arm does not define a predicate for sibling
         // lanes, even when both paths had a mask in the same SGPR pair.
         for (UINT i=0;i<selectedPredicates.size();++i) if (selectedPredicates[i]) {
@@ -294,8 +344,25 @@ struct PixelExecution {
     {
         const UINT src=op&255, dst=(op>>16)&127;
         const auto contents=Mask(e,src);
+        if (src==126 && scope==Scope::Selected && join && survivors==UINT_MAX && dst<106 &&
+            (e.waveSize!=64 || (!(dst&1) && !e.state.pendingScalar[dst+1])) &&
+            !e.state.pendingScalar[dst] && saved[dst]==Scope::Unknown) {
+            // This narrowed mask is a local predicate, not a parent
+            // that can widen EXEC. FinishSelection invalidates it.
+            selectedPredicates.set(dst);
+            flow.uniform.reset(dst);
+            e.DefinePredicate(dst);
+            e.body+=e.Mask(dst)+"=active;\n";
+            return true;
+        }
         if (join || contents==Scope::Unknown || contents==Scope::Selected ||
             (dst!=126 && (dst>=106 || (e.waveSize==64 && (dst&1))))) return false;
+        // An EXEC save within a uniform branch must be paired entirely
+        // within that same arm. Neither the save nor a new mask identity
+        // may flow through a sibling arm or across a loop latch.
+        if (flow.Open() && (!flow.loops.empty() || survivors!=UINT_MAX ||
+            (dst==126 ? (src!=localSave || scope!=Scope::Selected) :
+             (src!=126 || localSave!=UINT_MAX || saved[dst]!=Scope::Unknown)))) return false;
         const auto value=src==126 ? std::string("active") : e.Mask(src);
         if (dst==126) {
             if (survivors!=UINT_MAX && (src!=survivors || !emptyPath || testSurvivors)) return false;
@@ -305,6 +372,12 @@ struct PixelExecution {
                 e.masked=contents==Scope::Surviving;
             }
             e.body+="active="+value+";\n";
+            if (flow.Open()) {
+                saved[src]=Scope::Unknown;
+                e.state.s[src]=compute_detail::rdna::Unknown;
+                if (e.waveSize==64) e.state.s[src+1]=compute_detail::rdna::Unknown;
+                localSave=UINT_MAX;
+            }
             scope=contents;
             if (scope==Scope::Covered) quadInputs=false;
         } else {
@@ -314,6 +387,7 @@ struct PixelExecution {
             e.DefinePredicate(dst);
             flow.uniform.reset(dst);
             saved[dst]=contents;
+            if (flow.Open()) localSave=dst;
             e.body+=e.Mask(dst)+"="+value+";\n";
         }
         return true;
@@ -410,6 +484,28 @@ struct PixelExecution {
         return true;
     }
 
+    bool Complement(Emitter& e, UINT op)
+    {
+        // ANDN2 EXEC, saved, EXEC begins the opposite arm. Both direct
+        // fallthrough and EXECZ must restore the exact saved parent.
+        const UINT src=op&255;
+        if (scope!=Scope::Selected || join || (flow.Open() && src!=localSave) || survivors!=UINT_MAX ||
+            outstanding.any() || Mask(e,src)!=beforeSelect || !e.Instruction(op)) return false;
+        firstArm=e.state.v;
+        FinishSelection(e,true);
+        flow.uniform.reset();
+        const UINT expected=(e.waveSize==64 ? 0xbefe0400u : 0xbefe0300u)|src;
+        UINT next=0;
+        if (!compute_detail::ReadPod(e.code,e.pc*4,next)) return false;
+        if (next>>16!=0xbf88) {
+            inlineRestore=expected;
+            return true;
+        }
+        ++e.pc;
+        UINT restore=0;
+        return BranchEmpty(e,next) && compute_detail::ReadPod(e.code,join*4,restore) && restore==expected;
+    }
+
     bool Exclude(Emitter& e, UINT op)
     {
         const UINT dst=(op>>16)&127, src=op&255;
@@ -468,7 +564,7 @@ struct PixelExecution {
     bool BranchEmpty(const Emitter& e, UINT op)
     {
         const auto distance=static_cast<int16_t>(op);
-        if (join || scope!=Scope::Selected || distance<=0 ||
+        if (join || scope!=Scope::Selected || distance<=0 || !flow.Contains(e.pc+static_cast<UINT>(distance)) ||
             e.pc+static_cast<UINT>(distance)>=e.code.size()/4) return false;
         // Vector writes are EXEC-predicated. Record scalar identities
         // separately so a skipped descriptor cannot reach the join.
