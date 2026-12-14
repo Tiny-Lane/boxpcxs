@@ -1,6 +1,7 @@
 #include "uma_buffer_refresh_internal.h"
 #include "uma_sync_shared.h"
 
+#include "../../../common/phase_profile_clock.h"
 #include "../../../common/scarlett_native_unwrap.h"
 #include "../../../xmem/xmem_region_metadata.h"
 #include "../../scarlett_resource_proxy.h"
@@ -3729,7 +3730,7 @@ void NoteGpuReadbackLandedIntoTitleRange(
     }
 
     auto& radix = pc_compat::UmaPageEpochRadix::SharedInstance();
-    const bool profEnabled = IsUmaPhaseProfileEnabled();
+    const bool profEnabled = PhaseProfileEnabled();
     const UINT64 lockStart = profEnabled ? UmaQpcNow() : 0ull;
     std::vector<std::unique_lock<std::shared_mutex>> targetLocks;
     try {
@@ -4685,6 +4686,7 @@ public:
                 retainUnique(recorderLease.Get());
             }
             UINT recordedCopies = 0u;
+            bool hardIncomplete = false;
             ID3D12Resource* lastStagingResource = nullptr;
             D3D12_RESOURCE_DESC lastStagingDesc{};
             bool lastStagingValid = false;
@@ -4701,7 +4703,15 @@ public:
                 if (!c.binding.IsCurrent(c.dst.Get())) continue;
                 D3D12_RESOURCE_DESC dstDesc{};
                 if (!IsValidCopyResource(desktopDevice, c.dst.Get(), /*isDestination=*/true, dstDesc)) {
-                    continue;
+                    // A buffer switched to InPlace after enqueue no longer
+                    // needs the staged copy: its CPU writes are visible to
+                    // the GPU without one. IsValidCopyResource rejects every
+                    // InPlace destination, so reclassify that specific
+                    // rejection as superseded (the same drop path as a stale
+                    // binding); every other rejection stays a hard failure.
+                    if (c.dst.Get() && NativeResourceIsInPlace(c.dst.Get())) continue;
+                    hardIncomplete = true;
+                    break;
                 }
                 // Adjacent uploads often share a staging slab. Pending nodes own the
                 // source resources throughout recording, so their descriptors stay valid.
@@ -4713,7 +4723,8 @@ public:
                 if (!lastStagingValid ||
                     c.binding.nativeBaseOffset >= dstDesc.Width ||
                     c.stagingOffset > lastStagingDesc.Width) {
-                    continue;
+                    hardIncomplete = true;
+                    break;
                 }
                 if (traceCopies) {
                     const UINT64 domain = c.record ? static_cast<UINT64>(c.record->domain) : 0ull;
@@ -4724,16 +4735,22 @@ public:
                 }
                 const UINT before = recordedCopies;
                 const bool trackOwnership = IsWritableBufferUseTracked(c.dst.Get());
+                bool nodeIncomplete = false;
                 for (const auto& slice : c.slices) {
-                    if (slice.bytes == 0ull || slice.payloadOffset > UINT64_MAX - c.stagingOffset ||
-                        slice.dstOffset > dstDesc.Width - c.binding.nativeBaseOffset) {
+                    if (slice.bytes == 0ull) {
                         continue;
+                    }
+                    if (slice.payloadOffset > UINT64_MAX - c.stagingOffset ||
+                        slice.dstOffset > dstDesc.Width - c.binding.nativeBaseOffset) {
+                        nodeIncomplete = true;
+                        break;
                     }
                     const UINT64 srcOffset = c.stagingOffset + static_cast<UINT64>(slice.payloadOffset);
                     const UINT64 dstOffset = c.binding.nativeBaseOffset + slice.dstOffset;
                     if (slice.bytes > dstDesc.Width - dstOffset ||
                         srcOffset > lastStagingDesc.Width || slice.bytes > lastStagingDesc.Width - srcOffset) {
-                        continue;
+                        nodeIncomplete = true;
+                        break;
                     }
                     // Record the exact call before entering the native driver.
                     if (traceCopies) {
@@ -4749,12 +4766,22 @@ public:
                     }
                     ++recordedCopies;
                 }
+                if (nodeIncomplete) {
+                    hardIncomplete = true;
+                    break;
+                }
                 if (recordedCopies == before) continue;
                 if (std::find(uniqueDsts.begin(), uniqueDsts.end(), c.dst.Get()) == uniqueDsts.end()) {
                     uniqueDsts.push_back(c.dst.Get());
                 }
                 retainUnique(c.dst.Get());
                 retainUnique(c.src.Get());
+            }
+            // A still-valid incomplete node keeps every FIFO ticket at zero for
+            // retry; fail closed instead of dropping its committed snapshot.
+            if (hardIncomplete) {
+                outUpload = {};
+                return E_FAIL;
             }
             if (!uniqueDsts.empty()) {
                 std::vector<D3D12_RESOURCE_BARRIER> barriers;
@@ -4790,7 +4817,8 @@ public:
                 if (recordedCopies != 0u) {
                     outUpload.pendingTicket = nextTicket_;
                 } else {
-                    // Every selected node failed the lifetime, binding or copy-range check.
+                    // Every selected node was superseded (lifetime, binding,
+                    // InPlace transition) or recorded no copy.
                     MovePendingLocked(dropped, [this](const PendingUpload& pending) noexcept {
                         return pending.ticket == nextTicket_;
                     });

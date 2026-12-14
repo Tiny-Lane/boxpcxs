@@ -2,6 +2,7 @@
 #include "uma_sync_shared.h"
 #include "../cmdlist/cmdlist_core_internal.h"
 
+#include "../../../common/phase_profile_clock.h"
 #include "../../../common/scarlett_native_unwrap.h"
 #include "../../memory/scarlett_mapped_identity.h"
 #include "../../memory/scarlett_memory_domains.h"
@@ -1030,7 +1031,7 @@ void ClassifyBufferDomainLocked(
     // re-probing XMem/VirtualQuery per 64 KiB page.
     if (xmemRemapped && rec.domain == SyncDomain::SectionOrNoWw && !rec.roBlocks.empty()) {
         auto& roGuard = pc_compat::ScarlettReadOnlyPageGuard::SharedInstance();
-        const bool profEnabled = IsUmaPhaseProfileEnabled();
+        const bool profEnabled = PhaseProfileEnabled();
         const UINT64 revalStart = profEnabled ? UmaQpcNow() : 0ull;
         if (rec.roSummaryAllCleanArmed) {
             const bool ok = RevalidateRoBlocksBatch(
@@ -1274,7 +1275,7 @@ UmaBufferRefreshResult SyncBufferRangeNow(
         return result;
     }
 
-    const bool profEnabled = batchSync ? batchSync->phaseProfileEnabled : IsUmaPhaseProfileEnabled();
+    const bool profEnabled = batchSync ? batchSync->phaseProfileEnabled : PhaseProfileEnabled();
     ThreadLocalScratch* const tlsPtr = TryGetTlsScratch();
     if (!tlsPtr) {
         result.status = UmaBufferRefreshStatus::Error;
@@ -5102,7 +5103,7 @@ HRESULT BuildSubmissionUmaPlan(
     if (submittedLists.empty()) {
         return S_OK;
     }
-    const bool profEnabled = IsUmaPhaseProfileEnabled();
+    const bool profEnabled = PhaseProfileEnabled();
     const UINT64 colStart = profEnabled ? UmaQpcNow() : 0ull;
     const bool collectUma = (desktopDevice != nullptr) && UmaBufferRefreshEnabled();
     static thread_local SubmissionUmaAccessRefs access;
@@ -5298,16 +5299,25 @@ HRESULT BuildSubmissionUmaPlan(
     return S_OK;
 }
 
-void ExecuteSubmissionUmaPlan(
+// Checked form for the queue submission path; the void entry below keeps
+// existing test and helper callers source-compatible.
+HRESULT ExecuteSubmissionUmaPlanChecked(
     ID3D12Device* desktopDevice,
     const SubmissionUmaPlan& plan,
     bool waitedForReadbacks) noexcept
 {
-    if (!desktopDevice || !UmaBufferRefreshEnabled() || plan.entries.empty()) {
-        return;
+    if (plan.entries.empty()) {
+        return S_OK;
     }
+    if (!desktopDevice) {
+        return E_INVALIDARG;
+    }
+    if (!UmaBufferRefreshEnabled()) {
+        return S_OK;
+    }
+    HRESULT executeResult = S_OK;
     EnsureDirectStorageNotifyConnected();
-    const bool profEnabled = IsUmaPhaseProfileEnabled();
+    const bool profEnabled = PhaseProfileEnabled();
     const UINT64 l1Start = profEnabled ? UmaQpcNow() : 0ull;
     const UINT64 curXmemGenNow = QueryXMemMappingGenerationFast();
     const bool revalidateBindings = waitedForReadbacks && (curXmemGenNow != plan.mappingGen);
@@ -5496,10 +5506,28 @@ void ExecuteSubmissionUmaPlan(
             }
         }
         batchCtx.requireGpuReadOnlyUpload = entry.requireGpuReadOnlyUpload;
-        static_cast<void>(SyncBufferRangeNow(
+        const UmaBufferRefreshResult syncResult = SyncBufferRangeNow(
             batchCtx, entry.record, entry.binding, entry.nativeBuffer, entry.titleBaseAddr,
             entry.backingBytes, entry.begin, entry.end - entry.begin, preDrained, &submitRoArmBudget,
-            &batchSync, &batchStats));
+            &batchSync, &batchStats);
+        if (syncResult.status == UmaBufferRefreshStatus::Error ||
+            syncResult.status == UmaBufferRefreshStatus::Disabled) {
+            executeResult = E_FAIL;
+            break;
+        }
+        if (syncResult.status == UmaBufferRefreshStatus::SkippedInvalid) {
+            // An expired binding or dead record is a superseded range and passes;
+            // the same status on a still-valid entry is a hard failure.
+            const bool superseded = !entry.record ||
+                !entry.record->alive.load(std::memory_order_acquire) ||
+                entry.record->nativeBuffer != entry.nativeBuffer ||
+                entry.record->bindlessSkipKind.load(std::memory_order_acquire) != 0u ||
+                !entry.binding.IsCurrent(entry.nativeBuffer);
+            if (!superseded) {
+                executeResult = E_FAIL;
+                break;
+            }
+        }
     }
     if (batchStats.writeWatchSkips != 0ull) {
         g_stats.writeWatchSkips.fetch_add(batchStats.writeWatchSkips, std::memory_order_relaxed);
@@ -5513,6 +5541,15 @@ void ExecuteSubmissionUmaPlan(
     if (profEnabled) {
         g_stats.profSyncLoop2Ticks.fetch_add(UmaQpcNow() - l2Start, std::memory_order_relaxed);
     }
+    return executeResult;
+}
+
+void ExecuteSubmissionUmaPlan(
+    ID3D12Device* desktopDevice,
+    const SubmissionUmaPlan& plan,
+    bool waitedForReadbacks) noexcept
+{
+    static_cast<void>(ExecuteSubmissionUmaPlanChecked(desktopDevice, plan, waitedForReadbacks));
 }
 
 } // namespace pc_compat::d3d12_internal

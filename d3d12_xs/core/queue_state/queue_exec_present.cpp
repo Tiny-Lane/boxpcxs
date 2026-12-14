@@ -1,4 +1,5 @@
 #include "queue_state_internal.h"
+#include "../../../common/phase_profile_clock.h"
 #include "../../../common/scarlett_page_mapping_abi.h"
 #include "gpu_keep_awake.h"
 #include "queue_async_sync.h"
@@ -1620,7 +1621,7 @@ HRESULT PresentXImmediate(ScarlettCommandQueue* self, UINT count,
         QueryPerformanceCounter(&apiStart);
     }
     const bool tracePerf = pc_compat::TraceEnabled();
-    const bool timePresent = tracePerf || Enabled(L"PC_COMPAT_D3D12_PHASE_PROFILE");
+    const bool timePresent = tracePerf || PhaseProfileEnabled();
     const auto queryPresentTicks = []() noexcept -> UINT64 {
         LARGE_INTEGER now{};
         QueryPerformanceCounter(&now);
@@ -2276,7 +2277,7 @@ static void ExecuteCommandListsImmediateImpl(ScarlettCommandQueue* self, UINT co
     const QueueSubmissionPacket* packetPtr = capturedPacket;
     if (count == 0u) return;
     auto& phase = GetPhaseProfileCounters();
-    const bool phaseProfileEnabled = Enabled(L"PC_COMPAT_D3D12_PHASE_PROFILE");
+    const bool phaseProfileEnabled = PhaseProfileEnabled();
     const auto queryNowTicks = []() noexcept -> UINT64 {
         LARGE_INTEGER now{};
         QueryPerformanceCounter(&now);
@@ -3788,12 +3789,15 @@ static void ExecuteCommandListsImmediateImpl(ScarlettCommandQueue* self, UINT co
                         }
                         if (SUCCEEDED(result)) {
                             const UINT64 umaSyncStart = phaseProfileEnabled ? queryNowTicks() : 0ull;
-                            ExecuteSubmissionUmaPlan(queueDesktopDevice, tlUmaPlan, waitedForReadbacks);
+                            result = ExecuteSubmissionUmaPlanChecked(
+                                queueDesktopDevice, tlUmaPlan, waitedForReadbacks);
                             // Publish the unified, already-merged GPU write journal (root UAVs,
                             // direct/dynamic table UAVs, shadow post-syncs, alias copies) AFTER
                             // this batch's UMA prologue finishes snapshotting CPU writes.
-                            PublishSubmissionGpuWrites(tlUmaPlan);
-                            if (consumerResourcesProvenComplete && !tlUmaPlan.Empty()) {
+                            if (SUCCEEDED(result)) {
+                                PublishSubmissionGpuWrites(tlUmaPlan);
+                            }
+                            if (SUCCEEDED(result) && consumerResourcesProvenComplete && !tlUmaPlan.Empty()) {
                                 const size_t prevResSize = consumerWaitResources.size();
                                 for (const auto& entry : tlUmaPlan.entries) {
                                     if (entry.nativeBuffer &&

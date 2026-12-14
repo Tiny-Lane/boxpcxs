@@ -450,6 +450,10 @@ void ExecuteSubmissionUmaPlan(
     ID3D12Device* desktopDevice,
     const SubmissionUmaPlan& plan,
     bool waitedForReadbacks = false) noexcept;
+HRESULT ExecuteSubmissionUmaPlanChecked(
+    ID3D12Device* desktopDevice,
+    const SubmissionUmaPlan& plan,
+    bool waitedForReadbacks = false) noexcept;
 void PublishSubmissionGpuWrites(const SubmissionUmaPlan& plan) noexcept;
 
 // Deferred per-command-list GPU buffer write publication (runs at submission time
