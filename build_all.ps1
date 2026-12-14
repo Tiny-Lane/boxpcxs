@@ -5,6 +5,7 @@ param(
     [switch]$SkipTests,
     [switch]$Deploy,
     [switch]$Clean,
+    [switch]$Launcher,
     [string[]]$Modules,
     [ValidateRange(0, 256)]
     [int]$Jobs = 0,
@@ -202,6 +203,23 @@ if (-not $SkipTests) {
     }
 } else {
     Write-Host '=== [2/3] Skipping remaining tests (-SkipTests) ==='
+}
+
+if ($Launcher -and -not $SkipBuild) {
+    Write-Host '=== Building launcher (tools/launcher) ==='
+    $dotnet = Get-Command dotnet -ErrorAction SilentlyContinue
+    if (-not $dotnet) {
+        throw 'dotnet SDK not found; install the .NET SDK or omit -Launcher.'
+    }
+    & dotnet build (Join-Path $rootDir 'tools\launcher\PcCompatLauncher.csproj') -c Release
+    if ($LASTEXITCODE -ne 0) {
+        throw "Launcher build failed with exit code $LASTEXITCODE."
+    }
+    $launcherOut = Join-Path $rootDir 'tools\launcher\bin\Release\net9.0-windows'
+    $launcherStage = Join-Path $binDir 'launcher'
+    New-Item -ItemType Directory -Force -Path $launcherStage | Out-Null
+    Copy-Item -Path (Join-Path $launcherOut '*') -Destination $launcherStage -Recurse -Force
+    Write-Host "Launcher staged in $launcherStage"
 }
 
 if ($Deploy) {
