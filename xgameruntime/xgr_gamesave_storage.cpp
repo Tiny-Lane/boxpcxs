@@ -840,13 +840,47 @@ HRESULT CommitUpdateToDisk(const GameSaveUpdateHandleObj* upd)
 
 HRESULT ResolveGameSaveUserId(void* user, std::uint64_t& userId) noexcept
 {
-    // Preserve the existing offline/default user behavior. Any other
-    // handle must resolve to an actual XUID, not an address-based namespace.
     userId = 0;
-    if (!user || user == &g_fakeUser) {
+    // Legacy default mapping, preserved for compatibility: a null handle
+    // resolves to the first-slot (default) XUID namespace. Any other handle
+    // must resolve to an actual XUID, not an address-based namespace.
+    if (!user) {
+#ifdef XGR_GAMESAVE_STORAGE_TEST
         userId = g_fakeUser.xuid;
+#else
+        userId = DefaultUserXuid();
+#endif
         return S_OK;
     }
+#ifndef XGR_GAMESAVE_STORAGE_TEST
+    // Handles created by this process resolve through the process-local user
+    // table (xgr_user.cpp). A registered signed-in handle returns its own
+    // XUID, so second-and-later slots get a real per-user namespace and the
+    // registered first slot keeps its historical namespace. A signed-out but
+    // still-referenced handle and a released (tombstone) handle are rejected
+    // with the user table's existing HrNotFound precedent; neither may fall
+    // back to the default namespace or to the real runtime.
+    UserHandleKind kind = UserHandleKind::NotRegistered;
+    std::uint64_t registeredXuid = 0;
+    const HRESULT lookupHr = LookupRegisteredUserXuid(user, registeredXuid, kind);
+    if (kind == UserHandleKind::SignedIn) {
+        userId = registeredXuid;
+        return S_OK;
+    }
+    if (kind == UserHandleKind::SignedOutReferenced || kind == UserHandleKind::Released) {
+        return lookupHr;
+    }
+    // NotRegistered: only forwarding mode (PC_COMPAT_XGR_MOCK=0, where
+    // MockEnabled() is false) may consult the real runtime below, because
+    // the handle may then be a real-runtime user. In mock mode an
+    // unregistered pointer is an unknown handle and fails with E_INVALIDARG
+    // without being dereferenced through the real IUsers implementation.
+    if (MockEnabled()) return E_INVALIDARG;
+#endif
+    // Real-runtime fallback for handles absent from this process's table.
+    // The storage-only test translation unit (XGR_GAMESAVE_STORAGE_TEST) has
+    // no user table linked and reaches this branch through its EnsureReal
+    // stub, which preserves the previous E_INVALIDARG outcome there.
     if (!EnsureReal() || !GetRealQueryApi()) return E_INVALIDARG;
     void* obj = nullptr;
     const HRESULT hr = GetRealQueryApi()(kIidUsers, kIidUsers, &obj);

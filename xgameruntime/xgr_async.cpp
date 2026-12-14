@@ -508,6 +508,40 @@ HRESULT ScheduleAsyncCompletion(XAsyncBlockLayout* async, HRESULT resultHr,
     return StartLocalAsyncOperationImpl(async, identity, identity, std::move(op), false, false);
 }
 
+// SDK 261000 XTaskQueueDuplicateHandle / CloseHandle wrappers.
+HRESULT DuplicateTaskQueue(void* queue, void** copy) noexcept
+{
+    Microsoft::WRL::ComPtr<IUnknown> api;
+    const HRESULT hr = GetRealAsyncApi(api);
+    if (FAILED(hr)) return hr;
+    using Duplicate = HRESULT(WINAPI*)(IUnknown*, void*, void**);
+    return AsyncSlot<Duplicate>(api.Get(), 0x78)(api.Get(), queue, copy);
+}
+
+void CloseTaskQueue(void* queue) noexcept
+{
+    Microsoft::WRL::ComPtr<IUnknown> api;
+    if (queue && SUCCEEDED(GetRealAsyncApi(api))) {
+        using Close = void(WINAPI*)(IUnknown*, void*);
+        AsyncSlot<Close>(api.Get(), 0x88)(api.Get(), queue);
+    }
+}
+
+HRESULT SubmitTaskQueueCallback(void* queue, void* context,
+                                void(CALLBACK* callback)(void*, bool)) noexcept
+{
+    if (!queue || !callback) return E_INVALIDARG;
+    Microsoft::WRL::ComPtr<IUnknown> api;
+    const HRESULT queryHr = GetRealAsyncApi(api);
+    if (FAILED(queryHr)) return queryHr;
+    // SDK 261000 XTaskQueueSubmitCallback wrapper dispatches IAsyncApi slot
+    // 0x90 with (queue, port, context, callback). XTaskQueuePort::Completion
+    // is 1 (Work is 0); event callbacks are completions of platform work.
+    using SubmitFn = HRESULT(WINAPI*)(IUnknown*, void*, std::uint32_t, void*, void*);
+    return AsyncSlot<SubmitFn>(api.Get(), 0x90)(
+        api.Get(), queue, 1, context, reinterpret_cast<void*>(callback));
+}
+
 void** AllocateTracedVtable() noexcept
 {
     auto* slots = static_cast<void**>(

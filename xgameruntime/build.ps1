@@ -77,6 +77,8 @@ build obj\xgr_sdk_abi_test.obj: cxx ..\xgr_sdk_abi_test.cpp
 build obj\test_gameui.obj: cxx ..\test_gameui.cpp
 build obj\test_gamesave.obj: cxx ..\test_gamesave.cpp
 build obj\test_gamesave_storage.obj: cxx ..\test_gamesave_storage.cpp
+build obj\test_xuser_gamesave.obj: cxx ..\test_xuser_gamesave.cpp
+build obj\test_xuser_multiuser.obj: cxx ..\test_xuser_multiuser.cpp
 build obj\xgr_smoke_test.obj: cxx ..\xgr_smoke_test.cpp
 build obj\test_bink_module.obj: cxx ..\test_bink_module.cpp
 build obj\test_bink_affinity.obj: cxx ..\test_bink_affinity.cpp
@@ -85,6 +87,8 @@ build xgr_sdk_abi_test.exe: link_exe obj\xgr_sdk_abi_test.obj || xgameruntime.dl
 build test_gameui.exe: link_exe obj\test_gameui.obj || xgameruntime.dll
 build test_gamesave.exe: link_exe obj\test_gamesave.obj || xgameruntime.dll
 build test_gamesave_storage.exe: link_exe obj\test_gamesave_storage.obj
+build test_xuser_gamesave.exe: link_exe obj\test_xuser_gamesave.obj || xgameruntime.dll
+build test_xuser_multiuser.exe: link_exe obj\test_xuser_multiuser.obj || xgameruntime.dll
 build xgr_smoke_test.exe: link_exe obj\xgr_smoke_test.obj || xgameruntime.dll
   libs = advapi32.lib
 build fixtures\Bink2Scarlett.dll: link_test_dll obj\test_bink_module.obj
@@ -95,7 +99,8 @@ default xgameruntime.dll exports.txt
 
 Write-BoxPcXsNinjaFileIfChanged -BuildDir $buildDir -Body $ninjaBody -MsvcDepsPrefixBytes $prefixBytes
 $testExes = @('xgr_sdk_abi_test.exe', 'test_gameui.exe', 'test_gamesave.exe',
-              'test_gamesave_storage.exe', 'xgr_smoke_test.exe', 'test_bink_affinity.exe')
+              'test_gamesave_storage.exe', 'test_xuser_gamesave.exe', 'test_xuser_multiuser.exe',
+              'xgr_smoke_test.exe', 'test_bink_affinity.exe')
 $targets = @('xgameruntime.dll', 'exports.txt')
 if (-not $SkipTests) { $targets += $testExes }
 Invoke-BoxPcXsNinja -NinjaExe $ninjaExe -BuildDir $buildDir -Jobs $Jobs -Targets $targets

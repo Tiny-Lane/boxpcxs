@@ -24,11 +24,24 @@ struct StubObject
     const char* tag;
 };
 
+// Canonical user handle object. The first three fields keep their original
+// offsets because GameSave user resolution compares handle pointers with
+// &g_fakeUser and reads g_fakeUser.xuid for the first slot. The remaining
+// fields are guarded by the user-table mutex in xgr_user.cpp; they are never
+// used to validate an unknown pointer (validation is by registry pointer
+// equality), so a fabricated handle cannot cause a dereference.
+// state uses XUserState values: 0 SignedIn, 1 SigningOut, 2 SignedOut.
 struct FakeUserObject
 {
     std::uint32_t magic;
     std::uint64_t xuid;
     std::uint64_t localId;
+    std::uint32_t state = 2;
+    std::uint32_t slotIndex = 0;
+    LONG refCount = 0;
+    std::uint32_t active = 0;
+    std::uint32_t isGuest = 0;
+    char gamertag[128]{};
 };
 
 struct XAsyncBlockLayout
@@ -40,6 +53,25 @@ struct XAsyncBlockLayout
 };
 
 extern FakeUserObject g_fakeUser;
+
+// Process-local user-table query (xgr_user.cpp). The handle pointer is only
+// compared with registered canonical pointers and is never dereferenced, so
+// an unknown pointer is safe to classify. S_OK is returned only for
+// SignedIn. SignedOutReferenced and Released both return
+// HRESULT_FROM_WIN32(ERROR_NOT_FOUND), matching the existing user-table
+// precedent in ValidateUserLocked (xgr_user.cpp), and remain distinguishable
+// through kind. NotRegistered (including a null handle) returns E_INVALIDARG
+// and leaves xuid at zero.
+enum class UserHandleKind : std::uint32_t
+{
+    NotRegistered,
+    SignedIn,
+    SignedOutReferenced,
+    Released,
+};
+std::uint64_t DefaultUserXuid() noexcept;
+HRESULT LookupRegisteredUserXuid(void* handle, std::uint64_t& xuid,
+                                 UserHandleKind& kind) noexcept;
 
 inline constexpr GUID kIidAsyncApi{0x073B7DCB, 0x1FCF, 0x4030,
                                    {0x94, 0xBE, 0xE3, 0xC9, 0xEB, 0x62, 0x34, 0x28}};
@@ -110,6 +142,14 @@ HRESULT GetLocalAsyncStatusOnly(XAsyncBlockLayout* async) noexcept;
 HRESULT StartLocalStatusOperation(XAsyncBlockLayout* async, const char* identity) noexcept;
 HRESULT ScheduleAsyncCompletion(XAsyncBlockLayout* async, HRESULT resultHr = S_OK,
                                 std::size_t resultSize = 0) noexcept;
+// Each event registration owns a duplicate through the final submission.
+HRESULT DuplicateTaskQueue(void* queue, void** copy) noexcept;
+void CloseTaskQueue(void* queue) noexcept;
+// Submits a plain callback to a retained XTaskQueueHandle through the
+// real IAsyncApi (SDK 261000 XTaskQueueSubmitCallback wrapper dispatches
+// slot 0x90). Used by XUser change-event dispatch in xgr_user.cpp.
+HRESULT SubmitTaskQueueCallback(void* queue, void* context,
+                                void(CALLBACK* callback)(void*, bool)) noexcept;
 
 // Fixed SDK result payloads share the same native completion and identity
 // checks as the variable-size providers.

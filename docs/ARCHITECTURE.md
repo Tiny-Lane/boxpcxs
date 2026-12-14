@@ -37,6 +37,13 @@ Mapped launches set `PC_COMPAT_PACKAGE_ID` and `PC_COMPAT_PACKAGE_ROOT`. The con
 
 Save and PLS data live under `%LOCALAPPDATA%\BoxPCXS\<package-id>\gamesave` and `pls`. `PC_COMPAT_GAMESAVE_DIR` and `PC_COMPAT_PLS_DIR` select separate roots for tests or explicit overrides. A mapped title can import its old work directory on first use through `PC_COMPAT_LEGACY_STORAGE_ROOT`. Migration copies the previous tree to a private staging directory on the destination volume and publishes it only when the persistent root is absent. The old directory is retained. [Storage resolver](../xgameruntime/xgr_title_storage.h)
 
+The local XUser table supports 16 profiles. Slot zero owns the default identity
+and the null-user GameSave namespace. Other users have independent saves keyed
+by XUID. To configure a profile before creation, set `PC_COMPAT_XUSER_SLOT<i>_XUID`,
+`PC_COMPAT_XUSER_SLOT<i>_LOCAL_ID` or `PC_COMPAT_XUSER_SLOT<i>_GAMERTAG` with
+a zero-based slot number. Async operations retain the user until completion.
+Unregistering with wait enabled drains in-flight callbacks.
+
 GameSave keeps the handle-table lock separate from per-provider disk transactions. A submit reserves its update before publishing an immutable generation, sharing unchanged blob files through hard links when supported. The generation manifest remains the transaction commit point. Local `XUser` and `XStore` results use native XAsync sizes and operation identities. [GameSave storage](../xgameruntime/xgr_gamesave_storage.cpp) · [GDKX ABI regression](../xgameruntime/xgr_sdk_abi_test.cpp)
 
 ## XMem physical mappings and UMA
