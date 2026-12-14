@@ -468,6 +468,16 @@ struct Emitter {
     size_t quadSplit = std::string::npos;
     std::bitset<256> quadSources;
     std::vector<UINT> pixelPaths;
+    // A selected scalar branch is emitted under EXEC. Derivatives and
+    // lane exchange need all four invocations, including inactive ones.
+    // Resume exactly the recorded edges after computing the shared value.
+    std::string AcrossPixelPaths(const std::string& expression) const
+    {
+        std::string block(pixelPaths.size(),'}');
+        block+=expression;
+        for (const auto id:pixelPaths) block+="if(pixelPath"+to_string(id)+"){\n";
+        return block;
+    }
     bool usesTruncation = false;
     bool selectWrites = false;
     UINT temp = 0;

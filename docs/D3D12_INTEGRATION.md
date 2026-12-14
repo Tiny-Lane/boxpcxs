@@ -843,7 +843,13 @@ mode. Both arms must agree at the join before the shader can export.
 A parent vote remains uniform across that split only if no arm replaced
 its predicate. DPP16 moves support full row and bank masks with quad-local
 broadcasts and exchanges in whole-quad execution. They issue no LGKM
-request. Pixel BCNT and bit scans accept numeric words and preserve the
+request. DS_SWIZZLE exchanges in loops must retire before the latch
+and cannot enter the loop pending. Inside a selected branch the four
+corners reconverge before the exchange. A disabled source contributes
+zero and only the recorded active path receives a write.
+An integer texel load from a fixed SRV preserves wave uniformity when
+all address operands, including any mip, agree on every iteration.
+Pixel BCNT and bit scans accept numeric words and preserve the
 guest SCC rules without converting a raster predicate to a host ballot.
 Vertex and pixel programs can read the first active lane when the source
 VGPR is provably uniform. A pixel CNDMASK retains uniformity only when both
@@ -898,6 +904,9 @@ null terminal ends exactly at the ELSE entry. A loop entered below its
 update block can execute a separate first iteration. Its inverted latch
 skips the remaining loop on exit. Both copies retain the same register
 checks and external branches must preserve the single entry.
+A loop with an SCC test at the top and an unconditional back edge
+executes its initial test before the body. Subsequent tests follow the
+update block, preserving continue edges and any shared EXEC restore.
 Nested loop headers retain only uniform values that stay
 uniform on the back edge. If a table descriptor word loses its identity
 at the latch, the compiler discards that fact at the header and lowers

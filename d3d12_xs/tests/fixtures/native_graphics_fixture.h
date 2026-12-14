@@ -241,7 +241,8 @@ enum class NativeLinkCase {
     LiveSplit32, LiveSplit64, LiveChangedVote, LiveMissingWord, LiveStaleParent,
     LiveIf, LiveElse, LiveBadNull, LiveBadMask, LiveEscapesArm,
     ScalarBits, ScalarBallot, NestedScc, NestedStale, StaticScc, StaleScc, EndlessScc, LiteralSccTarget, SpillImage, SpillWrongWord, SpillMissingLane,
-    DppLiveVote, DppLiveVarying, BiasVote, BiasVarying
+    DppLiveVote, DppLiveVarying, BiasVote, BiasVarying, TexelVote, TexelVarying, TexelPackedMip,
+    QuadArm, QuadArmBypass, QuadArmMissingWait
 };
 
 inline bool UsesStaticSampler(NativeLinkCase link)
@@ -335,6 +336,7 @@ inline bool UsesPixelSampler(NativeLinkCase link)
     using Case=NativeLinkCase;
     return UsesVertexSamplerGroup(link) || UsesDynamicPixelSampler(link) ||
            UsesStaticSampler(link) || UsesNestedTexture(link) ||
+           link==Case::TexelVote || link==Case::TexelVarying || link==Case::TexelPackedMip ||
            link==Case::RootSampler || link==Case::MisalignedSampler || link==Case::Loop32 ||
            link==Case::Loop64 || link==Case::VaryingLatch || link==Case::BadBackEdge ||
            link==Case::LoopReload || link==Case::LoopStaleBinding || link==Case::LoopHeaderWait ||
@@ -682,6 +684,17 @@ inline std::vector<uint8_t> NativeGraphicsShader(bool vertex, bool green, bool c
                     0x8a800c7e,0xd5010006,0x0001e480,mov(6,250),0xff0cb106,
                     mov(4,242),mov(5,128),0x87fe0c7e});
             }
+            if (link==Case::QuadArm || link==Case::QuadArmBypass || link==Case::QuadArmMissingWait) {
+                // The scalar arm executes only on columns 3..7. Column
+                // three has no participating top-left source and must
+                // receive zero; columns 4..7 receive green from that
+                // corner. On the bypass no destination may be written.
+                ps.insert(ps.begin(),{0xbe9e047e,0xbefe0a7e});
+                ps.insert(ps.end()-3,{0xbe8a047e,0x7c2208ff,0x3e800000,0xbf880005,
+                    link==Case::QuadArmBypass ? 0xbf068180u : 0xbf068080u,0xbf840003,
+                    0xd8d48000,0x06000005,
+                    link==Case::QuadArmMissingWait ? 0xbf8cc17fu : 0xbf8cc07fu,0xbefe040a,0x87fe1e7e});
+            }
             if (link==Case::Quad || link==Case::MissingQuadWait) {
                 // Only red > .25 participates. The first selected column
                 // has an inactive lane 0 in its quad. All other selected
@@ -891,6 +904,15 @@ inline std::vector<uint8_t> NativeGraphicsShader(bool vertex, bool green, bool c
                 0xf09c0f08,0x00800400,0xbf8c3f70,
                 link==Case::DynamicSamplerStaleMask ? 0xbefe0416u : 0xbefe0414u,
                 0xffffffff,0xffffffff,0xbf810000};
+        } else if (link==Case::TexelVote || link==Case::TexelVarying || link==Case::TexelPackedMip) {
+            // G at integer (5,0) is one. The load overwrites its X input
+            // and reads Y through NSA. READFIRSTLANE must reject varying
+            // Y even when this particular texture repeats every row.
+            ps.insert(ps.begin(),{0xbea8047e,0xbefe0a7e,mov(12,256)});
+            ps.insert(ps.end()-3,{mov(13,133),mov(15,link==Case::TexelVarying ? 268 : 128)});
+            if (link==Case::TexelPackedMip) ps.insert(ps.end()-3,{0xf0041208,0x40000d0d});
+            else ps.insert(ps.end()-3,{0xf000120a,0x00000d0d,0x0000000f});
+            ps.insert(ps.end()-3,{0xbf8c3f70,0x7e30050d,mov(7,24),0x87fe287e});
         } else if (UsesStaticSampler(link)) {
             if (link==Case::SpillImage || link==Case::SpillWrongWord || link==Case::SpillMissingLane) {
                 // Save s0:s1 in v9 lanes 34:35, overwrite both and restore
@@ -1105,7 +1127,8 @@ inline std::vector<uint8_t> NativeGraphicsShader(bool vertex, bool green, bool c
     if (!vertex) {
         if (link==Case::Loop32 || link==Case::ScalarMask32) r[5]|=32;
         if (sample) r[5]|=(nested ? 13u : 12u)<<16; // optional resource heap in s12
-        if (link==Case::PositionOnly || counter || nested || link==Case::BiasVote || link==Case::BiasVarying) {
+        if (link==Case::PositionOnly || counter || nested || link==Case::BiasVote || link==Case::BiasVarying ||
+            link==Case::TexelVote || link==Case::TexelVarying || link==Case::TexelPackedMip) {
             if (counter) r[5]|=10u<<16;
             io[0x134/4]=0x300;
             if (UsesFlatGradient(link)) {
@@ -1674,7 +1697,7 @@ inline bool CheckNativeColor(ID3D12PipelineState* pipeline, ID3D12RootSignature*
         const UINT blue=UsesPixelPartition(link) ? unit(y>=4 && x<4 ? 4 : 10) :
                         ((split && y>=4) || link==NativeLinkCase::LiveElse) ? 255 :
                         reenter && x==2 ? unit(6) :
-                        link==NativeLinkCase::Quad && x>=4 ? unit(2*(y&~1u)+1) :
+                        (link==NativeLinkCase::Quad || link==NativeLinkCase::QuadArm) && x>=4 ? unit(2*(y&~1u)+1) :
                         // Red = saturate((4*x-6)/16). The first column
                         // above 1/4 is x=3; SDWA reads this lane directly.
                         link==NativeLinkCase::MaskedInterpolation && 4*int(x)-6>4 ? unit(2*y+1) :
@@ -1838,10 +1861,12 @@ inline bool CheckNativeVaryings(void* device, auto create, ID3D12RootSignature* 
     for (Case link : {Case::Multiple, Case::MissingExport, Case::DuplicateExport,
                       Case::StaticAndHeap, Case::StaticWrongAddress, Case::StaticWrongVisibility,
                       Case::SpillImage, Case::SpillWrongWord, Case::SpillMissingLane, Case::BiasVote, Case::BiasVarying,
+                      Case::TexelVote, Case::TexelVarying, Case::TexelPackedMip,
                       Case::UnknownParameter, Case::WrongRows, Case::DuplicateRow,
                       Case::DuplicateAttribute, Case::MaskedChannel, Case::MismatchedPair,
                       Case::ReplacedBarycentric, Case::PixelPosition, Case::InvalidFlatSource,
                       Case::SparseTargets, Case::OverlappingPatch, Case::Quad, Case::MissingQuadWait,
+                      Case::QuadArm, Case::QuadArmBypass, Case::QuadArmMissingWait,
                       Case::Discard32, Case::Discard64, Case::InvalidEmptyPath, Case::IndexedCbv,
                       Case::MissingCbvWait, Case::RootSampler, Case::MisalignedSampler,
                       Case::DynamicSampler, Case::DynamicSamplerPending, Case::DynamicSamplerMissingFeature,
@@ -1929,11 +1954,12 @@ inline bool CheckNativeVaryings(void* device, auto create, ID3D12RootSignature* 
         const auto hr = create(device,&stream,IID_PPV_ARGS(&pipeline));
         const bool valid = link==Case::Multiple || link==Case::PixelPosition || link==Case::PositionOnly ||
                            link==Case::SparseTargets || link==Case::Quad || link==Case::MovedParameter ||
+                           link==Case::QuadArm || link==Case::QuadArmBypass ||
                            link==Case::SdwaVote || link==Case::QuadCoverage ||
                            link==Case::Discard32 || link==Case::Discard64 || link==Case::IndexedCbv ||
                            link==Case::RootSampler || link==Case::VertexSamplerGroup ||
                            link==Case::VertexSampleNeighbor || link==Case::DynamicSampler ||
-                           link==Case::StaticAndHeap || link==Case::BiasVote || link==Case::SpillImage || link==Case::IndexedStructured ||
+                           link==Case::StaticAndHeap || link==Case::BiasVote || link==Case::TexelVote || link==Case::SpillImage || link==Case::IndexedStructured ||
                            link==Case::TypedHeap || link==Case::PixelCounter || link==Case::ImageCounter ||
                            link==Case::SelectedCounter || link==Case::NullCounter || link==Case::NullCounterLate ||
                            (link==Case::ImageMax64 && atomic64) ||

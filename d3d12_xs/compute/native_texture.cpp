@@ -591,10 +591,7 @@ bool Emitter::SampleImage(UINT op, UINT arg, const ImageShape& shape,
             if (pixelPaths.empty()) return false;
             const auto vars=type+" "+name+"UV="+spatial+","+name+"X=ddx_coarse("+name+
                 "UV),"+name+"Y=ddy_coarse("+name+"UV);\n";
-            std::string quad(pixelPaths.size(),'}');
-            quad+=vars;
-            for (const auto id:pixelPaths) quad+="if(pixelPath"+to_string(id)+"){\n";
-            body.insert(accessStart,quad);
+            body.insert(accessStart,AcrossPixelPaths(vars));
             body+=type+" gx="+name+"X,gy="+name+"Y;\n";
         } else {
             body+=type+" spatial="+spatial+",gx=ddx_coarse(spatial),gy=ddy_coarse(spatial);\n";

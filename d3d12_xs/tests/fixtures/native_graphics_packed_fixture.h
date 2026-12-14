@@ -33,7 +33,8 @@ enum class PackedCase { Gradient, Clipped, WidthMismatch, ReadPadding, BadClipMa
                         GuardShared, GuardFallthrough, GuardMissing,
                         ColdTaken, ColdBypass, ColdSecondEntry, ColdLiteral,
                         ArmPartition, ArmPartitionStale, ArmParent, ArmWrongParent,
-                        RotatedLoop, RotatedLiteral, SharedElseFirst, SharedElseSecond, SharedElseMissing,
+                        RotatedLoop, RotatedLiteral, LoopHeader, LoopSwizzle, LoopMissingWait, LoopWrongSave, LoopSecondEntry,
+                        SharedElseFirst, SharedElseSecond, SharedElseMissing,
                         PixelSpill, PixelSpillMissing, PixelSpillClobbered, ModeAgree, ModeDisagree,
                         RetiredCoverage, RetiredRestore, RetiredNullMask, LiveLoop, LiveLoopSplit,
                         DrainLoop, DrainWrongMask, DrainEscape, DrainStalled, RepeatStalled,
@@ -635,6 +636,30 @@ inline std::vector<uint8_t> PackedVaryingShader(bool vertex,PackedCase mode)
                               0xbf870004,0xbf068114,0xbf840001,0x7e08030d,0xbf820001,
                               mode==PackedCase::GuardMissing ? 0x7e080214u : 0x7e08030du});
     }
+    if (!vertex && mode>=PackedCase::LoopHeader && mode<=PackedCase::LoopSecondEntry) {
+        // Two rounds of two additions. Initial entry bypasses MOV EXEC.
+        // Both the empty edge and the normal latch revisit that restore,
+        // but only the scalar test can leave the loop for the next round.
+        const bool swizzle=mode==PackedCase::LoopSwizzle || mode==PackedCase::LoopMissingWait;
+        if (swizzle) {
+            ps.insert(ps.begin(),{0xbe9e047e,0xbefe0a7e});
+            ps.insert(ps.end()-3,0x7e1a02f0u);
+        }
+        ps.insert(ps.end()-3,{0x7e180280,0xbe940382,0xbe960380,
+                              mode==PackedCase::LoopSecondEntry ? 0xbf850002u : 0xbf800000u,
+                              0xbf820002,mode==PackedCase::LoopWrongSave ? 0xbefe040cu : 0xbefe040au,
+                              0xbf800000,0xbf068014,swizzle ? 0xbf85000au : 0xbf850007u,0x8114c114});
+        // The DS result supplies 0.5 on each trip. Using it before a
+        // full LGKM wait must fail even on later trips with a prior v14.
+        if (swizzle) ps.insert(ps.end()-3,{0xd8d48000,0x0e00000d,
+                            mode==PackedCase::LoopMissingWait ? 0xbf800000u : 0xbf8cc07fu});
+        ps.insert(ps.end()-3,{0xbe8a047e,0x7c2208ff,0xbf800000,swizzle ? 0xbf88fff4u : 0xbf88fff7u,
+                              swizzle ? 0x0618190eu : 0x061818f0u,swizzle ? 0xbf82fff2u : 0xbf82fff5u,
+                              0x81168116,0xbf068216,0xbf850002,0xbe940382,
+                              swizzle ? 0xbf82ffefu : 0xbf82fff2u,
+                              0x7d8418f4,0xd5010007,128u|(242u<<9)|(106u<<18)});
+        if (swizzle) ps.insert(ps.end()-3,0x87fe1e7eu);
+    }
     if (!vertex && (mode==PackedCase::RotatedLoop || mode==PackedCase::RotatedLiteral)) {
         // Three trips through the body, only two through the update.
         // Compare before export so an extra half cannot saturate to one.
@@ -818,7 +843,9 @@ inline bool CheckPackedVaryings(void* device,auto create,ID3D12RootSignature* ro
                    Case::GuardShared,Case::GuardFallthrough,Case::GuardMissing,
                    Case::ColdTaken,Case::ColdBypass,Case::ColdSecondEntry,Case::ColdLiteral,
                    Case::ArmPartition,Case::ArmPartitionStale,Case::ArmParent,Case::ArmWrongParent,
-                   Case::RotatedLoop,Case::RotatedLiteral,Case::SharedElseFirst,Case::SharedElseSecond,
+                   Case::RotatedLoop,Case::RotatedLiteral,Case::LoopHeader,Case::LoopSwizzle,
+                   Case::LoopMissingWait,Case::LoopWrongSave,Case::LoopSecondEntry,
+                   Case::SharedElseFirst,Case::SharedElseSecond,
                    Case::SharedElseMissing,Case::RetiredCoverage,Case::RetiredRestore,Case::RetiredNullMask,
                    Case::LiveLoop,Case::LiveLoopSplit,Case::ExitFirst,Case::ExitSecond,
                    Case::ExitLatch,Case::ExitUndefined,Case::ExitLiteral,
@@ -850,7 +877,8 @@ inline bool CheckPackedVaryings(void* device,auto create,ID3D12RootSignature* ro
                          mode==Case::UniformPack || mode==Case::GuardLoad || mode==Case::GuardBypass ||
                          mode==Case::GuardShared || mode==Case::GuardFallthrough ||
                          mode==Case::ColdTaken || mode==Case::ColdBypass || mode==Case::ArmPartition || mode==Case::ArmParent ||
-                         mode==Case::RotatedLoop || mode==Case::SelectedMode || mode==Case::ResetMode || mode==Case::ParentVote ||
+                         mode==Case::LoopHeader || mode==Case::LoopSwizzle || mode==Case::RotatedLoop ||
+                         mode==Case::SelectedMode || mode==Case::ResetMode || mode==Case::ParentVote ||
                          mode==Case::Coverage || mode==Case::Complement || mode==Case::DirectArm ||
                          mode==Case::LocalMask || mode==Case::ProducerClip || mode==Case::ProducerClipNegative ||
                          mode==Case::NestedBypass || mode==Case::SharedTail || mode==Case::SharedForward ||

@@ -185,6 +185,92 @@ struct PixelRegion {
         return false;
     }
 
+    // Normalize a loop whose condition is above an unconditional latch.
+    // Some entries bypass a restore/update block on the first trip. Copy
+    // only the test region, keeping the bypass and every continue edge:
+    //
+    //   jump test; update: U; test: T; if exit; B; jump update
+    //   T; if exit; body: B; U; T; if !exit jump body
+    //
+    // Without a bypass U is empty. T can itself contain a closed loop.
+    static bool RotateTest(std::vector<UINT>& code,const Edges& edges,
+                           const std::vector<bool>& boundary,size_t firstEnd,size_t budget)
+    {
+        for (const auto& [check,exit]:edges) {
+            const UINT head=code[check]>>16;
+            if ((head!=0xbf84 && head!=0xbf85) || exit<=check+1 || exit>firstEnd) continue;
+            // check itself is an edge strictly below exit. This lookup
+            // cannot step before begin, even for the first branch.
+            const auto [latch,update]=*std::prev(edges.lower_bound(exit));
+            if (latch<=check+1 || code[latch]>>16!=0xbf82 || update>=check) continue;
+            size_t start=update, test=update;
+            auto before=edges.lower_bound(update);
+            if (before!=edges.begin()) {
+                const auto [jump,to]=*std::prev(before);
+                if (code[jump]>>16==0xbf82 && update<to && to<=check) {
+                    start=jump;
+                    test=to;
+                }
+            }
+            const auto padding=[&](size_t from,size_t to) {
+                for (size_t i=from;i<to;++i) if (code[i]!=0xbf800000) return false;
+                return true;
+            };
+            if (test>=check || !padding(latch+1,exit) ||
+                (start!=update && !padding(start+1,update))) continue;
+            const size_t body=check+1, length=body-test, advance=test-update;
+            const size_t span=latch-body+advance+length;
+            if (span>32767 || code.size()-(exit-start)+length+span>budget) continue;
+            const auto relocate=[&](size_t i) {
+                if (i>=exit) return i-(exit-start)+length+span;
+                return i==test ? start : i;
+            };
+            bool valid=true;
+            for (size_t i=start;i<exit;++i)
+                if (boundary[i] && code[i]>>26==0x3e) valid=false;
+            for (const auto& [from,to]:edges) {
+                if (from==check || from==latch || (start<update && from==start)) continue;
+                if (from<start || from>=exit) {
+                    // Both entries execute T first. No original edge
+                    // outside the region may enter a later copy of U.
+                    if (to>start && to<exit && to!=test) {valid=false;break;}
+                    const auto delta=int64_t(relocate(to))-int64_t(relocate(from))-1;
+                    if (delta<-32768 || delta>32767) {valid=false;break;}
+                } else if (from>=test && from<check) {
+                    // Rotate an inner unconditional latch first. Never
+                    // duplicate a second unnormalized loop in the test.
+                    if (to<test || to>check || (to<=from && code[from]>>16==0xbf82)) {
+                        valid=false;
+                        break;
+                    }
+                } else if (from>=body && from<latch) {
+                    if (to!=update && (to<body || to>latch)) {valid=false;break;}
+                } else {valid=false;break;}
+            }
+            if (!valid) continue;
+            std::vector<UINT> copy(code.begin()+test,code.begin()+body);
+            copy.back()=(head<<16)|UINT(span);
+            copy.insert(copy.end(),code.begin()+body,code.begin()+latch);
+            copy.insert(copy.end(),code.begin()+update,code.begin()+test);
+            copy.insert(copy.end(),code.begin()+test,code.begin()+check);
+            copy.push_back(((head^1u)<<16)|UINT(65536-span));
+            for (const auto& [from,to]:edges) {
+                if (from<start || from>=exit) {
+                    const auto delta=int64_t(relocate(to))-int64_t(relocate(from))-1;
+                    code[from]=(code[from]&0xffff0000u)|static_cast<uint16_t>(delta);
+                } else if (from>=body && from<latch && to==update) {
+                    // The restore now follows the body, including the
+                    // EXECZ path that bypasses its final predicated writes.
+                    copy[length+from-body]=(code[from]&0xffff0000u)|UINT(latch-from-1);
+                }
+            }
+            code.erase(code.begin()+start,code.begin()+exit);
+            code.insert(code.begin()+start,copy.begin(),copy.end());
+            return true;
+        }
+        return false;
+    }
+
     bool Build(const Edges& edges,size_t start,size_t exit)
     {
         blocks[start];
@@ -326,7 +412,8 @@ struct PixelFlow {
             for (const auto& [at,target]:edges) if (!boundary[target]) return false;
             if (pass<maxPasses && edges.size()<=512 &&
                 (PixelRegion::FoldColdArm(words,edges,boundary,firstEnd) ||
-                 PixelRegion::PeelLoop(words,edges,boundary,firstEnd,budget))) continue;
+                 PixelRegion::PeelLoop(words,edges,boundary,firstEnd,budget) ||
+                 PixelRegion::RotateTest(words,edges,boundary,firstEnd,budget))) continue;
             bool changed=false;
             // Only normalize crossing intervals. Straight diamonds and
             // natural loops retain their original offsets and lowering.
@@ -1040,11 +1127,14 @@ struct PixelExecution {
             }
             if (parent.join!=e.pc || !Resume(e)) return false;
         }
+        // DS ages live outside the register meet. A back edge or first
+        // entry with a pending exchange cannot replay the same header.
+        if (outstanding.any() && flow.latches.contains(e.pc)) return false;
         if (const auto it=flow.latches.find(e.pc); it!=flow.latches.end() &&
             scope==Scope::Selected && join) {
             UINT latch=0;
             if (drain || !e.masked || flow.Open() || it->second>=join ||
-                outstanding.any() || e.state.pendingScalar.any() ||
+                e.state.pendingScalar.any() ||
                 !compute_detail::ReadPod(e.code,it->second*4,latch) ||
                 (latch>>17)!=(0xbf84u>>1)) return false;
             if (repeat && (repeat->header!=e.pc || repeat->depth!=parents.size() ||
@@ -2543,11 +2633,43 @@ struct PixelExecution {
     {
         const bool load=(op&0xffffc000u)==0xe0300000u;
         const bool bias=(op&0xfffff0ffu)==0xf0940008u;
-        if (!load && (op>>16)!=0xd711 && !bias && (op&0xfffff0ffu)!=0xf0800008u) return UINT_MAX;
-        if (join || !parents.empty() || flow.Selected() || !flow.loops.empty() ||
+        const bool texel=(op&~0x00040f3au)==0xf0001000;
+        if (!load && !texel && (op>>16)!=0xd711 && !bias && (op&0xfffff0ffu)!=0xf0800008u) return UINT_MAX;
+        if (join || !parents.empty() || flow.Selected() || (!texel && !flow.loops.empty()) ||
             scope==Scope::Selected || (e.masked && !Live())) return UINT_MAX;
         UINT arg=0;
         if (!compute_detail::ReadPod(e.code,e.pc*4,arg)) return UINT_MAX;
+        if (texel) {
+            // An integer fetch from one table SRV has no gradients.
+            // Require uniform coordinates (including NSA and any mip)
+            // on every loop pass before DATA can alias the first input.
+            // Image() still owns shape, bounds, descriptor and wait checks.
+            const UINT base=((arg>>16)&31)*4;
+            if (base>98 || e.state.s[base]<0 || (e.state.s[base]&7)) return UINT_MAX;
+            const auto index=UINT(e.state.s[base])/8;
+            if (index>=e.out.views.size()) return UINT_MAX;
+            const auto& shapes=compute_detail::imageShapes;
+            const auto shape=std::find_if(shapes.begin(),shapes.end(),[&](const auto& s) {
+                return s.dim==((op>>3)&7) && s.srv==e.out.views[index].kind;
+            });
+            if (shape==shapes.end()) return UINT_MAX;
+            const bool packed=(arg&0x40000000u)!=0, mip=(op&0x40000)!=0;
+            if (packed && mip) return UINT_MAX;
+            const UINT count=packed ? (shape->coords+1)/2 : shape->coords+UINT(mip);
+            UINT extra=0;
+            // Integer loads have at most four coordinates, so a single
+            // extra operand word contains all non-contiguous addresses.
+            const bool nsa=(op&2)!=0;
+            if (nsa && (count<2 || count>4 ||
+                !compute_detail::ReadPod(e.code,(e.pc+1)*4,extra))) return UINT_MAX;
+            for (UINT i=0;i<count;++i) {
+                const UINT src=nsa && i ? (extra>>(8*(i-1)))&255 : (arg&255)+i;
+                if (src>=256 || !e.state.uniform[src] || e.state.PendingVector(src)) return UINT_MAX;
+            }
+            width=std::popcount((op>>8)&15u);
+            if (arg>>31) width=(width+1)/2;
+            return (arg>>8)&255;
+        }
         if (load) {
             // A table SRV has one identity for the wave. With no
             // varying index, offset or scalar bias each lane reads the
@@ -2689,18 +2811,24 @@ struct PixelExecution {
         // ISA specifies zero when the source is outside EXEC.
         const auto input=e.Read(256+src,0);
         if (!e.valid) return false;
-        const auto x=e.masked ? "(active?"+input+":0u)" : input;
+        // Inside a selected scalar arm a bypassed invocation must
+        // participate in the quad operation without supplying its bits.
+        if (flow.Selected() && e.pixelPaths.empty()) return false;
+        const auto x=flow.Selected() ?
+            "(pixelPath"+std::to_string(e.pixelPaths.back())+"&&active?"+input+":0u)" :
+            e.masked ? "(active?"+input+":0u)" : input;
         const auto id=std::to_string(e.temp++), value="swizzled"+id;
-        e.body+="uint "+value+"=";
+        auto quad="uint "+value+"=";
         if (pick[0]==pick[1] && pick[1]==pick[2] && pick[2]==pick[3])
-            e.body+="QuadReadLaneAt("+x+","+e.Bits(pick[0])+");\n";
+            quad+="QuadReadLaneAt("+x+","+e.Bits(pick[0])+");\n";
         else {
             // Exchange operators avoid assuming the wave's lane index
             // is the screen-space corner number.
             for (UINT lane=1;lane<4;++lane) if ((lane^pick[lane])!=pick[0]) return false;
             constexpr const char* swaps[]{"","QuadReadAcrossX","QuadReadAcrossY","QuadReadAcrossDiagonal"};
-            e.body+=std::string(swaps[pick[0]])+"("+x+");\n";
+            quad+=std::string(swaps[pick[0]])+"("+x+");\n";
         }
+        e.body+=e.AcrossPixelPaths(quad);
         // A permutation cannot break agreement across complete active
         // quads. Snapshot before Put handles a source/destination alias.
         // In a partial quad an inactive source contributes zero instead.

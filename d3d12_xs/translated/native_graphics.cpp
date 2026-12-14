@@ -259,7 +259,7 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps,
         }
         if (kind==0x362 || kind==0x365 || kind==0x366 || kind==0x377 || kind==0x378) return false;
         if (ps && family!=0x35 && kind==0x181 && (op&511)==250)
-            return ps->flow.loops.empty() && ps->Swizzle(e,op,true);
+            return ps->Swizzle(e,op,true);
         if (family!=0x35 && ((op&511)==233 || (op&511)==234 || (op&511)==250)) return false;
         if (kind<256 && (kind&16)) return ps && ps->Select(e,op);
         // An explicit predicate destination can clobber a saved EXEC.
@@ -514,9 +514,10 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps,
             if (dst==125) return (!e.masked || ps->Live() || ps->join) && e.Instruction(op);
         }
         const bool allowScopeChange=!ps->flow.Open();
-        // Uniform branches do not split a quad. Require retirement
-        // before the branch joins and keep loop latches free of DS.
-        if ((op>>16)==0xd8d4) return ps->flow.loops.empty() && ps->Swizzle(e,op);
+        // Each loop pass begins without DS ages and UniformBranch
+        // requires retirement before the latch. Swizzle reconverges
+        // selected scalar arms before reading a neighbor.
+        if ((op>>16)==0xd8d4) return ps->Swizzle(e,op);
         // A selected scalar arm has its own saved EXEC. BranchEmpty
         // checks that its restore dominates both enclosing joins.
         if ((op>>16)==0xbf88) return (allowScopeChange || ps->localSave!=UINT_MAX || ps->flow.Selected()) &&
