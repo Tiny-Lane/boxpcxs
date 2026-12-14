@@ -289,6 +289,8 @@ bool Emitter::LocalMemory(UINT op)
         } else if (load) {
             // Capture the complete address before a destination clobbers it.
             Put(dst+i,"("+ok+")?"+at+":0u",false,true);
+            // The pending LGKM age still gates every use of this word.
+            if (state.codeFacts) state.codeFacts->runtimeIndex.set(dst+i);
         } else {
             body+="if("+std::string(masked ? "active&&" : "")+ok+") "+at+"="+
                   Read(256+(i ? second : first),0)+";\n";
@@ -945,10 +947,12 @@ bool Emitter::Vector(UINT op)
             UINT shift=0;
             UINT upper=UINT_MAX;
             UINT64 bits=UINT64_MAX;
+            bool runtimeIndex=false;
             if (codeFacts && b>=256 && b<511 && state.Constant(a,literal,shift)) {
                 const UINT64 pair=PossibleBits(b,literal)|(UINT64{PossibleBits(b+1,literal)}<<32);
                 bits=pair<<(shift&63);
                 const auto& input=codeFacts->v[b-256];
+                runtimeIndex=codeFacts->runtimeIndex[b-256] && (shift&63)<32;
                 const auto limit=input.base==UINT_MAX ? input.Upper() : UINT_MAX;
                 if ((shift&63)<32 && limit<=(UINT_MAX>>(shift&31))) upper=limit<<(shift&31);
             }
@@ -958,6 +962,7 @@ bool Emitter::Vector(UINT op)
                 codeFacts->v[dst].bits=static_cast<UINT>(bits);
                 codeFacts->v[dst+1].bits=static_cast<UINT>(bits>>32);
                 codeFacts->v[dst].maximum=upper;
+                codeFacts->runtimeIndex.set(dst,runtimeIndex);
                 const int id=int(++temp);
                 codeFacts->v[dst].offset=id;
                 codeFacts->v[dst+1].offset=-id;
@@ -1014,11 +1019,20 @@ bool Emitter::Vector(UINT op)
                 if (!carryIn && !(reg&1) && base!=UINT_MAX && !((base|bits)&3)) {
                     address.address=int(++temp);
                     outgoing={address.address,term.offset,reg};
+                    // Only a real 64-bit offset pair with no static
+                    // bound can defer validation to the load. A bounded
+                    // index outside the table remains a compile error.
+                    if (offset>=256 && term.offset>0 && term.maximum==UINT_MAX &&
+                        address.base==UINT_MAX && codeFacts->runtimeIndex[offset-256])
+                        address.checkedBase=base;
                 } else if (carryIn && !base) {
                     const auto& prior=codeFacts->carries[mask];
                     if (prior.address && prior.base+1==reg &&
-                        (!bits || (prior.offset>0 && term.offset==-prior.offset)))
+                        (!bits || (prior.offset>0 && term.offset==-prior.offset))) {
                         address.address=-prior.address;
+                        if (prior.offset>0 && term.offset==-prior.offset)
+                            address.checkedBase=base;
+                    }
                 }
             }
         }
@@ -1467,8 +1481,13 @@ bool Emitter::Vector(UINT op)
                     copy.bits=0;
             }
         }
+        const bool runtimeIndex=codeFacts && !selected && source0>=256 &&
+            codeFacts->runtimeIndex[source0-256];
         Put(dst,first,zero || ((select0&7)==6 && source0>=256 && state.packed[source0-256]));
-        if (codeFacts) codeFacts->v[dst]=copy;
+        if (codeFacts) {
+            codeFacts->v[dst]=copy;
+            codeFacts->runtimeIndex.set(dst,runtimeIndex);
+        }
         state.zero.set(dst,zero);
         if (!graphicsStage && source0==128) state.activeZero.set(dst);
         if (uniformInputs) state.uniform.set(dst);
@@ -1776,11 +1795,14 @@ bool Emitter::Vector(UINT op)
         // Never export this fact from a subword or a selected-lane write.
         const bool aligned=pixelShader && (!masked || pixelUniformScope) && kind==0x11a &&
             !selected && state.Constant(source0,literal,shift) && (shift&31u)>=4;
+        const bool runtimeIndex=codeFacts && !selected && kind==0x11a && source1>=256 &&
+            state.Constant(source0,literal,shift) && codeFacts->runtimeIndex[source1-256];
         if (!putInteger(expr,bits)) return false;
         if (codeFacts) {
             codeFacts->range.SaveProduct(dst,term);
             codeFacts->range.SaveMinimum(dst,lower);
             codeFacts->v[dst].maximum=limit;
+            codeFacts->runtimeIndex.set(dst,runtimeIndex);
         }
         if (aligned) state.aligned16.set(dst);
         return valid;
@@ -1851,8 +1873,13 @@ bool Emitter::Vector(UINT op)
         if (clamp || scale) return false;
         const UINT bits=codeFacts && !absMask && !neg && a>=256 &&
             a-256==codeFacts->range.result ? codeFacts->range.mask : UINT_MAX;
+        const bool runtimeIndex=codeFacts && !selected && !absMask && !neg && a>=256 &&
+            codeFacts->runtimeIndex[a-256];
         Put(dst,kind==0x187 ? "uint("+x+")" : "asuint(int("+x+"))",true);
-        if (codeFacts) codeFacts->v[dst].bits=bits;
+        if (codeFacts) {
+            codeFacts->v[dst].bits=bits;
+            codeFacts->runtimeIndex.set(dst,runtimeIndex);
+        }
         if (uniformInputs) state.uniform.set(dst);
         return valid;
     }

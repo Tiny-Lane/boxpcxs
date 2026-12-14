@@ -10,6 +10,7 @@ namespace pc_compat::d3d12_internal::queue_state_detail {
 struct DirectDescriptorHeapBinding {
     const ScarlettDescriptorBridge* bridge;
     ID3D12DescriptorHeap* heap;
+    UINT64 textureUavEpoch = 0;
     bool operator==(const DirectDescriptorHeapBinding&) const noexcept = default;
 };
 
@@ -48,6 +49,13 @@ private:
             auto publicationLock = binding.bridge->TryLockDescriptorPublication();
             if (!publicationLock.owns_lock()) return HRESULT_FROM_WIN32(ERROR_BUSY);
             bridgeLocks_.emplace_back(binding.bridge, std::move(publicationLock));
+        }
+        // A new pin cannot repair barriers already recorded for another
+        // resource or mip. Check every list's snapshot under the enqueue locks.
+        for (const auto& binding : heaps_) {
+            if (binding.textureUavEpoch &&
+                !binding.bridge->DirectTextureUavsCurrent(binding.heap, binding.textureUavEpoch))
+                return DXGI_ERROR_INVALID_CALL;
         }
         // Texture pins are independent of writable buffer migrations.
         // Capture before taking the buffer index lock to preserve the

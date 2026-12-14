@@ -878,6 +878,37 @@ public:
     }
     // Only tag the final native descriptor. A guest typed view may be
     // materialized as RAW for an offset or an incompatible element stride.
+    // Only ordinary single-plane color views have a direct image-store
+    // ABI. Keep the list positive so an unknown format never becomes FLOAT.
+    static constexpr UINT EncodeTextureUavStride(const D3D12_UNORDERED_ACCESS_VIEW_DESC& desc) noexcept
+    {
+        if (desc.ViewDimension != D3D12_UAV_DIMENSION_TEXTURE2D || desc.Texture2D.PlaneSlice) return 0u;
+        const auto format = desc.Format;
+        if (IsTypelessResourceFormat(format) || IsDepthStencilDxgiFormat(format) ||
+            format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB) return 0u;
+        UINT tag = stride_layout::texture2D | stride_layout::textureUav;
+        switch (GetDxgiTypelessFamily(format)) {
+        case DXGI_FORMAT_R32_TYPELESS:
+            tag |= stride_layout::textureR32;
+            break;
+        case DXGI_FORMAT_R8_TYPELESS:
+        case DXGI_FORMAT_R8G8_TYPELESS:
+        case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+        case DXGI_FORMAT_R16_TYPELESS:
+        case DXGI_FORMAT_R16G16_TYPELESS:
+        case DXGI_FORMAT_R16G16B16A16_TYPELESS:
+        case DXGI_FORMAT_R32G32_TYPELESS:
+        case DXGI_FORMAT_R32G32B32A32_TYPELESS:
+        case DXGI_FORMAT_R10G10B10A2_TYPELESS:
+            break;
+        default:
+            if (format != DXGI_FORMAT_R11G11B10_FLOAT) return 0u;
+        }
+        using Kind = srv_backing::IntegerFormatKind;
+        const auto kind = srv_backing::ClassifyIntegerUmaSrvFormat(format);
+        return tag | (kind == Kind::Uint ? stride_layout::textureUint :
+                      kind == Kind::Sint ? stride_layout::textureSint : 0u);
+    }
     static UINT EncodeBufferUavStride(const D3D12_UNORDERED_ACCESS_VIEW_DESC& desc,
                                       UINT preserved = 0) noexcept
     {
@@ -1793,6 +1824,10 @@ public:
         void SetEncodedStride(UINT index, UINT encoded) noexcept
         {
             if (index < slotEncodedStrides_.size()) {
+                // A failed NativeView installation has no lifetime pin.
+                // Do not expose a writable image handle in that case.
+                if (stride_layout::IsTextureUav(encoded) &&
+                    !slotQuickKeys_[index].load(std::memory_order_acquire)) encoded = 0u;
                 uint32_t* const mapped = liveStrideMapped_.load(std::memory_order_acquire);
                 if (slotEncodedStrides_[index].load(std::memory_order_acquire) == encoded) {
                     if (!mapped) {
@@ -1806,6 +1841,11 @@ public:
                 const uint32_t prev = slotEncodedStrides_[index].exchange(encoded, std::memory_order_seq_cst);
                 if (prev != encoded) {
                     strideGeneration_.fetch_add(1u, std::memory_order_seq_cst);
+                    // Deferred writes can revoke a tag before replacing the pinned view.
+                    if (index < DirectVisibleCount() &&
+                        ((prev & stride_layout::kindBitsMask) == stride_layout::texture2D ||
+                         (encoded & stride_layout::kindBitsMask) == stride_layout::texture2D))
+                        directTextureUavEpoch_.fetch_add(1ull, std::memory_order_release);
                 }
                 if (uint32_t* mappedAfter = liveStrideMapped_.load(std::memory_order_seq_cst)) {
                     if (index < DirectVisibleCount() && index < kLiveStrideTableDwords) {
@@ -2357,6 +2397,7 @@ public:
         std::mutex directTextureMutex_;
         ComPtr<IUnknown> directTextureSnapshot_;
         UINT directTextureCount_ = 0;
+        std::atomic<UINT64> directTextureUavEpoch_{1ull};
         void UpdateDirectTextureSlot(UINT index, bool present) noexcept;
         UINT initializedCount_ = 0;
         std::unique_ptr<std::atomic<uint64_t>[]> metaBits_;
@@ -3022,6 +3063,18 @@ public:
     void SetTitleHeapOwner(Heap& heap, d3d12_internal::ScarlettDescriptorHeap* owner) noexcept;
     ComPtr<IUnknown> AcquireTitleHeapOwner(ID3D12DescriptorHeap* visibleHeap) const noexcept;
 
+    struct DirectTextureUav {
+        ComPtr<ID3D12Resource> resource;
+        UINT mip = 0;
+        DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+        bool overlapsSrv = false;
+    };
+    [[nodiscard]] HRESULT SnapshotDirectTextureUavs(ID3D12DescriptorHeap* visibleHeap,
+        std::vector<DirectTextureUav>& views, UINT64& epoch) const noexcept;
+    // The caller holds TryLockDescriptorPublication through enqueue.
+    [[nodiscard]] bool DirectTextureUavsCurrent(ID3D12DescriptorHeap* visibleHeap,
+        UINT64 epoch) const noexcept;
+
     // The queue must hold this lock from slot inspection through native enqueue.
     // Never wait for bridge writers while holding the native queue lock.
     auto TryLockDescriptorPublication() const noexcept
@@ -3301,9 +3354,31 @@ private:
         }
     }
 
+    // An unresolved or shadowed UAV never advertises a writable image.
+    // Buffer stride metadata is also used before backing materialization.
     static UINT ViewStride(const D3D12_UNORDERED_ACCESS_VIEW_DESC* desc) noexcept
     {
         return desc ? EncodeBufferUavStride(*desc) : 0u;
+    }
+
+    UINT PublishedUavStride(ID3D12Resource* resource, ID3D12Resource* counter,
+        const D3D12_UNORDERED_ACCESS_VIEW_DESC* desc, UINT preserved,
+        const UavShadowEntry* shadow = nullptr) const noexcept
+    {
+        if (!desc || desc->ViewDimension == D3D12_UAV_DIMENSION_BUFFER)
+            return stride_layout::IsBuffer(preserved) ? preserved : ViewStride(desc);
+        if (!resource || counter || (shadow && (shadow->shadowResource || shadow->sourceNativeResource)))
+            return 0u;
+        const UINT tag = EncodeTextureUavStride(*desc);
+        if (!tag || !device_) return 0u;
+        const auto backing = resource->GetDesc();
+        if (backing.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
+            backing.DepthOrArraySize != 1u || backing.SampleDesc.Count != 1u ||
+            !(backing.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) ||
+            desc->Texture2D.MipSlice >= backing.MipLevels ||
+            (backing.Format != desc->Format && backing.Format != GetDxgiTypelessFamily(desc->Format)) ||
+            !view_reconcile_detail::SupportsTypedUavStore(*device_.Get(), desc->Format)) return 0u;
+        return tag;
     }
 
     void CopyViewMetadata(const Span& dest, const Span& source) const;

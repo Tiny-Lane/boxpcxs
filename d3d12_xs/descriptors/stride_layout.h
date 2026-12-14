@@ -20,6 +20,10 @@ inline constexpr uint32_t texture3D = texture2D | (1u << 25);
 // original dimension encoding. Integer SRVs also carry their signedness.
 inline constexpr uint32_t textureUint = 1u << 23;
 inline constexpr uint32_t textureSint = 1u << 22;
+// These bits are meaningful only in the image class. A single R32 lane
+// permits a scalar store, independently of the numeric conversion.
+inline constexpr uint32_t textureUav = 1u << 21;
+inline constexpr uint32_t textureR32 = 1u << 20;
 // Bits 31:30 retain UINT/SINT. A typed SRV needs a separate bit:
 // an untagged float stride is indistinguishable from a RAW projection
 // of a structure of that size. UAVs never set this bit.
@@ -34,7 +38,7 @@ inline constexpr uint32_t elementBytes = typedUav-1;
 inline constexpr uint32_t kindBitsMask = 0xC0000000u;
 inline constexpr uint32_t structuredStrideMask = ~kindBitsMask;
 static_assert(((texture1D | texture2D | texture2DArray | textureCube | texture3D |
-                textureUint | textureSint) &
+                textureUint | textureSint | textureUav | textureR32) &
                (kindBitsMask | typedSrv | typedUav)) == texture2D);
 // Only resolved SRV/UAV metadata may use this test. Pending raw
 // descriptors store a heap identity in the same token field.
@@ -42,7 +46,11 @@ constexpr bool IsBuffer(uint32_t encoded) noexcept
 {
     return encoded != 0 && (encoded >> 30) != 1u;
 }
-// A typed null or an unresolved lazy SRV cannot serve as an image.
+constexpr bool IsTextureUav(uint32_t encoded) noexcept
+{
+    return (encoded & (kindBitsMask | textureUav)) == (texture2D | textureUav);
+}
+// A typed null or an unresolved lazy view cannot serve as an image.
 // Buffer projections retain their element stride independently of backing.
 constexpr uint32_t PublishedStride(uint32_t encoded, bool backed) noexcept
 {

@@ -37,6 +37,7 @@ struct ImageProgram {
     // Only instantiate typed loads for dimensions used by the shader.
     UINT directTextureLoadMask = 0;
     bool directTypedRead = false, directTypedStore = false;
+    bool directTextureStore = false;
     bool directBufferCount = false;
     bool dynamicSampler = false;
     bool registerFaults = false;

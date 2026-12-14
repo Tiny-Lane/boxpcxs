@@ -54,6 +54,24 @@ inline std::vector<uint8_t> NarrowCodeTable(bool bytes=false, UINT extra=0, UINT
     return TwoTableProgram(words);
 }
 
+// A root scalar crosses LDS and forms a full 64-bit byte index.
+// With 43 DWORDs, index 20 reaches the last complete pair, while
+// index 21 straddles the boundary. Index 2^29 aliases zero in the
+// low DWORD but carries into the high word of the address.
+inline std::vector<uint8_t> CheckedLdsCodeTable(UINT high=0x01aa060b, UINT wait=0xbf8cc07f)
+{
+    std::vector<UINT> words{
+        0xf4200606,0xfa000000,0xbf8cc07f,0xbe8a1f00,0x800aff0a,0,0x820b800b,
+        0x7e020206,0xd8340000,0x00000100,0xbf8cc07f,0xd8d80000,0x02000000,wait,
+        0x7e060280,0xd6ff0002,0x00020483,0xd70f6a02,0x00001502,0xd5286a03,high,
+        0xdc348000,0x007d0002,0xbf8c3f70,0x4a000018,0xe0740000,0x80040000
+    };
+    words[5]=4u*(UINT(words.size())+3-4);
+    words.insert(words.end(),{0xbf810000,0xbf810000,43});
+    for (UINT i=0;i<43;++i) words.push_back(i+1);
+    return TwoTableProgram(words,9,1,512,1);
+}
+
 // Select a one-based index from the last three DWORDs, subtract
 // one and use it in a second lookup. The first result aliases its
 // address. A zero on any selectable path would wrap at subtraction.

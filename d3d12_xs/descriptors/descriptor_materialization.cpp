@@ -545,6 +545,10 @@ HRESULT ScarlettDescriptorBridge::StagePendingRawWrite(SIZE_T destination,
         std::atomic_ref<uint64_t>(slot->seq).store(seq, std::memory_order_release);
         slot->cachedMirrorToken = CpuMirrorToken{};
         heap.ClearDeferredTexPending(span.index);
+        // A replacement token is not a published native descriptor.
+        // Revoke the old writable tag until this sequence actually lands.
+        if (stride_layout::IsTextureUav(heap.GetSlotEncodedStride(span.index)))
+            heap.SetEncodedStride(span.index, 0u);
         heap.initialized_[span.index].store(Heap::kSlotStatePendingRaw, std::memory_order_release);
         heap.slotQuickKeys_[span.index].store(0ull, std::memory_order_release);
         heap.InvalidateWriteMemo(span.index);
@@ -1070,7 +1074,7 @@ void ScarlettDescriptorBridge::CommitPendingResultToNativeSlot(Heap& heap, UINT 
             if (natCounter) {
                 GpuWrittenResourceTracker::Instance().MarkWritten(natCounter, 0ull, UINT64_MAX);
             }
-            const UINT stride = res.encodedStride ? res.encodedStride : ViewStride(uavPtr);
+            const UINT stride = PublishedUavStride(natRes, natCounter, uavPtr, res.encodedStride, &slotShadow);
             SetRawTwinShadowProjection(rawTwinShadow, slotShadow, res.Projection());
             displacedView = InstallResolvedSlotViewLocked(
                 heap, slot, natRes, natCounter, true, nullptr, uavPtr, {}, 0ull, 0u, 0ull, &slotShadow,
@@ -1656,7 +1660,6 @@ UINT ScarlettDescriptorBridge::UpgradeMaterializedLazySlotsInRange(Heap& heap, U
                 return false;
             }
         }
-        heap.SetEncodedStride(slot, encodedStride);
         UavShadowEntry viewShadow;
         if (boundRes == unalignedShadowEntry.shadowResource.Get()) {
             viewShadow = unalignedShadowEntry;
@@ -1701,6 +1704,7 @@ UINT ScarlettDescriptorBridge::UpgradeMaterializedLazySlotsInRange(Heap& heap, U
         } catch (const std::bad_alloc&) {
             (void)ResetNativeViewLocked(heap, slot);
         }
+        heap.SetEncodedStride(slot, encodedStride);
         if (isUav) {
             heap.lazyUavSlots_.erase(slot);
         } else {
@@ -1831,7 +1835,8 @@ UINT ScarlettDescriptorBridge::UpgradeMaterializedLazySlotsInRange(Heap& heap, U
             D3D12_UNORDERED_ACCESS_VIEW_DESC clampedDesc{};
             const D3D12_UNORDERED_ACCESS_VIEW_DESC* finalDesc = projected ? effDesc :
                 ClampUavDescToResource(resDesc, effDesc, clampedDesc);
-            const UINT encodedStride = projected ? projectedView.encodedStride : ViewStride(finalDesc);
+            const UINT encodedStride = projected ? projectedView.encodedStride :
+                PublishedUavStride(nativeRes, counterNative, finalDesc, 0u);
             ID3D12Resource* boundRes = projected ? projectedView.resource.Get() : nativeRes;
             UavShadowEntry unalignedShadowEntry = std::move(projectedView.uavShadow);
             if (projected && unalignedShadowEntry.shadowResource) unalignedShadowEntry.projection = projection;
@@ -2755,7 +2760,8 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
             D3D12_UNORDERED_ACCESS_VIEW_DESC clampedDesc{};
             const D3D12_UNORDERED_ACCESS_VIEW_DESC* finalDesc = projected ? effDesc :
                 ClampUavDescToResource(resDesc, effDesc, clampedDesc);
-            UINT encodedStride = projected ? projectedView.encodedStride : ViewStride(finalDesc);
+            UINT encodedStride = projected ? projectedView.encodedStride :
+                PublishedUavStride(nativeRes, counterNative, finalDesc, 0u);
             HalfViewReinterpretInfo halfInfo{};
             bool reinterpretedHalf = false;
             if (halfViewOverride && finalDesc != nullptr) {

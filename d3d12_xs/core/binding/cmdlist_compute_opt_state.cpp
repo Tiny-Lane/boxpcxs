@@ -708,6 +708,50 @@ AliasTableAccess ScanTableAliasAccess(
     return access;
 }
 
+// The SMEM index can come from GPU data. Only the writable image subset
+// can be reached by storeImage2D. Keep its publication stable through
+// queue admission, and reuse the normal per-mip state and replay paths.
+HRESULT CollectDirectTextureWrites(ScarlettCommandList& list, ID3D12DescriptorHeap* heap,
+    std::vector<TextureViewAccess>& views, UINT64& epoch) noexcept
+try {
+    if (!list.descriptors || !heap) return E_INVALIDARG;
+    std::vector<ScarlettDescriptorBridge::DirectTextureUav> targets;
+    const HRESULT hr=list.descriptors->SnapshotDirectTextureUavs(heap,targets,epoch);
+    if (FAILED(hr)) return hr;
+    if (!epoch) return E_UNEXPECTED;
+    const size_t tables=views.size();
+    views.reserve(tables+targets.size());
+    for (auto& target:targets) {
+        auto* resource=target.resource.Get();
+        if (!resource || target.overlapsSrv) return DXGI_ERROR_UNSUPPORTED;
+        const auto host=cmdlist_barrier_state::QueryResourceHostState(list,resource,target.mip);
+        if (host.splitTransitionInFlight || host.fixedHeapState ||
+            (host.trackedStatefulTransition && (host.hasMixedSubresourceStates ||
+             (host.state!=D3D12_RESOURCE_STATE_COMMON && host.state!=D3D12_RESOURCE_STATE_UNORDERED_ACCESS))))
+            return DXGI_ERROR_UNSUPPORTED;
+        const bool owned=host.trackedStatefulTransition && host.state==D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        bool covered=false;
+        for (size_t i=0;i<tables;++i) {
+            auto& table=views[i];
+            if (table.resource.Get()!=resource) continue;
+            if (target.mip<table.firstMip || target.mip-table.firstMip>=table.mipCount) {
+                if (owned) return DXGI_ERROR_UNSUPPORTED;
+                continue;
+            }
+            // A leased SRV cannot share this writable subresource. The
+            // table already accounts for an identical writable mip.
+            if (!table.write || table.mipCount!=1) return DXGI_ERROR_UNSUPPORTED;
+            table.titleOwnedUav=owned;
+            covered=true;
+        }
+        if (!covered)
+            views.push_back({std::move(target.resource),target.mip,1u,0u,1u,0u,true,target.format,0u,owned});
+    }
+    return S_OK;
+} catch (...) {
+    return E_OUTOFMEMORY;
+}
+
 HRESULT PrepareComputeTextureViews(
     ScarlettCommandList& list, std::span<const TextureViewAccess> views,
     std::span<const pc_compat::ScarlettDescriptorBridge::UavShadowEntry> shadows) noexcept
@@ -748,6 +792,7 @@ try {
         if (!cmdlist_core_detail::RetainTransferResourceDedup(list, resource)) {
             return E_OUTOFMEMORY;
         }
+        if (view.titleOwnedUav) continue;
         if (i >= volumeRunEnd) {
             volumeRunEnd = i;
             explicitVolumeUavMips = 0u;

@@ -69,6 +69,7 @@ struct QueueSubmissionPacket {
         ID3D12DescriptorHeap* native = nullptr;
         IUnknown* owner = nullptr;
         bool directlyIndexed = false;
+        UINT64 textureUavEpoch = 0;
     };
     std::vector<std::vector<CapturedBoundHeap>> boundHeapsByList;
     SubmissionAccessEnvelope accessEnvelope;
@@ -208,7 +209,8 @@ struct QueueSubmissionPacket {
                 }
                 for (const auto& retainedHeap : list->boundDescriptorHeaps) {
                     capturedBoundHeaps.push_back(CapturedBoundHeap{
-                        retainedHeap.native, retainedHeap.owner.Get(), retainedHeap.directlyIndexed});
+                        retainedHeap.native, retainedHeap.owner.Get(), retainedHeap.directlyIndexed,
+                        retainedHeap.textureUavEpoch});
                     addTouchedHeap(retainedHeap.native);
                 }
                 if (!needsSyncAllMirroredHeaps) {

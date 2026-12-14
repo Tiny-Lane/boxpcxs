@@ -1877,6 +1877,9 @@ void ScarlettDescriptorBridge::Heap::UpdateDirectTextureSlot(UINT index, bool pr
     // joins publishers on different stripes. Queue capture owns the bridge
     // exclusively and never takes this lock or a stripe lock.
     std::lock_guard lock(directTextureMutex_);
+    // An identical tag can move to another resource or mip. SRV changes
+    // also invalidate the overlap proof, including on an initially empty heap.
+    directTextureUavEpoch_.fetch_add(1ull, std::memory_order_release);
     auto& group = directTextureGroups_[index >> 12u];
     const UINT page = (index >> 6u) & 63u;
     const uint64_t pageBit = 1ull << page;
@@ -1961,6 +1964,7 @@ auto ScarlettDescriptorBridge::CommitNativeViewSlotLocked(
                 }
                 if (oldIsDirectBufSrv) heap.UpdateDirectBufferSrvStripeLocked(index, stripe, false);
                 heap.slotQuickKeys_[index].store(0u, std::memory_order_release);
+                if (stride_layout::IsTextureUav(heap.GetSlotEncodedStride(index))) heap.SetEncodedStride(index, 0u);
                 heap.SetDirty(index, false);
                 writeLiveVa(0ull);
                 throw;
@@ -2049,6 +2053,7 @@ auto ScarlettDescriptorBridge::ResetNativeViewLocked(Heap& heap, UINT index) con
     heap.BumpTableMutationGen(index, 1u);
     if (heap.slotQuickKeys_.empty()) return removed;
     heap.slotQuickKeys_[index].store(0u, std::memory_order_release);
+    if (stride_layout::IsTextureUav(heap.GetSlotEncodedStride(index))) heap.SetEncodedStride(index, 0u);
     heap.SetDirty(index, false);
     auto& stripe = heap.ViewStripe(index);
     const bool isDirect = index < heap.DirectVisibleCount();
@@ -2192,6 +2197,10 @@ bool ScarlettDescriptorBridge::InternUavMirrorToken(ID3D12Resource* resource, ID
     outToken = {};
     CpuMirrorRecordStore* store = cpuMirrorStorePtr_.load(std::memory_order_acquire);
     if (!store) return false;
+    // Pending buffer keys preserve the caller's stride, including zero.
+    // Only image keys need the resolved writable tag before interning.
+    if (desc && desc->ViewDimension != D3D12_UAV_DIMENSION_BUFFER)
+        encodedStride = PublishedUavStride(resource, counter, desc, encodedStride, uavShadow);
     MirrorViewKey key{kCpuMirrorKindUav, desc == nullptr, reinterpret_cast<uintptr_t>(resource), reinterpret_cast<uintptr_t>(counter)};
     key.eagerEncodedStride = encodedStride;
     key.projection = {projectionToken ? initialTitleVa : textureTitleAddr, projectionToken, counterProjectionToken};
@@ -3987,6 +3996,92 @@ Microsoft::WRL::ComPtr<IUnknown> ScarlettDescriptorBridge::AcquireTitleHeapOwner
         }
     }
     return owner;
+}
+
+HRESULT ScarlettDescriptorBridge::SnapshotDirectTextureUavs(ID3D12DescriptorHeap* visibleHeap,
+    std::vector<DirectTextureUav>& views, UINT64& epoch) const noexcept
+{
+    views.clear();
+    epoch = 0;
+    if (!visibleHeap) return E_INVALIDARG;
+    struct MipUsage { UINT reads = 0, writes = 0; };
+    static_assert(D3D12_REQ_MIP_LEVELS < 32);
+    std::unordered_map<ID3D12Resource*, MipUsage> usage;
+    std::vector<DirectTextureUav> captured;
+    try {
+        std::unique_lock lock(mutex_);
+        const auto* heap = FindVisibleViewHeap(
+            heapsByType_[static_cast<size_t>(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)], visibleHeap);
+        if (!heap) return E_INVALIDARG;
+        for (size_t i = 0; i < heap->directTextureGroups_.size(); ++i) {
+            const auto& group = heap->directTextureGroups_[i];
+            for (uint64_t pages = group.livePages; pages; pages &= pages - 1) {
+                const UINT page = std::countr_zero(pages);
+                for (uint64_t bits = group.liveSlots[page]; bits; bits &= bits - 1) {
+                    const UINT slot = UINT(i) * 4096u + page * 64u + std::countr_zero(bits);
+                    if (slot >= heap->DirectVisibleCount()) return E_UNEXPECTED;
+                    const UINT tag = heap->GetSlotEncodedStride(slot);
+                    if ((tag & stride_layout::kindBitsMask) != stride_layout::texture2D) continue;
+                    const auto& entries = heap->ViewStripe(slot).views;
+                    const auto it = entries.find(slot);
+                    if (it == entries.end() || !IsDirectTextureView(it->second.get())) return E_UNEXPECTED;
+                    const NativeView& view = *it->second;
+                    if (stride_layout::IsTextureUav(tag)) {
+                        // PublishedUavStride already checked the device and backing.
+                        // Require the same native descriptor and lifetime pin here.
+                        if (!view.unordered || view.counter || view.viewAddressSource ||
+                            heap->initialized_[slot].load(std::memory_order_acquire) != Heap::kSlotStateNative ||
+                            !heap->slotQuickKeys_[slot].load(std::memory_order_acquire) ||
+                            EncodeTextureUavStride(view.uav) != tag) return E_UNEXPECTED;
+                        const UINT mip = view.uav.Texture2D.MipSlice;
+                        if (mip >= D3D12_REQ_MIP_LEVELS) return E_UNEXPECTED;
+                        auto& writes = usage[view.resource.Get()].writes;
+                        // Reinterpreted formats share a subresource transition.
+                        // Each actual store still uses its own slot's numeric tag.
+                        if (!(writes & (1u << mip))) {
+                            captured.push_back({view.resource, mip, view.uav.Format});
+                            writes |= 1u << mip;
+                        }
+                        continue;
+                    }
+                    // Direct stores only support single-slice, plane-zero Texture2D.
+                    // Such a backing can also have a one-slice array SRV.
+                    const auto& srv = view.srv;
+                    if (view.unordered || ViewStride(&srv) != tag) continue;
+                    UINT first, count;
+                    if (srv.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D && !srv.Texture2D.PlaneSlice) {
+                        first = srv.Texture2D.MostDetailedMip;
+                        count = srv.Texture2D.MipLevels;
+                    } else if (srv.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2DARRAY &&
+                               !srv.Texture2DArray.FirstArraySlice && !srv.Texture2DArray.PlaneSlice) {
+                        first = srv.Texture2DArray.MostDetailedMip;
+                        count = srv.Texture2DArray.MipLevels;
+                    } else continue;
+                    if (first >= D3D12_REQ_MIP_LEVELS) continue;
+                    count = (std::min)(count, UINT(D3D12_REQ_MIP_LEVELS) - first);
+                    usage[view.resource.Get()].reads |= ((1u << count) - 1u) << first;
+                }
+            }
+        }
+        for (auto& view : captured)
+            view.overlapsSrv = (usage.at(view.resource.Get()).reads & (1u << view.mip)) != 0u;
+        views.swap(captured);
+        epoch = heap->directTextureUavEpoch_.load(std::memory_order_acquire);
+        return S_OK;
+    } catch (const std::bad_alloc&) {
+        return E_OUTOFMEMORY;
+    } catch (...) {
+        return E_UNEXPECTED;
+    }
+}
+
+bool ScarlettDescriptorBridge::DirectTextureUavsCurrent(ID3D12DescriptorHeap* visibleHeap,
+    UINT64 epoch) const noexcept
+{
+    if (!visibleHeap || !epoch) return false;
+    const auto* heap = FindVisibleViewHeap(
+        heapsByType_[static_cast<size_t>(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)], visibleHeap);
+    return heap && epoch == heap->directTextureUavEpoch_.load(std::memory_order_acquire);
 }
 
 HRESULT ScarlettDescriptorBridge::AppendDirectHeapTextureReferences(

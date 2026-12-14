@@ -2586,8 +2586,14 @@ HRESULT ScarlettDescriptorBridge::WriteTrackedViewImpl(const Span& span,
                          BufferViewProjection projection, const UmaBackingSpan& umaBacking)
 {
     constexpr bool unordered = std::is_same_v<Desc, D3D12_UNORDERED_ACCESS_VIEW_DESC>;
-    const UINT encodedStride = stride_layout::PublishedStride(
-        encodedStrideOverride != 0u ? encodedStrideOverride : ViewStride(desc), resource != nullptr);
+    const UINT encodedStride = [&]() {
+        if constexpr (unordered) {
+            return PublishedUavStride(resource, counter, desc, encodedStrideOverride, &unalignedShadowEntry);
+        } else {
+            return stride_layout::PublishedStride(
+                encodedStrideOverride != 0u ? encodedStrideOverride : ViewStride(desc), resource != nullptr);
+        }
+    }();
     Desc rawConvertedDesc{};
     if constexpr (unordered) {
         if (!counter && !unalignedShadowEntry.shadowResource &&
@@ -2724,7 +2730,9 @@ HRESULT ScarlettDescriptorBridge::WriteTrackedViewImpl(const Span& span,
             descriptor_bridge_detail::CountBridgeSrvWriteDedupHit();
             return S_OK;
         }
-        const bool retain = lazy || ((index < heap.DirectVisibleCount() || heap.dynamicPool_) && (resource || counter));
+        // Staging-only heaps can later feed CopyDescriptors into a direct slot.
+        const bool retain = lazy || stride_layout::IsTextureUav(encodedStride) ||
+            ((index < heap.DirectVisibleCount() || heap.dynamicPool_) && (resource || counter));
         std::shared_ptr<NativeView> view;
         if (retain) {
             try {
@@ -2789,7 +2797,6 @@ HRESULT ScarlettDescriptorBridge::WriteTrackedViewImpl(const Span& span,
         ensureMirrorToken();
         const bool published = Publish(span, (useCpuMirror && hasMirrorToken) ? &mirrorToken : nullptr,
                                        useCpuMirror && zeroMirrorAlias);
-        heap.SetEncodedStride(index, published ? encodedStride : 0u);
         if (published && unalignedShadowEntry.shadowResource) {
             UpdateSlotShadowLocked(heap, index, std::move(unalignedShadowEntry), std::move(rawTwinShadow));
         }
@@ -2832,6 +2839,7 @@ HRESULT ScarlettDescriptorBridge::WriteTrackedViewImpl(const Span& span,
             heap.initialized_[index].store(Heap::kSlotStateUninitialized, std::memory_order_release);
             writeHr = E_ACCESSDENIED;
         }
+        heap.SetEncodedStride(index, SUCCEEDED(writeHr) ? encodedStride : 0u);
     }
     displacedView.reset();
     return writeHr;
@@ -3604,6 +3612,8 @@ HRESULT ScarlettDescriptorBridge::PublishShadowUavSlotLocked(
     bool retryLazy, std::shared_ptr<const NativeView>& displacedView) const noexcept
 {
     if (!shadow.shadowResource) return E_INVALIDARG;
+    // Only table bindings run the paired shadow pre-sync and writeback.
+    if (stride_layout::IsTextureUav(encodedStride)) encodedStride = 0u;
     auto& heap = *span.heap;
     const UINT slot = span.index;
     std::shared_ptr<NativeView> view;

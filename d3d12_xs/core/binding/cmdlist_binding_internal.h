@@ -91,6 +91,8 @@ struct TextureViewAccess {
     DXGI_FORMAT uavFormat = DXGI_FORMAT_UNKNOWN;
     // Texture3D W slices are independent of the subresource array index.
     UINT firstW = 0u;
+    // An explicit title barrier owns this mip. Never restore it to COMMON.
+    bool titleOwnedUav = false;
 };
 
 struct AliasTableAccess {
@@ -216,6 +218,9 @@ OptComputeListState* AcquireOptComputeListState(
 HRESULT PrepareComputeTextureViews(
     ScarlettCommandList& list, std::span<const TextureViewAccess> views,
     std::span<const pc_compat::ScarlettDescriptorBridge::UavShadowEntry> shadows) noexcept;
+
+HRESULT CollectDirectTextureWrites(ScarlettCommandList& list, ID3D12DescriptorHeap* heap,
+    std::vector<TextureViewAccess>& views, UINT64& epoch) noexcept;
 
 void AppendUniqueResource(std::vector<ID3D12Resource*>& resources, ID3D12Resource* resource);
 

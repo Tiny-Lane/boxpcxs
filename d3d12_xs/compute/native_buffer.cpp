@@ -329,20 +329,45 @@ bool Emitter::GlobalCodeLoad(UINT op)
     const auto lo=codeFacts->v[addr],hi=codeFacts->v[addr+1];
     const auto first=schedule.tableStart;
     UINT words=0;
-    if (lo.base==UINT_MAX || hi.base!=UINT_MAX || hi.bits ||
-        !ReadPod(program.code,(first-1)*4,words) || words>4096) return false;
+    if (!ReadPod(program.code,(first-1)*4,words) || words>4096 ||
+        words<width || first+words>program.code.size()/4) return false;
+    const bool dynamic=lo.base==UINT_MAX;
     const auto bias=int64_t{lo.base}+displacement-static_cast<int64_t>(first*4);
-    if (bias<0 || ((bias|lo.bits)&(alignment-1)) ||
-        bias+lo.Upper()+bytes>int64_t{words}*4) return false;
+    if (dynamic) {
+        // A data-dependent offset (e.g. read through LDS) can carry
+        // into the high word. Require a complete ADD_CO/ADDC chain
+        // rooted inside the counted table, not merely two VGPRs.
+        if (graphicsStage || !program.resources || out.directRegister!=UINT_MAX ||
+            narrow || displacement || pc>=0x1000000u ||
+            lo.address<=0 || hi.address!=-lo.address || hi.checkedBase!=0 ||
+            lo.checkedBase==UINT_MAX || (lo.checkedBase&3) ||
+            lo.checkedBase<first*4 || lo.checkedBase>(first+words)*4-bytes) return false;
+    } else if (hi.base!=UINT_MAX || hi.bits || bias<0 || ((bias|lo.bits)&(alignment-1)) ||
+               bias+lo.Upper()+bytes>int64_t{words}*4) return false;
     for (UINT i=0;i<width;++i) if (state.PendingVector(dst+i)) return false;
     const auto low=Read(256+addr,0);
-    Read(257+addr,0);
+    const auto high=Read(257+addr,0);
     if (!valid) return false;
     // Snapshot both the address and all return words before publishing a
     // destination that may overlap the address pair. One load ages vmcnt once.
     readsCode=true;
     const auto name="codeLoad"+to_string(temp++);
     const auto type=width==1 ? std::string("uint") : "uint"+to_string(width);
+    if (dynamic) {
+        // Vote outside the jump guard so both halves of a Wave64
+        // rendezvous. Park the entire faulting wave before any table
+        // access or VGPR publication. Other waves still reach barriers.
+        EndBlock();
+        out.registerFaults=earlyExit=reduces=true;
+        const auto bad=name+"Fault";
+        const auto check="("+high+"!=0u||("+low+"&3u)!=0u||"+low+"<"+
+            Bits(UINT(first*4))+"||"+low+">"+Bits(UINT((first+words)*4-bytes))+")";
+        body+="bool "+bad+"=anyLane(select(jump<="+Bits(UINT(pc-2))+
+              ",active&&"+check+",false),lane);\n";
+        BeginBlock(pc-2);
+        body+="[branch]if("+bad+"){uint prev;registerFaults.InterlockedCompareExchange(0u,0u,"+
+              Bits(0xf8000000u|UINT(pc-2))+",prev);jump=~0u;}else{\n";
+    }
     // The proof applies to active lanes. Inactive address VGPRs may
     // retain arbitrary older values, so guard the table access itself.
     if (masked) body+="if(active){\n";
@@ -364,7 +389,7 @@ bool Emitter::GlobalCodeLoad(UINT op)
         body+=");\n";
     }
     PublishLoad(dst,width,name);
-    if (!graphicsStage && !narrow) {
+    if (!graphicsStage && !narrow && !dynamic) {
         // Only immutable, already range-checked code data can seed
         // another index. Include every feasible displacement even when
         // the address VGPR is overwritten by this very load.
@@ -385,6 +410,10 @@ bool Emitter::GlobalCodeLoad(UINT op)
         }
     }
     if (masked) body+="}\n";
+    if (dynamic) {
+        body+="}\n";
+        EndBlock();
+    }
     return true;
 }
 

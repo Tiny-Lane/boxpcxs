@@ -135,7 +135,33 @@ void AppendHeapHelpers(const ImageProgram& out, std::string& source, UINT space)
                 source+="return 0u;}\n";
             }
         }
+        // SMEM needs the same mip extent as the eventual store. Only an
+        // exact live tag may create a UAV handle. R32 views are scalar.
+        const auto appendUav=[&](bool store) {
+            for (const auto& [numeric,type]:formats) for (bool scalar:{false,true}) {
+                const UINT tag=stride_layout::texture2D|stride_layout::textureUav|numeric|
+                    (scalar ? stride_layout::textureR32 : 0u);
+                source+="[branch]if(tag=="+Bits(tag)+"){RWTexture2D<"+type+(scalar ? "" : "4")+
+                    "> t=ResourceDescriptorHeap[NonUniformResourceIndex(o>>5)];"
+                    "uint w,h;t.GetDimensions(w,h);";
+                if (store)
+                    source+="if(p.x<w&&p.y<h)t[p]=as"+std::string(type)+
+                        (scalar ? "(data.x);" : "(data);")+"return true;}";
+                else source+="return uint4(w,h,1u,1u);}";
+            }
+        };
+        if (out.directTextureStore) {
+            source+="bool storeImage2D(uint o,uint2 p,uint4 data,bool d16){uint tag=textureTag(o);"
+                "if(d16&&(tag&"+Bits(numericBits)+"))return false;";
+            appendUav(true);
+            source+="return false;}\n";
+        }
         source+="uint4 measureImage(uint o,uint lod,uint expected){uint tag=textureTag(o);";
+        if (out.directTextureStore) {
+            source+="[branch]if(expected==0u&&lod==0u){";
+            appendUav(false);
+            source+="}";
+        }
         source+=out.directTextureLoadMask ? "if(expected!=0u&&(tag&~"+Bits(numericBits)+")!=expected)return 0u;" :
                                             "if(expected!=0u&&tag!=expected)return 0u;";
         for (const auto& shape:imageShapes) {
@@ -292,7 +318,7 @@ bool Emitter::Run(UINT config, UINT wave)
     out.rejection={"missing-store"};
     if (program.resources && (!hasStore ||
         (!(out.flags & (kShaderTableAccessTextureUav|kShaderTableAccessBufferUav)) &&
-         !out.directTypedStore))) return false;
+         !out.directTypedStore && !out.directTextureStore))) return false;
     out.rejection={"view-coverage"};
     if (accessed.count()!=out.views.size()) return false;
     out.rejection={"sampler-coverage"};

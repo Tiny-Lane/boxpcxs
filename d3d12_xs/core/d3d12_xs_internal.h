@@ -1615,13 +1615,15 @@ struct ScarlettCommandList {
         ID3D12DescriptorHeap* native = nullptr;
         ComPtr<IUnknown> owner;
         bool directlyIndexed = false;
+        // Zero means that no recorded barriers depend on this heap's texture UAVs.
+        UINT64 textureUavEpoch = 0;
 
         BoundDescriptorHeap() = default;
         explicit BoundDescriptorHeap(ID3D12DescriptorHeap* visible, IUnknown* titleOwner = nullptr) noexcept
             : native(visible), owner(titleOwner ? titleOwner : visible) {}
     };
     std::vector<BoundDescriptorHeap> boundDescriptorHeaps;
-    bool RetainDirectlyIndexedHeap(ID3D12DescriptorHeap* heap) noexcept;
+    bool RetainDirectlyIndexedHeap(ID3D12DescriptorHeap* heap, UINT64 textureUavEpoch = 0) noexcept;
     std::shared_ptr<pipeline_binding::GraphicsPipelineRegistry> pipelineRegistry;
     pipeline_binding::GraphicsPipelineRecording graphicsRecording;
     std::shared_ptr<pc_compat::scarlett_compute::ComputePipelineRegistry> computeRegistry;

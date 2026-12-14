@@ -204,6 +204,85 @@ bool CheckNativeTexture(const Create& create, const Readback& sampleReadback,
            },4);
 }
 
+// The root DWORD indexes the live heap. Preserve t7's canary in s28,
+// just beyond the eight descriptor words that overwrite the byte offset.
+inline std::vector<uint8_t> DirectTextureStore(UINT load=0xf40c0504, UINT wait=0xbf8cc07f,
+                                              UINT tail=0xbf800000, UINT store=0xf0201f08,
+                                              bool packed=false)
+{
+    if (packed) {
+        // A16 packs X/Y and D16 independently packs two pairs of values.
+        // The last store has Y=1, outside the only visible row.
+        return TwoTableProgram({
+            0xf4200706,0xfa000000,0xbf8cc07f,0xbe880307,0x8f148506,load,0x28000000,wait,tail,
+            0x7e0002ff,0x3c00bc00,0x7e0202ff,0x40003800,
+            0x7e080280,store,0xc0050004,
+            0x7e0002ff,0x3c003c00,0x7e080281,store,0xc0050004,
+            0x7e0802ff,0x00010001,0x7e000280,store,0xc0050004,
+            0x7e00021c,0x7e020206,0xe0740000,0x80040000
+        },9,1,0,0,5);
+    }
+    return TwoTableProgram({
+        0xf4200706,0xfa000000,0xbf8cc07f,0xbe880307,0x8f148506,load,0x28000000,wait,tail,
+        0x7e00021c,0x7e0202f2,0x7e0402f0,0x7e0602f4,
+        0x7e0c0280, // Define Z so the 3D rejection tests DIM alone.
+        0x7e080281,0x7e0a0280,store,0x00050004,                            // (1,0)
+        0x7e080280,0x7e0002f3,store,0x00050004,                            // (0,0)
+        // Adjacent X and Y must be discarded. Clamping or wrapping
+        // either write would corrupt a previously observed red channel.
+        0x7e080282,0x7e0002f4,store,0x00050004,                            // (2,0)
+        0x7e080281,0x7e0a0281,store,0x00050004,                            // (1,1)
+        0x7e00021c,0x7e020206,0xe0740000,0x80040000                       // u6 control after stores
+    },9,1,0,0,5);
+}
+
+template<class Reject,class Bind,class CheckPair>
+bool CheckDirectTextureStore(ID3D12Device* device, CommandQueueFixture& copy,
+                             ID3D12Resource* pixels, UINT canary, const Reject& reject,
+                             const Bind& bind, const CheckPair& checkPair)
+{
+    if (!reject(DirectTextureStore(0xf4080504)) ||                       // four DWORD buffer
+        !reject(DirectTextureStore(0xf40c0504,0xbf800000)) ||            // still pending
+        !reject(DirectTextureStore(0xf40c0504,0xbf8cc07f,0xbe9b0380)) || // overwrite s27
+        !reject(DirectTextureStore(0xf40c0504,0xbf8cc07f,0xbf800000,0xf0201708)) ||
+        !reject(DirectTextureStore(0xf40c0504,0xbf8cc07f,0xbf800000,0xf0201f10))) return false;
+    const auto props=HeapProps(D3D12_HEAP_TYPE_DEFAULT);
+    const UINT expected[]{0xbf800000,0x3f800000,0x3f000000,0x40000000,
+                          canary,0x3f800000,0x3f000000,0x40000000};
+    for (auto format:{DXGI_FORMAT_R32G32B32A32_FLOAT,DXGI_FORMAT_R32G32B32A32_UINT,
+                      DXGI_FORMAT_R32G32B32A32_SINT,DXGI_FORMAT_R32_FLOAT,DXGI_FORMAT_R32_UINT}) {
+        const auto desc=Texture2DDesc(2,1,format,1,1,D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        Microsoft::WRL::ComPtr<ID3D12Resource> texture;
+        if (FAILED(device->CreateCommittedResource(&props,D3D12_HEAP_FLAG_NONE,&desc,
+                D3D12_RESOURCE_STATE_COMMON,nullptr,IID_PPV_ARGS(&texture)))) return false;
+        D3D12_UNORDERED_ACCESS_VIEW_DESC view{};
+        view.ViewDimension=D3D12_UAV_DIMENSION_TEXTURE2D;
+        view.Format=format;
+        bind(texture.Get(),view);
+        const bool packed=format==DXGI_FORMAT_R32_FLOAT;
+        if (!checkPair(packed ? DirectTextureStore(0xf40c0504,0xbf8cc07f,0xbf800000,0xf0201f08,true) :
+                               DirectTextureStore(),canary,20u) || FAILED(copy.BeginRecording())) return false;
+        const auto barrier=TransitionBarrier(texture.Get(),D3D12_RESOURCE_STATE_COMMON,
+                                              D3D12_RESOURCE_STATE_COPY_SOURCE);
+        copy.List()->ResourceBarrier(1,&barrier);
+        D3D12_TEXTURE_COPY_LOCATION src{texture.Get(),D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+        D3D12_TEXTURE_COPY_LOCATION dst{pixels,D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
+        dst.PlacedFootprint.Footprint={format,2,1,1,256};
+        copy.List()->CopyTextureRegion(&dst,0,0,0,&src,nullptr);
+        void* mapped=nullptr;
+        if (FAILED(copy.SubmitAndWait()) || FAILED(pixels->Map(0,nullptr,&mapped))) return false;
+        const auto* actual=static_cast<const UINT*>(mapped);
+        const bool scalar=packed || format==DXGI_FORMAT_R32_UINT;
+        const bool exact=scalar ? actual[0]==expected[0] && actual[1]==(packed ? 0x3f800000u : canary) :
+                                  !std::memcmp(actual,expected,sizeof(expected));
+        if (!exact) std::fprintf(stderr,"FAIL: direct texture store format=%u red=%08x,%08x\n",
+                                 UINT(format),actual[0],actual[scalar ? 1 : 4]);
+        pixels->Unmap(0,nullptr);
+        if (!exact) return false;
+    }
+    return true;
+}
+
 // Read the same allocation through both integer classes. At (1,2)
 // the seeded red byte has its sign bit set. Swapping in alpha also
 // verifies that the live SRV mapping survives the direct-heap lookup.

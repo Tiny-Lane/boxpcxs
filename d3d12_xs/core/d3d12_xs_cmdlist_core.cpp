@@ -2362,12 +2362,25 @@ HRESULT STDMETHODCALLTYPE VTableResetX(
 
 } // namespace
 
-bool ScarlettCommandList::RetainDirectlyIndexedHeap(ID3D12DescriptorHeap* heap) noexcept
+bool ScarlettCommandList::RetainDirectlyIndexedHeap(ID3D12DescriptorHeap* heap, UINT64 textureUavEpoch) noexcept
 {
+    if (textureUavEpoch && (!heap || !descriptors)) {
+        RecordFailure("DirectTextureUavHeap", 0u, nullptr, DXGI_ERROR_INVALID_CALL);
+        return false;
+    }
     if (!heap) return true;
     auto existing = std::find_if(boundDescriptorHeaps.begin(), boundDescriptorHeaps.end(),
         [heap](const BoundDescriptorHeap& bound) { return bound.native == heap; });
-    if (existing != boundDescriptorHeaps.end() && existing->directlyIndexed) return true;
+    if (existing != boundDescriptorHeaps.end() && existing->directlyIndexed) {
+        // Later read-only uses cannot relax a previous store's barrier contract.
+        if (textureUavEpoch && existing->textureUavEpoch && existing->textureUavEpoch != textureUavEpoch) {
+            RecordFailure("DirectTextureUavEpoch", 0u, nullptr, DXGI_ERROR_INVALID_CALL,
+                          existing->textureUavEpoch, textureUavEpoch);
+            return false;
+        }
+        if (textureUavEpoch) existing->textureUavEpoch = textureUavEpoch;
+        return true;
+    }
     const auto titleOwner = descriptors && (existing == boundDescriptorHeaps.end() || existing->owner.Get() == heap)
         ? descriptors->AcquireTitleHeapOwner(heap) : nullptr;
     try {
@@ -2377,6 +2390,7 @@ bool ScarlettCommandList::RetainDirectlyIndexedHeap(ID3D12DescriptorHeap* heap) 
             existing->owner = titleOwner;
         }
         existing->directlyIndexed = true;
+        existing->textureUavEpoch = textureUavEpoch;
         return true;
     } catch (const std::bad_alloc&) {
         return false;
@@ -2632,7 +2646,10 @@ HRESULT SealValuePrefix(ScarlettCommandList* self, CommandListCoreSideState& sid
         self->desktop = std::move(next);
         // Preserve the active heap bindings, but the recorded accesses now
         // belong to the sealed prefix. The new segment records its own uses.
-        for (auto& heap : self->boundDescriptorHeaps) heap.directlyIndexed = false;
+        for (auto& heap : self->boundDescriptorHeaps) {
+            heap.directlyIndexed = false;
+            heap.textureUavEpoch = 0;
+        }
         self->ResetCachedDesktopInterfaces();
         self->desktopGfxCache.InvalidateAll();
         cmdlist_barrier_state::NotifyNativeFixedFunctionStateClobbered(*self);
@@ -3556,7 +3573,7 @@ void STDMETHODCALLTYPE VTableExecuteBundle(ScarlettCommandList* self, ID3D12Grap
     }
     if (wrapper) {
         for (const auto& heap : wrapper->boundDescriptorHeaps) {
-            if (heap.directlyIndexed && !self->RetainDirectlyIndexedHeap(heap.native)) {
+            if (heap.directlyIndexed && !self->RetainDirectlyIndexedHeap(heap.native, heap.textureUavEpoch)) {
                 self->RecordFailure("ExecuteBundle", 0xD8, _ReturnAddress(), E_OUTOFMEMORY);
                 return;
             }

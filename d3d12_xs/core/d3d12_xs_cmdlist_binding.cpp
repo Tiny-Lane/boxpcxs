@@ -2415,6 +2415,15 @@ bool TryRecordTranslatedComputeOptimized(
         }
     }
 
+    UINT64 textureUavEpoch=0;
+    if (plan.cs.featureMask & pc_compat::translated_shader_cache::kFeatDirectResourceHeapTextureUav) {
+        const HRESULT hr=CollectDirectTextureWrites(*self,state.viewHeap,textureViews,textureUavEpoch);
+        if (FAILED(hr) || !indexesGlobalHeap) {
+            self->RollbackDynamicTableLeases(leasesBefore);
+            self->RecordFailure("ComputeDirectTextureViews",0u,nullptr,FAILED(hr) ? hr : E_UNEXPECTED);
+            return rejectDispatch("translated-direct-texture-views");
+        }
+    }
     D3D12_GPU_VIRTUAL_ADDRESS strideVa = 0ull;
     ID3D12Resource* chosenStride = nullptr;
     if (plan.strides.Required()) {
@@ -2698,9 +2707,10 @@ bool TryRecordTranslatedComputeOptimized(
         }
     }
     ScopedPhaseTimer subNativeRec(GetPhaseProfileCounters().computeSubNativeRecTicks);
-    if (indexesGlobalHeap && !self->RetainDirectlyIndexedHeap(state.viewHeap)) {
-        self->RecordFailure("ComputeDirectHeapRetention", 0u, nullptr, E_OUTOFMEMORY);
-        outReport = {Outcome::StrictRejected, E_OUTOFMEMORY, "translated-direct-heap-retention"};
+    if (indexesGlobalHeap && !self->RetainDirectlyIndexedHeap(state.viewHeap,textureUavEpoch)) {
+        const HRESULT hr=FAILED(self->recordingStatus) ? self->recordingStatus : E_OUTOFMEMORY;
+        self->RecordFailure("ComputeDirectHeapRetention", 0u, nullptr, hr);
+        outReport = {Outcome::StrictRejected, hr, "translated-direct-heap-retention"};
         return true;
     }
     ID3D12RootSignature* const targetRoot = activePso->translatedRoot.Get();

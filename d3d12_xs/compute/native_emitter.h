@@ -66,9 +66,15 @@ struct CodeFacts {
         // Paired words share a definition, positive for low, negative
         // for high. Offset pairs cannot themselves name the code table.
         int offset=0, address=0;
+        // A paired, dynamic code address needs a GPU range check.
+        // Never confuse this provenance with a statically bounded base.
+        UINT checkedBase=UINT_MAX;
         UINT Upper() const { return (std::min)(bits,maximum); }
     };
     std::array<VectorWord,256> v{};
+    // A completed, explicitly tracked data load can supply a dynamic
+    // index. Unknown arithmetic and failed static proofs cannot.
+    std::bitset<256> runtimeIndex;
     std::bitset<108> noCarry;
     struct Carry {
         int address=0, offset=0;
@@ -92,12 +98,14 @@ struct CodeFacts {
                 v[i].bits|=incoming.bits;
                 if (v[i].offset!=incoming.offset) v[i].offset=0;
                 if (v[i].address!=incoming.address) v[i].address=0;
+                if (v[i].checkedBase!=incoming.checkedBase) v[i].checkedBase=UINT_MAX;
             }
         }
         for (size_t i=0;i<carries.size();++i)
             if (carries[i]!=other.carries[i]) carries[i]={};
         if (firstAddress!=other.firstAddress) firstAddress=0;
         noCarry&=other.noCarry;
+        runtimeIndex&=other.runtimeIndex;
         range.Merge(other.range);
         indices.Merge(other.indices);
     }
@@ -690,6 +698,7 @@ struct Emitter {
         if (state.codeFacts) {
             auto& facts=state.EditCodeFacts();
             facts.v[dst]={};
+            facts.runtimeIndex.reset(dst);
             facts.range.WriteVector(dst,laneWrite);
             facts.indices.WriteVector(dst,laneWrite);
         }

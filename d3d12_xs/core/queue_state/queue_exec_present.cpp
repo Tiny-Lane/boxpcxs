@@ -3057,16 +3057,19 @@ static void ExecuteCommandListsImmediateImpl(ScarlettCommandQueue* self, UINT co
                         ID3D12DescriptorHeap* nativeHeap = nullptr;
                         IUnknown* heapOwner = nullptr;
                         bool directlyIndexed = false;
+                        UINT64 textureUavEpoch = 0;
                         if (capturedBoundHeaps) {
                             const auto& capturedHeap = (*capturedBoundHeaps)[boundIndex];
                             nativeHeap = capturedHeap.native;
                             heapOwner = capturedHeap.owner;
                             directlyIndexed = capturedHeap.directlyIndexed;
+                            textureUavEpoch = capturedHeap.textureUavEpoch;
                         } else {
                             const auto& retainedHeap = list->boundDescriptorHeaps[boundIndex];
                             nativeHeap = retainedHeap.native;
                             heapOwner = retainedHeap.owner.Get();
                             directlyIndexed = retainedHeap.directlyIndexed;
+                            textureUavEpoch = retainedHeap.textureUavEpoch;
                         }
                         // Sealed segments retain only the list itself (RetainRecordingObjects
                         // early return); touched/direct collection below still applies.
@@ -3077,7 +3080,7 @@ static void ExecuteCommandListsImmediateImpl(ScarlettCommandQueue* self, UINT co
                             addTouchedHeap(nativeHeap);
                         }
                         if (list->descriptors && directlyIndexed) {
-                            const DirectDescriptorHeapBinding binding{list->descriptors.get(), nativeHeap};
+                            const DirectDescriptorHeapBinding binding{list->descriptors.get(), nativeHeap, textureUavEpoch};
                             if (std::find(directHeaps.begin(), directHeaps.end(), binding) == directHeaps.end()) {
                                 directHeaps.push_back(binding);
                             }
@@ -4003,13 +4006,19 @@ static void ExecuteCommandListsImmediateImpl(ScarlettCommandQueue* self, UINT co
                                     if (!mapped) return E_UNEXPECTED;
                                     if (fault) {
                                         // Values below 0xf0000000 encode (scheduled PC + 1, VGPR).
-                                        // Other faults identify a missing lane output or a heap slot.
+                                        // Other faults identify a missing lane output, a heap
+                                        // slot, or the scheduled PC of a code-table access.
                                         const UINT kind=fault>>24;
-                                        if ((kind>=0xf1 && kind<=0xf4) || kind==0xf6) {
+                                        if (kind==0xf8) {
+                                            pc_compat::Trace("[pc_compat] code table out of bounds shader=%016llx scheduled_pc=%u",
+                                                rb.registerFaultShader,fault&0xffffffu);
+                                        } else if ((kind>=0xf1 && kind<=0xf4) || kind==0xf6 || kind==0xf7 || kind==0xf9) {
                                             const char* reason=kind==0xf1 ? "uncovered mesh export" :
                                                 kind==0xf2 ? "invalid typed UAV" :
                                                 kind==0xf3 ? "invalid sampler" :
-                                                kind==0xf4 ? "invalid buffer SRV" : "invalid texture SRV";
+                                                kind==0xf4 ? "invalid buffer SRV" :
+                                                kind==0xf6 ? "invalid texture SRV" :
+                                                kind==0xf7 ? "invalid BVH node" : "direct texture UAV descriptor";
                                             pc_compat::Trace("[pc_compat] %s shader=%016llx index=%u",
                                                 reason,rb.registerFaultShader,fault&0xffffffu);
                                         } else {

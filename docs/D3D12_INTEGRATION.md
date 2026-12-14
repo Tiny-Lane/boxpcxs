@@ -542,8 +542,23 @@ Compute LOAD, LOAD_MIP and dimension queries use the live SRV type.
 Texel loads exclude cubes. Filtered reads and D16 require a floating-point
 sample type. Compute reports an incompatible numeric class through the
 fault UAV before creating a handle. Out-of-range, non-image and wrong-shape
-reads retain the existing null-read behavior. Direct texture UAV writes
-still require resource lifetime and subresource tracking at submission.
+reads retain the existing null-read behavior.
+
+Direct Compute IMAGE_STORE uses an intact, retired eight-word descriptor
+and a full channel mask. Bit 21 of the image tag identifies a backed
+Texture2D UAV and bit 20 selects a scalar R32 view. A16 packs XY in one
+word. D16 expands two half pairs and requires a floating-point view.
+An invalid heap offset, class or format faults before a handle is formed.
+An out-of-range texel leaves the image unchanged. Shadow views require
+their table synchronization and cannot publish a direct writable tag.
+The recorder snapshots writable resource and mip pairs from live slots.
+Overlapping readable mips and unfinished split transitions reject the
+dispatch. Each candidate participates in state tracking and replay
+writeback. An explicit title UAV state remains title-owned. The queue
+checks the recorded image publication epoch under the heap lock before
+enqueue, including for bundles and replay. Read-only lists retain the
+late-bound heap contract.
+
 Filtered cube reads use direction vectors.
 Implicit compute gradients exclude the array slice and are evaluated
 before the heap guard. Direct heap gathers remain unsupported.
@@ -711,6 +726,11 @@ inside the selected EXEC arm. The [interval check](../d3d12_xs/compute/native_co
 expands both endpoints for rounding and flush-to-zero. The final address
 proof includes the displacement, alignment and every loaded DWORD within
 the declared table. Masked lanes cannot issue table reads.
+For a dynamic LDS index, a complete shifted offset pair and a matching
+ADD_CO/ADDC chain must retain the original GETPC table base. The GPU
+checks the high word, alignment and complete tuple extent before access.
+A fault parks the guest wave and records the scheduled PC. Failed float
+range proofs and mismatched address pairs cannot use this path.
 A saved EXEC can also preserve a numeric index bound across narrowing.
 Restoration combines complete writes with the bounds of excluded lanes.
 An unrelated mask, a modified mask half or an unbounded partial write

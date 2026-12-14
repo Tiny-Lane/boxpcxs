@@ -769,11 +769,46 @@ bool Emitter::HeapImage(UINT base)
     return true;
 }
 
+// Table and direct stores use the same VGPR packing. D16 carries two
+// floating-point channels per word, independently of A16 coordinates.
+static std::string ImageStoreData(Emitter& e, UINT data, bool d16)
+{
+    std::string value="uint4(";
+    for (UINT i=0;i<4;++i) {
+        if (i) value+=",";
+        const auto word=e.Read(256+data+(d16 ? i/2 : i),0);
+        value+=d16 ? "asuint(f16tof32("+word+(i%2 ? ">>16))" : "&65535u))") : word;
+    }
+    return value+")";
+}
+
 bool Emitter::DirectImage(UINT op, UINT arg, UINT base, const ImageShape& shape)
 {
     const UINT mask=(op>>8)&15, data=(arg>>8)&255, x=arg&255;
     const bool query=(op&~0xf38u)==0xf0381000, mip=op&0x40000;
     const bool d16=(arg>>31)!=0;
+    if ((op&~2u)==0xf0201f08u) {
+        // A heap descriptor can change between dispatches. Prove the
+        // complete SMEM tuple here, then check its live UAV type on GPU.
+        if (graphicsStage || !out.directTextureRead || out.directRegister!=UINT_MAX ||
+            (arg&0x3fe00000u) || data+ImageWords(mask,d16)>256 || !HeapImage(base)) return false;
+        const bool a16=(arg&0x40000000u)!=0;
+        const ImageAddress address{*this,op,x};
+        if (!address.Valid(a16 ? 1u : 2u)) return false;
+        const auto first=Read(address.Source(0),0);
+        const auto pos=a16 ? "uint2("+first+"&65535u,"+first+">>16)" :
+                             "uint2("+first+","+Read(address.Source(1),0)+")";
+        const auto values=ImageStoreData(*this,data,d16);
+        if (!valid) return false;
+        const auto offset="heapOffset["+to_string(base/4)+"]";
+        body+="[branch]if(active){[branch]if(!storeImage2D("+offset+","+pos+","+values+
+            (d16 ? ",true" : ",false")+")){"
+            "uint prev;registerFaults.InterlockedCompareExchange(0u,0u,"
+            "0xf9000000u|(("+offset+">>5)&0xffffffu),prev);jump=~0u;}}\n";
+        out.registerFaults=out.directTextureStore=hasStore=earlyExit=true;
+        EndBlock();
+        return valid;
+    }
     if ((!query && (shape.srv==Kind::TextureCube || (op&~0x40f3au)!=0xf0001000)) || (arg&0x7fe00000) ||
         (query && d16) || !mask || data+ImageWords(mask,d16)>256 || !HeapImage(base)) return false;
     const ImageAddress address{*this,op,x};
@@ -1022,13 +1057,7 @@ bool Emitter::Image(UINT op, const std::bitset<256>* quadInputs)
     const bool integer = !d16 && state.packed[data] && state.packed[data+1] &&
                          state.packed[data+2] && state.packed[data+3] &&
                          !(state.zero[data] && state.zero[data+1] && state.zero[data+2] && state.zero[data+3]);
-    std::string value="uint4(";
-    for (UINT i=0;i<4;++i) {
-        if (i) value+=",";
-        const auto word=Read(256+data+(d16 ? i/2 : i),0);
-        value+=d16 ? "asuint(f16tof32("+word+(i%2 ? ">>16))" : "&65535u))") : word;
-    }
-    value+=")";
+    const auto value=ImageStoreData(*this,data,d16);
     // Each path must bind a valid UAV of the requested dimension.
     // Only the path selected by SMEM performs the store.
     size_t remaining=choices.count();

@@ -6836,14 +6836,14 @@ bool RunWideTableGpuReadback(TestRunState& s)
     }
     if (!check(checkPair(CheckedRelativeLoop(),canaries[0],canaries[0]+62u),
                "runtime M0 loop selects the last initialized VGPR")) return false;
-    {
+    const auto expectFault=[&](UINT argument, UINT first, UINT second) {
         // Isolate the deliberately failed publication from subsequent
         // work. A signal queued before retirement must never land.
         ComPtr<ID3D12CommandQueue> faultQueue;
         ComPtr<ID3D12Fence> blocked;
         if (!check(SUCCEEDED(titleDevice->CreateCommandQueue(&queueDesc,IID_PPV_ARGS(&faultQueue))) &&
                    SUCCEEDED(desktop->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&blocked))) &&
-                   SUCCEEDED(recordMulti(5,false)),"record undefined in-range M0 read")) return false;
+                   SUCCEEDED(recordMulti(argument,false)),"record checked compute read")) return false;
         ID3D12CommandList* work[]{list.Get()};
         faultQueue->ExecuteCommandLists(1,work);
         const auto deadline=GetTickCount64()+3000;
@@ -6852,15 +6852,22 @@ bool RunWideTableGpuReadback(TestRunState& s)
             Sleep(1);
             hr=signal(faultQueue.Get(),blocked.Get(),1);
         }
-        if (hr!=DXGI_ERROR_UNSUPPORTED) std::fprintf(stderr,"M0 fault publication hr=%08lx\n",hr);
+        if (hr!=DXGI_ERROR_UNSUPPORTED) std::fprintf(stderr,"compute fault publication hr=%08lx\n",hr);
         if (!check(hr==DXGI_ERROR_UNSUPPORTED && !blocked->GetCompletedValue() &&
-                   SUCCEEDED(readback->Map(0,nullptr,&mapped)),"propagate undefined VGPR fault")) return false;
+                   SUCCEEDED(readback->Map(0,nullptr,&mapped)),"propagate compute read fault")) return false;
         const auto* words=static_cast<const UINT*>(mapped);
-        const bool untouched=words[0]==canaries[0] && words[1]==canaries[0]+62u;
+        const bool untouched=words[0]==first && words[1]==second;
         readback->Unmap(0,nullptr);
-        if (!check(untouched,"faulted wave did not reach its store")) return false;
-        std::puts("PASS: dynamic M0, last defined source and GPU fault before an undefined tail read");
-    }
+        return check(untouched,"faulted wave did not reach its store");
+    };
+    if (!expectFault(5,canaries[0],canaries[0]+62u)) return false;
+    std::puts("PASS: dynamic M0, last defined source and GPU fault before an undefined tail read");
+    if (!check(rejectNative(CheckedLdsCodeTable(0x01a81680)) &&
+               rejectNative(CheckedLdsCodeTable(0x01aa060b,0xbf800000)) &&
+               checkPair(CheckedLdsCodeTable(),canaries[0]+41u,42u) &&
+               expectFault(21,canaries[0]+41u,42u) &&
+               expectFault(1u<<29,canaries[0]+41u,42u),
+               "LDS code index, straddling tuple and high address carry")) return false;
     if (!check(CheckNativeIntegerOps(rejectNative,checkPair,canaries[0]),
                "GFX10 wide predicates, SDWA, alignment, integer bounds and whole quad")) return false;
     if (!CheckNativePermutations(rejectNative,checkPair,check,canaries[0])) return false;
@@ -7098,6 +7105,17 @@ bool RunWideTableGpuReadback(TestRunState& s)
                        "direct typed UAV store, numeric class and adjacent element rejection")) return false;
         }
         std::puts("PASS: direct typed UAV store, live UINT/SINT/FLOAT rewrites and element bound");
+        if (!check(CheckDirectTextureStore(desktop,copy,pixels.Get(),canaries[0],rejectNative,
+                [&](ID3D12Resource* texture,const D3D12_UNORDERED_ACCESS_VIEW_DESC& view) {
+                    titleDevice->CreateUnorderedAccessView(texture,nullptr,&view,slotHandle(20));
+                },checkPair),"direct Texture2D UAV stores, descriptor integrity and texel bounds")) return false;
+        titleDevice->CreateUnorderedAccessView(outBuffer.Get(),nullptr,&typed,slotHandle(20));
+        // The same heap now holds a buffer. A texture handle must never
+        // be formed, and the later control write must not reach the GPU.
+        if (!check(SUCCEEDED(createStore(DirectTextureStore(0xf40c0504,0xbf8cc07f,0xbe9c0380))) &&
+                   expectFault(20,canaries[0],20u),
+                   "direct texture write through a buffer descriptor")) return false;
+        std::puts("PASS: direct Texture2D FLOAT/UINT/SINT, packed A16/D16, XY bounds and invalid descriptor");
         const auto savedRoot=root;
         const auto original=rootDesc.Desc_1_0;
         D3D12_DESCRIPTOR_RANGE sole{D3D12_DESCRIPTOR_RANGE_TYPE_UAV,1,9,3,0};

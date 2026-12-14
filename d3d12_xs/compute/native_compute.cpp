@@ -83,6 +83,10 @@ try {
                 cache::kFeatDirectResourceHeapUav | cache::kFeatDirectResourceHeapBufferUav |
                 cache::kFeatBufferUavWrite;
         if (image.directTextureRead) stage.featureMask |= cache::kFeatDirectResourceHeapTextureRead;
+        if (image.directTextureStore)
+            stage.featureMask |= cache::kFeatSlotStrides | cache::kFeatDirectHeap |
+                cache::kFeatDirectResourceHeapUav | cache::kFeatDirectResourceHeapTextureUav |
+                cache::kFeatTextureUavWrite;
         if (image.flags & kShaderTableAccessTextureUav) stage.featureMask |= cache::kFeatTextureUavWrite;
         if (image.flags & kShaderTableAccessBufferUav) stage.featureMask |= cache::kFeatBufferUavWrite;
         plan->featureMask = stage.featureMask;

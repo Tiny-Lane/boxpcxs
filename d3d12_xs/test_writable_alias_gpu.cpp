@@ -2426,6 +2426,29 @@ bool CheckDirectTextureAdmission(ID3D12Device& device)
           capture(replay) && replay.size() == 1u && replay[0].Get() == first[0].Get());
     CHECK(publish(63u, false, newSrv) && capture(changed) && changed.size() == 1u &&
           changed[0].Get() != first[0].Get());
+    {
+        // The same format and mip on a different resource still invalidate
+        // recorded UAV transitions. Ordinary direct reads stay late-bound.
+        std::vector<ScarlettDescriptorBridge::DirectTextureUav> views;
+        UINT64 epoch = 0;
+        CHECK(SUCCEEDED(bridge->SnapshotDirectTextureUavs(heap->NativeVisibleHeap(), views, epoch)) &&
+              epoch && views.size() == 1u);
+        const queue_state_detail::DirectDescriptorHeapBinding stores[]{{bridge.get(), heap->NativeVisibleHeap(), epoch}};
+        queue_state_detail::DirectHeapAdmission storeAdmission(stores);
+        const auto guards = storeAdmission.Callbacks();
+        const auto admitStore = [&]() {
+            Pins pins;
+            std::vector<PhysicalLayoutLease> layouts;
+            const HRESULT hr = guards.capture(guards.context, pins, layouts);
+            guards.release(guards.context);
+            return hr;
+        };
+        CHECK(admitStore() == S_OK);
+        ComPtr<Token> replacement;
+        Pins live;
+        CHECK(publish(64u, true, replacement) && admitStore() == DXGI_ERROR_INVALID_CALL &&
+              capture(live) && live.size() == 1u && live[0].Get() != changed[0].Get());
+    }
     D3D12_SHADER_RESOURCE_VIEW_DESC nullView{};
     nullView.Format = DXGI_FORMAT_R32_UINT;
     nullView.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
