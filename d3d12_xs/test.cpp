@@ -1489,6 +1489,15 @@ bool TestScarlettPipelineStream(void* device, const FARPROC* vtable, ID3DBlob* r
         pipeline.Reset();
     }
     if (!pc_compat::test_fixtures::CheckNativeVaryings(device, create, root.Get(), bytes)) return false;
+    const auto greenPs = NativeGraphicsShader(false,true);
+    D3D12_INPUT_ELEMENT_DESC inputElement{"POSITION",0,DXGI_FORMAT_R32_FLOAT,
+        0,0,D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,0};
+    // A nonempty layout is equally invalid when it follows both stages.
+    put(0x18,D3D12_SHADER_BYTECODE{nativeVs.data(),nativeVs.size()});
+    put(0x30,D3D12_SHADER_BYTECODE{greenPs.data(),greenPs.size()});
+    put(0x268,D3D12_INPUT_LAYOUT_DESC{&inputElement,1});
+    if (create(device,&stream,IID_PPV_ARGS(&pipeline))!=DXGI_ERROR_UNSUPPORTED || pipeline) return false;
+    put(0x268,D3D12_INPUT_LAYOUT_DESC{});
     put(0x18, D3D12_SHADER_BYTECODE{vsBytes.data(), vsBytes.size()});
     std::puts("PASS: native VS/PS patched exports, 8x8 colors, interpolated gradient and invalid linkage");
 
@@ -1552,6 +1561,50 @@ bool TestScarlettPipelineStream(void* device, const FARPROC* vtable, ID3DBlob* r
             IID_PPV_ARGS(pipeline.GetAddressOf()));
         graphicsXPassed = SUCCEEDED(defaultHr) && pipeline;
         pipeline.Reset();
+        // Both descriptor entry points must translate the guest stages and
+        // register a graphics view just like the stream path. A native cache
+        // from the caller is unrelated to the newly generated desktop DXIL.
+        using CreateGraphics = HRESULT (STDMETHODCALLTYPE*)(void*,
+            const D3D12_GRAPHICS_PIPELINE_STATE_DESC*, REFIID, void**);
+        const auto createGraphics = std::bit_cast<CreateGraphics>(vtable[0x50 / sizeof(FARPROC)]);
+        const auto wrongRow = NativeGraphicsShader(false,false,false,2);
+        const UINT staleCache = 0xabcdef01;
+        for (bool extended : {false,true}) {
+            auto desc = graphics;
+            const auto submit = [&]() {
+                pipeline.Reset();
+                return extended ? createGraphicsX(device,&desc,3,extensions.data(),IID_PPV_ARGS(&pipeline))
+                                : createGraphics(device,&desc,IID_PPV_ARGS(&pipeline));
+            };
+            const auto rejected = [&]() { return submit()==DXGI_ERROR_UNSUPPORTED && !pipeline; };
+            if (!extended && (FAILED(submit()) || !pipeline)) return false; // desktop DXBC
+            desc.VS = {nativeVs.data(),nativeVs.size()};
+            if (!rejected()) return false; // guest VS with desktop PS
+            desc.PS = {greenPs.data(),greenPs.size()};
+            desc.CachedPSO = {&staleCache,sizeof(staleCache)};
+            if (FAILED(submit()) || !pipeline || desc.VS.pShaderBytecode!=nativeVs.data() ||
+                desc.PS.pShaderBytecode!=greenPs.data() || desc.CachedPSO.pCachedBlob!=&staleCache ||
+                !pc_compat::test_fixtures::CheckNativeColor(pipeline.Get(),root.Get(),0xff00ff00u)) {
+                std::fprintf(stderr,"FAIL: native descriptor graphics readback X=%d\n",int(extended));
+                return false;
+            }
+            desc.CachedPSO = {};
+            desc.InputLayout = {&inputElement,1};
+            if (!rejected()) return false;
+            desc.InputLayout = {};
+            desc.GS = desc.VS;
+            if (!rejected()) return false;
+            desc.GS = {};
+            desc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UINT;
+            if (!rejected()) return false;
+            desc.RTVFormats[0] = graphics.RTVFormats[0];
+            desc.VS = {varyingVs.data(),varyingVs.size()};
+            desc.PS = {wrongRow.data(),wrongRow.size()};
+            if (!rejected()) return false;
+            desc.VS = graphics.VS;
+            if (!rejected()) return false; // desktop VS with guest PS
+        }
+        std::puts("PASS: standard and extended native graphics, color readback and linkage rejection");
         extensions[0][1] = 1u;
         graphicsXPassed = graphicsXPassed &&
             createGraphicsX(device, &graphics, 3u, extensions.data(),

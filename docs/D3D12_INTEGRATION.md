@@ -418,7 +418,11 @@ objects and runs the validator on the complete signed DXIL. Close the
 runtime before replacing either SDK binary.
 
 [Native graphics](../d3d12_xs/translated/native_graphics.cpp) supports a
-restricted resource-free VS/PS pair in the graphics stream. It derives
+restricted resource-free VS/PS pair. The standard graphics descriptor
+(0x50), extended descriptor (0x1E0) and stream (0x2B0) use the same
+[stage preparation and linkage checks](../d3d12_xs/core/device/device_pso_creation.cpp).
+Replacing any stage discards the caller's cached driver blob on the
+private copy. Desktop-only stages keep their original cache. The VS derives
 positions from vertex ID, links unpacked perspective-center varyings by signature row,
 applies the full-width color export patch and emits a floating-point target.
 The bounded stage cache compares the full guest container and stage. It
@@ -426,7 +430,8 @@ reuses successful translations and deterministic unsupported results.
 Linkage, root and target checks run for each PSO. The two compiled blobs
 remain live across driver retries. A vertex-only
 pass requires a depth format and zero color targets. Unsupported resources,
-mesh programs, branches and unknown instructions still reject the stream.
+mesh programs, nonempty input layouts, mixed desktop and guest stages,
+branches and unknown instructions reject the native translation.
 
 Run `scarlett_pipeline_stream` to validate real PSO creation, two uniform
 colors and an interpolated 8×8 gradient on the GPU. The fixture uses the

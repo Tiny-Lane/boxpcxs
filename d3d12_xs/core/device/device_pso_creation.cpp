@@ -749,10 +749,71 @@ static_assert(static_cast<UINT>(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCI
 static_assert(static_cast<UINT>(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER1) == 0x1Bu);
 static_assert(static_cast<UINT>(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER2) == 0x1Cu);
 
+// Both the descriptor and stream paths borrow host bytecode from this
+// request. Keep it alive through every driver attempt, including OOM retry.
+struct GraphicsStages {
+    native_shader::HostCode vertex, pixel;
+    UINT vsRows = UINT_MAX, psRows = UINT_MAX;
+    bool desktop = false;
+
+    bool Translated() const noexcept { return vertex || pixel; }
+
+    HRESULT Prepare(UINT tag, D3D12_SHADER_BYTECODE& bc) noexcept
+    {
+        if (!bc.BytecodeLength) return S_OK;
+        if (!bc.pShaderBytecode) return E_INVALIDARG;
+        // DXBC can contain desktop code, Scarlett machine code or an
+        // unsupported console program. Only the first may pass unchanged.
+        ComputeShaderInspection info{};
+        try {
+            info = InspectComputeShader(bc);
+        } catch (const std::bad_alloc&) {
+            return E_OUTOFMEMORY;
+        }
+        if (info.disposition == ComputeTranslationDisposition::NativeDesktopPassthrough) {
+            if (Translated()) return DXGI_ERROR_UNSUPPORTED;
+            desktop = true;
+            return S_OK;
+        }
+        const bool vs = tag == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS;
+        if (desktop || info.format != ComputeBytecodeFormat::ScarlettNativeProgram ||
+            (!vs && tag != D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS)) return DXGI_ERROR_UNSUPPORTED;
+        auto& host = vs ? vertex : pixel;
+        const auto stage = vs ? native_shader::Stage::Vertex : native_shader::Stage::Pixel;
+        if (host || !native_shader::TranslateGraphics(bc, stage, host, vs ? vsRows : psRows))
+            return DXGI_ERROR_UNSUPPORTED;
+        bc = {host->data(), host->size()};
+        return S_OK;
+    }
+
+    bool Linked(ID3D12RootSignature* root, UINT inputs, UINT count,
+                const DXGI_FORMAT* targets, DXGI_FORMAT depth) const noexcept
+    {
+        if (!Translated()) return true;
+        // The native VS frontend accepts SV_VertexID only. Link by the
+        // original signature rows after all stream subobjects are known.
+        if (!vertex || !root || inputs || (psRows != UINT_MAX && vsRows != psRows)) return false;
+        if (!pixel) return !count && depth != DXGI_FORMAT_UNKNOWN;
+        if (count != 1) return false;
+        switch (targets[0]) {
+        case DXGI_FORMAT_R8G8B8A8_UNORM:
+        case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+        case DXGI_FORMAT_B8G8R8A8_UNORM:
+        case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+        case DXGI_FORMAT_R16G16B16A16_FLOAT:
+        case DXGI_FORMAT_R32G32B32A32_FLOAT:
+        case DXGI_FORMAT_R16_FLOAT:
+        case DXGI_FORMAT_R32_FLOAT:
+        case DXGI_FORMAT_R8_UNORM:
+            return true;
+        default: return false;
+        }
+    }
+};
+
 struct TranslatedScarlettSubobjectStream {
     std::vector<uint8_t> desktopBytes;
-    // Stream bytecode points into these buffers through all driver attempts.
-    native_shader::HostCode vertex, pixel;
+    GraphicsStages stages;
     ID3D12RootSignature* rootSignature = nullptr;
     uint8_t renderFlags = 0u;
     bool hasComputeShader = false;
@@ -774,20 +835,6 @@ struct ScarlettDepthStencilOptionsDesc {
 };
 static_assert(sizeof(ScarlettDepthStencilOptionsDesc) == 24u);
 static_assert(alignof(ScarlettDepthStencilOptionsDesc) == 4u);
-
-bool IsDesktopDxbcOrDxilBytecode(const D3D12_SHADER_BYTECODE& bc) noexcept
-{
-    if (bc.BytecodeLength == 0u) {
-        return bc.pShaderBytecode == nullptr;
-    }
-    if (!bc.pShaderBytecode) {
-        return false;
-    }
-    // DXBC also wraps stripped Scarlett shaders. Only desktop program chunks
-    // with desktop-compatible bitcode can be sent to the host PSO compiler.
-    return pc_compat::InspectComputeShader(bc).disposition ==
-        pc_compat::ComputeTranslationDisposition::NativeDesktopPassthrough;
-}
 
 struct SubobjectLayout {
     UINT desktopTag;
@@ -814,8 +861,9 @@ bool TranslateScarlettPipelineStateStream(
         D3D12_STENCIL_OP_KEEP, D3D12_COMPARISON_FUNC_ALWAYS};
     D3D12_BLEND_DESC blend{};
     D3D12_RT_FORMAT_ARRAY rts{};
-    UINT vsRow = UINT_MAX, psRow = UINT_MAX;
-    bool desktopShader = false;
+    D3D12_INPUT_LAYOUT_DESC inputs{};
+    D3D12_CACHED_PIPELINE_STATE cache{};
+    bool hasCache = false;
     bool hasBlend = false;
     D3D12_RASTERIZER_DESC rasterizer{
         D3D12_FILL_MODE_SOLID, D3D12_CULL_MODE_BACK, FALSE,
@@ -949,20 +997,20 @@ bool TranslateScarlettPipelineStateStream(
                 D3D12_SHADER_BYTECODE bc{};
                 std::memcpy(&bc, payloadPtr, sizeof(bc));
                 if (bc.BytecodeLength > 0u) {
-                    if (!IsDesktopDxbcOrDxilBytecode(bc)) {
-                        const bool vertex = rawTag == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS;
-                        if (!vertex && rawTag != D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS) return false;
-                        auto& host = vertex ? out.vertex : out.pixel;
-                        const auto stage = vertex ? native_shader::Stage::Vertex : native_shader::Stage::Pixel;
-                        if (host || !native_shader::TranslateGraphics(bc, stage, host, vertex ? vsRow : psRow)) return false;
-                        bc = {host->data(), host->size()};
-                    } else desktopShader = true;
+                    if (FAILED(out.stages.Prepare(desktopTag, bc))) return false;
                     out.hasAnyShader = true;
                     if (rawTag == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS) {
                         out.hasComputeShader = true;
                     }
                 }
                 if (!appendDesktop(desktopTag, &bc, sizeof(bc), payloadAlign)) return false;
+            } else if (rawTag == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT) {
+                std::memcpy(&inputs, payloadPtr, sizeof(inputs));
+                if (!appendDesktop(desktopTag, &inputs, sizeof(inputs), payloadAlign)) return false;
+            } else if (rawTag == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO) {
+                if (hasCache) return false;
+                hasCache = true;
+                std::memcpy(&cache, payloadPtr, sizeof(cache));
             } else if (rawTag == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER ||
                        rawTag == 0x65u || rawTag == 0x66u) {
                 if (rawTag == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER) {
@@ -1110,29 +1158,40 @@ bool TranslateScarlettPipelineStateStream(
             return false;
         }
     }
-    // Link by the guest signature row even when stages arrive out of order.
-    // A depth-only pass can omit its PS. Mixed stages and integer exports
-    // require additional signature and format validation.
-    if (out.vertex || out.pixel) {
-        if (!out.vertex || desktopShader || !out.rootSignature ||
-            (psRow != UINT_MAX && vsRow != psRow)) return false;
-        if (!out.pixel) return !rts.NumRenderTargets && dsvFormat != DXGI_FORMAT_UNKNOWN;
-        if (rts.NumRenderTargets != 1) return false;
-        switch (rts.RTFormats[0]) {
-        case DXGI_FORMAT_R8G8B8A8_UNORM:
-        case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
-        case DXGI_FORMAT_B8G8R8A8_UNORM:
-        case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
-        case DXGI_FORMAT_R16G16B16A16_FLOAT:
-        case DXGI_FORMAT_R32G32B32A32_FLOAT:
-        case DXGI_FORMAT_R16_FLOAT:
-        case DXGI_FORMAT_R32_FLOAT:
-        case DXGI_FORMAT_R8_UNORM:
-            break;
-        default: return false;
-        }
+    // A caller's cached blob describes the original stages. Only retain
+    // it if the driver is receiving the same desktop bytecode.
+    if (hasCache && !out.stages.Translated() &&
+        !appendDesktop(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO,
+                       &cache, sizeof(cache), alignof(D3D12_CACHED_PIPELINE_STATE))) return false;
+    return !out.desktopBytes.empty() && out.stages.Linked(
+        out.rootSignature, inputs.NumElements, rts.NumRenderTargets, rts.RTFormats, dsvFormat);
+}
+
+// Preserve desktop descriptor callers' native COM identity. Guest graphics
+// and graphics streams need a title view carrying the root and render flags.
+template<class Create>
+HRESULT CreateHostPipeline(ScarlettDevice* self, const char* method, void* callerAddr,
+                           REFIID iid, void** out, bool titleGraphics,
+                           ID3D12RootSignature* root, uint8_t renderFlags, Create&& create)
+{
+    // A null output on the standard entry requests driver validation only.
+    const bool wrap = titleGraphics && out && self->pipelineRegistry;
+    if (out) *out = nullptr;
+    if (wrap && !IsEqualIID(iid, __uuidof(ID3D12PipelineState))) return E_NOINTERFACE;
+    ComPtr<ID3D12PipelineState> native;
+    const auto hr = device_detail::CreateWithOomRetry(self, method, callerAddr, [&]() {
+        queue_sync_detail::ScopedNativePsoCompileActivity psoActivity;
+        if (wrap) return create(IID_PPV_ARGS(native.ReleaseAndGetAddressOf()));
+        if (out) *out = nullptr;
+        return create(iid, out);
+    });
+    if (FAILED(hr)) {
+        if (out) *out = nullptr;
+        return hr;
     }
-    return !out.desktopBytes.empty();
+    if (!wrap) return hr;
+    return pipeline_binding::GraphicsPipelineView::Create(
+        *self->pipelineRegistry, native.Get(), root, root, iid, out, renderFlags);
 }
 
 HRESULT CreateNativeScarlettPipelineStream(
@@ -1153,32 +1212,11 @@ HRESULT CreateNativeScarlettPipelineStream(
 
     const D3D12_PIPELINE_STATE_STREAM_DESC desktopStream{
         translated.desktopBytes.size(), translated.desktopBytes.data()};
-    ComPtr<ID3D12PipelineState> nativePso;
-    const bool wrapGraphics = !translated.hasComputeShader && self->pipelineRegistry != nullptr;
-    auto** nativeOut = wrapGraphics ? reinterpret_cast<void**>(nativePso.GetAddressOf()) : out;
-    const HRESULT hr = device_detail::CreateWithOomRetry(
-        self, "CreateGraphicsStreamX(translated_stream)", callerAddr,
-        [&]() {
-            queue_sync_detail::ScopedNativePsoCompileActivity psoActivity;
-            nativePso.Reset();
-            if (!wrapGraphics) {
-                *out = nullptr;
-            }
-            return dev2->CreatePipelineState(
-                &desktopStream,
-                wrapGraphics ? __uuidof(ID3D12PipelineState) : iid,
-                nativeOut);
+    return CreateHostPipeline(self, "CreateGraphicsStreamX(translated_stream)", callerAddr,
+        iid, out, !translated.hasComputeShader, translated.rootSignature, translated.renderFlags,
+        [&](REFIID id, void** result) {
+            return dev2->CreatePipelineState(&desktopStream, id, result);
         });
-    if (FAILED(hr)) {
-        *out = nullptr;
-        return hr;
-    }
-    if (wrapGraphics) {
-        return pipeline_binding::GraphicsPipelineView::Create(
-            *self->pipelineRegistry, nativePso.Get(),
-            translated.rootSignature, translated.rootSignature, iid, out, translated.renderFlags);
-    }
-    return hr;
 }
 
 } // namespace
@@ -1477,31 +1515,37 @@ HRESULT STDMETHODCALLTYPE CreateGraphicsPipelineStateWithOomRecovery(
     void** ppPipelineState)
 {
     D3D12_GRAPHICS_PIPELINE_STATE_DESC sanitizedDesc{};
-    const D3D12_GRAPHICS_PIPELINE_STATE_DESC* effectiveDesc = pDesc;
+    GraphicsStages stages;
+    uint8_t renderFlags = 0;
     if (pDesc) {
-        const D3D12_PIPELINE_STATE_FLAGS desktopFlags = TranslateScarlettPipelineStateFlags(pDesc->Flags);
         sanitizedDesc = *pDesc;
-        sanitizedDesc.Flags = desktopFlags;
+        if (ppPipelineState) *ppPipelineState = nullptr;
+        sanitizedDesc.Flags = TranslateScarlettPipelineStateFlags(pDesc->Flags);
+        // X validates its extension list before entering here. Process
+        // each populated stage once, before driver retries, on our copy.
+        HRESULT hr = stages.Prepare(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS, sanitizedDesc.VS);
+        if (SUCCEEDED(hr)) hr = stages.Prepare(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, sanitizedDesc.PS);
+        if (SUCCEEDED(hr)) hr = stages.Prepare(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DS, sanitizedDesc.DS);
+        if (SUCCEEDED(hr)) hr = stages.Prepare(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_HS, sanitizedDesc.HS);
+        if (SUCCEEDED(hr)) hr = stages.Prepare(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS, sanitizedDesc.GS);
+        if (FAILED(hr)) return hr;
         TranslateScarlettGraphicsPsoFormats(self, sanitizedDesc);
-        const bool formatsChanged =
-            sanitizedDesc.NumRenderTargets != pDesc->NumRenderTargets ||
-            sanitizedDesc.DSVFormat != pDesc->DSVFormat ||
-            std::memcmp(sanitizedDesc.RTVFormats, pDesc->RTVFormats, sizeof(pDesc->RTVFormats)) != 0;
-        const bool blendChanged =
-            pc_compat::translated_shader_cache::detail::SanitizeIntegerRtBlend(
-                sanitizedDesc.BlendState, sanitizedDesc.RTVFormats, sanitizedDesc.NumRenderTargets);
-        if (desktopFlags != pDesc->Flags || formatsChanged || blendChanged) {
-            effectiveDesc = &sanitizedDesc;
+        if (!stages.Linked(sanitizedDesc.pRootSignature, sanitizedDesc.InputLayout.NumElements,
+                           sanitizedDesc.NumRenderTargets, sanitizedDesc.RTVFormats, sanitizedDesc.DSVFormat)) {
+            return DXGI_ERROR_UNSUPPORTED;
+        }
+        pc_compat::translated_shader_cache::detail::SanitizeIntegerRtBlend(
+            sanitizedDesc.BlendState, sanitizedDesc.RTVFormats, sanitizedDesc.NumRenderTargets);
+        if (stages.Translated()) {
+            sanitizedDesc.CachedPSO = {};
+            renderFlags = ComputeScarlettPsoRenderFlags(sanitizedDesc.BlendState,
+                sanitizedDesc.RasterizerState, sanitizedDesc.DepthStencilState.DepthWriteMask);
         }
     }
-    return CreateWithOomRetry(
-        self, "CreateGraphicsPipelineState", _ReturnAddress(),
-        [&]() {
-            queue_sync_detail::ScopedNativePsoCompileActivity psoActivity;
-            if (ppPipelineState) {
-                *ppPipelineState = nullptr;
-            }
-            return self->desktop->CreateGraphicsPipelineState(effectiveDesc, riid, ppPipelineState);
+    return CreateHostPipeline(self, "CreateGraphicsPipelineState", _ReturnAddress(),
+        riid, ppPipelineState, stages.Translated(), sanitizedDesc.pRootSignature, renderFlags,
+        [&](REFIID id, void** result) {
+            return self->desktop->CreateGraphicsPipelineState(pDesc ? &sanitizedDesc : nullptr, id, result);
         });
 }
 
