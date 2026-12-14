@@ -753,7 +753,20 @@ struct PixelExecution {
 
     bool SelectedLoad(Emitter& e, UINT op)
     {
-        if ((!Live() && (!join || scope!=Scope::Selected)) || outstanding.any()) return false;
+        // An image atomic updates memory, so its scope must exclude
+        // helper lanes by construction. A CMPX selection derived from
+        // Covered (or from Surviving after a discard) and the Surviving
+        // scope itself both denote active covered lanes only; Quad and
+        // LiveQuad scopes still reject writes. The emitter emits its
+        // own active guard and bounds check, and the wrapper below
+        // also guards the GLC result publication.
+        const bool selectedAtomic=(op>>26)==0x3c && (op&0x1000)!=0 &&
+            ((op>>18)&127)>=0x0f && ((op>>18)&127)<=0x1f &&
+            ((scope==Scope::Selected &&
+              (beforeSelect==Scope::Covered || beforeSelect==Scope::Surviving)) ||
+             (Live() && scope==Scope::Surviving));
+        if ((!Live() && (!join || scope!=Scope::Selected) && !selectedAtomic) ||
+            outstanding.any()) return false;
         if (op>>26==0x3d) {
             const UINT kind=(op>>18)&255, base=(op&63)*2;
             if (kind==8 || kind==9) {
@@ -772,11 +785,12 @@ struct PixelExecution {
             return (kind==2 || kind==3) && base<105 && e.state.s[base]<=compute_detail::rdna::Table &&
                    e.Instruction(op);
         }
-        if ((op&~0x00040f3au)!=0xf0001000 && !(scope==Scope::LiveQuad && !(op&0x1000))) return false;
+        if ((op&~0x00040f3au)!=0xf0001000 && !(scope==Scope::LiveQuad && !(op&0x1000)) &&
+            !selectedAtomic) return false;
         // Mask the load itself. Inactive lanes may have no coordinate.
         // Derivative sampling needs a separate quad-scope restore.
         e.body+="if(active){\n";
-        if (!e.Instruction(op) || e.hasStore) return false;
+        if (!e.Instruction(op) || (e.hasStore && !selectedAtomic)) return false;
         e.body+="}\n";
         return true;
     }

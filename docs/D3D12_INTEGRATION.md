@@ -632,7 +632,12 @@ definitions. Nested loop headers retain only uniform values that stay
 uniform on the back edge. A changed assumption requires another lowering
 pass. An EXECZ arm can load an image under its lane mask, but a descriptor
 defined only inside the arm cannot be used after the join. Guarded
-scalar loads and comparisons track the selected arm and its waits.
+scalar loads and comparisons track the selected arm and its waits. Image
+atomics (typed 32-bit and paired 64-bit maximum) also execute in a
+Selected scope derived from Covered or Surviving lanes, including the
+predicated form without a join and the EXECZ arm, and in a proven
+Surviving scope. Quad and LiveQuad derived selections still reject
+writes. Definitions made inside the arm still cannot escape the join.
 A VCC test can cross independent instructions while its predicate stays
 valid. Killing pixels invalidates saved temporary parent masks so that
 a later restore cannot revive discarded pixels. Complementary
@@ -658,7 +663,9 @@ type, with no runtime alias selector. Recording validates the leased view
 before publishing the corresponding writer range. Only touched texture
 subresources enter temporary UAV state. The post-draw barrier orders
 writes before restoring temporary transitions. Explicit guest UAV state
-is preserved. Pixel writes require covered execution outside helper scopes.
+is preserved. Pixel writes require covered execution outside helper scopes,
+which includes Covered- or Surviving-derived selected scopes and the
+proven Surviving scope; Quad and LiveQuad derived scopes remain excluded.
 
 Integer image atomics use an R32_UINT 2D UAV. A 64-bit unsigned maximum
 uses a single interlocked operation on an R32G32_UINT view, with the low
