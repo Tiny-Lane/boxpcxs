@@ -641,7 +641,9 @@ public:
         bool& outAliasConflict) noexcept;
 
     D3D12_RESOURCE_STATES UmaPoolStateBeforeCopy(ID3D12Resource* resource) const noexcept;
-    bool PrepareNativeVertexRead(ID3D12GraphicsCommandList* list, ID3D12Resource* resource) noexcept;
+    bool PrepareNativeGraphicsRead(ID3D12GraphicsCommandList* list, ID3D12Resource* resource,
+        D3D12_RESOURCE_STATES readState) noexcept;
+    void RestoreNativeGraphicsReads(ID3D12GraphicsCommandList* list) noexcept;
 
     void RestoreTranslatedUmaPoolBarriers(
         ID3D12GraphicsCommandList* desktop,
@@ -759,6 +761,8 @@ private:
     UINT64 transientReadShadowBytes_ = 0ull;
     std::vector<Microsoft::WRL::ComPtr<IUnknown>> retainedObjects_;
     std::vector<TrackedUmaPoolState> trackedUmaPoolStates_;
+    // Per-draw read states override the compute state until post-draw.
+    std::vector<TrackedUmaPoolState> graphicsReads_;
 };
 
 static_assert(std::is_standard_layout_v<ComputeCommandRecording>);

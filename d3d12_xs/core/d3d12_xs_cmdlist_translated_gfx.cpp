@@ -1366,6 +1366,9 @@ bool FinishUavShadowPostSyncForDraw(
     bool recorded,
     TranslatedResolvers& resolvers) noexcept
 {
+    // Also runs when a later binding fails. End every IA/root/table read
+    // once before any writable shadow copies back to the same backing.
+    resolvers.list.computeRecording.RestoreNativeGraphicsReads(desktop);
     if (resolvers.uavShadowSyncCount == 0u) {
         return false;
     }
@@ -1436,6 +1439,7 @@ struct GfxResolveTableTlsScratch {
                kTableScanBatchSlots> scanPrefix;
     cmdlist_binding_detail::AliasTableAccess aliasAccess;
     std::vector<binding_detail::NativeUavBinding> nativeUavs;
+    std::vector<ComPtr<ID3D12Resource>> nativeBufferSrvs;
 };
 
 GfxResolveTableTlsScratch* GetGfxResolveTableTlsScratch() noexcept
@@ -1884,6 +1888,7 @@ try
                 active->aliasAccess.writerBounds.clear();
                 active->aliasAccess.textures.clear();
                 active->nativeUavs.clear();
+                active->nativeBufferSrvs.clear();
             }
             if (tls) {
                 tls->inUse = false;
@@ -2085,7 +2090,7 @@ try
         // contain unrelated UAVs between two ordinals used by this shader.
         if (type!=D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV || !native.ptr || out.heap!=state.boundViewHeap ||
             !binding_detail::MatchesNativeViews(layout->views,request.tableSlot,resolvedCount,
-                *state.list.descriptors,lease.Get(),titleHandle,out.heap,{},nativeUavs) ||
+                *state.list.descriptors,lease.Get(),titleHandle,out.heap,{},nativeUavs,&activeScratch->nativeBufferSrvs) ||
             (nativeUavs && nativeUavs->empty())) return false;
         out.gpu=native;
     }
@@ -2297,6 +2302,13 @@ try
         if (mayHaveShadow && !RecordUavShadowPreSyncForDirectTable(state, titleHandle, resolvedCount)) {
             return false;
         }
+    }
+    // Register only validated physical SRV slots after refresh and shadow
+    // pre-sync. Sparse table holes do not describe shader accesses.
+    for (const auto& srv : activeScratch->nativeBufferSrvs) {
+        if (!RetainResource(state.list, srv.Get()) ||
+            !state.list.computeRecording.PrepareNativeGraphicsRead(
+                state.list.desktop.Get(), srv.Get(), D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE)) return false;
     }
     if (nativeUavs && !activeScratch->aliasAccess.textures.empty()) {
         // Shadow pre-sync already put those physical destinations in UAV.
@@ -2886,6 +2898,15 @@ bool ResolveRootVa(void* context, UINT64 titleVa, D3D12_ROOT_PARAMETER_TYPE type
         !RetainResource(state.list, out.resource.Get())) {
         return false;
     }
+    // The legacy root and bounded-view paths also pass through here,
+    // including stable address-cache hits. A staged CBV uses its actual
+    // upload resource, which keeps its fixed GENERIC_READ state.
+    if (type == D3D12_ROOT_PARAMETER_TYPE_SRV || type == D3D12_ROOT_PARAMETER_TYPE_CBV) {
+        const auto read = type == D3D12_ROOT_PARAMETER_TYPE_SRV
+            ? D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE : D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER;
+        if (!state.list.computeRecording.PrepareNativeGraphicsRead(
+                state.list.desktop.Get(), out.resource.Get(), read)) return false;
+    }
     if (type == D3D12_ROOT_PARAMETER_TYPE_UAV && out.resource) {
         try {
             state.umaUavResources.resize(state.umaUavCount);
@@ -3181,6 +3202,7 @@ catch (...) {
 }
 
 bool StageTranslatedVertexBuffers(
+    NativeGraphicsInputs& inputs,
     ScarlettCommandList& list,
     const cache::TranslatedGraphicsPlan& plan,
     std::array<D3D12_VERTEX_BUFFER_VIEW, D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT>& outViews,
@@ -3188,6 +3210,7 @@ bool StageTranslatedVertexBuffers(
     UINT& outCount) noexcept
 try
 {
+    inputs.count = 0u;
     outFirstSlot = 0u;
     outCount = 0u;
     // Only stage IA vertex buffer slots actually referenced by the active PSO's InputLayout.
@@ -3252,9 +3275,9 @@ try
                             entry.token, entry.nativeBaseOffset, entry.isProjectedBuffer); refreshRes.recordedGpuCopy) {
                             list.NotifyIndirectClampBarrierOrWrite(entry.native.Get());
                         }
-                        if (!list.computeRecording.PrepareNativeVertexRead(list.desktop.Get(), entry.native.Get())) {
-                            return false;
-                        }
+                        // Retained above. Delay transitions until after the
+                        // indirect clamp, and repeat them for every chunk.
+                        inputs.vertices[inputs.count++] = entry.native.Get();
                         nativeView.BufferLocation = baseGpu + nativeOffset;
                         nativeView.SizeInBytes = clampedVbBytes;
                         nativeView.StrideInBytes = titleView.StrideInBytes;
@@ -3283,49 +3306,27 @@ catch (...) {
     return false;
 }
 
-void AppendNativeIndexBufferReadBarrier(
-    ScarlettCommandList& list,
-    ID3D12Resource* ibResource,
-    D3D12_RESOURCE_BARRIER* postBarriers,
-    UINT& postBarrierCount,
-    UINT postBarrierCapacity) noexcept
+bool NativeGraphicsInputs::Prepare(ScarlettCommandList& list) const noexcept
 {
-    if (!ibResource || !list.desktop || postBarrierCount >= postBarrierCapacity) {
-        return;
+    auto* const desktop = list.desktop.Get();
+    auto& recording = list.computeRecording;
+    if (index) {
+        const auto& meta = QueryAttachmentMetaCached(list, index);
+        if (!meta.isUploadOrReadback && (meta.desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)) {
+            // Preserve the existing post-clamp ordering for UAV-written indices.
+            D3D12_RESOURCE_BARRIER barrier{};
+            barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+            barrier.UAV.pResource = index;
+            desktop->ResourceBarrier(1u, &barrier);
+        }
+        if (!recording.PrepareNativeGraphicsRead(desktop, index, D3D12_RESOURCE_STATE_INDEX_BUFFER))
+            return false;
     }
-    const auto& meta = QueryAttachmentMetaCached(list, ibResource);
-    if (meta.isUploadOrReadback) {
-        return;
+    for (UINT i = 0; i < count; ++i) {
+        if (!recording.PrepareNativeGraphicsRead(desktop, vertices[i],
+                D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER)) return false;
     }
-    const D3D12_RESOURCE_STATES prevState = list.computeRecording.UmaPoolStateBeforeCopy(ibResource);
-    D3D12_RESOURCE_BARRIER pre[2]{};
-    UINT preCount = 0u;
-    if ((meta.desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0) {
-        pre[preCount].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-        pre[preCount].UAV.pResource = ibResource;
-        ++preCount;
-    }
-    if ((prevState & D3D12_RESOURCE_STATE_INDEX_BUFFER) == 0) {
-        const D3D12_RESOURCE_STATES targetState =
-            (prevState == D3D12_RESOURCE_STATE_COMMON ||
-             (prevState & D3D12_RESOURCE_STATE_GENERIC_READ) != prevState)
-                ? D3D12_RESOURCE_STATE_INDEX_BUFFER
-                : (prevState | D3D12_RESOURCE_STATE_INDEX_BUFFER);
-        pre[preCount].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        pre[preCount].Transition = {
-            ibResource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, prevState, targetState};
-        ++preCount;
-        D3D12_RESOURCE_BARRIER post{};
-        post.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        post.Transition = {
-            ibResource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, targetState, prevState};
-        postBarriers[postBarrierCount++] = post;
-    }
-    if (preCount > 0u) {
-        // The index read and its restore follow the clamp dispatch. Keep
-        // the ordering barriers without treating the read as a producer.
-        list.desktop->ResourceBarrier(preCount, pre);
-    }
+    return true;
 }
 
 namespace {
@@ -3781,25 +3782,17 @@ bool CollectUniquePostDrawUavs(
     return overflow;
 }
 
-// Merges post-draw UMA/table UAV barriers and RT/DS restore barriers into a single ResourceBarrier call.
+// Read transitions are restored before shadow copy-back. Order the
+// remaining UMA/table writes before returning the texture views.
 void EmitMergedPostDrawBarriers(
     ID3D12GraphicsCommandList* desktop,
     bool recorded,
-    const TranslatedResolvers& resolvers,
-    const D3D12_RESOURCE_BARRIER* postBarriers,
-    UINT postBarrierCount) noexcept
+    const TranslatedResolvers& resolvers) noexcept
 {
     std::array<ID3D12Resource*, 16u> uniqueUavs{};
     UINT uavCount = 0u;
     const bool overflowUavs = recorded && CollectUniquePostDrawUavs(resolvers, uniqueUavs, uavCount);
-    if (uavCount == 0u && !overflowUavs && postBarrierCount == 0u) {
-        return;
-    }
-    if (uavCount == 0u && !overflowUavs) {
-        desktop->ResourceBarrier(postBarrierCount, postBarriers);
-        return;
-    }
-    std::array<D3D12_RESOURCE_BARRIER, 16u + D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT + 2u> merged{};
+    std::array<D3D12_RESOURCE_BARRIER, 16u> merged{};
     UINT total = 0u;
     if (overflowUavs) {
         // A global barrier covers the full writer set when it exceeds the small batch.
@@ -3810,9 +3803,6 @@ void EmitMergedPostDrawBarriers(
             merged[total].UAV.pResource = uniqueUavs[i];
             ++total;
         }
-    }
-    for (UINT i = 0u; i < postBarrierCount && total < merged.size(); ++i) {
-        merged[total++] = postBarriers[i];
     }
     if (total > 0u) {
         desktop->ResourceBarrier(total, merged.data());
@@ -4811,11 +4801,11 @@ bool ScarlettCommandList::TryRecordTranslatedGraphics(const TranslatedGraphicsCo
     UINT effectiveDrawX = command.x;
     UINT effectiveDrawZ = command.z;
     INT effectiveBaseVertex = command.baseVertex;
-    ID3D12Resource* nativeIbResource = nullptr;
+    NativeGraphicsInputs inputs{};
     if (!mesh) {
         UINT firstVb = 0u;
         UINT vbCount = 0u;
-        if (!StageTranslatedVertexBuffers(*this, plan, GetBuiltinProviderScratch().vbViews, firstVb, vbCount)) {
+        if (!StageTranslatedVertexBuffers(inputs, *this, plan, GetBuiltinProviderScratch().vbViews, firstVb, vbCount)) {
             return skip(TraceKind::Recording, SkipBucket::IaStage, "skip=builtin-vb-stage-failed");
         }
         if (cpuQuadList) {
@@ -4856,7 +4846,7 @@ bool ScarlettCommandList::TryRecordTranslatedGraphics(const TranslatedGraphicsCo
             ? std::span<const D3D12_VERTEX_BUFFER_VIEW>(GetBuiltinProviderScratch().vbViews.data() + firstVb, vbCount)
             : std::span<const D3D12_VERTEX_BUFFER_VIEW>{};
         if (!cpuQuadList && command.operation == TranslatedGraphicsOperation::DrawIndexed) {
-            if (!StageTranslatedIndexBuffer(*this, ready.indexBuffer, &nativeIbResource)) {
+            if (!StageTranslatedIndexBuffer(*this, ready.indexBuffer, &inputs.index)) {
                 return skip(TraceKind::Recording, SkipBucket::IaStage, "skip=builtin-ib-stage-failed");
             }
         }
@@ -4894,17 +4884,14 @@ bool ScarlettCommandList::TryRecordTranslatedGraphics(const TranslatedGraphicsCo
         return skip(TraceKind::Lifetime, SkipBucket::Lifetime, "skip=resource-retention-failed");
     }
 
-    std::array<D3D12_RESOURCE_BARRIER, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT + 2u> postBarriers;
-    UINT barrierCount = 0u;
     BindTranslatedOutputAndRasterState(*this, plan);
     if (FAILED(recordingStatus)) {
         (void)FinishUavShadowPostSyncForDraw(desktop.Get(), descriptors.get(), /*recorded=*/false, resolvers);
         return true;
     }
-    if (nativeIbResource) {
-        AppendNativeIndexBufferReadBarrier(
-            *this, nativeIbResource, postBarriers.data(), barrierCount,
-            static_cast<UINT>(postBarriers.size()));
+    if (!inputs.Prepare(*this)) {
+        (void)FinishUavShadowPostSyncForDraw(desktop.Get(), descriptors.get(), false, resolvers);
+        return skip(TraceKind::Recording, SkipBucket::IaStage, "skip=graphics-input-state", 0, 0, true);
     }
 
     pc_compat::gpu_pass_profiler::NoteScope(
@@ -4950,7 +4937,7 @@ bool ScarlettCommandList::TryRecordTranslatedGraphics(const TranslatedGraphicsCo
         }
     }
     (void)FinishUavShadowPostSyncForDraw(desktop.Get(), descriptors.get(), recorded, resolvers);
-    EmitMergedPostDrawBarriers(desktop.Get(), recorded, resolvers, postBarriers.data(), barrierCount);
+    EmitMergedPostDrawBarriers(desktop.Get(), recorded, resolvers);
     if (recorded) {
         // Classify this plan once; callees re-read incompleteTableAccess from
         // the current resolvers, so it is never cached in uavAccess.

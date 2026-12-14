@@ -28,7 +28,8 @@ bool MatchesNativeViews(
     std::span<const translated_shader_cache::NativeView> views, UINT slot, UINT count,
     const ScarlettDescriptorBridge& bridge, const ScarlettDescriptorBridge::DynamicTableLease* lease,
     UINT64 handle, ID3D12DescriptorHeap* visible, std::span<uint32_t> viewMask,
-    std::vector<NativeUavBinding>* uavs = nullptr) noexcept;
+    std::vector<NativeUavBinding>* uavs = nullptr,
+    std::vector<ComPtr<ID3D12Resource>>* bufferSrvs = nullptr) noexcept;
 
 inline binding_common::BindingCacheVersion CaptureBindingCacheVersion(
     const ScarlettCommandList& list) noexcept

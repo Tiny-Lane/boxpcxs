@@ -334,7 +334,8 @@ bool binding_detail::MatchesNativeViews(
     std::span<const translated_shader_cache::NativeView> views, UINT slot, UINT count,
     const ScarlettDescriptorBridge& bridge, const ScarlettDescriptorBridge::DynamicTableLease* lease,
     UINT64 handle, ID3D12DescriptorHeap* visible, std::span<uint32_t> viewMask,
-    std::vector<NativeUavBinding>* uavs) noexcept
+    std::vector<NativeUavBinding>* uavs,
+    std::vector<ComPtr<ID3D12Resource>>* bufferSrvs) noexcept
 {
     using Kind = translated_shader_cache::NativeView::Kind;
     using Token = ScarlettDescriptorBridge::CpuMirrorToken;
@@ -429,11 +430,24 @@ bool binding_detail::MatchesNativeViews(
             }
             if (lease) {
                 const auto& summary = lease->ResourceAccessSummary();
-                if (!summary || std::none_of(summary->bufferEntries.begin(), summary->bufferEntries.end(),
-                    [&](const auto& b) {
-                        return b.relativeSlot == i && b.nativeBuffer && b.byteLength >= view.bytes &&
-                            HasResourceAccessFlag(b.flags, ResourceAccessFlags::ReadSrv);
-                    })) return false;
+                if (!summary) return false;
+                const auto& entries = summary->bufferEntries;
+                const auto match = std::find_if(entries.begin(), entries.end(), [&](const auto& b) {
+                    return b.relativeSlot == i && b.nativeBuffer && b.byteLength >= view.bytes &&
+                        HasResourceAccessFlag(b.flags, ResourceAccessFlags::ReadSrv);
+                });
+                if (match == entries.end()) return false;
+                // A shadow's source is only a copy input. Its shader-facing
+                // allocation already has its own pre/post-sync transitions.
+                if (!bufferSrvs || HasResourceAccessFlag(match->flags, ResourceAccessFlags::HasShadow)) continue;
+                resource = match->nativeBuffer;
+            }
+            if (bufferSrvs) {
+                try {
+                    bufferSrvs->push_back(std::move(resource));
+                } catch (...) {
+                    return false;
+                }
             }
         } else if (textureSrv) {
             // The live title slot can still be lazy after publication.

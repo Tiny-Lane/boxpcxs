@@ -334,26 +334,25 @@ bool StageTranslatedIndexBuffer(
     ScarlettCommandList& list,
     D3D12_INDEX_BUFFER_VIEW& outIbView,
     ID3D12Resource** outNativeIbResource = nullptr) noexcept;
+struct NativeGraphicsInputs {
+    std::array<ID3D12Resource*, D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT> vertices{};
+    UINT count = 0;
+    ID3D12Resource* index = nullptr;
+    bool Prepare(ScarlettCommandList& list) const noexcept;
+};
 bool StageTranslatedVertexBuffers(
+    NativeGraphicsInputs& inputs,
     ScarlettCommandList& list,
     const pc_compat::translated_shader_cache::TranslatedGraphicsPlan& plan,
     std::array<D3D12_VERTEX_BUFFER_VIEW, D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT>& outViews,
     UINT& outFirstSlot,
     UINT& outCount) noexcept;
-void AppendNativeIndexBufferReadBarrier(
-    ScarlettCommandList& list,
-    ID3D12Resource* ibResource,
-    D3D12_RESOURCE_BARRIER* postBarriers,
-    UINT& postBarrierCount,
-    UINT postBarrierCapacity) noexcept;
 void BindTranslatedOutputAndRasterState(
     ScarlettCommandList& list, const pc_compat::translated_shader_cache::TranslatedGraphicsPlan& plan) noexcept;
 void EmitMergedPostDrawBarriers(
     ID3D12GraphicsCommandList* desktop,
     bool recorded,
-    const TranslatedResolvers& resolvers,
-    const D3D12_RESOURCE_BARRIER* postBarriers,
-    UINT postBarrierCount) noexcept;
+    const TranslatedResolvers& resolvers) noexcept;
 DemandedGraphicsPipeline ResolveDemandedGraphicsPipeline(
     const ScarlettCommandList& list,
     const pipeline_binding::GraphicsPipelineRegistry::Binding& binding,

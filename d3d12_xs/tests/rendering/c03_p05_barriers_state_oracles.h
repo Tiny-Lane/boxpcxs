@@ -25,6 +25,7 @@
 #include "../../core/cmdlist/cmdlist_core_internal.h"
 #include "../../core/cmdlist/cmdlist_barriers_state.h"
 #include "../../core/queue_state/queue_state_internal.h"
+#include "../../core/uma/uma_buffer_refresh.h"
 #include "../../scarlett_gpu_written_tracker.h"
 #include "../../scarlett_resource_proxy.h"
 #include "../../test_common_runner.h"
@@ -1248,6 +1249,122 @@ inline pc_compat::test_runner::CaseResult RunC03BarriersRtDsUavAliasCopySplitGpu
             D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
     }
 
+    // A graphics SRV and a later vertex view alias different words in
+    // one DEFAULT buffer. Refresh both words on the same direct list,
+    // before any ExecuteCommandLists boundary could decay the read state.
+    ComPtr<ID3D12Resource> sharedBuffer;
+    alignas(256) std::array<UINT, 64> backing{};
+    const auto va = reinterpret_cast<UINT64>(backing.data());
+    list->resourceRegistry = pc_compat::ScarlettResourceAddressRegistry::Create();
+    if (!list->resourceRegistry || FAILED(gpu.CreateBuffer(D3D12_HEAP_TYPE_DEFAULT, sizeof(backing),
+            D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, sharedBuffer, cleanup))) {
+        return CaseResult::Fail("shared SRV/VB allocation failed");
+    }
+    auto registration = list->resourceRegistry->Register(va, sizeof(backing), sharedBuffer.Get());
+    if (!registration.Valid()) return CaseResult::Fail("shared SRV/VB registration failed");
+    auto* const native = list->desktop.Get();
+    auto& states = list->computeRecording;
+    UmaBufferRefreshContext refresh{};
+    refresh.cmdList = native;
+    refresh.resourceRegistry = list->resourceRegistry.get();
+    refresh.transferResources = &list->transferResources;
+    refresh.writableBufferOwnership = &list->writableBufferOwnership;
+    refresh.computeRecording = &states;
+    const auto uploadPair = [&](UINT red, UINT green) {
+        const std::array words{red, green};
+        return RecordExplicitCpuBufferUpload(refresh, sharedBuffer.Get(), registration.Token(),
+            va, 0ull, std::as_bytes(std::span(words))) == S_OK;
+    };
+    const UINT firstVertex = 47u;
+    if (!uploadPair(21u, 90u) || !gpu.UploadBytes(uploadBuf.Get(), 2048u, &firstVertex, sizeof(firstVertex))) {
+        return CaseResult::Fail("failed to initialize SRV/VB inputs");
+    }
+    const char source[] =
+        "ByteAddressBuffer data : register(t0);"
+        "struct V {float4 p:SV_Position; nointerpolation uint g:COLOR;};"
+        "V vs(uint g:COLOR){V v;v.p=float4(0,0,0,1);v.g=g;return v;}"
+        "float4 ps(V v):SV_Target{return float4(data.Load(0),v.g,0,255)/255.0;}";
+    std::vector<uint8_t> vs, ps;
+    if (!detail::CompileTestHlsl(source, "shared_buffer.hlsl", "vs", "vs_5_0", vs, reason) ||
+        !detail::CompileTestHlsl(source, "shared_buffer.hlsl", "ps", "ps_5_0", ps, reason)) {
+        return CaseResult::Fail(reason);
+    }
+    D3D12_ROOT_PARAMETER srv{};
+    srv.ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+    D3D12_ROOT_SIGNATURE_DESC rootDesc{1u, &srv, 0u, nullptr,
+        D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT};
+    ComPtr<ID3DBlob> rootBlob;
+    ComPtr<ID3D12RootSignature> root;
+    if (FAILED(gpu.serializeRoot(&rootDesc, D3D_ROOT_SIGNATURE_VERSION_1, &rootBlob, nullptr)) ||
+        FAILED(gpu.device->CreateRootSignature(0u, rootBlob->GetBufferPointer(), rootBlob->GetBufferSize(),
+            IID_PPV_ARGS(&root)))) return CaseResult::Fail("shared SRV/VB root signature failed");
+    const D3D12_INPUT_ELEMENT_DESC input{"COLOR", 0u, DXGI_FORMAT_R32_UINT, 0u, 0u,
+        D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0u};
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC pso{};
+    pso.pRootSignature = root.Get();
+    pso.VS = {vs.data(), vs.size()};
+    pso.PS = {ps.data(), ps.size()};
+    pso.InputLayout = {&input, 1u};
+    pso.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+    pso.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+    pso.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+    pso.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT;
+    pso.NumRenderTargets = 1u;
+    pso.RTVFormats[0] = rtClear.Format;
+    pso.SampleDesc.Count = 1u;
+    pso.SampleMask = UINT_MAX;
+    ComPtr<ID3D12PipelineState> pipeline;
+    if (FAILED(gpu.device->CreateGraphicsPipelineState(&pso, IID_PPV_ARGS(&pipeline)))) {
+        return CaseResult::Fail("shared SRV/VB pipeline failed");
+    }
+    constexpr auto all = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    detail::EmitNativeTransition(native, rtTex.Get(), all, D3D12_RESOURCE_STATE_COMMON,
+                                 D3D12_RESOURCE_STATE_RENDER_TARGET);
+    const auto target = rtvAt(0u);
+    native->OMSetRenderTargets(1u, &target, FALSE, nullptr);
+    native->SetPipelineState(pipeline.Get());
+    native->SetGraphicsRootSignature(root.Get());
+    native->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_POINTLIST);
+    const D3D12_RECT scissor{0, 0, 4, 4};
+    native->RSSetScissorRects(1u, &scissor);
+    const auto drawPoint = [&](float x, UINT64 vertex) {
+        const D3D12_VIEWPORT viewport{x, 0.f, 1.f, 1.f, 0.f, 1.f};
+        const D3D12_VERTEX_BUFFER_VIEW view{vertex, sizeof(UINT), sizeof(UINT)};
+        native->RSSetViewports(1u, &viewport);
+        native->IASetVertexBuffers(0u, 1u, &view);
+        native->SetGraphicsRootShaderResourceView(0u, sharedBuffer->GetGPUVirtualAddress());
+        native->DrawInstanced(1u, 1u, 0u, 0u);
+    };
+    const auto shaderRead = D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE;
+    const auto vertexRead = D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER;
+    if (!states.PrepareNativeGraphicsRead(native, sharedBuffer.Get(), shaderRead)) {
+        return CaseResult::Fail("failed to prepare graphics buffer SRV");
+    }
+    drawPoint(0.f, uploadBuf->GetGPUVirtualAddress() + 2048ull);
+    if (!states.PrepareNativeGraphicsRead(native, sharedBuffer.Get(), vertexRead) ||
+        states.UmaPoolStateBeforeCopy(sharedBuffer.Get()) != (shaderRead | vertexRead)) {
+        return CaseResult::Fail("graphics buffer did not retain SRV state across vertex binding");
+    }
+    drawPoint(1.f, sharedBuffer->GetGPUVirtualAddress() + sizeof(UINT));
+    if (!uploadPair(132u, 204u) ||
+        states.UmaPoolStateBeforeCopy(sharedBuffer.Get()) != (shaderRead | vertexRead)) {
+        return CaseResult::Fail("inline refresh failed to restore combined SRV/VB state");
+    }
+    drawPoint(2.f, sharedBuffer->GetGPUVirtualAddress() + sizeof(UINT));
+    states.RestoreNativeGraphicsReads(native);
+    if (states.UmaPoolStateBeforeCopy(sharedBuffer.Get()) != D3D12_RESOURCE_STATE_COMMON) {
+        return CaseResult::Fail("graphics buffer read state leaked after restore");
+    }
+    detail::EmitNativeTransition(native, rtTex.Get(), all, D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                 D3D12_RESOURCE_STATE_COPY_SOURCE);
+    auto points = fpRt;
+    points.Offset = 12288ull;
+    const auto pointsDst = detail::MakeFootprintCopyLoc(readbackBuf.Get(), points);
+    const auto pointsSrc = detail::MakeSubresourceCopyLoc(rtTex.Get(), 0u);
+    native->CopyTextureRegion(&pointsDst, 0u, 0u, 0u, &pointsSrc, nullptr);
+    detail::EmitNativeTransition(native, rtTex.Get(), all, D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                 D3D12_RESOURCE_STATE_COMMON);
+
     const auto statsAfter = SnapshotBarrierNormalizationTelemetry();
     if (statsAfter.widenedSyncNone <= statsBefore.widenedSyncNone ||
         statsAfter.strippedExtraSyncAll <= statsBefore.strippedExtraSyncAll ||
@@ -1267,7 +1384,11 @@ inline pc_compat::test_runner::CaseResult RunC03BarriersRtDsUavAliasCopySplitGpu
         return CaseResult::Fail(reason);
     }
 
-    // Verify all 5 GPU readback slices.
+    std::array<uint8_t, 12> pixels{};
+    if (!gpu.ReadbackBytes(readbackBuf.Get(), points.Offset, pixels.data(), pixels.size()) ||
+        pixels != std::array<uint8_t, 12>{21, 47, 0, 255, 21, 90, 0, 255, 132, 204, 0, 255}) {
+        return CaseResult::Fail("shared SRV and vertex reads did not observe the expected upload versions");
+    }
     std::array<uint8_t, 4u> rtPx{};
     if (!gpu.ReadbackBytes(readbackBuf.Get(), static_cast<SIZE_T>(fpRt.Offset), rtPx.data(), rtPx.size()) ||
         !detail::ChannelNear(rtPx[0], 64u) || !detail::ChannelNear(rtPx[1], 128u) ||
@@ -1301,7 +1422,7 @@ inline pc_compat::test_runner::CaseResult RunC03BarriersRtDsUavAliasCopySplitGpu
         return CaseResult::Fail("Placed-heap aliased RT + DiscardResourceX GPU readback mismatch");
     }
 
-    return CaseResult::Pass("RT/DS/UAV/Split/Alias/Discard GPU readback + 0 Debug Layer errors");
+    return CaseResult::Pass("RT/DS/UAV/Split/Alias/Discard and shared SRV/VB refresh GPU readback + 0 Debug Layer errors");
 }
 
 inline pc_compat::test_runner::CaseResult RunC03DiscardMixedSubresourcesGpu(

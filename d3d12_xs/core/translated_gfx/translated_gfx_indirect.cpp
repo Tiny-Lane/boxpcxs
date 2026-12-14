@@ -1770,17 +1770,17 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
         // A GPU count cannot drive the direct draw's CPU index expansion.
         return skipIndirect(IndirectSkipBucket::GfxState, /*poisonList=*/true);
     }
-    ID3D12Resource* nativeIbResource = nullptr;
+    NativeGraphicsInputs inputs{};
     if (!isMesh) {
         UINT firstVb = 0u, vbCount = 0u;
-        if (!StageTranslatedVertexBuffers(*this, plan, GetBuiltinProviderScratch().vbViews, firstVb, vbCount)) {
+        if (!StageTranslatedVertexBuffers(inputs, *this, plan, GetBuiltinProviderScratch().vbViews, firstVb, vbCount)) {
             return skipIndirect(IndirectSkipBucket::GfxState);
         }
         ready.firstVertexBufferSlot = firstVb;
         ready.vertexBuffers = vbCount
             ? std::span<const D3D12_VERTEX_BUFFER_VIEW>(GetBuiltinProviderScratch().vbViews.data() + firstVb, vbCount)
             : std::span<const D3D12_VERTEX_BUFFER_VIEW>{};
-        if (isIndexed && !StageTranslatedIndexBuffer(*this, ready.indexBuffer, &nativeIbResource)) {
+        if (isIndexed && !StageTranslatedIndexBuffer(*this, ready.indexBuffer, &inputs.index)) {
             return skipIndirect(IndirectSkipBucket::GfxState);
         }
     }
@@ -1817,18 +1817,16 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
                 resolvers.bufferUavWriters.clear();
                 resolvers.incompleteTableAccess = false;
             }
-            std::array<D3D12_RESOURCE_BARRIER, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT + 2u> postBarriers{};
-            UINT barrierCount = 0u;
             BindTranslatedOutputAndRasterState(*this, plan);
             if (FAILED(recordingStatus)) {
                 (void)FinishUavShadowPostSyncForDraw(desktop.Get(), descriptors.get(), /*recorded=*/false, resolvers);
                 failBucket = IndirectSkipBucket::GfxState;
                 return false;
             }
-            if (nativeIbResource) {
-                AppendNativeIndexBufferReadBarrier(
-                    *this, nativeIbResource, postBarriers.data(), barrierCount,
-                    static_cast<UINT>(postBarriers.size()));
+            if (!inputs.Prepare(*this)) {
+                (void)FinishUavShadowPostSyncForDraw(desktop.Get(), descriptors.get(), false, resolvers);
+                failBucket = IndirectSkipBucket::GfxState;
+                return false;
             }
             PushRecentOpTrace(isMesh ? 5u : 4u, plan.primarySha256.data(), chunkCount,
                               isMesh ? 1u : 0u, isIndexed ? 1u : 0u, clampedOffset, hasCount ? 1u : 0u,
@@ -1882,7 +1880,7 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
                 indirectClampScratch->SetMeshStatisticsProbe(statsReadback.Get());
             }
             (void)FinishUavShadowPostSyncForDraw(desktop.Get(), descriptors.get(), recorded, resolvers);
-            EmitMergedPostDrawBarriers(desktop.Get(), recorded, resolvers, postBarriers.data(), barrierCount);
+            EmitMergedPostDrawBarriers(desktop.Get(), recorded, resolvers);
             if (!recorded) {
                 NotifyIndirectClampBarrierOrWrite(nullptr);
                 RestoreTextureStates();

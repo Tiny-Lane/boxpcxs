@@ -648,7 +648,9 @@ bool CheckInputAssemblerProjections(ID3D12Device* device, ID3D12Resource* native
     plan.inputElements.push_back({0u, 0u, DXGI_FORMAT_R32_UINT, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA});
     std::array<D3D12_VERTEX_BUFFER_VIEW, D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT> resolvedVertices{};
     UINT first = 0u, count = 0u;
-    if (!translated_gfx_detail::StageTranslatedVertexBuffers(*list, plan, resolvedVertices, first, count) ||
+    translated_gfx_detail::NativeGraphicsInputs inputs{};
+    if (!translated_gfx_detail::StageTranslatedVertexBuffers(inputs, *list, plan, resolvedVertices, first, count) ||
+        inputs.count != 1u || inputs.vertices[0] != native ||
         first != 0u || count != 1u || resolvedVertices[0].BufferLocation != nativeVa + 4ull ||
         resolvedVertices[0].SizeInBytes != kWindowBytes - 4u) return false;
 
@@ -659,7 +661,7 @@ bool CheckInputAssemblerProjections(ID3D12Device* device, ID3D12Resource* native
     ScarlettCommandList::SetVertexBuffersX(list.get(), kLastSlot, 1u, &vertices);
     const auto stageWholeLayout = [&]() {
         return SUCCEEDED(list->recordingStatus) &&
-            translated_gfx_detail::StageTranslatedVertexBuffers(*list, plan, resolvedVertices, first, count) &&
+            translated_gfx_detail::StageTranslatedVertexBuffers(inputs, *list, plan, resolvedVertices, first, count) &&
             first == 0u && count == kLastSlot + 1u;
     };
     const auto isNullVertexView = [](const D3D12_VERTEX_BUFFER_VIEW& view) {
@@ -671,9 +673,9 @@ bool CheckInputAssemblerProjections(ID3D12Device* device, ID3D12Resource* native
         resolvedVertices[kLastSlot].BufferLocation != nativeVa + 4ull) return false;
     ScarlettCommandList::SetVertexBuffersX(list.get(), kLastSlot, 1u, nullptr);
     if (!stageWholeLayout() || !isNullVertexView(resolvedVertices[0]) ||
-        !isNullVertexView(resolvedVertices[kLastSlot])) return false;
+        !isNullVertexView(resolvedVertices[kLastSlot]) || inputs.count != 0u) return false;
     plan.inputElements.clear();
-    if (!translated_gfx_detail::StageTranslatedVertexBuffers(*list, plan, resolvedVertices, first, count) ||
+    if (!translated_gfx_detail::StageTranslatedVertexBuffers(inputs, *list, plan, resolvedVertices, first, count) ||
         first != 0u || count != 0u) return false;
 
     const D3D12_INDEX_BUFFER_VIEW pastEnd{titleVa + kWindowBytes - 2ull, 6u, DXGI_FORMAT_R16_UINT};

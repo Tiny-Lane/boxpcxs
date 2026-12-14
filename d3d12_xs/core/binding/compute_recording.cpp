@@ -203,6 +203,7 @@ void ComputeCommandRecording::BeginNativeSegment() noexcept
 {
     InvalidateDesktopPipeline();
     rootNeedsRebind_ = true;
+    graphicsReads_.clear();
     trackedUmaPoolStates_.clear();
 }
 
@@ -371,6 +372,9 @@ bool ComputeCommandRecording::PrepareTranslatedUmaPoolBarriers(
 
 D3D12_RESOURCE_STATES ComputeCommandRecording::UmaPoolStateBeforeCopy(ID3D12Resource* resource) const noexcept
 {
+    for (const auto& read : graphicsReads_) {
+        if (read.resource == resource) return read.state;
+    }
     for (const auto& tracked : trackedUmaPoolStates_) {
         if (tracked.resource == resource) {
             return tracked.state;
@@ -379,31 +383,63 @@ D3D12_RESOURCE_STATES ComputeCommandRecording::UmaPoolStateBeforeCopy(ID3D12Reso
     return D3D12_RESOURCE_STATE_COMMON;
 }
 
-bool ComputeCommandRecording::PrepareNativeVertexRead(ID3D12GraphicsCommandList* list, ID3D12Resource* resource) noexcept
+bool ComputeCommandRecording::PrepareNativeGraphicsRead(
+    ID3D12GraphicsCommandList* list, ID3D12Resource* resource, D3D12_RESOURCE_STATES readState) noexcept
 {
-    constexpr auto readState = D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER;
-    auto tracked = std::find_if(trackedUmaPoolStates_.begin(), trackedUmaPoolStates_.end(),
-        [resource](const TrackedUmaPoolState& state) { return state.resource == resource; });
-    if (tracked == trackedUmaPoolStates_.end()) {
+    constexpr auto allowed = D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER |
+        D3D12_RESOURCE_STATE_INDEX_BUFFER | D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE;
+    if (!list || !resource || !readState || (readState & allowed) != readState) return false;
+    auto tracked = std::find_if(graphicsReads_.begin(), graphicsReads_.end(),
+        [resource](const auto& read) { return read.resource == resource; });
+    if (tracked == graphicsReads_.end()) {
         D3D12_HEAP_PROPERTIES heap{};
-        if (FAILED(GetBufferBackingHeapProperties(*resource, &heap, nullptr)) || heap.Type != D3D12_HEAP_TYPE_DEFAULT) {
-            return true;
-        }
+        if (FAILED(GetBufferBackingHeapProperties(*resource, &heap, nullptr))) return false;
+        // UPLOAD and GPU_UPLOAD are permanently in GENERIC_READ.
+        if (heap.Type == D3D12_HEAP_TYPE_UPLOAD || heap.Type == D3D12_HEAP_TYPE_GPU_UPLOAD) return true;
+        if (heap.Type == D3D12_HEAP_TYPE_READBACK) return false;
+        const auto before = UmaPoolStateBeforeCopy(resource);
         try {
-            trackedUmaPoolStates_.push_back({resource, D3D12_RESOURCE_STATE_COMMON});
-            tracked = std::prev(trackedUmaPoolStates_.end());
-        } catch (const std::bad_alloc&) {
+            graphicsReads_.push_back({resource, before});
+            tracked = std::prev(graphicsReads_.end());
+        } catch (...) {
             return false;
         }
     }
-    if ((tracked->state & readState) == 0) {
+    if ((tracked->state & readState) != readState) {
+        // IA and shader inputs can occupy different ranges in one buffer.
+        // Combine read bits but never carry a write bit into the read state.
+        const auto after = (tracked->state & D3D12_RESOURCE_STATE_GENERIC_READ) == tracked->state
+            ? tracked->state | readState : readState;
         D3D12_RESOURCE_BARRIER barrier{};
         barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        barrier.Transition = {resource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, tracked->state, readState};
+        barrier.Transition = {resource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, tracked->state, after};
         list->ResourceBarrier(1u, &barrier);
-        tracked->state = readState;
+        tracked->state = after;
     }
     return true;
+}
+
+void ComputeCommandRecording::RestoreNativeGraphicsReads(ID3D12GraphicsCommandList* list) noexcept
+{
+    if (!list || graphicsReads_.empty()) return;
+    std::array<D3D12_RESOURCE_BARRIER, 16> barriers{};
+    UINT count = 0;
+    for (const auto& read : graphicsReads_) {
+        const auto underlying = std::find_if(trackedUmaPoolStates_.begin(), trackedUmaPoolStates_.end(),
+            [&](const auto& entry) { return entry.resource == read.resource; });
+        const auto before = underlying == trackedUmaPoolStates_.end()
+            ? D3D12_RESOURCE_STATE_COMMON : underlying->state;
+        if (read.state == before) continue;
+        auto& barrier = barriers[count++];
+        barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        barrier.Transition = {read.resource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, read.state, before};
+        if (count == barriers.size()) {
+            list->ResourceBarrier(count, barriers.data());
+            count = 0;
+        }
+    }
+    if (count) list->ResourceBarrier(count, barriers.data());
+    graphicsReads_.clear();
 }
 
 void ComputeCommandRecording::RestoreTranslatedUmaPoolBarriers(
@@ -1123,6 +1159,7 @@ void ComputeCommandRecording::DetachRetainedObjects(
 {
     outObjects.swap(retainedObjects_);
     retainedIndex_.Clear();
+    graphicsReads_.clear();
     trackedUmaPoolStates_.clear();
 }
 
@@ -1141,6 +1178,7 @@ void ComputeCommandRecording::ClearBindings() noexcept
     lastDesktopRoot_ = nullptr;
     rootNeedsRebind_ = false;
     ++desktopStateEpoch_;
+    graphicsReads_.clear();
     trackedUmaPoolStates_.clear();
 }
 
