@@ -1,4 +1,5 @@
 #include "compute_internal.h"
+#include "native_image.h"
 #include "../translated/translated_runtime_helpers.h"
 
 #include <d3d12sdklayers.h>
@@ -458,77 +459,89 @@ bool HasComputeTableRanges(std::span<const uint8_t> root,
 {
     SmallBuf<ProvidedRootBinding, 128> provided;
     UINT flags = 0;
-    if (ranges.empty() || !ParseComputeRootSigProvided(root, provided, flags, samplers)) return false;
+    if (ranges.empty() || ranges.size()>ImageProgram::maxViews ||
+        !ParseComputeRootSigProvided(root, provided, flags, samplers)) return false;
+    const std::span<const ProvidedRootBinding> bindings{provided.data(),provided.size()};
+    std::array<UINT,64> viewCounts{};
+    for (size_t i=0; i<ranges.size(); ++i) {
+        const auto& v=ranges[i];
+        if (v.slot>=viewCounts.size()) return false;
+        if (v.directRegister!=UINT_MAX) continue;
+        if (v.reflectedRegister==UINT_MAX) return false;
+        if (v.rootConstant==UINT_MAX) ++viewCounts[v.slot];
+        // Matching distinct PSV records does not imply distinct bindings.
+        // A logical register in one namespace may name only one resource,
+        // even when the two FSSM descriptors live at different offsets.
+        for (const auto& previous : ranges.first(i)) {
+            if (previous.type==v.type && previous.space==v.space &&
+                previous.reflectedRegister==v.reflectedRegister) return false;
+        }
+    }
+
     // LARP user() binds native arguments by physical slot and DWORD.
-    // A compact root can declare just a subset of a table's registers.
-    // Establish this from an injective mapping of *all* declared entries
-    // into the reflected table, including a register at a different offset.
-    // No sampler or root descriptor can substitute for a resource table.
-    // The recorder still requires the full FSSM span and every live view.
-    std::bitset<64> expanded, checked;
-    for (const auto& binding:ranges) {
-        const UINT slot=binding.slot;
-        if (slot>=64) return false;
-        if (binding.rootConstant!=UINT_MAX || binding.directRegister!=UINT_MAX || checked.test(slot))
-            continue;
-        checked.set(slot);
-        size_t count=0;
-        for (const auto& v:ranges)
-            if (v.slot==slot && v.rootConstant==UINT_MAX) ++count;
-        if (count<2 || count>128) continue;
-        size_t declared=0;
-        bool complete=true, shifted=false;
-        std::bitset<128> covered;
-        for (size_t j=0;j<provided.size() && complete;++j) {
-            const auto& b=provided.data()[j];
+    // A compact root declares a subset of the reflected table. A root of
+    // equal size can permute the entire table. In both cases every declared
+    // entry must map to a distinct view and the declared offsets must cover
+    // a dense prefix, independent of the order of explicit D3D12 offsets.
+    const auto provesShiftedTable=[&](UINT slot,UINT count) {
+        std::bitset<ImageProgram::maxViews> matchedViews, matchedOffsets;
+        UINT64 declared=0, extent=0;
+        bool shifted=false;
+        for (const auto& b:bindings) {
             if (b.slot!=slot) continue;
-            if (!b.isDescriptorTable || !b.numDescriptors || b.numDescriptors>=count-declared ||
-                b.rangeType==D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER || b.tableOffset!=declared) {
-                complete=false;
-                break;
-            }
+            if (!b.isDescriptorTable || b.rangeType==D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER ||
+                !b.numDescriptors || b.numDescriptors>count-declared ||
+                b.tableOffset+b.numDescriptors>count) return false;
             declared+=b.numDescriptors;
+            extent=(std::max)(extent,b.tableOffset+b.numDescriptors);
             for (size_t k=0;k<ranges.size();++k) {
                 const auto& v=ranges[k];
-                if (v.slot!=slot || v.type!=b.rangeType || v.space!=b.space ||
+                if (v.slot!=slot || v.rootConstant!=UINT_MAX || v.directRegister!=UINT_MAX ||
+                    v.type!=b.rangeType || v.space!=b.space ||
                     v.reflectedRegister<b.baseReg || v.reflectedRegister-b.baseReg>=b.numDescriptors)
                     continue;
-                if (k>=covered.size() || covered.test(k)) { complete=false; break; }
-                covered.set(k);
-                shifted|=v.ordinal!=b.tableOffset+(v.reflectedRegister-b.baseReg);
+                const auto offset=b.tableOffset+(v.reflectedRegister-b.baseReg);
+                if (matchedViews.test(k) || matchedOffsets.test(offset)) return false;
+                matchedViews.set(k);
+                matchedOffsets.set(offset);
+                shifted|=v.ordinal!=offset;
             }
-            if (covered.count()!=declared) complete=false;
+            if (matchedOffsets.count()!=declared) return false;
         }
-        if (complete && shifted) expanded.set(slot);
+        return shifted && extent==declared;
+    };
+    std::bitset<64> shiftedTables;
+    for (UINT slot=0;slot<viewCounts.size();++slot) {
+        if (viewCounts[slot]>=2 && provesShiftedTable(slot,viewCounts[slot]))
+            shiftedTables.set(slot);
     }
-    // A renamed root layout must be evidenced independently by its tables.
-    // Require a unique, type-correct range at every used physical ordinal.
+
     // A mismatched constant register alone never establishes a remap.
-    const auto provesRemap=[&](const NativeTableRange& constant) {
-        // An isolated register mismatch can just be a wrong root. Require
-        // an unchanged anchor and a renamed binding of the same class
-        // in the same physical table, not two unrelated singletons.
+    // Tables without a proven shift must each provide a unique, type-correct
+    // range at every used physical ordinal. The recorder checks live views
+    // against the full FSSM span even for compact roots.
+    const auto provesRemap=[&]() {
+        // Without a shifted table, require an unchanged register and a
+        // renamed register of the same class in one physical table.
         bool anchored=false;
-        std::array<bool,128> moved{};
-        if (ranges.size()>moved.size()) return false;
-        for (const auto& view:ranges) {
+        std::bitset<ImageProgram::maxViews> moved;
+        for (size_t index=0;index<ranges.size();++index) {
+            const auto& view=ranges[index];
             if (view.rootConstant!=UINT_MAX) continue;
             if (view.ordinal==UINT_MAX || view.reflectedRegister==UINT_MAX) return false;
-            if (expanded.test(view.slot)) {
+            if (shiftedTables.test(view.slot)) {
                 anchored=true;
                 continue;
             }
             bool assigned=false;
-            for (size_t j=0;j<provided.size();++j) {
-                const auto& table=provided.data()[j];
+            for (const auto& table:bindings) {
                 if (!table.isDescriptorTable || table.slot!=view.slot || view.ordinal<table.tableOffset ||
                     view.ordinal-table.tableOffset>=table.numDescriptors) continue;
                 if (assigned || table.rangeType!=view.type || table.space!=view.space) return false;
                 assigned=true;
                 const auto reg=table.baseReg+(view.ordinal-table.tableOffset);
                 if (reg>=UINT_MAX) return false;
-                const size_t index=&view-ranges.data();
-                moved[index]=reg!=view.reflectedRegister;
+                moved.set(index,reg!=view.reflectedRegister);
                 for (size_t k=0;k<index && !anchored;++k) {
                     const auto& other=ranges[k];
                     if (other.rootConstant==UINT_MAX && other.type==view.type &&
@@ -538,29 +551,28 @@ bool HasComputeTableRanges(std::span<const uint8_t> root,
             }
             if (!assigned) return false;
         }
-        if (!anchored) return false;
-        // Do not reinterpret a CBV that the root actually maps elsewhere.
-        for (size_t j=0;j<provided.size();++j) {
-            const auto& b=provided.data()[j];
-            if (b.rangeType==D3D12_DESCRIPTOR_RANGE_TYPE_CBV && b.space==constant.space &&
-                constant.rootConstant>=b.baseReg && constant.rootConstant-b.baseReg<b.numDescriptors)
-                return false;
-        }
-        return true;
+        return anchored;
     };
+    bool needsRemap=false;
     for (const auto& range : ranges) {
         if (range.rootConstant==UINT_MAX && range.directRegister==UINT_MAX &&
-            expanded.test(range.slot)) continue;
+            shiftedTables.test(range.slot)) continue;
         bool found = false;
-        for (size_t i = 0; i < provided.size(); ++i) {
-            const auto& b = provided.data()[i];
+        for (const auto& b:bindings) {
             // Only 32-bit root constants carry a slot on a non-table CBV.
             // A CBV descriptor in the same register cannot supply a DWORD.
             if (range.rootConstant != UINT_MAX) {
                 if (range.constantCount && b.constantCount==range.constantCount &&
                     b.slot==range.slot && b.space==range.space &&
-                    b.rangeType==D3D12_DESCRIPTOR_RANGE_TYPE_CBV &&
-                    (b.baseReg==range.rootConstant || provesRemap(range))) {
+                    b.rangeType==D3D12_DESCRIPTOR_RANGE_TYPE_CBV) {
+                    if (b.baseReg!=range.rootConstant) {
+                        // A CBV already assigned elsewhere cannot be renamed.
+                        for (const auto& other:bindings)
+                            if (other.rangeType==D3D12_DESCRIPTOR_RANGE_TYPE_CBV && other.space==range.space &&
+                                range.rootConstant>=other.baseReg &&
+                                range.rootConstant-other.baseReg<other.numDescriptors) return false;
+                        needsRemap=true;
+                    }
                     found=true;
                     break;
                 }
@@ -573,7 +585,7 @@ bool HasComputeTableRanges(std::span<const uint8_t> root,
         }
         if (!found) return false;
     }
-    return true;
+    return !needsRemap || provesRemap();
 }
 
 bool ValidateComputeShaderMatchesSerializedRootSignature(

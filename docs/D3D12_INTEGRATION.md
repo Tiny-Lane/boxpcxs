@@ -332,9 +332,11 @@ V_FLOOR_F32 applies source modifiers before rounding and output scaling afterwar
 For renamed root constants, require matching slot, space and word count,
 a unique type-correct range at every accessed table ordinal, and both
 an unchanged and a renamed register of the same class within one table.
-For a compact table, check that every declaration maps uniquely into
-the larger reflected set and that a register has actually moved. The
-shader still consumes the full FSSM span from the same root slot.
+Compact tables and full permutations must cover each declared descriptor
+offset exactly once. Explicit offsets may be out of order. Every declaration
+must have a distinct reflected register in its class and space, with at
+least one moved entry. The shader still consumes the full FSSM span
+from the same root slot.
 Reject an isolated mismatch or a CBV already assigned elsewhere.
 
 The synthesized root belongs to the host PSO. A different guest root

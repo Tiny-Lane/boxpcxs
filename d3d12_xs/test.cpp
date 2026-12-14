@@ -6344,6 +6344,7 @@ bool RunWideTableGpuReadback(TestRunState& s)
                SUCCEEDED(titleDevice->CreateRootSignature(0,rootBlob->GetBufferPointer(),
                    rootBlob->GetBufferSize(),IID_PPV_ARGS(root.ReleaseAndGetAddressOf()))) &&
                createStore(NativeWideViews(32,30))==DXGI_ERROR_UNSUPPORTED && !pso &&
+               createStore(NativeWideViews(32,31,7))==DXGI_ERROR_UNSUPPORTED && !pso &&
                createStore(NativeWideViews(31))==DXGI_ERROR_UNSUPPORTED && !pso &&
                createStore(NativeWideViews(32,31,38,10))==DXGI_ERROR_UNSUPPORTED && !pso &&
                checkPair(NativeWideViews(),32u*canaries[0],9u) &&
@@ -6359,6 +6360,35 @@ bool RunWideTableGpuReadback(TestRunState& s)
                     rootBlob->GetBufferSize(),IID_PPV_ARGS(root.ReleaseAndGetAddressOf()))) &&
                checkPair(NativeWideViews(32,31,38,10),32u*canaries[0],9u),
                "compact registered root with full reflected table")) return false;
+    // Two t37 records cannot supply the t37 and t38 required by the root.
+    subset={D3D12_DESCRIPTOR_RANGE_TYPE_SRV,2,37,3,0};
+    const auto createSubsetRoot=[&]() {
+        return SUCCEEDED(s.api.serialize(&rootDesc,rootBlob.ReleaseAndGetAddressOf(),nullptr)) &&
+               SUCCEEDED(titleDevice->CreateRootSignature(0,rootBlob->GetBufferPointer(),
+                    rootBlob->GetBufferSize(),IID_PPV_ARGS(root.ReleaseAndGetAddressOf())));
+    };
+    if (!check(createSubsetRoot() &&
+               createStore(NativeWideViews(32,31,37,10))==DXGI_ERROR_UNSUPPORTED && !pso &&
+               checkPair(NativeWideViews(32,31,38,10),32u*canaries[0],9u),
+               "distinct reflected registers for every compact range element")) return false;
+    // Explicit D3D12 offsets may appear out of order. A physical hole
+    // cannot prove a remap. A complete cyclic permutation can.
+    D3D12_DESCRIPTOR_RANGE splitSubset[]{
+        {D3D12_DESCRIPTOR_RANGE_TYPE_SRV,1,9,3,1},
+        {D3D12_DESCRIPTOR_RANGE_TYPE_SRV,1,8,3,0}};
+    multi[0].DescriptorTable={2,splitSubset};
+    if (!check(createSubsetRoot() && checkPair(NativeWideViews(32,31,38,10),32u*canaries[0],9u),
+               "compact table with reversed range declaration order")) return false;
+    splitSubset[0].OffsetInDescriptorsFromTableStart=2;
+    if (!check(createSubsetRoot() &&
+               createStore(NativeWideViews(32,31,38,10))==DXGI_ERROR_UNSUPPORTED && !pso,
+               "sparse registered offsets cannot establish a compact remap")) return false;
+    splitSubset[0]={D3D12_DESCRIPTOR_RANGE_TYPE_SRV,1,7,3,31};
+    splitSubset[1].NumDescriptors=31;
+    if (!check(createSubsetRoot() && checkPair(NativeWideViews(32,31,38,10),32u*canaries[0],9u),
+               "full register permutation without a fixed point")) return false;
+    multi[0].DescriptorTable={1,&subset};
+    subset.NumDescriptors=1;
     subset.BaseShaderRegister=80;
     if (!check(SUCCEEDED(s.api.serialize(&rootDesc,rootBlob.ReleaseAndGetAddressOf(),nullptr)) &&
                SUCCEEDED(titleDevice->CreateRootSignature(0,rootBlob->GetBufferPointer(),
