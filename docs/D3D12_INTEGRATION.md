@@ -309,9 +309,16 @@ header within the scheduler's block and word limits. GETPC keeps the
 original guest address in every copy. Reject jumps into literals,
 counted data, malformed trailers and graphs exceeding these limits. The
 emitter cross-checks how many words it consumed for each instruction.
-DPP8, row shifts, row reversal and 16-lane selection use 32-lane host waves.
+Integer CMP and CMPX read both halves of 64-bit operands through the same
+pending-load checks. Only the high halves use signed ordering for I64.
+SDWA can select and extend either operand of a 32-bit integer comparison.
+ALIGNBIT and ALIGNBYTE read a pair of DWORDs and mask the shift in bits
+or bytes. A zero shift returns the low word.
+DPP8 and DPP16 ADD and OR read source zero within a 32-lane host wave.
+Row and bank masks preserve suppressed destinations. Out-of-row shifts
+respect BOUND_CTRL. WQM expands a predicate to aligned groups of four.
 The two halves of a guest wave still exchange through group memory.
-Guest wave32 stores EXEC, VCC and compare results in a single DWORD.
+Guest wave32 stores EXEC, VCC, SAVEEXEC and compare results in a single DWORD.
 Odd SGPRs can hold predicates without overwriting adjacent scalar data.
 The scalar evaluator retains constant arithmetic shifts through bounded
 reduction loops. V_BFREV reverses all bits, FFBH counts from the high

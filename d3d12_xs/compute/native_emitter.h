@@ -194,7 +194,7 @@ struct Emitter {
     bool DirectImage(UINT op, UINT arg, UINT base);
     static std::string SwizzleMask(UINT mask);
     bool Image(UINT op);
-    bool AddPermuted(UINT op, UINT dst, UINT src);
+    bool PermutedBinary(UINT op, UINT dst, UINT src);
     bool Vector(UINT op);
     void EndBlock();
     void BeginBlock(size_t start);

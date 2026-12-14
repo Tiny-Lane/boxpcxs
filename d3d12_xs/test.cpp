@@ -9,6 +9,7 @@
 #include "tests/fixtures/native_multi_sampler_fixture.h"
 #include "tests/fixtures/native_raw_buffer_read_fixture.h"
 #include "tests/fixtures/native_vector_round_fixture.h"
+#include "tests/fixtures/native_vector_ops_fixture.h"
 #include "tests/fixtures/native_wide_views_fixture.h"
 #include "tests/fixtures/native_graphics_fixture.h"
 #include "translated/translated_root_indexed_views.h"
@@ -6188,6 +6189,12 @@ bool RunWideTableGpuReadback(TestRunState& s)
         return ok;
     };
     if (!check(CheckNativeVectorRound(createStore,checkPair),"native vector floor and modifiers")) return false;
+    const auto rejectNative=[&](std::vector<uint8_t> code) {
+        return createStore(std::move(code))==DXGI_ERROR_UNSUPPORTED && !pso;
+    };
+    if (!check(CheckNativeIntegerOps(rejectNative,checkPair,canaries[0]),
+               "GFX10 wide predicates, SDWA, alignment, integer bounds and whole quad")) return false;
+    if (!CheckNativePermutations(rejectNative,checkPair,check,canaries[0])) return false;
     if (!check(createStore(Wave32Predicates(false))==DXGI_ERROR_UNSUPPORTED && !pso &&
                checkPair(Wave32Predicates(),canaries[0],20),
                "single-word wave32 predicates and adjacent SGPR preservation")) return false;

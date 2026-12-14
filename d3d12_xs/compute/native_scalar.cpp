@@ -181,10 +181,13 @@ bool Emitter::Instruction(UINT op)
         return true;
     }
     if ((op>>16)==0xbf80 || (op>>16)==0xbfa0) return true;
-    if (op==0xba80f814 || op==0xba80f815) {
+    if ((op>>23)==0x175) { // SOPK S_SETREG_IMM32_B32
+        constexpr UINT scratchLo=20, scratchHi=21;
+        const UINT reg=op&63, offset=(op>>6)&31, width=1+((op>>11)&31);
         // Full-width writes to HW_REG_SHADER_FLAT_SCRATCH_LO/HI.
         // No accepted instruction reads these registers. Keep rejecting
         // FLAT, scratch memory and GETREG until their backing is modeled.
+        if ((op&0x7f0000) || (reg!=scratchLo && reg!=scratchHi) || offset || width!=32) return false;
         Next();
         return valid;
     }
@@ -241,14 +244,33 @@ bool Emitter::Instruction(UINT op)
         state.s[dst]=Data;
         return valid;
     }
-    if ((op&0xff80ff00)==0xbe802400 || (op&0xff80ff00)==0xbe802500) {
+    if ((op&0xff80ff00)==0xbe800900 || (op&0xff80ff00)==0xbe800a00) {
+        // WQM expands each set bit to the entire aligned quad. All four
+        // bits are in the same host ballot, even for the high EXEC word.
         const UINT dst=(op>>16)&127;
-        if (dst>=106 || (dst&1)) return false;
+        if (!program.resources || threads%32 || waveSize!=((op&256) ? 32u : 64u) ||
+            (dst>106 && dst!=126) || (waveSize==64 && (dst&1))) return false;
+        const auto source=PredicateSource(op&255);
+        const auto target=dst==126 ? std::string("active") : Mask(dst);
+        body+=target+"=(WaveActiveBallot("+source+").x&(15u<<(WaveGetLaneIndex()&28u)))!=0u;\n";
+        if (dst==126) masked=true;
+        else DefinePredicate(dst);
+        body+="scc="+target+";\n";
+        state.scc=true;
+        state.uniformScc=false;
+        state.knownScc=-1;
+        return valid;
+    }
+    if ((op&0xff80fe00)==0xbe802400 || (op&0xff80fe00)==0xbe803c00) {
+        const bool single=((op>>8)&0xfe)==0x3c;
+        const UINT dst=(op>>16)&127;
+        if (single!=(waveSize==32) || dst>=106 || (!single && (dst&1))) return false;
         const auto next="next"+to_string(temp++);
-        // The saved EXEC destination may alias the mask source.
+        // Capture the source before saving EXEC. A wave32 save may
+        // alias an odd SGPR and must preserve the following word.
         body += "bool "+next+"=active"+((op&256) ? "||" : "&&")+PredicateSource(op&255)+";"+Mask(dst)+
                 "=active;active="+next+";scc=active;\n";
-        state.s[dst]=state.s[dst+1]=Predicate;
+        DefinePredicate(dst);
         masked = state.scc = true;
         state.uniformScc=false;
         state.knownScc=-1;
