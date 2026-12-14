@@ -1778,6 +1778,20 @@ bool RunUnregisteredCopyMemoryOracle(ID3D12Device& device, const char* xmemPath)
         record.list->recordedUnregisteredCopies.size() == 1u && record.list->transferResources.size() == 3u);
     CHECK(std::all_of(destination, destination + copyBytes, [](std::byte b) { return b == std::byte{0x49}; }));
 
+    // Churn between dependency collection and queue admission may
+    // concern a different page. A new reverse alias of the copied PFNs
+    // changes the ordered ranges and must still reject that snapshot.
+    queue_state_detail::ImportedCopyProof proof;
+    ScarlettCommandList* imported[]{record.list.get()};
+    CHECK(SUCCEEDED(proof.Capture(imported)));
+    const auto originalGeneration = proof.mappingGeneration;
+    constexpr std::array<size_t, 1> unrelated{1u};
+    CHECK(physical.OpenWindow(kRight, unrelated));
+    CHECK(SUCCEEDED(proof.Refresh(imported)) && proof.mappingGeneration != originalGeneration);
+    CHECK(physical.RemapPage(kRight, 0u, 0u));
+    CHECK(proof.Refresh(imported) == HRESULT_FROM_WIN32(ERROR_RETRY));
+    CHECK(physical.CloseWindow(kRight));
+
     // Recorder retains the destination before the source. A GPU consumer in
     // the same list must see the imported private bytes before any retirement.
     ComPtr<ID3D12Resource> readback;

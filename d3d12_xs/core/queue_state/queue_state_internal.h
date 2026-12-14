@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../d3d12_xs_internal.h"
+#include "../../memory/scarlett_readback_ranges.h"
 #include "../../uma_upload/uma_upload_memory.h"
 
 #include <memory>
@@ -8,6 +9,19 @@
 namespace pc_compat { class ScarlettCommandAllocator; }
 
 namespace pc_compat::d3d12_internal::queue_state_detail {
+
+// The writeback timeline orders the exact VA aliases and physical byte
+// ranges observed here. Those dependencies are immutable after Prepare.
+struct ImportedCopyProof {
+    ScarlettTranslatedPageDirectory* directory = nullptr;
+    const ScarlettResourceAddressRegistry* registry = nullptr;
+    std::vector<ReadbackPublicationRange> windows, reads;
+    UINT64 mappingGeneration = 0ull;
+    UINT64 registryEpoch = 0ull;
+
+    HRESULT Capture(std::span<ScarlettCommandList* const> lists) noexcept;
+    HRESULT Refresh(std::span<ScarlettCommandList* const> lists) noexcept;
+};
 
 inline std::atomic<HRESULT> g_observedDeviceRemovedReason{S_OK};
 

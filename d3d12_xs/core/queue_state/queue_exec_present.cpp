@@ -33,17 +33,80 @@ namespace pc_compat::d3d12_internal {
 using namespace queue_state_detail;
 using namespace queue_sync_detail;
 
+HRESULT queue_state_detail::ImportedCopyProof::Capture(std::span<ScarlettCommandList* const> lists) noexcept
+try {
+    std::vector<XMemCompatPhysicalAliasQuery> aliases;
+    // Layout, reverse aliases and every copy in this batch must describe
+    // one generation. Retry only the read-only observation, never commands,
+    // waits or publications. Discard partial physical intervals each time.
+    for (UINT attempt = 0; attempt < 3; ++attempt) {
+        mappingGeneration = 0;
+        reads.clear();
+        windows.clear();
+        registry = nullptr;
+        directory = nullptr;
+        HRESULT hr = S_OK;
+        for (const auto* list : lists) {
+            if (list->recordedUnregisteredCopies.empty()) continue;
+            const auto* owner = list->recordingOwner ? list->recordingOwner : list;
+            if (!owner->resourceRegistry) return E_INVALIDARG;
+            if (!registry) {
+                registry = owner->resourceRegistry.get();
+                directory = list->translatedPageDirectory.get();
+                registryEpoch = registry->MutationEpoch();
+            } else if (registry != owner->resourceRegistry.get() ||
+                       directory != list->translatedPageDirectory.get()) return E_INVALIDARG;
+            for (const auto& copy : list->recordedUnregisteredCopies) {
+                hr = ValidateUnregisteredCopyWindows(*list, copy, mappingGeneration, aliases, &reads);
+                if (FAILED(hr)) break;
+                for (const auto& window : aliases) {
+                    const ReadbackPublicationRange range{
+                        window.startTitleVa, window.startTitleVa + window.totalBytes};
+                    windows.push_back(range);
+                    if (window.startTitleVa != copy.destinationVa) reads.push_back(range);
+                }
+            }
+            if (FAILED(hr)) break;
+        }
+        if (hr != HRESULT_FROM_WIN32(ERROR_RETRY)) return hr;
+    }
+    return HRESULT_FROM_WIN32(ERROR_RETRY);
+} catch (const std::bad_alloc&) {
+    return E_OUTOFMEMORY;
+} catch (const std::length_error&) {
+    return E_OUTOFMEMORY;
+}
+
+HRESULT queue_state_detail::ImportedCopyProof::Refresh(std::span<ScarlettCommandList* const> lists) noexcept
+{
+    UINT64 current = 0;
+    if (mapped_identity::TryGetStableMappingGeneration(current) && current == mappingGeneration)
+        return S_OK;
+    // Streaming may change unrelated mappings while UMA uploads and
+    // writeback waits are prepared. Re-establish all inputs before taking
+    // the admission locks. The final locked generation and recorded source
+    // layout checks still reject a remap racing the native enqueue.
+    ImportedCopyProof fresh;
+    const HRESULT hr = fresh.Capture(lists);
+    if (FAILED(hr)) return hr;
+    const auto equal = [](const auto& lhs, const auto& rhs) {
+        return std::equal(lhs.begin(), lhs.end(), rhs.begin(), rhs.end(),
+            [](const auto& a, const auto& b) { return a.begin == b.begin && a.end == b.end; });
+    };
+    if (fresh.registry != registry || fresh.directory != directory ||
+        !equal(windows, fresh.windows) || !equal(reads, fresh.reads))
+        return HRESULT_FROM_WIN32(ERROR_RETRY);
+    mappingGeneration = fresh.mappingGeneration;
+    registryEpoch = fresh.registryEpoch;
+    return S_OK;
+}
+
 namespace {
 
 // The ordinary descriptor admission remains active while we exclude raw
 // arena registrations for the imported copy's exact title windows.
-struct ImportedCopyAdmission {
+struct ImportedCopyAdmission : ImportedCopyProof {
     SubmissionLayoutAdmission underlying;
-    ScarlettTranslatedPageDirectory* directory = nullptr;
-    const ScarlettResourceAddressRegistry* registry = nullptr;
-    std::span<const ReadbackPublicationRange> windows;
-    UINT64 mappingGeneration = 0ull;
-    UINT64 registryEpoch = 0ull;
     std::unique_lock<std::mutex> arenaGuard;
 
     SubmissionLayoutAdmission Callbacks() noexcept
@@ -3657,8 +3720,8 @@ static void ExecuteCommandListsImmediateImpl(ScarlettCommandQueue* self, UINT co
                 const bool hasAnyAfterSnapshot =
                     hasRawArenaReadbacks || hasSelectiveUavAfter || hasMappedTexAfter;
                 ImportedCopyAdmission copyAdmission{};
-                std::vector<ReadbackPublicationRange> copiedVaWindows;
-                std::vector<ReadbackPublicationRange> nativeAccesses;
+                const auto importLists = anyImportedCopies ? std::span(submittedLists) : std::span<ScarlettCommandList*>{};
+                if (SUCCEEDED(result) && anyImportedCopies) result = copyAdmission.Capture(importLists);
                 std::vector<ReadbackPublicationRange> nativeOutputs;
                 UINT64 importedCopies = 0ull;
                 UINT64 importedCopyBytes = 0ull;
@@ -3669,51 +3732,18 @@ static void ExecuteCommandListsImmediateImpl(ScarlettCommandQueue* self, UINT co
                             const UINT64 bytes = write.is64Bit ? sizeof(UINT64) : sizeof(UINT32);
                             nativeOutputs.push_back({write.resolvedAddress, write.resolvedAddress + bytes});
                         }
-                        std::vector<XMemCompatPhysicalAliasQuery> aliases;
-                        const auto importLists = anyImportedCopies ? std::span(submittedLists) : std::span<ScarlettCommandList*>{};
                         for (const auto* list : importLists) {
-                            if (list->recordedUnregisteredCopies.empty()) continue;
-                            const auto* owner = list->recordingOwner ? list->recordingOwner : list;
-                            const auto* registry = owner->resourceRegistry.get();
-                            auto* directory = list->translatedPageDirectory.get();
-                            if (!registry || (copyAdmission.registry &&
-                                (copyAdmission.registry != registry || copyAdmission.directory != directory))) {
-                                result = E_INVALIDARG;
-                                break;
-                            }
-                            if (!copyAdmission.registry) {
-                                copyAdmission.registry = registry;
-                                copyAdmission.directory = directory;
-                                copyAdmission.registryEpoch = registry->MutationEpoch();
-                            }
                             for (const auto& copy : list->recordedUnregisteredCopies) {
-                                UINT64 generation = 0ull;
-                                aliases.clear();
-                                result = ValidateUnregisteredCopyWindows(*list, copy, generation, aliases, &nativeAccesses);
-                                if (FAILED(result)) break;
-                                if (copyAdmission.mappingGeneration && copyAdmission.mappingGeneration != generation) {
-                                    result = HRESULT_FROM_WIN32(ERROR_RETRY);
-                                    break;
-                                }
-                                copyAdmission.mappingGeneration = generation;
-                                for (const auto& window : aliases) {
-                                    const ReadbackPublicationRange range{
-                                        window.startTitleVa, window.startTitleVa + window.totalBytes};
-                                    copiedVaWindows.push_back(range);
-                                    if (window.startTitleVa != copy.destinationVa) nativeAccesses.push_back(range);
-                                }
                                 nativeOutputs.push_back({copy.destinationVa, copy.destinationVa + copy.bytes});
                                 ++importedCopies;
                                 importedCopyBytes += copy.bytes;
                             }
-                            if (FAILED(result)) break;
                         }
                     } catch (const std::bad_alloc&) {
                         result = E_OUTOFMEMORY;
                     } catch (const std::length_error&) {
                         result = E_OUTOFMEMORY;
                     }
-                    copyAdmission.windows = copiedVaWindows;
                 }
                 const bool hasDeferredWrites = !deferredCompletionWrites.empty();
                 const bool hasPlacedReadbacks = !placedBufferReadbacks.empty();
@@ -3872,7 +3902,7 @@ static void ExecuteCommandListsImmediateImpl(ScarlettCommandQueue* self, UINT co
                     !IsDeviceRemovedObserved()) {
                     result = readbackOrder.Prepare(writebackTimeline, queueDesktopDevice,
                         ensureCurrentQueueFence(), writebackPoint, placedBufferReadbacks, slotMemory != nullptr,
-                        nativeAccesses, nativeOutputs, deferredCompletionWrites);
+                        copyAdmission.reads, nativeOutputs, deferredCompletionWrites);
                     if (SUCCEEDED(result) && !readbackOrder.nativeWaits.empty()) {
                         result = EnqueueRequiredFenceWaits(self, readbackOrder.nativeWaits);
                     }
@@ -4478,7 +4508,8 @@ static void ExecuteCommandListsImmediateImpl(ScarlettCommandQueue* self, UINT co
                     admission.extraWritableBufferUses = tlExecScratch.layoutObjects;
                     admission.writableBufferOwnership = tlExecScratch.writableBufferOwnership;
                     if (predicatedCopies) admission.writableBufferPredicates = *predicatedCopies;
-                    if (copyAdmission.registry) {
+                    if (SUCCEEDED(result) && copyAdmission.registry) {
+                        result = copyAdmission.Refresh(importLists);
                         copyAdmission.underlying = admission;
                         admission = copyAdmission.Callbacks();
                     }
