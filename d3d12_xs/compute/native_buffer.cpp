@@ -288,7 +288,7 @@ bool Emitter::GlobalCodeLoad(UINT op)
         !ReadPod(program.code,(first-1)*4,words) || words>4096) return false;
     const auto bias=int64_t{lo.base}+displacement-static_cast<int64_t>(first*4);
     if (bias<0 || (bias&3) || (lo.bits&3) ||
-        bias+lo.bits+4*width>int64_t{words}*4) return false;
+        bias+lo.Upper()+4*width>int64_t{words}*4) return false;
     for (UINT i=0;i<width;++i) if (state.PendingVector(dst+i)) return false;
     const auto low=Read(256+addr,0);
     Read(257+addr,0);
@@ -456,17 +456,21 @@ bool Emitter::Buffer(UINT op)
         const auto r="r"+to_string(index), id=to_string(temp++);
         const auto element=indexEnabled ? Read(256+addr,0) : "0u";
         view.variableAddress|=indexEnabled;
-        if (d16 || (read && (channels>1 || view.floatChannels)) || (!read && view.floatChannels==channels)) {
-            // The reflection has no numeric class. Use an explicitly
-            // float-compatible view of the right arity, checked at Close.
-            // Never reinterpret a RAW or UINT alias as a float descriptor.
-            // A narrow FORMAT read consumes a prefix of a previously
-            // proven wider typed view. Only late-declared graphics SRVs
-            // can widen again. Stores still require exact arity.
-            const bool prefix=read && (view.floatChannels>channels ||
-                                      (graphicsStage && view.kind==Kind::UintSrv));
-            if (view.bytes || (!prefix && view.floatChannels && view.floatChannels!=channels)) return false;
-            view.floatChannels=(std::max)(view.floatChannels,static_cast<uint8_t>(channels));
+        const bool graphicsSrv=graphicsStage && read && view.kind==Kind::UintSrv;
+        if (graphicsSrv || d16 || (read && (channels>1 || view.floatChannels)) ||
+            (!read && view.floatChannels==channels)) {
+            // Read a prefix of an established float view. Stores still
+            // require exact arity and Close validates the actual format.
+            const bool prefix=graphicsSrv || (read && view.floatChannels>channels);
+            // Graphics declares the SRV after all accesses. FORMAT_X
+            // alone still requires R32_UINT, but a later XY/XYZ/XYZW
+            // read can prove a wider float view. Emit asuint(.x) even
+            // for the first read to preserve its bits in either case.
+            // Only this SRV path can carry the earlier DWORD requirement.
+            if ((view.bytes && !(graphicsSrv && view.bytes==4)) ||
+                (!prefix && view.floatChannels && view.floatChannels!=channels)) return false;
+            if (graphicsSrv && !d16 && channels==1 && !view.floatChannels) view.bytes=4;
+            else view.floatChannels=(std::max)(view.floatChannels,static_cast<uint8_t>(channels));
             view.alternateUav=false;
             const auto suffix=channels==1 ? std::string{} : to_string(channels);
             const auto value="typed"+id;

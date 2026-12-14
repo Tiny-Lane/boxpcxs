@@ -229,7 +229,9 @@ bool Emitter::Run(UINT config, UINT wave)
     out.rejection={"missing-end"};
     if (!ended) return false;
     out.rejection={"missing-store"};
-    if (program.resources && !hasStore) return false;
+    if (program.resources && (!hasStore ||
+        (!(out.flags & (kShaderTableAccessTextureUav|kShaderTableAccessBufferUav)) &&
+         !out.directTypedStore))) return false;
     out.rejection={"view-coverage"};
     if (accessed.count()!=out.views.size()) return false;
     out.rejection={"sampler-coverage"};

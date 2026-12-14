@@ -532,12 +532,57 @@ static bool ProvesOutputProjection(const NativeRootLayout& layout,
     return relocated && seen.count()==count;
 }
 
+// The public table can retain a prefix in physical order while both
+// register namespaces are renamed. This needs two independent arguments:
+// a reflected constants block and a table with a UAV at the same offset.
+// An extra physical suffix must consist entirely of reflected outputs.
+// No sampler, second table or unreflected ordinal can supply the proof.
+static bool ProvesRenamedPrefix(const NativeRootLayout& layout,
+    std::span<const ProvidedRootBinding> bindings, std::span<const NativeTableRange> ranges) noexcept
+{
+    if (layout.count!=2) return false;
+    const UINT slot=layout.params[0].descriptors ? 0u : 1u;
+    const UINT count=layout.params[slot].descriptors;
+    if (!count || !layout.params[1-slot].constantCount || ranges.size()!=count+1u) return false;
+    bool constant=false, output=false;
+    std::bitset<ImageProgram::maxViews> seen;
+    for (const auto& v:ranges) {
+        if (v.rootConstant!=UINT_MAX) {
+            if (constant || v.slot!=1-slot || v.space) return false;
+            const auto arg=std::find_if(bindings.begin(),bindings.end(),
+                [&](const auto& b){return b.slot==v.slot;});
+            if (arg==bindings.end() || arg->space || arg->constantCount!=v.constantCount ||
+                arg->baseReg==UINT_MAX || arg->baseReg==v.rootConstant) return false;
+            constant=true;
+            continue;
+        }
+        if (v.slot!=slot || v.ordinal>=count || seen.test(v.ordinal) ||
+            (v.type!=D3D12_DESCRIPTOR_RANGE_TYPE_UAV && v.type!=D3D12_DESCRIPTOR_RANGE_TYPE_SRV))
+            return false;
+        seen.set(v.ordinal);
+        bool assigned=false;
+        for (const auto& b:bindings) {
+            if (b.slot!=slot) continue;
+            if (b.tableOffset+b.numDescriptors>count || b.space!=v.space) return false;
+            if (v.ordinal<b.tableOffset || v.ordinal-b.tableOffset>=b.numDescriptors) continue;
+            if (assigned || b.rangeType!=v.type ||
+                b.baseReg+(v.ordinal-b.tableOffset)==v.reflectedRegister) return false;
+            assigned=true;
+            output|=v.type==D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
+        }
+        if (!assigned && v.type!=D3D12_DESCRIPTOR_RANGE_TYPE_UAV) return false;
+    }
+    // HasPhysicalRemap checked the registered prefix for holes and overlaps.
+    return constant && output && seen.count()==count;
+}
+
+enum class EmbeddedMatch { Remap, ExactHeap, SamplerShift };
+
 // PSV omits unused entries. FSSM carries their register and ordinal but
-// lacks type and space. Decode PRIV only when a reflected table shift
-// could not be established, and require agreement across the whole root.
-static bool EmbeddedTableShift(const NativeRootLayout& layout,
+// lacks type and space. Decode PRIV for a full physical comparison.
+static bool MatchEmbeddedTable(const NativeRootLayout& layout,
     std::span<const ProvidedRootBinding> bindings, std::span<const NativeTableRange> ranges,
-    std::span<const uint8_t>* samplerRecords=nullptr) noexcept
+    EmbeddedMatch match, std::span<const uint8_t>* samplerRecords=nullptr) noexcept
 {
     std::span<const uint8_t> priv;
     if (!translated_shader_cache::detail::FindDxbcChunk(layout.container,"PRIV",priv,true) ||
@@ -571,7 +616,21 @@ static bool EmbeddedTableShift(const NativeRootLayout& layout,
                 if (view.slot!=slot || (param.descriptors && view.ordinal!=ordinal)) continue;
                 if (UINT(view.type)!=type || view.space!=space || view.reflectedRegister!=reg) return false;
             }
-            if (param.descriptors) {
+            if (match==EmbeddedMatch::ExactHeap) {
+                // Without a static output anchor, require identical public
+                // and physical names, including every unused table slot.
+                bool found=false;
+                for (const auto& b:bindings) {
+                    if (b.slot!=slot || UINT(b.rangeType)!=type || b.space!=space ||
+                        reg<b.baseReg || reg-b.baseReg>=b.numDescriptors) continue;
+                    if (found || b.isDescriptorTable!=bool(param.descriptors) ||
+                        b.constantCount!=param.constantCount ||
+                        (b.isDescriptorTable && (b.tableOffset>=count ||
+                         b.tableOffset+(reg-b.baseReg)!=ordinal))) return false;
+                    found=true;
+                }
+                if (!found) return false;
+            } else if (param.descriptors) {
                 bool named=false;
                 for (const auto& b:bindings) {
                     if (UINT(b.rangeType)!=type || b.space!=space ||
@@ -622,8 +681,14 @@ static bool EmbeddedTableShift(const NativeRootLayout& layout,
             if (ordinal!=count) return false;
         }
     }
-    if (!shifted && !(tables==1 && constants && !srvs && !layout.heapFlags && !priv[7] &&
-                      ProvesOutputProjection(layout,bindings,ranges))) return false;
+    if (match==EmbeddedMatch::ExactHeap) {
+        UINT64 declared=0;
+        for (const auto& b:bindings)
+            if (b.rangeType!=D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER) declared+=b.numDescriptors;
+        if (declared!=total) return false;
+    } else if (!shifted && !(tables==1 && constants && !srvs &&
+        ((!layout.heapFlags && !priv[7] && ProvesOutputProjection(layout,bindings,ranges)) ||
+         (match==EmbeddedMatch::Remap && ProvesRenamedPrefix(layout,bindings,ranges))))) return false;
     if (tables!=(priv[5]&7u) || constants!=(UINT(priv[5])>>3) || srvs!=priv[6] ||
         9ull*priv[7]>priv.size()-pos) return false;
     // Static sampler state is separately checked by ResolveCompactSamplers.
@@ -724,7 +789,8 @@ static bool HasPhysicalRemap(const NativeRootLayout& layout, const NativeRootInf
         }
         if (accessed && !sharedClass) return false;
     }
-    return shifted || EmbeddedTableShift(layout,bindings,ranges);
+    return shifted || MatchEmbeddedTable(layout,bindings,ranges,
+        native.samplers.empty() ? EmbeddedMatch::Remap : EmbeddedMatch::SamplerShift);
 }
 
 // A creation root can re-enumerate static samplers and drop a physical
@@ -736,7 +802,8 @@ static bool ReorderedStaticSamplers(const NativeRootLayout& layout, const Native
     std::span<const ProvidedRootBinding> bindings, std::span<const NativeTableRange> ranges) noexcept
 {
     std::span<const uint8_t> records;
-    if (native.extendedSamplers || !EmbeddedTableShift(layout,bindings,ranges,&records)) return false;
+    if (native.extendedSamplers ||
+        !MatchEmbeddedTable(layout,bindings,ranges,EmbeddedMatch::SamplerShift,&records)) return false;
     // PRIV encodes a 2-bit space and 6-bit register. Use one-based ranks
     // to distinguish absent keys from the first record in either root.
     std::array<UINT,256> original{}, registered{};
@@ -797,6 +864,21 @@ bool HasComputeTableRanges(std::span<const uint8_t> root,
             if (previous.type==v.type && previous.space==v.space &&
                 previous.reflectedRegister==v.reflectedRegister) return false;
         }
+    }
+
+    // With no static UAV the implicit resource heap is the sole output
+    // path. Require SFI0, PRIV, FSSM and RTS0 to agree before lowering.
+    if (std::none_of(ranges.begin(),ranges.end(),[](const auto& v) {
+            return v.type==D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
+        })) {
+        std::span<const uint8_t> sfi;
+        UINT64 features=0;
+        return layout.count && layout.count==native.parameters && samplers.empty() &&
+            (flags&D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED) &&
+            flags==layout.heapFlags &&
+            translated_shader_cache::detail::FindDxbcChunk(layout.container,"SFI0",sfi,true) &&
+            sfi.size()==sizeof(features) && ReadPod(sfi,0,features) && (features&kSfiResourceHeapIndexing) &&
+            MatchEmbeddedTable(layout,bindings,ranges,EmbeddedMatch::ExactHeap);
     }
 
     // LARP user() binds native arguments by physical slot and DWORD.

@@ -441,6 +441,7 @@ bool Emitter::SampleImage(UINT op, UINT arg, const ImageShape& shape,
     std::string sample;
     // In a narrowed VS/MS wave only selected lanes have coordinates.
     // PS quad execution and compute's wave reads have their own guards.
+    const size_t accessStart=body.size();
     body+=graphicsStage && !pixelShader && masked ? "if(active){" : "{";
     if (quadInputs || dynamicSampler) {
         // A narrowed EXEC still sees the other lanes' retained VGPR bits
@@ -454,13 +455,17 @@ bool Emitter::SampleImage(UINT op, UINT arg, const ImageShape& shape,
             }
             const auto type=components==1 ? std::string("float") : "float"+to_string(components);
             if (split) {
-                // Only the spatial inputs dominate both arms. Do not move
-                // the array slice, sampler handle or resource access.
+                // Reconverge after the selected ALU writes. Inactive
+                // corners contribute their retained VGPRs. Resume only
+                // the taken paths before accessing any descriptors.
+                if (pixelPaths.empty()) return false;
                 const auto uv=array ? "float2("+component(0)+","+component(1)+")" : coords;
                 const auto vars=type+" "+name+"UV="+uv+","+name+"X=ddx_coarse("+name+
                     "UV),"+name+"Y=ddy_coarse("+name+"UV);\n";
-                body.insert(quadSplit,vars);
-                quadSplit+=vars.size();
+                std::string quad(pixelPaths.size(),'}');
+                quad+=vars;
+                for (const auto id:pixelPaths) quad+="if(pixelPath"+to_string(id)+"){\n";
+                body.insert(accessStart,quad);
                 body+=type+" gx="+name+"X,gy="+name+"Y;\n";
             } else {
                 const auto spatial=array ? "("+coords+").xy" : coords;

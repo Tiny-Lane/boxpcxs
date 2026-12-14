@@ -137,13 +137,14 @@ enum class NativeLinkCase {
     MovedParameter, ClobberedParameter, WrongParameter, NumericParameter,
     ScalarMask32, ScalarMask64, MissingElseWord, OverwrittenSave, EscapedMask, WaveScc,
     SecondDiscard32, SecondDiscard64, BadDiscardTarget, LostSurvivors,
-    VoteKeep, VoteRemove, VoteVarying, VoteOutside, ArmInterpolation, SplitInterpolation,
+    VoteKeep, VoteRemove, VoteVarying, VoteOutside, ArmInterpolation, SplitInterpolation, MaskedInterpolation, EscapedParameter,
     ReenterQuad32, ReenterQuad64, UnprovenHelpers, QuadBeforeCoverage,
     StaticAndHeap, StaticWrongAddress, StaticWrongVisibility, PositionOnly,
     DynamicSampler, DynamicSamplerPending, DynamicSamplerMissingFeature,
     LiveQuadVarying, PixelPartition, PixelWrongKey, PixelWrongRestore,
     SelectedCompare, SelectedOverwrite, PixelWrongVisibility, DynamicSamplerStaleMask,
-    NestedTexture, NestedWrongRestore, NestedMissingGradient, SplitGradient, SplitChangedUV
+    NestedTexture, NestedWrongRestore, NestedMissingGradient, SplitGradient, SplitChangedUV,
+    DualSampler, DualSamplerEarly, DualUnaligned, DualWrongRestore
 };
 
 inline bool UsesStaticSampler(NativeLinkCase link)
@@ -192,10 +193,18 @@ inline bool UsesDynamicPixelSampler(NativeLinkCase link)
            link==Case::DynamicSamplerMissingFeature || link==Case::DynamicSamplerStaleMask;
 }
 
+inline bool UsesDualSampler(NativeLinkCase link)
+{
+    using Case=NativeLinkCase;
+    return link==Case::DualSampler || link==Case::DualSamplerEarly ||
+           link==Case::DualUnaligned || link==Case::DualWrongRestore;
+}
+
 inline bool UsesNestedTexture(NativeLinkCase link)
 {
     using Case=NativeLinkCase;
-    return link==Case::NestedTexture || link==Case::NestedWrongRestore || link==Case::NestedMissingGradient;
+    return UsesDualSampler(link) || link==Case::NestedTexture ||
+           link==Case::NestedWrongRestore || link==Case::NestedMissingGradient;
 }
 
 inline bool UsesPixelSampler(NativeLinkCase link)
@@ -395,6 +404,15 @@ inline std::vector<uint8_t> NativeGraphicsShader(bool vertex, bool green, bool c
                     mov(7,242),0xffffffff,0xffffffff,0xbf810000};
             }
             if (sparse) ps.insert(ps.end()-1,{0xffffffff,0xffffffff});
+            if (link==Case::MaskedInterpolation) {
+                // Only pixels with red > 1/4 copy interpolated Y to blue.
+                ps.insert(ps.end()-3,{0xbe8c047e,0x7c2208ff,0x3e800000,0xbf880003,
+                    0xbefc0308,0xc8181400,0xc8191401,0xbefe040c});
+            }
+            if (link==Case::EscapedParameter) {
+                // The scalar bypass reaches P1 without initializing M0.
+                ps.insert(ps.begin(),{0xbf068080,0xbf850001});
+            }
             if (link==Case::SelectedCompare || link==Case::SelectedOverwrite) {
                 // Compare the top byte of interpolated green against s2.
                 // SDWA writes its result to s[2:3] after reading s2=0.
@@ -497,11 +515,32 @@ inline std::vector<uint8_t> NativeGraphicsShader(bool vertex, bool green, bool c
             link==Case::MisalignedSampler ? 0x8f0e830fu : 0x8f0e840fu,0xf4080406,0x1c000000,
             mov(0,255),0x3fa00000,mov(1,240),0xbf8cc07f,0xf0800f08,0x00800400,
             0xbf8c3f70,0xffffffff,0xffffffff,0xbf810000};
-        if (nested) {
+        if (nested) ps.insert(ps.begin(),{0xbea8047e,0xbefe0a7e,mov(3,257),0xbe96030c,0xbe970380});
+        if (UsesDualSampler(link)) {
+            // The two independent EXECNZ loops index the sampler by
+            // row and the SRV by v12. Clamp returns green on rows 0..3,
+            // wrap returns red below. The first sample still tests both
+            // root-selected samplers on the two separate draws.
+            const bool early=link==Case::DualSamplerEarly;
+            ps.insert(ps.end()-3,{mov(13,256),mov(14,257),mov(12,128),
+                0x7c0206ff,0x40800000,mov(11,129),0x02161680,
+                link==Case::DualUnaligned ? 0x34161683u : 0x34161684u,
+                0xbf068080,0xbf840017,0xbea0047e,0xbea2047e,0x7e28050b,0x7da41614});
+            if (early) ps.insert(ps.end()-3,{0xf4080406,0x28000000});
+            // Early issue permits s20 to be reused by the inner offset.
+            ps.insert(ps.end()-3,{0xbea4047e,0xbea6047e,early ? 0x7e28050cu : 0x7e2a050cu,
+                early ? 0x7da41814u : 0x7da41815u});
+            if (!early) ps.insert(ps.end()-3,{0xf4080406,0x28000000});
+            ps.insert(ps.end()-3,{0xf40c060b,early ? 0x28000000u : 0x2a000000u,
+                0xbf8cc07f,0xf0800208,0x0086060d,0xbea63a26,
+                early ? 0xbf89fff7u : 0xbf89fff5u,0xbf800000,
+                link==Case::DualWrongRestore ? 0xbefe0420u : 0xbefe0424u,
+                early ? 0xbea03a20u : 0xbea23a22u,0xbf89ffed,
+                early ? 0xbefe0422u : 0xbefe0420u,0xbf8c3f70,0x87fe287e});
+        } else if (nested) {
             // Retain position.y before the ordinary sample replaces v1.
             // Nested EXECZ limits the second sample to rows 1..6. Only
             // v13 defined before both selections can supply a gradient.
-            ps.insert(ps.begin(),{0xbea8047e,0xbefe0a7e,mov(3,257),0xbe96030c,0xbe970380});
             const bool late=link==Case::NestedMissingGradient;
             ps.insert(ps.end()-3,{mov(14,257),late ? mov(11,128) : mov(13,256),
                 0xbea0047e,0x7c2206f2,0xbf880015,late ? mov(13,256) : mov(11,128),
@@ -552,13 +591,14 @@ inline std::vector<uint8_t> NativeGraphicsShader(bool vertex, bool green, bool c
             if (link==Case::EscapedMask) ps.insert(ps.end()-3,{0xd5010005,0x0009e480});
             if (link==Case::WaveScc) ps.insert(ps.end()-3,{0xbf840001,mov(4,128)});
         } else if (link==Case::SplitGradient || link==Case::SplitChangedUV) {
-            // Only the selected scalar arm can produce the final color.
-            // Overwriting v1 in that arm invalidates its dominating value.
+            // The active arm updates its own coordinates. Inactive
+            // corners retain v0:v1 but have no definition of v13:v14.
+            const bool missing=link==Case::SplitChangedUV;
             ps.insert(ps.begin(),{0xbea8047e,0xbefe0a7e});
             ps.insert(ps.end()-3,{mov(4,128),mov(5,128),0xbe94047e,0x7da40880,
-                0xbf880006,0xbf068080,0xbf840004,
-                link==Case::SplitChangedUV ? mov(1,128) : 0xbf800000u,
-                0xf0800f08,0x00800400,0xbf8c3f70,0xbefe0414,0x87fe287e});
+                0xbf880009,0xbf068180,0xbf840002,mov(1,128),0xbf820005,
+                mov(missing ? 13 : 0,256),mov(missing ? 14 : 1,257),
+                0xf0800f08,missing ? 0x0080040du : 0x00800400u,0xbf8c3f70,0xbefe0414,0x87fe287e});
         } else if (link==Case::MaskedImage || link==Case::PendingImage) {
             // The selected draw reads G from texel (6,0) and gathers
             // G at A16 (1.25,.5) with clamp. Both must contribute.
@@ -1182,6 +1222,7 @@ inline bool CheckNativeColor(ID3D12PipelineState* pipeline, ID3D12RootSignature*
                         link==NativeLinkCase::Quad && x>=4 ? unit(2*(y&~1u)+1) :
                         // Red = saturate((4*x-6)/16). The first column
                         // above 1/4 is x=3; SDWA reads this lane directly.
+                        link==NativeLinkCase::MaskedInterpolation && 4*int(x)-6>4 ? unit(2*y+1) :
                         link==NativeLinkCase::SelectedCompare && 4*int(x)-6>4 ? 255 :
                         link==NativeLinkCase::VoteKeep && y>=4 ? 255 : 0;
         const UINT red=typedHeap ? unit(x<4 ? 0 : 12) : unit(4*x-6);
@@ -1197,7 +1238,8 @@ inline bool CheckNativeColor(ID3D12PipelineState* pipeline, ID3D12RootSignature*
         const bool killed=secondKill ? (x>=3 || y>=4) :
                           (link==NativeLinkCase::Discard32 || link==NativeLinkCase::Discard64 ||
                            link==NativeLinkCase::VoteKeep || reenter) && x>=3;
-        const auto extraBlue=UsesNestedTexture(link) && y>0 && y<7 ? 0xff0000u : 0u;
+        const auto extraBlue=(UsesDualSampler(link) ? y<4 :
+                               UsesNestedTexture(link) && y>0 && y<7) ? 0xff0000u : 0u;
         const auto want = sample ? (extraBlue | (x<4 ? 0xff00ff00u : expectGpuFault ? 0xffff0000u : 0xff0000ffu)) :
                           killed ? 0xffff0000u : expected ? expected : gradient;
         if (ok && actual != want) std::fprintf(stderr,"pixel (%u,%u) expected %08X got %08X\n",x,y,want,actual);
@@ -1356,13 +1398,15 @@ inline bool CheckNativeVaryings(void* device, auto create, ID3D12RootSignature* 
                       Case::SecondDiscard32, Case::SecondDiscard64, Case::BadDiscardTarget,
                       Case::LostSurvivors, Case::VoteKeep, Case::VoteRemove, Case::VoteVarying,
                       Case::VoteOutside, Case::ArmInterpolation, Case::SplitInterpolation,
+                      Case::MaskedInterpolation, Case::EscapedParameter,
                       Case::ReenterQuad32, Case::ReenterQuad64, Case::UnprovenHelpers,
                       Case::PixelCounter, Case::WrongCounterRoot, Case::QuadCounter,
                       Case::ImageCounter, Case::ImageMax64, Case::MissingAtomic64Flag, Case::MissingAtomic64Sfi,
                       Case::QuadBeforeCoverage, Case::LiveQuadVarying, Case::PixelPartition,
                       Case::PixelWrongKey, Case::PixelWrongRestore, Case::PixelWrongVisibility, Case::SelectedCompare,
                       Case::SelectedOverwrite, Case::NestedTexture, Case::NestedWrongRestore,
-                      Case::NestedMissingGradient, Case::PositionOnly, Case::Multiple}) {
+                      Case::NestedMissingGradient, Case::DualSampler, Case::DualSamplerEarly,
+                      Case::DualUnaligned, Case::DualWrongRestore, Case::PositionOnly, Case::Multiple}) {
         bytes=base;
         auto* selectedRoot=(link==Case::IndexedCbv || link==Case::MissingCbvWait) ? withCbv.Get() : root;
         const bool sample=UsesPixelSampler(link);
@@ -1409,7 +1453,9 @@ inline bool CheckNativeVaryings(void* device, auto create, ID3D12RootSignature* 
                            link==Case::ScalarMask32 || link==Case::ScalarMask64 ||
                            link==Case::SecondDiscard32 || link==Case::SecondDiscard64 ||
                            link==Case::VoteKeep || link==Case::VoteRemove || link==Case::ArmInterpolation ||
+                           link==Case::MaskedInterpolation ||
                            link==Case::ReenterQuad32 || link==Case::ReenterQuad64 || link==Case::PixelPartition ||
+                           link==Case::DualSampler || link==Case::DualSamplerEarly ||
                            link==Case::SelectedCompare || link==Case::NestedTexture || link==Case::Loop32 ||
                            link==Case::Loop64 || link==Case::MaskedImage || link==Case::SplitGradient;
         if (bytes != original || (valid ?

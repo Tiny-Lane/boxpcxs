@@ -64,8 +64,9 @@ bool Emitter::ScalarBinary(UINT op)
     // SALU can repurpose VCC_LO as a byte offset. Arithmetic and literal
     // bitwise operations need the full DWORD, including the signed overflow
     // test, before we distribute its bits across a complete guest wave.
+    const bool preservesScc=kind==36 || kind==38 || kind==53;
     const bool numericVcc=dst==106 && !graphicsStage && waveSize==32 && threads && !(threads%32) &&
-        (kind==2 || kind==3 || ((a==255 || b==255) &&
+        (kind==2 || kind==3 || preservesScc || ((a==255 || b==255) &&
             (kind==14 || kind==16 || kind==18 || kind==20)));
     const bool mask32=!numericVcc && waveSize==32 && (kind==10 || kind==14 || kind==16 || kind==18 || kind==20) &&
         (dst==126 || dst==106 || a==126 || b==126 || IsPredicate(a) || IsPredicate(b));
@@ -246,16 +247,8 @@ bool Emitter::ScalarBinary(UINT op)
         state.knownScc=-1;
         return valid;
     }
-    if (kind==38 || kind==53) {
-        if (dst==124) return false;
-        // S_MUL_I32 and S_MUL_HI_U32 leave SCC unchanged.
-        body+=S(dst)+"="+(kind==38 ? left+"*"+right : "highProduct("+left+","+right+")")+";\n";
-        state.s[dst]=Data;
-        return valid;
-    }
-    if (kind!=2 && kind!=3 && kind!=14 && kind!=16 && kind!=18 && kind!=20 &&
+    if (!preservesScc && kind!=2 && kind!=3 && kind!=14 && kind!=16 && kind!=18 && kind!=20 &&
         kind!=30 && kind!=32) return false;
-    state.knownScc=-1;
     UINT x=0,y=0;
     if (!numericVcc && kind==2 && state.Constant(a,literal,x) && state.Constant(b,literal,y)) {
         const UINT result=x+y;
@@ -275,7 +268,14 @@ bool Emitter::ScalarBinary(UINT op)
     }
     const auto target=numericVcc ? "vccWord"+to_string(temp++) : dst==124 ? std::string("m0") : S(dst);
     if (numericVcc) body+="uint "+target+";\n";
-    if (kind==2 || kind==3) {
+    if (preservesScc) {
+        if (dst==124 || state.pendingScalar[dst]) return false;
+        // S_BFM_B32 masks both shift counts. Width 32 therefore makes
+        // an empty mask. Like the scalar multiplies, it preserves SCC.
+        const auto result=kind==36 ? "((1u<<("+left+"&31u))-1u)<<("+right+"&31u)" :
+                          kind==38 ? left+"*"+right : "highProduct("+left+","+right+")";
+        body+=target+"="+result+";\n";
+    } else if (kind==2 || kind==3) {
         // Overflow is evaluated before an aliased input is overwritten.
         const std::string sum="sum"+to_string(temp++);
         body += "uint "+sum+"="+left+(kind==2 ? "+" : "-")+right+";scc=((("+left+"^"+sum+")&("+
@@ -302,7 +302,10 @@ bool Emitter::ScalarBinary(UINT op)
         // Preserve proven byte alignment without claiming a fixed slot.
         state.s[dst]=Aligned16;
     } else state.s[dst]=Data;
-    state.scc=state.uniformScc=true;
+    if (!preservesScc) {
+        state.scc=state.uniformScc=true;
+        state.knownScc=-1;
+    }
     return valid;
 }
 

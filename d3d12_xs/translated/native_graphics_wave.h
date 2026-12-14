@@ -246,6 +246,7 @@ struct PixelFlow {
             // a later pixel predicate, regardless of its EXEC mask.
             e.state.conditional.reset();
             uniform&=arms.back().conditions;
+            if (selected) e.pixelPaths.pop_back();
             arms.pop_back();
             e.body+="}\n";
         }
@@ -312,6 +313,19 @@ struct PixelFlow {
         return true;
     }
 
+    static void EnterPath(Emitter& e)
+    {
+        // The branch may overwrite SCC/VCC before its sample. Remember
+        // the edge actually taken, never re-evaluate its predicate.
+        const auto id=e.temp++;
+        const auto name="pixelPath"+std::to_string(id);
+        const auto decl="bool "+name+"=false;\n";
+        e.body.insert(e.quadSplit,decl);
+        e.quadSplit+=decl.size();
+        e.body+=name+"=true;\n";
+        e.pixelPaths.push_back(id);
+    }
+
     // Lower the other edge with the original incoming definitions.
     // Retain the completed edge for the meet at the common target.
     bool Alternate(Emitter& e, size_t target)
@@ -329,6 +343,10 @@ struct PixelFlow {
         // Inactive lanes took neither guest edge. Ordinary else would
         // run scalar loads and publish definitions on those lanes.
         e.body+=arm.selected ? "}else if(active){\n" : "}else{\n";
+        if (arm.selected) {
+            e.pixelPaths.pop_back();
+            EnterPath(e);
+        }
         if (arm.selected && !arm.localCompare) {
             e.state.scc=e.state.uniformScc=false;
             e.state.knownScc=-1;
@@ -397,6 +415,11 @@ struct PixelExecution {
     std::bitset<256> incoming, outstanding, firstArm, survivorInputs;
     std::bitset<256> incomingPacked, incomingZero;
     std::bitset<106> temporaryScalars;
+    // A uniform value on selected pixels is not uniform on their parent.
+    // Only proven arithmetic with no EXEC or control change extends this
+    // interval. Any other instruction ends it, including a masked rewrite.
+    std::bitset<256> selectedUniform;
+    size_t uniformEnd=0;
     UINT inlineRestore=0;
     std::array<uint8_t,256> age{};
     size_t join=0;
@@ -422,7 +445,7 @@ struct PixelExecution {
     };
     std::vector<Parent> parents;
     UINT subset=UINT_MAX;
-    size_t narrowedAt=0;
+    size_t narrowedAt=0, armSaveEnd=0;
     std::bitset<256> restFirst,restIncoming,restPacked,restZero,restPartition;
     // Nesting consumes one heap-allocated state per unresolved bypass,
     // not recursion. Long chains of dependent texture samples routinely
@@ -459,14 +482,18 @@ struct PixelExecution {
         return true;
     }
 
-    bool LoadParameter(const Emitter& e, UINT src) const
+    bool LoadParameter(const Emitter& e, UINT src, bool localM0=false) const
     {
-        return (!e.masked || Live()) && src<106 && !e.state.pendingScalar[src] &&
+        return (!e.masked || Live() || (localM0 && scope==Scope::Selected && join)) && src<106 && !e.state.pendingScalar[src] &&
                e.state.s[src]==compute_detail::rdna::PixelParameter;
     }
 
     bool Begin(Emitter& e)
     {
+        if (e.pc!=uniformEnd || e.pc==join || flow.Selected()) selectedUniform.reset();
+        // A local EXEC copy must be consumed and paired before its
+        // scalar arm ends. The bypass never ran the corresponding MOV.
+        if (armSaveEnd && e.pc>=armSaveEnd) return false;
         // Duplicate saves are valid only inside their owning scalar
         // arm. Do not let a sibling inherit these temporary identities.
         if (localSave==UINT_MAX && localCopies.any()) {
@@ -592,14 +619,19 @@ struct PixelExecution {
     {
         selectedCopies.reset();
         flow.execVote=false;
-        if (outstanding.any() || discarded || !flow.loops.empty() ||
-            (flow.Selected() && (!save || !RestoresInArm(e,(op>>16)&127,e.pc)))) return false;
+        if (outstanding.any() || discarded || !flow.loops.empty()) return false;
+        if (flow.Selected()) {
+            if (save) {
+                if (armSaveEnd || !RestoresInArm(e,(op>>16)&127,e.pc)) return false;
+            } else if (armSaveEnd!=flow.arms.back().end || narrowedAt ||
+                       Mask(e,subset)!=Scope::Selected) return false;
+        }
         if (scope==Scope::Selected) {
             UINT next=0;
             if (save && firstArm.none() && compute_detail::ReadPod(e.code,e.pc*4,next) &&
                 next>>23==(e.waveSize==64 ? 0x115u : 0x114u) &&
                 ((next>>16)&127)!=126 && ((next>>8)&255)==126) return NestedKill(e,op);
-            if (!CanNest(save)) return false;
+            if (!CanNest(save || armSaveEnd)) return false;
             // The saved parent survives independent ALU and waits.
             // Consume it at the next narrowing, never at a later CMPX.
             if (Mask(e,subset)!=Scope::Selected || narrowedAt || save) {
@@ -641,6 +673,12 @@ struct PixelExecution {
                 return e.valid && e.masked;
             }
             if (!e.Vector(op) || !e.valid || !e.masked) return false;
+            if (armSaveEnd) {
+                // A CMPX may have a literal or extended operands. Its
+                // decoder has now located the actual EXECZ instruction.
+                if (!RestoresInArm(e,subset,e.pc)) return false;
+                armSaveEnd=0;
+            }
             narrowedAt=e.pc;
             return true;
         }
@@ -692,6 +730,28 @@ struct PixelExecution {
         flow.uniform.reset(pair);
         temporaryScalars.set(reg);
         return true;
+    }
+
+    // A selected SMEM value may exist only on this side of EXECZ.
+    // Keep scalar reads and writes in that domain, including a numeric
+    // CSELECT that reads its destination before overwriting it.
+    bool SelectedWord(Emitter& e, UINT op, bool writesScc=false)
+    {
+        if (!join || scope!=Scope::Selected || !TemporaryWord(e,(op>>16)&127)) return false;
+        if (writesScc) {
+            if (!CompareScalar(e,op)) return false;
+        } else {
+            e.body+="if(active){\n";
+            if (!e.Instruction(op)) return false;
+            e.body+="}\n";
+        }
+        uniformEnd=e.pc;
+        return true;
+    }
+
+    bool SelectedScc(const Emitter& e) const
+    {
+        return scope==Scope::Selected && localCompare && e.state.scc && e.state.uniformScc;
     }
 
     void FinishSelection(Emitter& e, bool opposite=false)
@@ -769,7 +829,11 @@ struct PixelExecution {
             flow.uniform.reset();
             return true;
         }
-        if (src==126 && CanNest() && CanSave(e,dst)) {
+        if (src==126 && CanNest(true) && CanSave(e,dst)) {
+            if (flow.Selected()) {
+                if (armSaveEnd || subset!=UINT_MAX) return false;
+                armSaveEnd=flow.arms.back().end;
+            }
             // This narrowed mask is a local predicate, not a parent
             // that can widen EXEC. FinishSelection invalidates it.
             selectedPredicates.set(dst);
@@ -1012,10 +1076,30 @@ struct PixelExecution {
     bool ExpandSurvivors(Emitter& e, UINT op)
     {
         const UINT dst=(op>>16)&127;
-        if (!quadInputs || expanded!=UINT_MAX || dst==localSave || testSurvivors || !emptyPath || nullPath ||
+        if (expanded!=UINT_MAX || dst==localSave || testSurvivors || !emptyPath || nullPath ||
             scope!=Scope::Selected || (beforeSelect!=Scope::Quad && beforeSelect!=Scope::LiveQuad) ||
             (op&255)!=survivors || dst==survivors || dst>=106 || e.state.pendingScalar[dst] ||
             (e.waveSize==64 && ((dst&1) || e.state.pendingScalar[dst+1]))) return false;
+        if (!quadInputs) {
+            // Pre-WQM writes need not define helper VGPRs for mask-only
+            // execution. Require the expanded set to be intersected with
+            // the saved quad and immediately narrowed to survivors, with
+            // no helper VGPR consumer or alternate entry between them.
+            // Intersect still lowers both instructions and keeps the
+            // whole-quad coordinate proof unavailable after narrowing.
+            UINT expand=0,narrow=0;
+            const UINT andExec=e.waveSize==64 ? 0x87feu : 0x877eu;
+            if (join || flow.Open() || !parents.empty() || e.pc+1>=emptyPath ||
+                flow.latches.contains(e.pc) || flow.latches.contains(e.pc+1) ||
+                !compute_detail::ReadPod(e.code,e.pc*4,expand) ||
+                !compute_detail::ReadPod(e.code,(e.pc+1)*4,narrow) ||
+                expand>>16!=andExec || narrow>>16!=andExec) return false;
+            const UINT a=expand&255,b=(expand>>8)&255;
+            const UINT parent=a==dst ? b : b==dst ? a : UINT_MAX;
+            if (parent==dst || Mask(e,parent)!=beforeSelect ||
+                ((narrow&65535)!=((survivors<<8)|126u) &&
+                 (narrow&65535)!=((126u<<8)|survivors))) return false;
+        }
         // As in LARP quad_live, ask both axes before a host discard.
         // Helpers can contribute derivatives but never keep a quad alive.
         const auto live=e.Mask(survivors);
@@ -1028,25 +1112,48 @@ struct PixelExecution {
         return true;
     }
 
-    // A branch-free opposite arm may have its own restore before the
-    // enclosing EXECZ target. Decode instruction boundaries so a literal
-    // equal to MOV EXEC cannot close it. Stop at any other scalar flow.
-    size_t InlineEnd(const Emitter& e,UINT src,size_t stop) const
+    // Scalar address arithmetic and loads may be scheduled between
+    // ANDN2 and EXECZ. Keep those instructions on the common path.
+    // The first matching restore closes the sibling, even across an
+    // inner selection using a different saved register. Never interpret
+    // a literal or the payload of a multiword instruction as a restore.
+    bool SiblingEnd(const Emitter& e,UINT src,size_t stop,size_t& end) const
     {
         const auto restore=(e.waveSize==64 ? 0xbefe0400u : 0xbefe0300u)|src;
+        end=stop;
         for (size_t pc=e.pc;pc<stop;) {
             UINT pair[2]{};
             const auto words=(std::min)(size_t(2),stop-pc);
             std::memcpy(pair,e.code.data()+pc*4,words*4);
             const UINT op=pair[0];
-            if (op==restore) return pc;
-            if ((op>>31) && op>>26!=0x33 && op>>26!=0x35 && op>>16!=0xbf80 &&
-                op>>16!=0xbf8c) break;
+            if (op==restore) {
+                end=pc;
+                return true;
+            }
+            const UINT head=op>>16;
+            if (head==0xbf88) {
+                const auto distance=static_cast<int16_t>(op);
+                if (distance<=0 || pc+1+distance>stop) return false;
+                const size_t target=pc+1+distance;
+                if (target==stop) return true;
+                UINT word=0;
+                if (!compute_detail::ReadPod(e.code,target*4,word)) return false;
+                if (word==restore) {
+                    end=target;
+                    return true;
+                }
+                // An immediate bypass belongs to this sibling and must
+                // have an exact destination. A later nested branch is
+                // checked independently by BranchEmpty when reached.
+                if (pc==e.pc) return false;
+            }
+            if (head==0xbf81 || head==0xbf82 || (head>=0xbf84 && head<=0xbf87) ||
+                head==0xbf89 || op>>26==0x3e) break;
             const auto n=compute_detail::InstructionLength({pair,words},0);
-            if (!n || n>stop-pc) break;
+            if (!n || n>stop-pc) return false;
             pc+=n;
         }
-        return stop;
+        return true;
     }
 
     bool Complement(Emitter& e, UINT op)
@@ -1058,18 +1165,8 @@ struct PixelExecution {
         if (CanNest() && src==subset && narrowedAt && Mask(e,src)==Scope::Selected &&
             !outstanding.any()) {
             UINT next=0;
-            if (!compute_detail::ReadPod(e.code,e.pc*4,next)) return false;
-            auto end=InlineEnd(e,src,join);
-            if (next>>16==0xbf88) {
-                const auto distance=static_cast<int16_t>(next);
-                if (distance<=0 || e.pc+1+distance>join) return false;
-                end=e.pc+1+distance;
-                if (end<join) {
-                    UINT word=0;
-                    if (!compute_detail::ReadPod(e.code,end*4,word) ||
-                        word!=((e.waveSize==64 ? 0xbefe0400u : 0xbefe0300u)|src)) return false;
-                }
-            }
+            size_t end=0;
+            if (!compute_detail::ReadPod(e.code,e.pc*4,next) || !SiblingEnd(e,src,join,end)) return false;
             if (end<join) {
                 // Preserve the parent while proving the two arms'
                 // VGPR intersection. Only the sibling can be bypassed.
@@ -1120,20 +1217,10 @@ struct PixelExecution {
             // An opposite arm can restore this exact saved subset or
             // end at the enclosing restore shared by both partitions.
             FinishSelection(e,true);
-            join=parent.join;
             UINT next=0;
-            if (!compute_detail::ReadPod(e.code,e.pc*4,next)) return false;
-            if (next>>16==0xbf88) {
-                const auto distance=static_cast<int16_t>(next);
-                if (distance<=0 || e.pc+1+distance>join) return false;
-                join=e.pc+1+distance;
-                if (join<parent.join) {
-                    UINT restore=0;
-                    if (!compute_detail::ReadPod(e.code,join*4,restore) ||
-                        restore!=((e.waveSize==64 ? 0xbefe0400u : 0xbefe0300u)|src)) return false;
-                }
-                ++e.pc;
-            } else join=InlineEnd(e,src,join);
+            if (!compute_detail::ReadPod(e.code,e.pc*4,next) ||
+                !SiblingEnd(e,src,parent.join,join)) return false;
+            if (next>>16==0xbf88) ++e.pc;
             parent.sharedRestore=join==parent.join;
             bypass=std::make_unique<PixelFlow::State>(e.state);
             flow.uniform.reset();
@@ -1347,8 +1434,7 @@ struct PixelExecution {
         const bool scalar=(op>>17)==(0xbf84u>>1);
         if (!join || distance<=0 || outstanding.any() || flow.arms.size()>=8) return false;
         if (scalar) {
-            if (scope!=Scope::Selected || !localCompare || !e.state.scc || !e.state.uniformScc)
-                return false;
+            if (!SelectedScc(e)) return false;
         } else if (!selectedVote || !flow.uniform[106] || !e.IsPredicate(106)) return false;
         const size_t target=e.pc+static_cast<UINT>(distance);
         if (target>join || !flow.Contains(target)) return false;
@@ -1363,8 +1449,8 @@ struct PixelExecution {
             }
         }
         if (!flow.Selected()) {
-            // Intersect all incoming coordinates at the outermost split.
-            // Any VGPR write, even inside a nested arm, kills its proof.
+            // The inactive corners must have a reaching definition at
+            // the outer split. Active writes replace only their own lanes.
             e.quadSplit=e.body.size();
             e.quadSources=QuadOperands() & e.state.v;
             for (UINT i=0;i<256;++i)
@@ -1374,6 +1460,7 @@ struct PixelExecution {
         flow.execVote=selectedVote=false;
         e.body+=((op>>16)&1) ? "if(active&&!" : "if(active&&";
         e.body+=scalar ? "scc){\n" : "mask[106]){\n";
+        PixelFlow::EnterPath(e);
         return true;
     }
 

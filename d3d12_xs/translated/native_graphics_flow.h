@@ -129,11 +129,29 @@ struct GraphicsWaveFlow {
     struct Partition {
         size_t edge;
         UINT key=UINT_MAX, scalar=UINT_MAX, descriptor=UINT_MAX;
+        UINT samplerKey=UINT_MAX, samplerScalar=UINT_MAX, sampler=UINT_MAX;
         Words inputs{}, writes{};
         bool selected=false, keyOverwritten=false, read=false, drained=false;
+
+        // Splitting an existing sampler class by resource key is
+        // equivalent to grouping by the pair. Each class still has to
+        // use its own descriptor and consume both independent masks.
+        bool SplitResource()
+        {
+            if (!selected || samplerKey!=UINT_MAX || descriptor!=UINT_MAX || read || drained)
+                return false;
+            samplerKey=key;
+            samplerScalar=scalar;
+            key=scalar=UINT_MAX;
+            selected=keyOverwritten=false;
+            return true;
+        }
     };
     std::map<size_t,size_t> partitions;
     std::optional<Partition> partition;
+    // A uniform PS diamond may share a single EXEC restore after
+    // two independent descriptor waterfalls.
+    std::optional<size_t> pixelRestore;
 
     // Detect natural SCC loops at instruction boundaries. An inline
     // literal or NSA extension can have the bit pattern of a back edge.
@@ -252,7 +270,8 @@ struct GraphicsWaveFlow {
     UINT Filter() const { return exec.filter; }
     UINT NullMask() const { return nullMask; }
     bool NullPath() const { return nullMask!=UINT_MAX; }
-    bool Open() const { return !arms.empty() || !loops.empty() || partition || deferredBarrier || narrowing || restore || alternate; }
+    bool Open() const { return !arms.empty() || !loops.empty() || partition || pixelRestore ||
+                               deferredBarrier || narrowing || restore || alternate; }
 
     // A per-lane branch cannot make an SGPR written by one subset
     // available to its siblings. The original EXEC save must survive.
@@ -786,6 +805,10 @@ struct GraphicsWaveFlow {
         if ((op&0xfe01ff00)==0x7e000500) {
             const UINT dst=(op>>17)&255, key=op&255;
             if (group.key!=UINT_MAX || dst>=106 || e.state.pendingScalar[dst]) return false;
+            // Once the sampler offset is captured, the inner resource
+            // key may reuse its SGPR, never the live descriptor itself.
+            if (group.writes[dst] && (dst!=group.samplerScalar || group.sampler==UINT_MAX ||
+                e.state.s[dst]!=compute_detail::rdna::Aligned16)) return false;
             // Every member has exactly the representative's bits. The
             // comparison below must select on this same unmodified VGPR.
             const auto word=e.Read(256+key,0);
@@ -794,7 +817,8 @@ struct GraphicsWaveFlow {
             group.scalar=dst;
             group.writes.set(dst);
             Invalidate(dst,1,true);
-            e.state.s[dst]=compute_detail::rdna::Data;
+            e.state.s[dst]=e.pixelShader && e.state.aligned16[key] ?
+                compute_detail::rdna::Aligned16 : compute_detail::rdna::Data;
             e.body+=e.S(dst)+"="+word+";\n";
             return true;
         }
@@ -813,7 +837,14 @@ struct GraphicsWaveFlow {
             const UINT width=1u<<kind, scalar=arg>>25;
             if (dst+width>106) return false;
             group.inputs.set(base).set(base+1);
-            if (scalar==group.scalar) {
+            const UINT samplerOffset=group.samplerKey==UINT_MAX ? group.scalar : group.samplerScalar;
+            const bool keyedSampler=e.pixelShader && scalar==samplerOffset &&
+                                    e.state.s[base]==compute_detail::rdna::SamplerHeap;
+            if (keyedSampler) {
+                if (kind!=2 || group.sampler!=UINT_MAX ||
+                    e.state.s[scalar]!=compute_detail::rdna::Aligned16) return false;
+                group.sampler=dst;
+            } else if (scalar==group.scalar) {
                 if (e.state.s[base]!=compute_detail::rdna::ResourceHeap ||
                     group.descriptor!=UINT_MAX) return false;
                 group.descriptor=dst;
@@ -825,6 +856,12 @@ struct GraphicsWaveFlow {
                 // overlap an earlier descriptor, even after a wait.
                 if (e.state.pendingScalar[i]) return false;
                 if (group.writes[i]) {
+                    if (keyedSampler && i==samplerOffset) continue;
+                    // An early sampler load captured the outer offset.
+                    // A following resource descriptor can occupy that
+                    // word only while it still has the original key tag.
+                    if (i==group.samplerScalar && i!=group.scalar && group.sampler!=UINT_MAX &&
+                        e.state.s[i]==compute_detail::rdna::Aligned16) continue;
                     if (i!=group.scalar || group.descriptor==UINT_MAX || group.keyOverwritten)
                         return false;
                     group.keyOverwritten=true;
@@ -842,6 +879,9 @@ struct GraphicsWaveFlow {
             const UINT base=((arg>>16)&31)*4, dst=(arg>>8)&255;
             if (base!=group.descriptor || base>=106 ||
                 e.state.s[base]!=Emitter::HeapWord(base,0,image)) return false;
+            if (group.samplerKey!=UINT_MAX &&
+                (!image || group.sampler!=((arg>>21)&31)*4 || group.sampler>=106 ||
+                 e.state.s[group.sampler]!=compute_detail::rdna::DynamicSampler)) return false;
             if (!image) {
                 const UINT kind=family==0x38 ? (op>>18)&255 : (op>>16)&7;
                 if ((kind>=4 && (kind<12 || kind>15)) || (arg>>24!=128 && arg>>24!=125)) return false;
@@ -857,7 +897,8 @@ struct GraphicsWaveFlow {
             // gather taps and extra results instead of assuming XYZW.
             // A later guest trip must still be able to read its key.
             const auto& pending=e.state.pendingBuffer;
-            if (pending[dst]!=1 || pending[group.key]==1) return false;
+            if (pending[dst]!=1 || pending[group.key]==1 ||
+                (group.samplerKey!=UINT_MAX && pending[group.samplerKey]==1)) return false;
             UINT count=1;
             while (dst+count<pending.size() && pending[dst+count]==1) ++count;
             Invalidate(dst,count,false);
@@ -878,9 +919,11 @@ struct GraphicsWaveFlow {
         return false;
     }
 
-    bool UniformAlu(const Emitter& e, UINT op) const
+    // All graphics stages use the same explicit and implicit VALU
+    // dependencies. The stage owns the domain of each uniform proof.
+    template<class Word, class Predicate>
+    static bool UniformAlu(const Emitter& e, UINT op, const Word& same, const Predicate& predicate)
     {
-        if (!Selected()) return false;
         const bool ext=op>>26==0x35;
         const UINT tag=op>>25;
         if (!ext && ((op>>31) || tag==62)) return false;
@@ -890,26 +933,33 @@ struct GraphicsWaveFlow {
         const UINT a=arg&511, b=ext ? (arg>>9)&511 : 256+((op>>9)&255);
         // A compact SDWA/DPP selector changes the source banks, the
         // lane, or the preserved portion of the destination.
-        if ((!ext && (a==233 || a==234 || a==249 || a==250)) || !UniformWord(e,a)) return false;
+        if ((!ext && (a==233 || a==234 || a==249 || a==250)) || !same(a)) return false;
         if (kind==0x181 || (kind>=0x185 && kind<=0x188) || (kind>=0x191 && kind<=0x194) ||
             (kind>=0x1a0 && kind<=0x1a5) || kind==0x1a7 || kind==0x1aa || kind==0x1ab ||
             kind==0x1ae || kind==0x1b3 || (kind>=0x1b5 && kind<=0x1bb)) return true;
-        if (!UniformWord(e,b)) return false;
+        if (!same(b)) return false;
         if (kind==0x101) {
             const UINT pred=ext ? (arg>>18)&511 : 106;
-            return e.IsPredicate(pred) && (masks[pred].Scalar() || ActiveUniform(masks[pred]));
+            return e.IsPredicate(pred) && predicate(pred);
         }
         // Resolve all dependencies before ObserveWrites invalidates an
         // aliased source. MAC's implicit accumulator is a third input.
         if (kind==0x106 || kind==0x11f || kind==0x12b)
-            return UniformWord(e,256+(ext ? op&255 : (op>>17)&255));
+            return same(256+(ext ? op&255 : (op>>17)&255));
         if ((kind>=0x140 && kind<=0x148) || kind==0x14a || kind==0x14b ||
             (kind>=0x151 && kind<=0x159) || (kind>=0x344 && kind<=0x347) ||
             kind==0x36d || kind==0x36f || kind==0x371 || kind==0x372)
-            return ext && UniformWord(e,(arg>>18)&511);
+            return ext && same((arg>>18)&511);
         return (kind>=0x103 && kind<=0x105) || (kind>=0x107 && kind<=0x10c) ||
                (kind>=0x10f && kind<=0x11e) || (kind>=0x125 && kind<=0x127) ||
                (kind>=0x169 && kind<=0x16c);
+    }
+
+    bool UniformAlu(const Emitter& e, UINT op) const
+    {
+        return Selected() && UniformAlu(e,op,
+            [&](UINT src){return UniformWord(e,src);},
+            [&](UINT pred){return masks[pred].Scalar() || ActiveUniform(masks[pred]);});
     }
 
     bool Instruction(Emitter& e, UINT op, bool& handled)

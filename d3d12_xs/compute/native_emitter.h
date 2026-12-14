@@ -32,7 +32,10 @@ enum Value : int {
     // A numeric SGPR with known zero low nibble, never a descriptor.
     Aligned16 = -15,
     HeapBuffer = ImageProgram::maxViews*8, HeapTexture = HeapBuffer+108,
-    HeapTextureTail = HeapTexture+108, CodeLow=HeapTextureTail+108, CodeHigh, JoinedImage,
+    HeapTextureTail = HeapTexture+108, CodeLow=HeapTextureTail+108, CodeHigh,
+    // A numeric low word awaiting a matching READFIRSTLANE of the high
+    // word. It cannot serve as an SMEM base on its own.
+    FirstCodeLow, JoinedImage,
     JoinedSampler=JoinedImage+8, HeapSampler=JoinedSampler+4,
     // These identities describe values, never guest addresses. The low
     // five bits of the index identify the word within its root block.
@@ -47,17 +50,39 @@ using ViewSet = std::bitset<ImageProgram::maxViews>;
 // Keep the offset bits separate from the PC base. At a CFG join a lane
 // can come from either incoming edge, but both must name the same table.
 struct CodeFacts {
-    struct VectorWord { UINT bits=UINT_MAX, base=UINT_MAX; };
+    struct VectorWord {
+        UINT bits=UINT_MAX, base=UINT_MAX, maximum=UINT_MAX;
+        // Paired words share a definition, positive for low, negative
+        // for high. Offset pairs cannot themselves name the code table.
+        int offset=0, address=0;
+        UINT Upper() const { return (std::min)(bits,maximum); }
+    };
     std::array<VectorWord,256> v{};
     std::bitset<108> noCarry;
+    struct Carry {
+        int address=0, offset=0;
+        UINT base=UINT_MAX;
+        bool operator==(const Carry&) const = default;
+    };
+    std::array<Carry,108> carries{};
+    int firstAddress=0;
     CodeIndexRange range;
 
     void Merge(const CodeFacts& other)
     {
         for (size_t i=0;i<v.size();++i) {
             if (v[i].base!=other.v[i].base) v[i]={};
-            else v[i].bits|=other.v[i].bits;
+            else {
+                const auto& incoming=other.v[i];
+                v[i].bits|=incoming.bits;
+                v[i].maximum=(std::max)(v[i].maximum,incoming.maximum);
+                if (v[i].offset!=incoming.offset) v[i].offset=0;
+                if (v[i].address!=incoming.address) v[i].address=0;
+            }
         }
+        for (size_t i=0;i<carries.size();++i)
+            if (carries[i]!=other.carries[i]) carries[i]={};
+        if (firstAddress!=other.firstAddress) firstAddress=0;
         noCarry&=other.noCarry;
         range.Merge(other.range);
     }
@@ -92,6 +117,8 @@ struct State {
         return *codeFacts;
     }
     std::bitset<256> v, conditional, uniform, packed, zero;
+    // A byte offset may vary by lane yet still name an aligned sampler.
+    std::bitset<256> aligned16;
     // A proven payload address in a VGPR is not ordinary numeric data.
     std::bitset<256> payloadLow, payloadHigh;
     // VM and LDS issue in separate domains. A partial wait retires
@@ -243,7 +270,8 @@ struct State {
         }
         // Keep a conditional numeric word only when its defining path
         // is proven. Never promote descriptors, pending reads or masks.
-        const auto word=[](int x) { return x==Data || x==Aligned16 || x==LoopInput || x==Zero || x==Immediate; };
+        const auto word=[](int x) { return x==Data || x==Aligned16 || x==LoopInput ||
+            x==Zero || x==Immediate || x==FirstCodeLow; };
         // Rebuild at every join. Further predecessors may invalidate
         // either the zero on one path or the definition on the other.
         ResetVote();
@@ -304,7 +332,7 @@ struct State {
             // only if all incoming definitions agree on this word.
             if (s[i]==other.s[i] && (s[i]==CodeLow || s[i]==CodeHigh) &&
                 literals[i]!=other.literals[i]) literals[i]=UINT_MAX;
-            if (s[i] == other.s[i] && ((s[i]!=Immediate && s[i]!=LoopInput) ||
+            if (s[i] == other.s[i] && ((s[i]!=Immediate && s[i]!=LoopInput && s[i]!=FirstCodeLow) ||
                                        literals[i]==other.literals[i])) continue;
             s[i] = word(s[i]) && word(other.s[i]) ? Data : Unknown;
         }
@@ -314,6 +342,7 @@ struct State {
         conditional |= other.conditional | (v ^ other.v);
         v &= other.v;
         uniform &= other.uniform;
+        aligned16 &= other.aligned16;
         packed &= other.packed;
         zero &= other.zero;
         payloadLow &= other.payloadLow;
@@ -366,10 +395,11 @@ struct Emitter {
     // After PS coverage shrinks, a value can still agree across the
     // entire remaining parent EXEC. It cannot be inferred in a sub-arm.
     bool pixelUniformScope = false;
-    // A selected pixel branch can still sample implicit LOD when its
-    // coordinates have the same definition at the dominating quad point.
+    // A selected branch can reconverge for an implicit gradient only
+    // when every inactive corner retains defined spatial coordinates.
     size_t quadSplit = std::string::npos;
     std::bitset<256> quadSources;
+    std::vector<UINT> pixelPaths;
     bool usesTruncation = false;
     bool selectWrites = false;
     UINT temp = 0;
@@ -446,7 +476,7 @@ struct Emitter {
         if (src < 106 && ((state.s[src]>=RootWord && state.s[src]<RootSampler) ||
                           state.s[src]==Data || state.s[src]==Aligned16 || state.s[src]==LoopInput ||
                           state.s[src]==Zero || state.s[src]==Immediate ||
-                          state.s[src]==CodeLow || state.s[src]==CodeHigh)) return S(src);
+                          state.s[src]==CodeLow || state.s[src]==CodeHigh || state.s[src]==FirstCodeLow)) return S(src);
         if (src<106 && state.s[src]>=0) {
             // NUM_RECORDS is a complete DWORD. DimensionWord still
             // rejects any unknown bits of a texture or address field.
@@ -463,7 +493,6 @@ struct Emitter {
     }
     void DefineVector(UINT dst, bool packed, bool laneWrite=false)
     {
-        if (quadSplit!=std::string::npos) quadSources.reset(dst);
         if (out.registerFaults)
             for (const auto& loop:loops) if (loop.unavailable[dst]) valid=false;
         if (state.codeFacts) {
@@ -481,6 +510,7 @@ struct Emitter {
         state.ForgetZero(dst);
         snapshot[dst]=0;
         state.uniform.reset(dst);
+        state.aligned16.reset(dst);
     }
     void Put(UINT dst, std::string rhs, bool packed=false, bool readsLds=false)
     {
@@ -551,6 +581,7 @@ struct Emitter {
         if (state.codeFacts) {
             auto& facts=state.EditCodeFacts();
             facts.noCarry.reset(reg);
+            facts.carries[reg]={};
             facts.range.WritePredicate(reg);
         }
         state.wholeMask[reg]=0;
@@ -567,7 +598,12 @@ struct Emitter {
         // lanes still satisfy their old bounds. Any additional EXEC
         // change prevents reconstructing a previously saved complement.
         if (!subset) ResetVectorFacts();
-        else if (state.codeFacts) state.EditCodeFacts().range.savedExec=UINT_MAX;
+        else if (state.codeFacts) {
+            auto& facts=state.EditCodeFacts();
+            facts.range.savedExec=UINT_MAX;
+            // Two broadcasts must observe the same first active lane.
+            facts.firstAddress=0;
+        }
         masked=true;
         state.nonemptyExec=false;
         state.activeZero.reset();

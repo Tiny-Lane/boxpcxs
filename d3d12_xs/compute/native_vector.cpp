@@ -12,6 +12,21 @@ std::string FloatOutput(std::string value, UINT scale, bool clamp)
     return "asuint("+value+")";
 }
 
+// The compact and DPP forms use the same half-width arithmetic. Source
+// selection precedes it, and the destination is rounded exactly once.
+std::string Binary16(UINT kind, const std::string& x, const std::string& y)
+{
+    switch (kind) {
+    case 0x132: case 0x303: return x+"+"+y;
+    case 0x133: case 0x304: return x+"-"+y;
+    case 0x134: return y+"-"+x;
+    case 0x135: case 0x305: return x+"*"+y;
+    case 0x139: case 0x309: return "max("+x+","+y+")";
+    case 0x13a: case 0x30b: return "min("+x+","+y+")";
+    default: return {};
+    }
+}
+
 // SDWA selects a subword before the instruction interprets signedness.
 // Keep all shifts in range, including the whole-DWORD selection.
 std::string SelectedWord(std::string input, UINT selector)
@@ -274,6 +289,14 @@ bool Emitter::PermutedBinary(UINT op, UINT dst, UINT src)
     case 28: result=b+"|value"; break;
     case 29: result=b+"^value"; break;
     case 37: result=b+"+value"; break;
+    case 50: case 51: case 52: case 53: case 57: case 58: {
+        // DPP permutes only SRC0. Keep the local destination high half,
+        // even when the destination aliases the shuffled operand.
+        const auto expr=Binary16(0x100+tag,"f16tof32(value&65535u)","f16tof32("+b+"&65535u)");
+        if (expr.empty() || state.HasSpill(dst)) return false;
+        result="halfNearestEven(asuint("+expr+"))|("+Read(256+dst,0)+"&0xffff0000u)";
+        break;
+    }
     case 63:
         if (((op>>9)&255)!=1) return false;
         result="value";
@@ -401,17 +424,11 @@ bool HalfAlu(Emitter& e, UINT op, UINT arg, UINT kind, UINT dst, UINT count, boo
     std::string result;
     switch (kind) {
     case 0x18a: case 0x18b: result=x; break;
-    case 0x132: case 0x303: result=x+"+"+y; break;
-    case 0x133: case 0x304: result=x+"-"+y; break;
-    case 0x134: result=y+"-"+x; break;
-    case 0x135: case 0x305: result=x+"*"+y; break;
     case 0x136:
         if (sdwa) return false;
         values[2]="f16tof32("+e.Read(256+dst,0)+(upper ? ">>16)" : "&65535u)");
         [[fallthrough]];
     case 0x34b: result="mad("+x+","+y+","+values[2]+")"; break;
-    case 0x139: case 0x309: result="max("+x+","+y+")"; break;
-    case 0x13a: case 0x30b: result="min("+x+","+y+")"; break;
     case 0x1d4: result="rcp("+x+")"; break;
     case 0x1d5: result="sqrt("+x+")"; break;
     case 0x1d6: result="rsqrt("+x+")"; break;
@@ -425,7 +442,10 @@ bool HalfAlu(Emitter& e, UINT op, UINT arg, UINT kind, UINT dst, UINT count, boo
         result=std::string(kind==0x30a ? "asuint(max(" : "asuint(min(")+
             "asint("+x+"<<16)>>16,asint("+y+"<<16)>>16))";
         break;
-    default: return false;
+    default:
+        result=Binary16(kind,x,y);
+        if (result.empty()) return false;
+        break;
     }
     if (integer) result="(("+result+")&65535u)";
     else {
@@ -622,23 +642,37 @@ bool Emitter::Vector(UINT op)
         const auto addend=Read(b,0);
         const auto bits=ScalarWord(a);
         if (!valid) return false;
+        // The prefix count is at most 32 for LO in wave64, otherwise
+        // 31 (or zero for HI in wave32). Preserve the unsigned range
+        // for later comparisons while keeping bit masks separate.
+        const UINT limit=waveSize==32 ? (high ? 0u : 31u) : (high ? 31u : 32u);
+        const auto upper=codeFacts ? PossibleBits(b,0) : UINT_MAX;
+        const auto publishCount=[&](const std::string& result) {
+            Put(dst,result,true);
+            if (codeFacts && upper<=UINT_MAX-limit) {
+                auto& fact=codeFacts->v[dst];
+                fact.maximum=upper+limit;
+                const auto width=std::bit_width(fact.maximum);
+                if (width<32) fact.bits=(1u<<width)-1;
+            }
+        };
         // MBCNT counts bits strictly below this guest lane. No wave32
         // lane has predecessors in the high half, even in wave #2.
         if (waveSize==32 && high) {
-            Put(dst,addend,true);
+            publishCount(addend);
             return true;
         }
         const auto pos=waveSize==32 ? "(lane&31u)" :
                        high ? "((lane&63u)>32u?(lane&31u):0u)" : "min(lane&63u,32u)";
         if (a==193) {
-            Put(dst,addend+"+"+pos,true);
+            publishCount(addend+"+"+pos);
             return valid;
         }
         // Avoid a shift of 32. Lane 32 includes all of the low half.
         const auto prefix="prefix"+to_string(temp++);
         body+="uint "+prefix+"="+pos+";\n";
-        Put(dst,addend+"+countbits("+bits+
-            "&("+prefix+"==32u?~0u:(1u<<("+prefix+"&31u))-1u))",true);
+        publishCount(addend+"+countbits("+bits+
+            "&("+prefix+"==32u?~0u:(1u<<("+prefix+"&31u))-1u))");
         return valid;
     }
     if (kind==0x311) {
@@ -665,16 +699,24 @@ bool Emitter::Vector(UINT op)
               "lo="+words.lo+",hi="+words.hi+";";
         if (kind==0x2ff) {
             UINT shift=0;
+            UINT upper=UINT_MAX;
             UINT64 bits=UINT64_MAX;
             if (codeFacts && b>=256 && b<511 && state.Constant(a,literal,shift)) {
                 const UINT64 pair=PossibleBits(b,literal)|(UINT64{PossibleBits(b+1,literal)}<<32);
                 bits=pair<<(shift&63);
+                const auto& input=codeFacts->v[b-256];
+                const auto limit=input.base==UINT_MAX ? input.Upper() : UINT_MAX;
+                if ((shift&63)<32 && limit<=(UINT_MAX>>(shift&31))) upper=limit<<(shift&31);
             }
             Put(dst,"n>=32u?0u:lo<<k",true);
             Put(dst+1,"n>=32u?lo<<k:(hi<<k)|(k?lo>>r:0u)",true);
             if (codeFacts) {
                 codeFacts->v[dst].bits=static_cast<UINT>(bits);
                 codeFacts->v[dst+1].bits=static_cast<UINT>(bits>>32);
+                codeFacts->v[dst].maximum=upper;
+                const int id=int(++temp);
+                codeFacts->v[dst].offset=id;
+                codeFacts->v[dst+1].offset=-id;
             }
         } else {
             const bool sign=kind==0x301;
@@ -700,6 +742,7 @@ bool Emitter::Vector(UINT op)
         if (kind==0x12a || kind==0x319) std::swap(left,right);
         const bool add=kind==0x128 || kind==0x30f;
         CodeFacts::VectorWord address;
+        CodeFacts::Carry outgoing;
         if (codeFacts && add) {
             // A checked low sum proves both its range and its carry.
             // A high sum needs two proven zero words and a clear carry.
@@ -707,9 +750,24 @@ bool Emitter::Vector(UINT op)
             const bool fromLeft=a<106 && state.s[a]==addressTag;
             const UINT reg=fromLeft ? a : rhs;
             if (reg<106 && state.s[reg]==addressTag) {
-                const UINT base=CodeWord(reg),bits=PossibleBits(fromLeft ? rhs : a,literal);
-                if (!carryIn && base!=UINT_MAX && bits<=UINT_MAX-base) address={bits,base};
+                const UINT offset=fromLeft ? rhs : a;
+                const UINT base=CodeWord(reg),bits=PossibleBits(offset,literal);
+                const auto term=offset>=256 ? codeFacts->v[offset-256] : CodeFacts::VectorWord{bits};
+                if (!carryIn && base!=UINT_MAX && term.base==UINT_MAX && term.Upper()<=UINT_MAX-base)
+                    address={bits,base,term.Upper()};
                 if (carryIn && !base && !bits && codeFacts->noCarry[mask]) address.bits=0;
+                // A dynamic pair can also be consumed by code SMEM.
+                // Track its provenance independently of the stronger
+                // bounded, no-carry proof required for GLOBAL_LOAD.
+                if (!carryIn && !(reg&1) && base!=UINT_MAX && !((base|bits)&3)) {
+                    address.address=int(++temp);
+                    outgoing={address.address,term.offset,reg};
+                } else if (carryIn && !base) {
+                    const auto& prior=codeFacts->carries[mask];
+                    if (prior.address && prior.base+1==reg &&
+                        (!bits || (prior.offset>0 && term.offset==-prior.offset)))
+                        address.address=-prior.address;
+                }
             }
         }
         // Snapshot the incoming mask before replacing either target.
@@ -722,6 +780,7 @@ bool Emitter::Vector(UINT op)
         Put(dst,"r",true);
         if (codeFacts) {
             codeFacts->v[dst]=address;
+            codeFacts->carries[target]=outgoing;
             codeFacts->noCarry.set(target,address.base!=UINT_MAX);
         }
         body+="}\n";
@@ -734,10 +793,11 @@ bool Emitter::Vector(UINT op)
     if ((kind>=0x303 && kind<=0x305) || (kind>=0x307 && kind<=0x30c) || kind==0x314)
         return HalfAlu(*this,op,arg,kind,dst,2,true);
     const UINT scale = extended ? (arg>>27)&3 : 0;
-    // F16 comparisons occupy the upper eight slots of each U32/U64
-    // compare bank. OP_SEL names the two source halves, never the mask.
+    // The high slots of each compare bank contain the 16-bit relations.
+    // OP_SEL names the two source halves, never the mask.
     const bool halfCompare=kind<0x100 && (kind&0xc8)==0xc8;
-    if (extended && (op&(halfCompare ? 0x6000u : 0x7800u))) return false;
+    const bool shortCompare=kind<0x100 && (kind&0xc8)==0x88 && (kind&7)>0 && (kind&7)<7;
+    if (extended && (op&((halfCompare || shortCompare) ? 0x6000u : 0x7800u))) return false;
     const bool single = unary || (kind>=0x180 && kind<0x200);
     if (unary && a==249 && (kind==0x185 || kind==0x186 || (kind>=0x191 && kind<=0x194))) {
         // SDWA selects a byte or halfword before the integer-to-float
@@ -886,6 +946,7 @@ bool Emitter::Vector(UINT op)
             if (state.PendingVector(i) || state.HasSpill(i)) return false;
             snapshot[i]=0;
             state.uniform.reset(i);
+            state.aligned16.reset(i);
             state.zero.reset(i);
             state.ForgetZero(i);
             if (!packed) state.packed.reset(i);
@@ -898,9 +959,10 @@ bool Emitter::Vector(UINT op)
         // CMPX updates EXEC directly on GFX10. The SDWA VOPC encoding
         // can name an explicit scalar destination and independently
         // select a scalar/inline source for either side.
-        const bool update=kind&16, integer=kind>=0x80 && !(kind&8);
+        const bool update=kind&16, integer=shortCompare || (kind>=0x80 && !(kind&8));
         const bool class32=(kind&~16u)==0x88;
-        const bool wide=integer && (kind&32), sign=integer && !(kind&64);
+        const bool wide=integer && !shortCompare && (kind&32);
+        const bool sign=integer && !(kind&(shortCompare ? 32u : 64u));
         if ((kind>=32 && !integer && !class32 && !halfCompare) || clamp || scale ||
             (class32 && ((absMask|neg)&2)) ||
             (extended && (c || (neg&4) || (absMask&4))) || (integer && (absMask || neg))) return false;
@@ -957,7 +1019,15 @@ bool Emitter::Vector(UINT op)
         }
         if (!valid || (update ? target!=126 : (target>106 || (waveSize==64 && (target&1)))))
             return false;
-        const UINT codeBits=halfCompare ? (kind&7)|((kind&32)>>2) : kind&15;
+        if (shortCompare) {
+            // SDWA has already placed its selected field in the low
+            // bits. The comparison's signedness applies after selection.
+            const UINT high=extended ? (op>>11)&3 : 0;
+            left=SelectedWord(left,4u+(high&1u)+(sign ? 8u : 0u));
+            right=SelectedWord(right,4u+(high>>1)+(sign ? 8u : 0u));
+        }
+        const UINT codeBits=halfCompare ? (kind&7)|((kind&32)>>2) :
+                            shortCompare ? kind&7 : kind&15;
         const bool invert=!integer && !class32 && codeBits>=8;
         const UINT rel=invert ? 15-codeBits : codeBits;
         const char* tests[]{"","<","==","<=",">","!=",">=",""};
@@ -985,7 +1055,26 @@ bool Emitter::Vector(UINT op)
             else expr=x+tests[rel]+y;
         }
         if (invert) expr="!("+expr+")";
-        if (update) WriteExec(true);
+        if (update) {
+            WriteExec(true);
+            // CMPX narrows EXEC. A signed comparison is an unsigned
+            // upper bound only if the index is already nonnegative.
+            if (codeFacts && integer && !wide && !shortCompare && a!=249) {
+                const bool constantLeft=rel==4 || rel==6;
+                const UINT index=constantLeft ? rhs : a, constant=constantLeft ? a : rhs;
+                UINT limit=0;
+                const UINT strict=(rel==1 || rel==4) ? 1u : 0u;
+                if ((constantLeft || rel==1 || rel==3) && index>=256 &&
+                    state.Constant(constant,literal,limit) && limit>=strict) {
+                    auto& fact=codeFacts->v[index-256];
+                    if (fact.base==UINT_MAX && (!sign || !((limit|fact.Upper())>>31))) {
+                        fact.maximum=(std::min)(limit-strict,fact.Upper());
+                        const auto width=std::bit_width(fact.maximum);
+                        if (width<32) fact.bits&=(1u<<width)-1;
+                    }
+                }
+            }
+        }
         else {
             DefinePredicate(target);
             if (target==106 && !graphicsStage) {
@@ -993,7 +1082,7 @@ bool Emitter::Vector(UINT op)
                 // Only an unmodified full-width integer comparison
                 // can use the zero proof from the incoming edges.
                 UINT bits=0;
-                if (integer && !wide && rhs>=256 && a!=249 && state.Constant(a,literal,bits) &&
+                if (integer && !wide && !shortCompare && rhs>=256 && a!=249 && state.Constant(a,literal,bits) &&
                     ((rel==2 && bits!=0) || (rel==5 && bits==0))) {
                     for (const auto& edge:state.edges)
                         if (edge.zeros[rhs-256]) state.whenVccFull|=edge.words;
@@ -1067,7 +1156,7 @@ bool Emitter::Vector(UINT op)
     if (kind==0x182) {
         // An unmasked guest wave64 can span two host waves. Host
         // WaveReadLaneFirst would select guest lane 32 for the second half.
-        if (a<256 || dst>=106 || neg || absMask || clamp || scale) return false;
+        if (a<256 || dst>=106 || state.pendingScalar[dst] || neg || absMask || clamp || scale) return false;
         std::string word=first;
         if (!state.uniform[a-256]) {
             if (!masked && !guarded && threads==waveSize) word=Lanes(a-256)+"[0]";
@@ -1081,6 +1170,24 @@ bool Emitter::Vector(UINT op)
             }
         }
         state.s[dst]=Data;
+        // A pair of first-active broadcasts reinstates a code-relative
+        // address only when both halves came from the same carry chain.
+        // Do not promote its numeric offset into a GLOBAL_LOAD bound.
+        if (codeFacts && !selected && state.nonemptyExec) {
+            const int id=codeFacts->v[a-256].address;
+            if (id>0 && !(dst&1)) {
+                state.s[dst]=FirstCodeLow;
+                state.literals[dst]=UINT(id);
+                state.EditCodeFacts().firstAddress=id;
+            } else if (id<0 && (dst&1) && state.s[dst-1]==FirstCodeLow &&
+                       !state.pendingScalar[dst-1] && state.literals[dst-1]==UINT(-id) &&
+                       codeFacts->firstAddress==-id) {
+                state.s[dst-1]=CodeLow;
+                state.s[dst]=CodeHigh;
+                state.literals[dst-1]=state.literals[dst]=UINT_MAX;
+                state.descriptorDefined[dst-1]=state.descriptorDefined[dst]=pc;
+            }
+        }
         body += S(dst)+"="+word+";\n";
         return valid;
     }
@@ -1267,9 +1374,15 @@ bool Emitter::Vector(UINT op)
                 bits=kind==0x116 ? yBits>>shift : yBits<<shift;
             }
         }
+        // A whole-parent shift of at least four bits proves a sampler
+        // stride independently of how the source lane chose its slot.
+        // Never export this fact from a subword or a selected-lane write.
+        const bool aligned=pixelShader && (!masked || pixelUniformScope) && kind==0x11a &&
+            !selected && state.Constant(source0,literal,shift) && (shift&31u)>=4;
         Put(dst,expr,true);
         if (codeFacts) codeFacts->v[dst].bits=bits;
         if (uniformInputs) state.uniform.set(dst);
+        if (aligned) state.aligned16.set(dst);
         return valid;
     }
     case 0x106: case 0x11f: case 0x12b: {

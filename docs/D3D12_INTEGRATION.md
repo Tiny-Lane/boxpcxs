@@ -304,13 +304,21 @@ root must retain the original SRV slot, register, space and visibility.
 A compact descriptor table can use an unaccessed register as evidence
 of a physical shift only when the complete PRIV and FSSM declarations
 agree and every used PSV binding keeps its type and space.
+When both root constants and outputs change names, physical ordinals
+must prove a unique, contiguous prefix with a reflected output. A
+heap-only output instead requires exact static bindings, including unused
+slots, matching direct-index flags and the SFI0 resource heap feature.
+The emitter still requires an actual write.
 
 Direct formatted stores check the live typed UAV class in the stride
 mirror before creating a nonuniform handle. An invalid class or heap slot
 faults the submission. An element outside a valid view follows the guest
 out-of-range store rule.
 Vector FORMAT reads and D16 transfers use a float-compatible binding with
-the requested channel count. D16 packs two half channels per VGPR in
+the requested channel count. Graphics SRV reads share the widest required
+format. An earlier FORMAT_X reads its X bits from that same view. Without
+a wider or D16 access the X-only SRV still requires R32_UINT at Close.
+D16 packs two half channels per VGPR in
 little-endian order, rounding to nearest even. MTBUF carries its own Ufmt
 and unpacks the original bytes, including the two encodings of SNORM -1.
 The vector address selects a record and field. SOFFSET shifts the base
@@ -359,7 +367,9 @@ The two halves of a guest wave still exchange through group memory.
 Guest wave32 stores EXEC, VCC, SAVEEXEC and compare results in a single DWORD.
 In a complete compute wave, SALU can also write a numeric byte offset to
 VCC_LO. Signed addition sets SCC on overflow and bitwise OR sets it on
-a nonzero result. SMEM reconstructs that word by ballot before marking
+a nonzero result. Scalar multiplication and S_BFM_B32 preserve SCC.
+The mask width and starting bit each use the low five operand bits.
+SMEM reconstructs the VCC word by ballot before marking
 the destination pending. A partial wave cannot supply the missing bits.
 Odd SGPRs can hold predicates without overwriting adjacent scalar data.
 The scalar evaluator retains constant arithmetic shifts through bounded
@@ -712,9 +722,15 @@ fault UAV. Quad helpers supply derivatives without publishing faults.
 Implicit samples under narrowed EXEC require defined whole-quad
 coordinates before computing gradients. Direct and indirect draws use
 the same validation and keep the upload alive through retirement.
-For a divergent scalar arm the emitter places spatial gradients before
-the split only when every coordinate is ready in all four lanes and no
-arm has overwritten it. Sampler handles and reads stay inside the arm.
+At an implicit sample inside a divergent scalar branch, all four lanes
+must have ready coordinates on entry. The emitter reconverges at the
+sample to take spatial derivatives from updated and retained VGPRs, then
+resumes the recorded branch paths before reading descriptors or samplers.
+A local primitive mask in M0 expires at the first bypass join unless a
+dominating load already established it. Interpolation pairs must complete
+within the same arm. Only active pixels receive the completed value.
+A selected READFIRSTLANE requires a uniform source over its EXEC scope.
+Its local proof cannot survive a mask change.
 Indirect commands that change root
 arguments require additional validation and are rejected on this path.
 
@@ -758,7 +774,8 @@ loops, a bypassed load and a selected texel. The guest gradient runs
 both without a descriptor heap and with indexed structured positions.
 An incompatible stride must fail even when the RAW byte range is identical.
 The suite also checks invalid export offsets,
-sparse rows, interleaved P1/P2 pairs, duplicate exports and mismatched
+sparse rows, interleaved and masked P1/P2 pairs, an M0 load bypassed
+by a scalar branch, duplicate exports and mismatched
 signature rows. Two direct typed SRVs in separate draws supply distinct
 colors and positions. The non-indexed vertex ID begins at zero for each
 draw even when the IA start vertex changes. On mesh-capable adapters the same guest queue checks

@@ -17,12 +17,15 @@ enum class PackedCase { Gradient, Clipped, WidthMismatch, ReadPadding, BadClipMa
                         NarrowComplement, PartialComplement,
                         SelectedSkip, SelectedRun, SelectedMissing, SelectedVarying,
                         SccSkip, SccRun, SccMissing, SccEscaped,
+                        SelectWord32, SelectWord64, SelectWordMissing, SelectWordSave, SelectWordEscape,
+                        SelectLaneVarying, SelectLaneEscape,
                         DiamondFirst, DiamondSecond, DiamondMissing, DiamondNullMask, DiamondColor,
                         ScalarPair, ScalarPairOdd, ScalarPairMissing,
                         InnerFirst, InnerSecond, InnerStale, InnerCrossed,
                         Remainder, RemainderMissing, CrossingTaken, CrossingFallthrough, CrossingMissing,
                         DeepSelection, DeepMissing, DeepStale, DirectSave, DirectSaveMissing,
-                        VoteSave, VoteOutside };
+                        VoteSave, VoteOutside, ScheduledBypass, ScheduledWrong,
+                        InnerNarrow, InnerNarrowMissing, VoteCmp, VoteCmpOutside };
 
 // One PARAM carries a half3 and a half1. The third component ends a
 // dword early, so the following element starts in dword two. The same
@@ -123,6 +126,33 @@ inline std::vector<uint8_t> PackedVaryingShader(bool vertex,PackedCase mode)
                               0x7e080280,0x7d840ef2,0x87ea6a7e,
                               mode==PackedCase::VoteSave ? 0xbf860004u : 0xbf860003u,
                               0xbe8c246a,0xbf880001,0x7e08030c,0xbefe040c,0xbefe040a});
+    }
+    if (!vertex && (mode==PackedCase::VoteCmp || mode==PackedCase::VoteCmpOutside)) {
+        // An independent wait separates MOV EXEC from a literal CMPX.
+        // Both the save and restore must stay inside the uniform arm.
+        ps.insert(ps.end()-3,{0x7e180304,0xbe8a047e,0x7c2208ff,0x3e800000,0xbf88000c,
+                              0x7e080280,0x7d840ef2,0x87ea6a7e,
+                              mode==PackedCase::VoteCmp ? 0xbf860008u : 0xbf860007u,
+                              0xbe8c047e,0xbf8c3f70,0x7c2218ff,0xbf800000,0xbf880002,
+                              0x7e08030c,0xbf800000,0xbefe040c,0xbefe040a});
+    }
+    if (!vertex && (mode==PackedCase::ScheduledBypass || mode==PackedCase::ScheduledWrong)) {
+        // A scalar literal aliases the restore encoding. The EXECZ
+        // following it must target the real restore and the ADD must
+        // see the s2 definition scheduled ahead of the branch.
+        ps.insert(ps.end()-3,{0xbe8a047e,0x7c2208ff,0x3e800000,0xbf88000c,
+                              0x7c0208ff,0x3f000000,0xbe8c246a,0x7e180304,0x8afe7e0c,
+                              0xbe8403ff,0xbefe040c,0xbe820380,0xbf880001,0x06180802,
+                              mode==PackedCase::ScheduledWrong ? 0xbefe040eu : 0xbefe040cu,
+                              0x7e08030c,0xbefe040a});
+    }
+    if (!vertex && (mode==PackedCase::InnerNarrow || mode==PackedCase::InnerNarrowMissing)) {
+        // The second AND_SAVEEXEC narrows an already complementary
+        // subset to empty. Its masked write cannot define v12.
+        ps.insert(ps.end()-3,{0xbe8a047e,0x7c2208ff,0x3e800000,0xbf88000a,
+                              0x7c0208ff,0x3f000000,0xbe8c246a,0x7e180304,0x8afe7e0c,
+                              mode==PackedCase::InnerNarrow ? 0x7e180304u : 0xbf800000u,
+                              0xbe8e246a,0x7e180304,0xbefe040c,0x7e08030c,0xbefe040a});
     }
     if (!vertex && (mode==PackedCase::DirectSave || mode==PackedCase::DirectSaveMissing)) {
         // AND_SAVEEXEC has no first-arm bypass. EXECZ skips only
@@ -273,6 +303,26 @@ inline std::vector<uint8_t> PackedVaryingShader(bool vertex,PackedCase mode)
                               run ? 0xbe820380u : 0xbe8203f2u,0x06081802,0xbefe040a});
         if (mode==PackedCase::SccEscaped) ps.insert(ps.end()-3,{0xbf850001,0x7e080280});
     }
+    if (!vertex && mode>=PackedCase::SelectWord32 && mode<=PackedCase::SelectLaneEscape) {
+        // CMPK_EQ of -1 against 0xffff differs for U32 and I32.
+        // Pick -1 from the old destination on opposite SCC edges.
+        // v13 = s3 & s4 is uniform only on the selected columns. Read
+        // it back into s4 before ADD wraps to zero. ADDC consumes its carry
+        // and yields zero. Choosing the wrong word adds 1.0 to red instead.
+        const bool word32=mode==PackedCase::SelectWord32;
+        ps.insert(ps.end()-3,{0x7e180304,0x7e1a0280,word32 ? 0xbe8a037eu : 0xbe8a047eu,
+                              0x7c2208ff,0x3e800000,0xbf88000a,0xbe8303c1,
+                              mode==PackedCase::SelectWordMissing ? 0xbf800000u :
+                                  word32 ? 0xb483ffffu : 0xb183ffffu,
+                              mode==PackedCase::SelectWordSave ? 0x850bf203u :
+                                  word32 ? 0x850303f2u : 0x8503f203u,
+                              0x7e1a0203,0xbe840303,
+                              mode==PackedCase::SelectLaneVarying ? 0x361a0804u : 0x361a1a04u,
+                              0x7e08050d,0x80048104,0x8203c104,0x06081803,
+                              word32 ? 0xbefe030au : 0xbefe040au});
+        if (mode==PackedCase::SelectWordEscape) ps.insert(ps.end()-3,{0x06080803});
+        if (mode==PackedCase::SelectLaneEscape) ps.insert(ps.end()-3,{0x7e08050d});
+    }
     if (!vertex && (mode==PackedCase::Remainder || mode==PackedCase::RemainderMissing)) {
         // Three disjoint red ranges share a single restore. Every
         // range must write v12 before it becomes a valid export input.
@@ -336,6 +386,7 @@ inline std::vector<uint8_t> PackedVaryingShader(bool vertex,PackedCase mode)
         io[0x1a0/4]=mode==PackedCase::BadClipMask ? 0x400003 : 0x400001;
     } else {
         r[5]=8u<<16;
+        if (mode==PackedCase::SelectWord32) r[5]|=32;
         const uint8_t entry[]{6,1,3,5,0,2,0,0x1a};
         std::memcpy(io+0x24/4,entry,sizeof(entry));
         io[0x124/4]=1; io[0x134/4]=2; io[0x13c/4]=15; io[0x148/4]=2;
@@ -448,11 +499,16 @@ inline bool CheckPackedVaryings(void* device,auto create,ID3D12RootSignature* ro
                    Case::SelectedSkip,Case::SelectedRun,
                    Case::SelectedMissing,Case::SelectedVarying,
                    Case::SccSkip,Case::SccRun,Case::SccMissing,Case::SccEscaped,
+                   Case::SelectWord32,Case::SelectWord64,Case::SelectWordMissing,
+                   Case::SelectWordSave,Case::SelectWordEscape,
+                   Case::SelectLaneVarying,Case::SelectLaneEscape,
                    Case::DiamondFirst,Case::DiamondSecond,Case::DiamondMissing,Case::DiamondNullMask,Case::DiamondColor,
                    Case::ScalarPair,Case::ScalarPairOdd,Case::ScalarPairMissing,
                    Case::InnerFirst,Case::InnerSecond,Case::InnerStale,Case::InnerCrossed,
                    Case::Remainder,Case::RemainderMissing,Case::DeepSelection,Case::DeepMissing,Case::DeepStale,
-                   Case::DirectSave,Case::DirectSaveMissing,Case::VoteSave,Case::VoteOutside}) {
+                   Case::DirectSave,Case::DirectSaveMissing,Case::VoteSave,Case::VoteOutside,
+                   Case::ScheduledBypass,Case::ScheduledWrong,Case::InnerNarrow,Case::InnerNarrowMissing,
+                   Case::VoteCmp,Case::VoteCmpOutside}) {
         const auto vs=PackedVaryingShader(true,mode), ps=PackedVaryingShader(false,mode);
         if (vs.empty() || ps.empty()) return false;
         const D3D12_SHADER_BYTECODE vertex{vs.data(),vs.size()}, pixel{ps.data(),ps.size()};
@@ -473,8 +529,10 @@ inline bool CheckPackedVaryings(void* device,auto create,ID3D12RootSignature* ro
                          mode==Case::CrossingTaken || mode==Case::CrossingFallthrough ||
                          mode==Case::SelectedSkip || mode==Case::SelectedRun || mode==Case::ScalarPair ||
                          mode==Case::SccSkip || mode==Case::SccRun ||
+                         mode==Case::SelectWord32 || mode==Case::SelectWord64 ||
                          mode==Case::InnerFirst || mode==Case::InnerSecond || mode==Case::Remainder ||
-                         mode==Case::DirectSave || mode==Case::VoteSave;
+                         mode==Case::DirectSave || mode==Case::VoteSave || mode==Case::ScheduledBypass ||
+                         mode==Case::InnerNarrow || mode==Case::VoteCmp;
         if (valid ? (FAILED(hr) || !pipeline || !(mode==Case::Coverage ?
                      CheckPackedCoverage(desktop.Get(),pipeline.Get(),root) :
                      CheckNativeColor(pipeline.Get(),root,mode==Case::Clipped || mode==Case::ProducerClipNegative ||

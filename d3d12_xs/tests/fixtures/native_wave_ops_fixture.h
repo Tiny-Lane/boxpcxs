@@ -7,6 +7,18 @@ namespace pc_compat::test_fixtures {
 template<class Reject, class CheckPair>
 bool CheckNativeHalfAlu(const Reject& reject, const CheckPair& checkPair, UINT canary)
 {
+    // Shuffle a half-precision source while preserving the destination's
+    // high bits. Lane zero reads lane one via DPP8 and 15 via ROW_MIRROR.
+    const auto shuffled=[](UINT op,UINT control) {
+        return TwoTableProgram({
+            0xf4200506,0xfa000000,0xbf8cc07f,0x4a0400ff,0x3c00,0x7e0202ff,0xcafe0000,
+            op,control,0x7da40080,0x7e000214,0xe0740000,0x80040000
+        },9,32,0,0,0,1,6,true);
+    };
+    if (!checkPair(shuffled(0x640202e9,0xde54c102),canary,0xcafe3c01u) ||
+        !checkPair(shuffled(0x640202fa,0xff094002),canary,0xcafe3c0fu) ||
+        !reject(shuffled(0x640202fa,0xff094006))) return false;
+
     // NUM_RECORDS comes from the visible UAV (one 16-byte element),
     // independently of the SRV (two elements). The adjacent control
     // word cannot be read as a length.
@@ -116,6 +128,31 @@ template<class Reject, class CheckPair>
 bool CheckNativeAluWidths(const Reject& reject, const CheckPair& checkPair, UINT canary)
 {
     if (!CheckNativeHalfAlu(reject,checkPair,canary)) return false;
+    // MUL writes a complete VCC_LO offset. BFM widths 32 and 35 wrap
+    // to 0 and 3, and the latter's shift wraps from 62 to 30. Neither
+    // operation may alter the SCC tested by the following CSELECT.
+    const auto masks=[](UINT lanes) {
+        return TwoTableProgram({
+            0xbf069406,0x936a8006,0xf4200506,0xd4000000,0xbf8cc07f,
+            0x921580a0,0x85168006,0xbe9703a3,0x9217be17,0x7da40080,
+            0x7e000214,0x4a000015,0x7e020216,0x4a020217,0xe0740000,0x80040000
+        },9,lanes,0,0,0,1,6,true);
+    };
+    if (!checkPair(masks(32),canary,0xc0000014u) || !reject(masks(31))) return false;
+
+    // SDWA compares the upper half of v2 with s6. The low half is -1
+    // signed and 65535 unsigned, so the LT predicates must disagree.
+    const auto compare16=[](UINT op) {
+        return TwoTableProgram({
+            0xf4200506,0xfa000000,0xbf8cc07f,0x7e0402ff,0x0014ffff,
+            0x7d540cf9,0x86059602,op,258u|(6u<<9),
+            0xd5010000,128u|(20u<<9)|(22u<<18),0xd5010001,128u|(6u<<9)|(24u<<18),
+            0xe0740000,0x80040000
+        });
+    };
+    if (!checkPair(compare16(0xd4890018),canary,20) ||
+        !checkPair(compare16(0xd4a90018),canary,0) ||
+        !reject(compare16(0xd4a94018))) return false;
     // MIN/MAX consume an aliased operand and publish a strict comparison.
     // Both source widths and CMPK signedness matter when the high bit is set.
     const auto scalar=[](UINT kind, UINT other, UINT compare) {

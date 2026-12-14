@@ -123,13 +123,23 @@ inline std::vector<uint8_t> AttachComputePriv(const std::vector<uint8_t>& progra
     if (program.size()<40) return {};
     const UINT end=static_cast<UINT>(program.size())+4;
     const UINT size=end+8+static_cast<UINT>(records.size());
-    UINT psv=0;
-    std::memcpy(&psv,program.data()+36,4);
-    const UINT header[]{0x43425844,0,0,0,0,1,size,3,44,psv+4,end};
+    // Preserve all prior chunks, including an optional SFI0.
+    UINT count=0;
+    std::memcpy(&count,program.data()+28,4);
+    if (count<2 || count>(program.size()-32)/4) return {};
+    const UINT start=32+4*count;
+    const UINT header[]{0x43425844,0,0,0,0,1,size,count+1};
     const UINT chunk[]{0x56495250,static_cast<UINT>(records.size())};
     std::vector<uint8_t> bytes(size);
     std::memcpy(bytes.data(),header,sizeof(header));
-    std::memcpy(bytes.data()+44,program.data()+40,program.size()-40);
+    for (UINT at=32;at<start;at+=4) {
+        UINT offset=0;
+        std::memcpy(&offset,program.data()+at,4);
+        offset+=4;
+        std::memcpy(bytes.data()+at,&offset,4);
+    }
+    std::memcpy(bytes.data()+start,&end,4);
+    std::memcpy(bytes.data()+start+4,program.data()+start,program.size()-start);
     std::memcpy(bytes.data()+end,chunk,sizeof(chunk));
     std::memcpy(bytes.data()+end+8,records.data(),records.size());
     return bytes;
@@ -625,6 +635,47 @@ inline std::vector<uint8_t> DirectFormattedStore(UINT index=0,UINT wait=0xbf8cc0
         0x7e000218,0x7e0202f2,0x7e040282,0x7e060283,0x7e0802ff,index,
         0xe0700008,0x80040200,0xe01c2000,0x80050004
     },9,1,0,0,5);
+}
+
+// One table pointer followed by one root DWORD. The direct variant
+// uses only the DWORD as a heap index, so the untouched t7 must still
+// match the creation root. The other variant writes to physical u6.
+inline std::vector<uint8_t> NativeSoleOutput(bool direct, uint8_t packed=0xc0,
+                                              bool store=true, bool feature=true)
+{
+    constexpr UINT code=356;
+    std::vector<UINT> words{0x7e000205,0x7e0202ff,direct ? 0x3f000000u : 0x3f400000u,0x7e040282,0x7e060283};
+    if (direct) words.insert(words.end(),{0xbe870380,0x8f148505,0xf4080503,0x28000000});
+    else words.insert(words.end(),{0xbe850380,0xf4080502,0xfa000000});
+    words.push_back(0xbf8cc07f);
+    if (store) words.insert(words.end(),{direct ? 0xe01c0000u : 0xe0740000u,0x80050000});
+    words.push_back(0xbf810000);
+    std::vector<UINT> raw((16+code)/4+words.size());
+    raw[0]=0x4d535346; raw[1]=0x101; raw[2]=code+UINT(words.size()*4);
+    auto* p=raw.data()+4;
+    p[0]=6;
+    for (UINT i=2;i<24;++i) p[i]=0xdeadbeef;
+    p[24]=112;
+    auto* r=p+28;
+    r[0]=code; r[2]=UINT(words.size()*4);
+    r[10]=256; r[12]=316; r[14]=direct ? 3u : 2u; r[15]=direct ? 1u : 2u;
+    r[20]=7; r[30]=(direct ? 7u : 6u)<<1; r[31]=r[32]=r[33]=1;
+    const UINT reg=direct ? 9u : 10u;
+    const UINT layout[]{3,0,1,direct ? 7u : 6u,4, 0,0,1,reg,0x105, 5,0,1,0,6,
+                         2,0,reg,0,0x10504, 0x303,0,6,16,0x404};
+    std::memcpy(p+64,layout,sizeof(layout));
+    std::memcpy(p+code/4,words.data(),words.size()*4);
+    const auto base=PackNativeShader(raw,5);
+    if (direct) {
+        const UINT psv[]{0x30565350,88,52,0,0,0,0,0,UINT32_MAX,5,0,0,1,1,1,0,
+                         1,24, 2,0,9,9,13,0};
+        const uint8_t priv[]{0xdc,0xe2,2,0,4,9,0,0, 0x1c,0,0x10,0,packed,0,0,0,0x85,4,0,0};
+        return AttachComputePriv(AttachNativeFeatures(base,psv,feature ? 0x02000000u : 0u),priv);
+    }
+    const UINT psv[]{0x30565350,112,52,0,0,0,0,0,UINT32_MAX,5,0,0,1,1,1,0,
+                     2,24, 2,0,10,10,13,0, 8,3,6,6,12,0};
+    const uint8_t priv[]{0xdc,0xe2,2,0,0,9,0,0, 0x1c,0,0,0x10,0,packed,0,0,5,5,0,0};
+    return AttachComputePriv(AttachComputePsv(base,psv),priv);
 }
 
 // The scratch-register literal looks like END, but is not executable.

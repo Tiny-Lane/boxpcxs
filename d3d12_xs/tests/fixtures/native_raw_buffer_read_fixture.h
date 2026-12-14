@@ -4,6 +4,38 @@
 
 namespace pc_compat::test_fixtures {
 
+// READFIRSTLANE broadcasts the two halves of the vector address to
+// s2:s3. Both the carry chain and the scalar wait must survive.
+inline std::vector<uint8_t> FirstLaneCodeTable(UINT high=0x01a81680, UINT wait=0xbf8cc07f)
+{
+    std::vector<UINT> words{
+        0xf4200606,0xfa000000,0xbf8cc07f,0xbe8a1f00,0x800aff0a,0,0x820b800b,
+        0x7e020218,0x36040281,0x34040483,
+        0xd70f6a02,0x00001502,0xd5286a03,high,
+        0x7e040502,0x7e060503,0xf4040601,0xfa000000,wait,
+        0x7e000218,0x7e020219,0xe0740000,0x80040000
+    };
+    words[5]=4u*(UINT(words.size())+3-4);
+    words.insert(words.end(),{0xbf810000,0xbf810000,4,0x12345678,0x89abcdef,0x31578423,0xfcba8213});
+    return TwoTableProgram(words);
+}
+
+// Lane eight is the last active index below nine. Its two DWORDs
+// exactly reach the end of the table, while allowing lane nine would
+// overrun it even though only lane eight stores the result.
+inline std::vector<uint8_t> PrefixCodeTable(UINT limit=9)
+{
+    std::vector<UINT> words{
+        0xf4200606,0xfa000000,0xbf8cc07f,0xbe8a1f00,0x800aff0a,0,0x820b800b,
+        0xd7650002,0x000100c1,0x7d280480u|limit,0x3006049f,
+        0xd6ff0002,0x00020482,0xd70f6a02,0x00001502,0x5006060b,
+        0xdc348000,0x027d0002,0xbf8c3f70,0x7da40088,0xe0740000,0x80040200
+    };
+    words[5]=4u*(UINT(words.size())+3-4);
+    words.insert(words.end(),{0xbf810000,0xbf810000,10,11,12,13,14,15,16,17,18,19,20});
+    return TwoTableProgram(words,9,32,0,0,0,1,6,true);
+}
+
 template<size_t N>
 inline std::vector<uint8_t> PackNativeBufferPair(const UINT (&words)[N], UINT stride, UINT type, UINT shape,
                                             bool rootSrv=false)

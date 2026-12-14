@@ -6769,6 +6769,41 @@ bool RunWideTableGpuReadback(TestRunState& s)
                        "direct typed UAV store, numeric class and adjacent element rejection")) return false;
         }
         std::puts("PASS: direct typed UAV store, live UINT/SINT/FLOAT rewrites and element bound");
+        const auto savedRoot=root;
+        const auto original=rootDesc.Desc_1_0;
+        D3D12_DESCRIPTOR_RANGE sole{D3D12_DESCRIPTOR_RANGE_TYPE_UAV,1,9,3,0};
+        D3D12_ROOT_PARAMETER params[]{multi[0],multi[2]};
+        params[0].DescriptorTable={1,&sole};
+        rootDesc.Desc_1_0={2,params,0,nullptr,D3D12_ROOT_SIGNATURE_FLAG_NONE};
+        const auto makeRoot=[&] {
+            return SUCCEEDED(s.api.serialize(&rootDesc,rootBlob.ReleaseAndGetAddressOf(),nullptr)) &&
+                   SUCCEEDED(titleDevice->CreateRootSignature(0,rootBlob->GetBufferPointer(),
+                       rootBlob->GetBufferSize(),IID_PPV_ARGS(root.ReleaseAndGetAddressOf())));
+        };
+        // Renaming a constant in isolation must still fail. The two
+        // independently renamed arguments retain identical physical slots.
+        sole.BaseShaderRegister=6;
+        if (!check(makeRoot() && rejectNative(NativeSoleOutput(false)),
+                   "isolated constant rename is insufficient")) return false;
+        sole.BaseShaderRegister=9;
+        titleDevice->CreateUnorderedAccessView(outBuffer.Get(),nullptr,&uav,slotHandle(kRewriteSlot));
+        if (!check(makeRoot() && rejectNative(NativeSoleOutput(false,0xe0)) &&
+                   checkPair(NativeSoleOutput(false),20,0x3f400000u),
+                   "renamed UAV and root word must agree with both physical records")) return false;
+        createSRV(titleDeviceVoid,pool.Get(),&inputDesc,slotHandle(kRewriteSlot));
+        sole={D3D12_DESCRIPTOR_RANGE_TYPE_SRV,1,7,3,0};
+        if (!check(makeRoot() && rejectNative(NativeSoleOutput(true,0xe0)),
+                   "direct output requires the resource heap flag")) return false;
+        rootDesc.Desc_1_0.Flags=D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED;
+        typed.Format=DXGI_FORMAT_R32G32_UINT;
+        titleDevice->CreateUnorderedAccessView(outBuffer.Get(),nullptr,&typed,slotHandle(20));
+        if (!check(makeRoot() && rejectNative(NativeSoleOutput(true,0xe0,true,false)) &&
+                   rejectNative(NativeSoleOutput(true,0xc0)) && rejectNative(NativeSoleOutput(true,0xe0,false)) &&
+                   checkPair(NativeSoleOutput(true,0xe0),20,0x3f000000u),
+                   "direct-only output requires SFI0, matching unused ordinal and actual store")) return false;
+        root=savedRoot;
+        rootDesc.Desc_1_0=original;
+        std::puts("PASS: physical UAV prefix and direct-only typed heap write without static UAV");
     }
     auto formatted=inputDesc;
     formatted.Buffer.StructureByteStride=0;
@@ -6811,6 +6846,11 @@ bool RunWideTableGpuReadback(TestRunState& s)
         return checkPair(shader,canaries[0]&1 ? 0x31578423u : 0x12345678u,
                                canaries[0]&1 ? 0xfcba8213u : 0x89abcdefu);
     };
+    if (!check(rejectNative(FirstLaneCodeTable(0x01a81681)) &&
+               rejectNative(FirstLaneCodeTable(0x01a81680,0xbf800000)) &&
+               rejectNative(PrefixCodeTable(10)) && checkTable(FirstLaneCodeTable()) &&
+               checkPair(PrefixCodeTable(),19,20),
+               "first-active code pointer, paired carry, scalar wait and exact prefix bound")) return false;
     if (!check(createStore(JoinedVectorTable(8))==DXGI_ERROR_UNSUPPORTED && !pso &&
                createStore(SelectedVectorTable(0x04860619))==DXGI_ERROR_UNSUPPORTED && !pso &&
                createStore(LoopVectorTable(8))==DXGI_ERROR_UNSUPPORTED && !pso &&
