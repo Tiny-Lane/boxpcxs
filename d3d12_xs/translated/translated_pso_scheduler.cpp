@@ -1764,6 +1764,7 @@ struct AsyncPsoCompiler::Impl {
                     // Genuine cache miss: transition seamlessly into Phase 2 Cold-Compile lane.
                     bool transitionCancelled = false;
                     bool transitionSpawnFailed = false;
+                    bool transitionAllocFailed = false;
                     bool coalescedToExisting = false;
                     bool wakeWorkers = false;
                     std::shared_ptr<Job> promotedRunningExisting;
@@ -1818,50 +1819,71 @@ struct AsyncPsoCompiler::Impl {
                                     } else if (job->urgentDemand || job->priority == PsoCompilePriority::High) {
                                         promotedRunningExisting = existing;
                                     }
-                                    existing->completions.emplace_back(CoalescedCompletion{this, job});
-                                    coalescedToExisting = true;
-                                    if (library) {
-                                        library->RecordInFlightCoalesced();
+                                    try {
+                                        existing->completions.emplace_back(CoalescedCompletion{this, job});
+                                    } catch (const std::bad_alloc&) {
+                                        // Follower is already erased from jobs and stays unregistered
+                                        // on existing (vector strong guarantee); finished lock-free below.
+                                        transitionAllocFailed = true;
+                                    }
+                                    if (!transitionAllocFailed) {
+                                        coalescedToExisting = true;
+                                        if (library) {
+                                            library->RecordInFlightCoalesced();
+                                        }
                                     }
                                 } else {
                                     // Rekey in place using node extraction so subsequent foreground
                                     // demands for resolvedColdKey coalesce and promote this job.
-                                    std::wstring newMapKey = resolvedColdKey;
-                                    auto node = jobs.extract(job->key);
-                                    job->key = std::move(resolvedColdKey);
-                                    if (node) {
-                                        node.key() = std::move(newMapKey);
-                                        jobs.insert(std::move(node));
-                                    } else {
-                                        jobs.emplace(job->key, job);
+                                    try {
+                                        std::wstring newMapKey = resolvedColdKey;
+                                        auto node = jobs.extract(job->key);
+                                        job->key = std::move(resolvedColdKey);
+                                        if (node) {
+                                            node.key() = std::move(newMapKey);
+                                            jobs.insert(std::move(node));
+                                        } else {
+                                            jobs.emplace(job->key, job);
+                                        }
+                                    } catch (const std::bad_alloc&) {
+                                        // Copy/registration failed before enqueue: job stays unqueued
+                                        // (under the old key, or absent after extract); finished below.
+                                        transitionAllocFailed = true;
                                     }
                                 }
                             }
-                            if (!coalescedToExisting) {
+                            if (!coalescedToExisting && !transitionAllocFailed) {
                                 const QueueId nextQ = TargetQueueIdForJobLocked(*job);
-                                EnqueueJobLocked(job, nextQ, /*toFront=*/job->urgentDemand);
-                                EnsureSaverStartedLocked();
                                 try {
-                                    EnsureWorkersForQueuedTargetLocked(nextQ);
-                                } catch (...) {
-                                    const bool highServedByScreen =
-                                        (nextQ == QueueId::ColdHighWait || nextQ == QueueId::ColdHigh) &&
-                                        spawnedScreenWorkers > 0u;
-                                    if (spawnedColdWorkers == 0u && !highServedByScreen) {
-                                        QueueForId(nextQ).erase(job->position);
-                                        job->queueId = QueueId::None;
-                                        transitionSpawnFailed = true;
+                                    EnqueueJobLocked(job, nextQ, /*toFront=*/job->urgentDemand);
+                                } catch (const std::bad_alloc&) {
+                                    // List push failed before queueId assignment: job stays unqueued.
+                                    transitionAllocFailed = true;
+                                }
+                                if (!transitionAllocFailed) {
+                                    EnsureSaverStartedLocked();
+                                    try {
+                                        EnsureWorkersForQueuedTargetLocked(nextQ);
+                                    } catch (...) {
+                                        const bool highServedByScreen =
+                                            (nextQ == QueueId::ColdHighWait || nextQ == QueueId::ColdHigh) &&
+                                            spawnedScreenWorkers > 0u;
+                                        if (spawnedColdWorkers == 0u && !highServedByScreen) {
+                                            QueueForId(nextQ).erase(job->position);
+                                            job->queueId = QueueId::None;
+                                            transitionSpawnFailed = true;
+                                        }
                                     }
                                 }
                             }
                         }
                     }
-                    if (wakeWorkers || (!transitionCancelled && !transitionSpawnFailed && !coalescedToExisting)) {
+                    if (wakeWorkers || (!transitionCancelled && !transitionSpawnFailed && !transitionAllocFailed && !coalescedToExisting)) {
                         workChanged.notify_all();
                     }
                     if (transitionCancelled) {
                         FinishJob(job, HRESULT_FROM_WIN32(ERROR_SHUTDOWN_IN_PROGRESS), nullptr, false, false);
-                    } else if (transitionSpawnFailed) {
+                    } else if (transitionAllocFailed || transitionSpawnFailed) {
                         FinishJob(job, E_OUTOFMEMORY, nullptr, false, false);
                     } else if (promotedRunningExisting) {
                         BoostJobWorkerIfRunning(*promotedRunningExisting, true);

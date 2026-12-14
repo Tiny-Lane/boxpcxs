@@ -26,18 +26,225 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <functional>
 #include <iterator>
+#include <malloc.h>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
 #include <vector>
+
+namespace pso_alloc_injection_detail {
+
+// Allocation-failure injection scoped to this test executable. The build
+// links translated_pso_scheduler.obj directly into this executable with
+// the static CRT (/MT), so the replacement allocation functions below are
+// the definitions resolved for the scheduler object. Injection is disabled
+// by default, is armed on one exact thread from inside a phase callback,
+// fails exactly one counted allocation on that thread, and restores the
+// disabled state before the bad_alloc exception unwinds.
+struct PsoAllocInjectionState {
+    std::atomic<uint64_t> failAtOrdinal{0ull};
+    std::atomic<uint64_t> ordinalSeen{0ull};
+    std::atomic<uint64_t> firedCount{0ull};
+    std::atomic<uint64_t> firedOrdinal{0ull};
+    std::atomic<uint64_t> firedSize{0ull};
+    std::atomic<DWORD> targetThreadId{0u};
+    std::atomic<DWORD> firedThreadId{0u};
+    std::atomic<bool> armed{false};
+};
+
+PsoAllocInjectionState g_psoAllocInjection{};
+
+void ArmPsoAllocFailureOnCurrentThread(uint64_t failAtOrdinal)
+{
+    auto& state = g_psoAllocInjection;
+    state.ordinalSeen.store(0ull, std::memory_order_release);
+    state.firedCount.store(0ull, std::memory_order_release);
+    state.firedOrdinal.store(0ull, std::memory_order_release);
+    state.firedSize.store(0ull, std::memory_order_release);
+    state.firedThreadId.store(0u, std::memory_order_release);
+    state.failAtOrdinal.store(failAtOrdinal, std::memory_order_release);
+    state.targetThreadId.store(::GetCurrentThreadId(), std::memory_order_release);
+    state.armed.store(true, std::memory_order_release);
+}
+
+void DisarmPsoAllocFailure() noexcept
+{
+    auto& state = g_psoAllocInjection;
+    state.armed.store(false, std::memory_order_release);
+    state.targetThreadId.store(0u, std::memory_order_release);
+    state.failAtOrdinal.store(0ull, std::memory_order_release);
+}
+
+struct ScopedPsoAllocInjectionRestore final {
+    ~ScopedPsoAllocInjectionRestore() noexcept { DisarmPsoAllocFailure(); }
+};
+
+bool IsArmed() noexcept { return g_psoAllocInjection.armed.load(std::memory_order_acquire); }
+uint64_t OrdinalSeen() noexcept { return g_psoAllocInjection.ordinalSeen.load(std::memory_order_acquire); }
+uint64_t FiredCount() noexcept { return g_psoAllocInjection.firedCount.load(std::memory_order_acquire); }
+uint64_t FiredOrdinal() noexcept { return g_psoAllocInjection.firedOrdinal.load(std::memory_order_acquire); }
+uint64_t FiredSize() noexcept { return g_psoAllocInjection.firedSize.load(std::memory_order_acquire); }
+DWORD TargetThreadId() noexcept { return g_psoAllocInjection.targetThreadId.load(std::memory_order_acquire); }
+DWORD FiredThreadId() noexcept { return g_psoAllocInjection.firedThreadId.load(std::memory_order_acquire); }
+
+// Counted path used by the scalar/array allocation functions and therefore
+// by std::allocator allocations in the scheduler (wstring storage, vector
+// storage, and list nodes). Aligned allocations bypass the ordinal counter
+// so an unrelated over-aligned allocation cannot consume the armed ordinal.
+void* AllocateCounted(std::size_t size)
+{
+    const std::size_t requested = size == 0u ? 1u : size;
+    auto& state = g_psoAllocInjection;
+    if (state.armed.load(std::memory_order_acquire) &&
+        state.targetThreadId.load(std::memory_order_acquire) == ::GetCurrentThreadId()) {
+        const uint64_t ordinal = state.ordinalSeen.fetch_add(1ull, std::memory_order_acq_rel) + 1ull;
+        const uint64_t failAt = state.failAtOrdinal.load(std::memory_order_acquire);
+        if (failAt != 0ull && ordinal == failAt) {
+            state.firedOrdinal.store(ordinal, std::memory_order_release);
+            state.firedSize.store(static_cast<uint64_t>(size), std::memory_order_release);
+            state.firedThreadId.store(::GetCurrentThreadId(), std::memory_order_release);
+            (void)state.firedCount.fetch_add(1ull, std::memory_order_acq_rel);
+            state.armed.store(false, std::memory_order_release);
+            throw std::bad_alloc{};
+        }
+    }
+    for (;;) {
+        if (void* ptr = std::malloc(requested)) {
+            return ptr;
+        }
+        const std::new_handler handler = std::get_new_handler();
+        if (!handler) {
+            throw std::bad_alloc{};
+        }
+        handler();
+    }
+}
+
+void* AllocateAlignedUncounted(std::size_t size, std::align_val_t alignment)
+{
+    const std::size_t requested = size == 0u ? 1u : size;
+    const std::size_t align = static_cast<std::size_t>(alignment);
+    for (;;) {
+        if (void* ptr = _aligned_malloc(requested, align)) {
+            return ptr;
+        }
+        const std::new_handler handler = std::get_new_handler();
+        if (!handler) {
+            throw std::bad_alloc{};
+        }
+        handler();
+    }
+}
+
+} // namespace pso_alloc_injection_detail
+
+void* operator new(std::size_t size)
+{
+    return pso_alloc_injection_detail::AllocateCounted(size);
+}
+
+void* operator new[](std::size_t size)
+{
+    return pso_alloc_injection_detail::AllocateCounted(size);
+}
+
+void* operator new(std::size_t size, const std::nothrow_t&) noexcept
+{
+    try {
+        return pso_alloc_injection_detail::AllocateCounted(size);
+    } catch (...) {
+        return nullptr;
+    }
+}
+
+void* operator new[](std::size_t size, const std::nothrow_t&) noexcept
+{
+    try {
+        return pso_alloc_injection_detail::AllocateCounted(size);
+    } catch (...) {
+        return nullptr;
+    }
+}
+
+void operator delete(void* ptr) noexcept
+{
+    std::free(ptr);
+}
+
+void operator delete[](void* ptr) noexcept
+{
+    std::free(ptr);
+}
+
+void operator delete(void* ptr, std::size_t) noexcept
+{
+    std::free(ptr);
+}
+
+void operator delete[](void* ptr, std::size_t) noexcept
+{
+    std::free(ptr);
+}
+
+#if defined(__cpp_aligned_new)
+void* operator new(std::size_t size, std::align_val_t alignment)
+{
+    return pso_alloc_injection_detail::AllocateAlignedUncounted(size, alignment);
+}
+
+void* operator new[](std::size_t size, std::align_val_t alignment)
+{
+    return pso_alloc_injection_detail::AllocateAlignedUncounted(size, alignment);
+}
+
+void* operator new(std::size_t size, std::align_val_t alignment, const std::nothrow_t&) noexcept
+{
+    try {
+        return pso_alloc_injection_detail::AllocateAlignedUncounted(size, alignment);
+    } catch (...) {
+        return nullptr;
+    }
+}
+
+void* operator new[](std::size_t size, std::align_val_t alignment, const std::nothrow_t&) noexcept
+{
+    try {
+        return pso_alloc_injection_detail::AllocateAlignedUncounted(size, alignment);
+    } catch (...) {
+        return nullptr;
+    }
+}
+
+void operator delete(void* ptr, std::align_val_t) noexcept
+{
+    _aligned_free(ptr);
+}
+
+void operator delete[](void* ptr, std::align_val_t) noexcept
+{
+    _aligned_free(ptr);
+}
+
+void operator delete(void* ptr, std::size_t, std::align_val_t) noexcept
+{
+    _aligned_free(ptr);
+}
+
+void operator delete[](void* ptr, std::size_t, std::align_val_t) noexcept
+{
+    _aligned_free(ptr);
+}
+#endif
 
 namespace {
 
@@ -3353,6 +3560,571 @@ bool CheckUrgentDemandCoalescingAndTelemetryParity(
     return true;
 }
 
+// Thread-scope proof for the allocation injection above: while armed on
+// this thread, allocations on another thread are neither counted nor
+// failed, and exactly one allocation on this thread is counted.
+bool CheckPsoAllocInjectionThreadScope()
+{
+    HANDLE readyEvent = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    HANDLE goEvent = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    HANDLE doneEvent = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!readyEvent || !goEvent || !doneEvent) {
+        if (readyEvent) {
+            ::CloseHandle(readyEvent);
+        }
+        if (goEvent) {
+            ::CloseHandle(goEvent);
+        }
+        if (doneEvent) {
+            ::CloseHandle(doneEvent);
+        }
+        return false;
+    }
+    std::atomic<DWORD> otherThreadId{0u};
+    std::atomic<int> otherAllocations{0};
+    std::atomic<bool> otherThrew{false};
+    std::thread otherThread([&]() {
+        otherThreadId.store(::GetCurrentThreadId(), std::memory_order_release);
+        ::SetEvent(readyEvent);
+        if (::WaitForSingleObject(goEvent, 5000u) != WAIT_OBJECT_0) {
+            return;
+        }
+        try {
+            for (int i = 0; i < 3; ++i) {
+                void* ptr = ::operator new(32u);
+                std::memset(ptr, i + 1, 32u);
+                ::operator delete(ptr);
+                otherAllocations.fetch_add(1, std::memory_order_acq_rel);
+            }
+        } catch (...) {
+            otherThrew.store(true, std::memory_order_release);
+        }
+        ::SetEvent(doneEvent);
+    });
+    const DWORD mainThreadId = ::GetCurrentThreadId();
+    bool ok = ::WaitForSingleObject(readyEvent, 5000u) == WAIT_OBJECT_0;
+    pso_alloc_injection_detail::ArmPsoAllocFailureOnCurrentThread(100ull);
+    const DWORD armedTarget = pso_alloc_injection_detail::TargetThreadId();
+    ::SetEvent(goEvent);
+    ok = ok && ::WaitForSingleObject(doneEvent, 5000u) == WAIT_OBJECT_0;
+    void* ptr = ::operator new(32u);
+    std::memset(ptr, 7, 32u);
+    ::operator delete(ptr);
+    const uint64_t seen = pso_alloc_injection_detail::OrdinalSeen();
+    const uint64_t fired = pso_alloc_injection_detail::FiredCount();
+    pso_alloc_injection_detail::DisarmPsoAllocFailure();
+    otherThread.join();
+    ::CloseHandle(readyEvent);
+    ::CloseHandle(goEvent);
+    ::CloseHandle(doneEvent);
+    return ok && !otherThrew.load(std::memory_order_acquire) &&
+           otherAllocations.load(std::memory_order_acquire) == 3 &&
+           seen == 1ull && fired == 0ull && armedTarget == mainThreadId &&
+           otherThreadId.load(std::memory_order_acquire) != 0u &&
+           otherThreadId.load(std::memory_order_acquire) != mainThreadId &&
+           !pso_alloc_injection_detail::IsArmed();
+}
+
+struct ColdTransferPubRecorder final {
+    std::mutex mutex;
+    std::condition_variable cv;
+    int count = 0;
+    HRESULT hr = S_FALSE;
+    bool hasPso = false;
+    bool disarmOnPublish = false;
+
+    void Record(HRESULT value, ComPtr<ID3D12PipelineState> built)
+    {
+        if (disarmOnPublish) {
+            pso_alloc_injection_detail::DisarmPsoAllocFailure();
+        }
+        {
+            const std::lock_guard lock(mutex);
+            hr = value;
+            hasPso = static_cast<bool>(built);
+            ++count;
+        }
+        cv.notify_all();
+    }
+    bool WaitForCount(int expected)
+    {
+        std::unique_lock lock(mutex);
+        return cv.wait_for(lock, std::chrono::seconds(5), [&] { return count >= expected; });
+    }
+    int CountSnapshot()
+    {
+        const std::lock_guard lock(mutex);
+        return count;
+    }
+    HRESULT HrSnapshot()
+    {
+        const std::lock_guard lock(mutex);
+        return hr;
+    }
+    bool HasPsoSnapshot()
+    {
+        const std::lock_guard lock(mutex);
+        return hasPso;
+    }
+};
+
+// Occupy both cold-compile workers with gated compiles, mirroring the
+// deterministic overlap gates in the coalescing cases above. The remaining
+// cache-load worker then runs the target job's Phase 1 -> Phase 2 transfer
+// while the canonical job (when present) stays queued in the cold lane.
+bool SubmitColdTransferGateBlock(AsyncPsoCompiler& compiler,
+                                 const ComPtr<ID3D12PipelineState>& realPso,
+                                 std::mutex& gateMutex,
+                                 std::condition_variable& gateCv,
+                                 int& started,
+                                 bool& release,
+                                 const wchar_t* prefix)
+{
+    for (int g = 0; g < 2; ++g) {
+        PsoBuildPhaseCallbacks ph{};
+        ph.tryLoad = [](TranslatedPipelineLibrary*, ComPtr<ID3D12PipelineState>&, bool&) -> HRESULT {
+            return S_FALSE;
+        };
+        ph.compileAndStore = [&gateMutex, &gateCv, &started, &release, realPso](
+                                 TranslatedPipelineLibrary*,
+                                 ComPtr<ID3D12PipelineState>& outPso) -> HRESULT {
+            {
+                const std::lock_guard lock(gateMutex);
+                ++started;
+            }
+            gateCv.notify_all();
+            std::unique_lock lock(gateMutex);
+            gateCv.wait_for(lock, std::chrono::seconds(5), [&] { return release; });
+            outPso = realPso;
+            return S_OK;
+        };
+        PsoBuildExecutionOptions opt{};
+        opt.priority = PsoCompilePriority::Normal;
+        if (FAILED(compiler.SubmitPhased(std::wstring(prefix) + std::to_wstring(g),
+                                         std::move(ph), opt))) {
+            return false;
+        }
+    }
+    std::unique_lock lock(gateMutex);
+    return gateCv.wait_for(lock, std::chrono::seconds(5), [&] { return started == 2; });
+}
+
+// Submit a synthetic-key job whose resolveColdKey returns canonKey. When
+// armOrdinal is nonzero, the resolver arms the allocation injection on the
+// worker thread after constructing its return value and before returning,
+// so the counted allocations are exactly the scheduler allocations that
+// follow the resolver in the Phase 1 -> Phase 2 transfer.
+bool SubmitResolvedColdTransferJob(AsyncPsoCompiler& compiler,
+                                   const std::wstring& submitKey,
+                                   const std::wstring& canonKey,
+                                   const ComPtr<ID3D12PipelineState>& realPso,
+                                   std::atomic<int>& compileCalls,
+                                   ColdTransferPubRecorder& recorder,
+                                   std::atomic<DWORD>* armedThreadId,
+                                   uint64_t armOrdinal)
+{
+    PsoBuildPhaseCallbacks ph{};
+    ph.tryLoad = [](TranslatedPipelineLibrary*, ComPtr<ID3D12PipelineState>&, bool&) -> HRESULT {
+        return S_FALSE;
+    };
+    ph.resolveColdKey = [canonKey, armedThreadId, armOrdinal]() -> std::wstring {
+        std::wstring resolved = canonKey;
+        if (armedThreadId != nullptr) {
+            armedThreadId->store(::GetCurrentThreadId(), std::memory_order_release);
+        }
+        if (armOrdinal != 0ull) {
+            pso_alloc_injection_detail::ArmPsoAllocFailureOnCurrentThread(armOrdinal);
+        }
+        return resolved;
+    };
+    ph.compileAndStore = [&compileCalls, &realPso](TranslatedPipelineLibrary*,
+                                                   ComPtr<ID3D12PipelineState>& outPso) -> HRESULT {
+        compileCalls.fetch_add(1, std::memory_order_acq_rel);
+        outPso = realPso;
+        return S_OK;
+    };
+    ph.publish = [&recorder](HRESULT hr, ComPtr<ID3D12PipelineState> built, bool, bool) {
+        recorder.Record(hr, std::move(built));
+    };
+    PsoBuildExecutionOptions opt{};
+    opt.priority = PsoCompilePriority::BackgroundPrewarm;
+    return SUCCEEDED(compiler.SubmitPhased(submitKey, std::move(ph), opt));
+}
+
+enum class ColdTransferAllocScenario {
+    Rekey,
+    Waiter,
+    Enqueue,
+};
+
+// Allocation failures inside the RunWorker Phase 1 -> Phase 2 cold transfer:
+// rekey wstring copy (ordinal 1, no canonical owner), waiter registration
+// vector growth (ordinal 1, canonical owner present), and cold-queue list
+// node allocation (ordinal 2 after a successful rekey copy). Each scenario
+// asserts one E_OUTOFMEMORY publish, no cold compile, normal shutdown, and a
+// successful same-key resubmission after the failure.
+bool CheckPsoColdTransferAllocFailure(ID3D12Device* device,
+                                      const std::vector<uint8_t>& csBytecode,
+                                      ColdTransferAllocScenario scenario)
+{
+    const pso_alloc_injection_detail::ScopedPsoAllocInjectionRestore injectionRestore;
+    if (!CheckPsoAllocInjectionThreadScope()) {
+        std::fprintf(stderr, "FAIL: PSO allocation injection thread scope violated\n");
+        return false;
+    }
+    D3D12_VERSIONED_ROOT_SIGNATURE_DESC emptyDesc{};
+    emptyDesc.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
+    ComPtr<ID3D12RootSignature> root;
+    std::shared_ptr<const std::vector<uint8_t>> blob;
+    if (FAILED(InternTranslatedRootSignature(device, emptyDesc, root, blob)) || !root) {
+        std::fprintf(stderr, "FAIL: cold-transfer alloc test root signature creation failed\n");
+        return false;
+    }
+    D3D12_COMPUTE_PIPELINE_STATE_DESC csDesc{};
+    csDesc.pRootSignature = root.Get();
+    csDesc.CS = {csBytecode.data(), csBytecode.size()};
+    ComPtr<ID3D12PipelineState> realPso;
+    if (FAILED(device->CreateComputePipelineState(&csDesc, IID_PPV_ARGS(realPso.GetAddressOf()))) ||
+        !realPso) {
+        std::fprintf(stderr, "FAIL: cold-transfer alloc test WARP PSO creation failed\n");
+        return false;
+    }
+
+    switch (scenario) {
+    case ColdTransferAllocScenario::Rekey: {
+        TempDirGuard tempDir;
+        auto lib = std::make_shared<TranslatedPipelineLibrary>(device, tempDir.path, 0u, 0u, false);
+        auto compiler = std::make_shared<AsyncPsoCompiler>(lib, 2u);
+        std::mutex gateMutex;
+        std::condition_variable gateCv;
+        int gateStarted = 0;
+        bool gateRelease = false;
+        auto releaseGates = [&]() {
+            {
+                const std::lock_guard lock(gateMutex);
+                gateRelease = true;
+            }
+            gateCv.notify_all();
+        };
+        auto failScenario = [&](const char* reason) -> bool {
+            std::fprintf(stderr, "FAIL: %s\n", reason);
+            releaseGates();
+            (void)compiler->Shutdown();
+            return false;
+        };
+        if (!SubmitColdTransferGateBlock(*compiler, realPso, gateMutex, gateCv, gateStarted,
+                                         gateRelease, L"C_alloc_rekey_gate_")) {
+            return failScenario("rekey alloc-failure gates did not start");
+        }
+        const std::wstring synthKey = std::wstring(kGraphicsPrewarmJobKeyPrefix) + L"alloc_rekey_synth";
+        const std::wstring canonKey = L"G_alloc_rekey_canonical_001_abc";
+        std::atomic<int> compileCalls{0};
+        std::atomic<DWORD> armedThreadId{0u};
+        ColdTransferPubRecorder targetPub;
+        targetPub.disarmOnPublish = true;
+        if (!SubmitResolvedColdTransferJob(*compiler, synthKey, canonKey, realPso, compileCalls,
+                                           targetPub, &armedThreadId, 1ull)) {
+            return failScenario("rekey alloc-failure target submit failed");
+        }
+        if (!targetPub.WaitForCount(1)) {
+            return failScenario("rekey alloc-failure publish timed out");
+        }
+        // The 31-character canonical keys make the MSVC string allocation
+        // size equal (length + 1) characters under both exact and masked
+        // capacity growth, which keeps this size expectation stable.
+        const uint64_t expectedKeyBytes =
+            static_cast<uint64_t>((canonKey.size() + 1u) * sizeof(wchar_t));
+        const bool targetOk = targetPub.CountSnapshot() == 1 &&
+            targetPub.HrSnapshot() == E_OUTOFMEMORY && !targetPub.HasPsoSnapshot() &&
+            compileCalls.load(std::memory_order_acquire) == 0 &&
+            pso_alloc_injection_detail::FiredCount() == 1ull &&
+            pso_alloc_injection_detail::FiredOrdinal() == 1ull &&
+            pso_alloc_injection_detail::FiredSize() == expectedKeyBytes &&
+            pso_alloc_injection_detail::FiredThreadId() == armedThreadId.load(std::memory_order_acquire) &&
+            armedThreadId.load(std::memory_order_acquire) != 0u &&
+            armedThreadId.load(std::memory_order_acquire) != ::GetCurrentThreadId() &&
+            !pso_alloc_injection_detail::IsArmed();
+        if (!targetOk) {
+            std::fprintf(stderr,
+                "FAIL: rekey alloc-failure target violated (count=%d hr=0x%08lX hasPso=%u compiles=%d fired=%llu ordinal=%llu size=%llu expected=%llu armedTid=%lu firedTid=%lu)\n",
+                targetPub.CountSnapshot(), static_cast<unsigned long>(targetPub.HrSnapshot()),
+                targetPub.HasPsoSnapshot() ? 1u : 0u, compileCalls.load(std::memory_order_acquire),
+                static_cast<unsigned long long>(pso_alloc_injection_detail::FiredCount()),
+                static_cast<unsigned long long>(pso_alloc_injection_detail::FiredOrdinal()),
+                static_cast<unsigned long long>(pso_alloc_injection_detail::FiredSize()),
+                static_cast<unsigned long long>(expectedKeyBytes),
+                static_cast<unsigned long>(armedThreadId.load(std::memory_order_acquire)),
+                static_cast<unsigned long>(pso_alloc_injection_detail::FiredThreadId()));
+            releaseGates();
+            (void)compiler->Shutdown();
+            return false;
+        }
+        releaseGates();
+        ColdTransferPubRecorder retryPub;
+        if (!SubmitResolvedColdTransferJob(*compiler, synthKey, canonKey, realPso, compileCalls,
+                                           retryPub, nullptr, 0ull)) {
+            return failScenario("rekey alloc-failure resubmit submit failed");
+        }
+        if (!retryPub.WaitForCount(1)) {
+            return failScenario("rekey alloc-failure resubmit publish timed out");
+        }
+        if (!(retryPub.CountSnapshot() == 1 && retryPub.HrSnapshot() == S_OK &&
+              retryPub.HasPsoSnapshot() && compileCalls.load(std::memory_order_acquire) == 1 &&
+              pso_alloc_injection_detail::FiredCount() == 1ull &&
+              !pso_alloc_injection_detail::IsArmed())) {
+            std::fprintf(stderr, "FAIL: rekey alloc-failure resubmit violated\n");
+            (void)compiler->Shutdown();
+            return false;
+        }
+        if (FAILED(compiler->Shutdown())) {
+            std::fprintf(stderr, "FAIL: rekey alloc-failure compiler Shutdown failed\n");
+            return false;
+        }
+        break;
+    }
+    case ColdTransferAllocScenario::Waiter: {
+        TempDirGuard tempDir;
+        auto lib = std::make_shared<TranslatedPipelineLibrary>(device, tempDir.path, 0u, 0u, false);
+        auto compiler = std::make_shared<AsyncPsoCompiler>(lib, 2u);
+        std::mutex gateMutex;
+        std::condition_variable gateCv;
+        int gateStarted = 0;
+        bool gateRelease = false;
+        auto releaseGates = [&]() {
+            {
+                const std::lock_guard lock(gateMutex);
+                gateRelease = true;
+            }
+            gateCv.notify_all();
+        };
+        auto failScenario = [&](const char* reason) -> bool {
+            std::fprintf(stderr, "FAIL: %s\n", reason);
+            releaseGates();
+            (void)compiler->Shutdown();
+            return false;
+        };
+        if (!SubmitColdTransferGateBlock(*compiler, realPso, gateMutex, gateCv, gateStarted,
+                                         gateRelease, L"C_alloc_waiter_gate_")) {
+            return failScenario("waiter alloc-failure gates did not start");
+        }
+        const std::wstring synthKey = std::wstring(kGraphicsPrewarmJobKeyPrefix) + L"alloc_waiter_synth";
+        const std::wstring canonKey = L"G_alloc_waiter_canonical_001";
+        std::atomic<int> compileCalls{0};
+        std::atomic<bool> canonicalTryLoadRan{false};
+        ColdTransferPubRecorder canonicalPub;
+        {
+            PsoBuildPhaseCallbacks ph{};
+            ph.tryLoad = [&canonicalTryLoadRan](TranslatedPipelineLibrary*,
+                                                ComPtr<ID3D12PipelineState>&, bool&) -> HRESULT {
+                canonicalTryLoadRan.store(true, std::memory_order_release);
+                return S_FALSE;
+            };
+            ph.compileAndStore = [&compileCalls, &realPso](TranslatedPipelineLibrary*,
+                                                           ComPtr<ID3D12PipelineState>& outPso) -> HRESULT {
+                compileCalls.fetch_add(1, std::memory_order_acq_rel);
+                outPso = realPso;
+                return S_OK;
+            };
+            ph.publish = [&canonicalPub](HRESULT hr, ComPtr<ID3D12PipelineState> built, bool, bool) {
+                canonicalPub.Record(hr, std::move(built));
+            };
+            PsoBuildExecutionOptions opt{};
+            opt.priority = PsoCompilePriority::Normal;
+            if (FAILED(compiler->SubmitPhased(canonKey, std::move(ph), opt))) {
+                return failScenario("waiter alloc-failure canonical submit failed");
+            }
+        }
+        const auto canonWaitBegin = std::chrono::steady_clock::now();
+        while (!canonicalTryLoadRan.load(std::memory_order_acquire) ||
+               compiler->WorkerPoolTelemetry().coldQueueDepth < 1u) {
+            if (std::chrono::steady_clock::now() - canonWaitBegin > std::chrono::seconds(5)) {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        if (!canonicalTryLoadRan.load(std::memory_order_acquire) ||
+            compiler->WorkerPoolTelemetry().coldQueueDepth < 1u) {
+            return failScenario("waiter alloc-failure canonical did not reach the cold queue");
+        }
+        const uint64_t coalescedBefore = lib->Telemetry().inFlightCoalescedCount;
+        std::atomic<DWORD> armedThreadId{0u};
+        ColdTransferPubRecorder targetPub;
+        targetPub.disarmOnPublish = true;
+        if (!SubmitResolvedColdTransferJob(*compiler, synthKey, canonKey, realPso, compileCalls,
+                                           targetPub, &armedThreadId, 1ull)) {
+            return failScenario("waiter alloc-failure follower submit failed");
+        }
+        if (!targetPub.WaitForCount(1)) {
+            return failScenario("waiter alloc-failure publish timed out");
+        }
+        const uint64_t coalescedAfter = lib->Telemetry().inFlightCoalescedCount;
+        using CompletionFn = std::function<void(HRESULT, ComPtr<ID3D12PipelineState>, bool, bool)>;
+        const uint64_t completionBytes = static_cast<uint64_t>(sizeof(CompletionFn));
+        const bool targetOk = targetPub.CountSnapshot() == 1 &&
+            targetPub.HrSnapshot() == E_OUTOFMEMORY && !targetPub.HasPsoSnapshot() &&
+            compileCalls.load(std::memory_order_acquire) == 0 &&
+            canonicalPub.CountSnapshot() == 0 &&
+            coalescedAfter == coalescedBefore &&
+            pso_alloc_injection_detail::FiredCount() == 1ull &&
+            pso_alloc_injection_detail::FiredOrdinal() == 1ull &&
+            pso_alloc_injection_detail::FiredSize() >= 2ull * completionBytes &&
+            pso_alloc_injection_detail::FiredSize() % completionBytes == 0ull &&
+            pso_alloc_injection_detail::FiredThreadId() == armedThreadId.load(std::memory_order_acquire) &&
+            armedThreadId.load(std::memory_order_acquire) != 0u &&
+            armedThreadId.load(std::memory_order_acquire) != ::GetCurrentThreadId() &&
+            !pso_alloc_injection_detail::IsArmed();
+        if (!targetOk) {
+            std::fprintf(stderr,
+                "FAIL: waiter alloc-failure target violated (count=%d hr=0x%08lX hasPso=%u compiles=%d canonPub=%d coal=%llu->%llu fired=%llu ordinal=%llu size=%llu completion=%llu armedTid=%lu firedTid=%lu)\n",
+                targetPub.CountSnapshot(), static_cast<unsigned long>(targetPub.HrSnapshot()),
+                targetPub.HasPsoSnapshot() ? 1u : 0u, compileCalls.load(std::memory_order_acquire),
+                canonicalPub.CountSnapshot(),
+                static_cast<unsigned long long>(coalescedBefore),
+                static_cast<unsigned long long>(coalescedAfter),
+                static_cast<unsigned long long>(pso_alloc_injection_detail::FiredCount()),
+                static_cast<unsigned long long>(pso_alloc_injection_detail::FiredOrdinal()),
+                static_cast<unsigned long long>(pso_alloc_injection_detail::FiredSize()),
+                static_cast<unsigned long long>(completionBytes),
+                static_cast<unsigned long>(armedThreadId.load(std::memory_order_acquire)),
+                static_cast<unsigned long>(pso_alloc_injection_detail::FiredThreadId()));
+            releaseGates();
+            (void)compiler->Shutdown();
+            return false;
+        }
+        releaseGates();
+        if (!canonicalPub.WaitForCount(1)) {
+            return failScenario("waiter alloc-failure canonical publish timed out");
+        }
+        if (!(canonicalPub.CountSnapshot() == 1 && canonicalPub.HrSnapshot() == S_OK &&
+              canonicalPub.HasPsoSnapshot() &&
+              compileCalls.load(std::memory_order_acquire) == 1)) {
+            std::fprintf(stderr, "FAIL: waiter alloc-failure canonical outcome violated\n");
+            (void)compiler->Shutdown();
+            return false;
+        }
+        ColdTransferPubRecorder retryPub;
+        if (!SubmitResolvedColdTransferJob(*compiler, synthKey, canonKey, realPso, compileCalls,
+                                           retryPub, nullptr, 0ull)) {
+            return failScenario("waiter alloc-failure resubmit submit failed");
+        }
+        if (!retryPub.WaitForCount(1)) {
+            return failScenario("waiter alloc-failure resubmit publish timed out");
+        }
+        if (!(retryPub.CountSnapshot() == 1 && retryPub.HrSnapshot() == S_OK &&
+              retryPub.HasPsoSnapshot() && compileCalls.load(std::memory_order_acquire) == 2 &&
+              targetPub.CountSnapshot() == 1 &&
+              pso_alloc_injection_detail::FiredCount() == 1ull &&
+              !pso_alloc_injection_detail::IsArmed())) {
+            std::fprintf(stderr, "FAIL: waiter alloc-failure resubmit violated\n");
+            (void)compiler->Shutdown();
+            return false;
+        }
+        if (FAILED(compiler->Shutdown())) {
+            std::fprintf(stderr, "FAIL: waiter alloc-failure compiler Shutdown failed\n");
+            return false;
+        }
+        break;
+    }
+    case ColdTransferAllocScenario::Enqueue: {
+        TempDirGuard tempDir;
+        auto lib = std::make_shared<TranslatedPipelineLibrary>(device, tempDir.path, 0u, 0u, false);
+        auto compiler = std::make_shared<AsyncPsoCompiler>(lib, 2u);
+        std::mutex gateMutex;
+        std::condition_variable gateCv;
+        int gateStarted = 0;
+        bool gateRelease = false;
+        auto releaseGates = [&]() {
+            {
+                const std::lock_guard lock(gateMutex);
+                gateRelease = true;
+            }
+            gateCv.notify_all();
+        };
+        auto failScenario = [&](const char* reason) -> bool {
+            std::fprintf(stderr, "FAIL: %s\n", reason);
+            releaseGates();
+            (void)compiler->Shutdown();
+            return false;
+        };
+        if (!SubmitColdTransferGateBlock(*compiler, realPso, gateMutex, gateCv, gateStarted,
+                                         gateRelease, L"C_alloc_enqueue_gate_")) {
+            return failScenario("enqueue alloc-failure gates did not start");
+        }
+        const std::wstring synthKey = std::wstring(kGraphicsPrewarmJobKeyPrefix) + L"alloc_enqueue_synth";
+        const std::wstring canonKey = L"G_alloc_enqueue_canonical_01_ab";
+        std::atomic<int> compileCalls{0};
+        std::atomic<DWORD> armedThreadId{0u};
+        ColdTransferPubRecorder targetPub;
+        targetPub.disarmOnPublish = true;
+        if (!SubmitResolvedColdTransferJob(*compiler, synthKey, canonKey, realPso, compileCalls,
+                                           targetPub, &armedThreadId, 2ull)) {
+            return failScenario("enqueue alloc-failure target submit failed");
+        }
+        if (!targetPub.WaitForCount(1)) {
+            return failScenario("enqueue alloc-failure publish timed out");
+        }
+        // The 31-character canonical keys make the MSVC string allocation
+        // size equal (length + 1) characters under both exact and masked
+        // capacity growth, which keeps this size expectation stable.
+        const uint64_t expectedKeyBytes =
+            static_cast<uint64_t>((canonKey.size() + 1u) * sizeof(wchar_t));
+        const uint64_t expectedNodeBytes = static_cast<uint64_t>(4u * sizeof(void*));
+        const bool targetOk = targetPub.CountSnapshot() == 1 &&
+            targetPub.HrSnapshot() == E_OUTOFMEMORY && !targetPub.HasPsoSnapshot() &&
+            compileCalls.load(std::memory_order_acquire) == 0 &&
+            compiler->WorkerPoolTelemetry().coldQueueDepth == 0u &&
+            pso_alloc_injection_detail::FiredCount() == 1ull &&
+            pso_alloc_injection_detail::FiredOrdinal() == 2ull &&
+            pso_alloc_injection_detail::FiredSize() == expectedNodeBytes &&
+            pso_alloc_injection_detail::FiredSize() != expectedKeyBytes &&
+            pso_alloc_injection_detail::FiredThreadId() == armedThreadId.load(std::memory_order_acquire) &&
+            armedThreadId.load(std::memory_order_acquire) != 0u &&
+            armedThreadId.load(std::memory_order_acquire) != ::GetCurrentThreadId() &&
+            !pso_alloc_injection_detail::IsArmed();
+        if (!targetOk) {
+            std::fprintf(stderr,
+                "FAIL: enqueue alloc-failure target violated (count=%d hr=0x%08lX hasPso=%u compiles=%d coldDepth=%lu fired=%llu ordinal=%llu size=%llu node=%llu key=%llu armedTid=%lu firedTid=%lu)\n",
+                targetPub.CountSnapshot(), static_cast<unsigned long>(targetPub.HrSnapshot()),
+                targetPub.HasPsoSnapshot() ? 1u : 0u, compileCalls.load(std::memory_order_acquire),
+                static_cast<unsigned long>(compiler->WorkerPoolTelemetry().coldQueueDepth),
+                static_cast<unsigned long long>(pso_alloc_injection_detail::FiredCount()),
+                static_cast<unsigned long long>(pso_alloc_injection_detail::FiredOrdinal()),
+                static_cast<unsigned long long>(pso_alloc_injection_detail::FiredSize()),
+                static_cast<unsigned long long>(expectedNodeBytes),
+                static_cast<unsigned long long>(expectedKeyBytes),
+                static_cast<unsigned long>(armedThreadId.load(std::memory_order_acquire)),
+                static_cast<unsigned long>(pso_alloc_injection_detail::FiredThreadId()));
+            releaseGates();
+            (void)compiler->Shutdown();
+            return false;
+        }
+        releaseGates();
+        ColdTransferPubRecorder retryPub;
+        if (!SubmitResolvedColdTransferJob(*compiler, synthKey, canonKey, realPso, compileCalls,
+                                           retryPub, nullptr, 0ull)) {
+            return failScenario("enqueue alloc-failure resubmit submit failed");
+        }
+        if (!retryPub.WaitForCount(1)) {
+            return failScenario("enqueue alloc-failure resubmit publish timed out");
+        }
+        if (!(retryPub.CountSnapshot() == 1 && retryPub.HrSnapshot() == S_OK &&
+              retryPub.HasPsoSnapshot() && compileCalls.load(std::memory_order_acquire) == 1 &&
+              pso_alloc_injection_detail::FiredCount() == 1ull &&
+              !pso_alloc_injection_detail::IsArmed())) {
+            std::fprintf(stderr, "FAIL: enqueue alloc-failure resubmit violated\n");
+            (void)compiler->Shutdown();
+            return false;
+        }
+        if (FAILED(compiler->Shutdown())) {
+            std::fprintf(stderr, "FAIL: enqueue alloc-failure compiler Shutdown failed\n");
+            return false;
+        }
+        break;
+    }
+    }
+    return !pso_alloc_injection_detail::IsArmed();
+}
+
 class FailInjectingDevice1 final : public ID3D12Device1 {
 public:
     explicit FailInjectingDevice1(ComPtr<ID3D12Device1> inner) noexcept
@@ -4784,6 +5556,30 @@ int main(int argc, char** argv)
              if (!ensureCs()) return tr::CaseResult::Blocked("could not compile minimal cs_5_0 shader");
              return wrap(CheckUrgentDemandCoalescingAndTelemetryParity(device.Get(), csBytecode),
                          "urgent demand coalescing and telemetry parity failed");
+         }},
+        {"pso_cold_transfer_rekey_alloc_failure", "gpu", nullptr, tr::kDepGpu, true, true, false,
+         "Cold-transfer rekey allocation failure publishes E_OUTOFMEMORY once and resubmission succeeds",
+         [&](const tr::CaseContext&) {
+             if (!ensureCs()) return tr::CaseResult::Blocked("could not compile minimal cs_5_0 shader");
+             return wrap(CheckPsoColdTransferAllocFailure(device.Get(), csBytecode,
+                                                           ColdTransferAllocScenario::Rekey),
+                         "cold-transfer rekey allocation failure handling failed");
+         }},
+        {"pso_cold_transfer_waiter_alloc_failure", "gpu", nullptr, tr::kDepGpu, true, true, false,
+         "Cold-transfer waiter registration allocation failure publishes E_OUTOFMEMORY once and canonical owner succeeds",
+         [&](const tr::CaseContext&) {
+             if (!ensureCs()) return tr::CaseResult::Blocked("could not compile minimal cs_5_0 shader");
+             return wrap(CheckPsoColdTransferAllocFailure(device.Get(), csBytecode,
+                                                           ColdTransferAllocScenario::Waiter),
+                         "cold-transfer waiter allocation failure handling failed");
+         }},
+        {"pso_cold_transfer_enqueue_alloc_failure", "gpu", nullptr, tr::kDepGpu, true, true, false,
+         "Cold-transfer enqueue allocation failure publishes E_OUTOFMEMORY once and resubmission succeeds",
+         [&](const tr::CaseContext&) {
+             if (!ensureCs()) return tr::CaseResult::Blocked("could not compile minimal cs_5_0 shader");
+             return wrap(CheckPsoColdTransferAllocFailure(device.Get(), csBytecode,
+                                                           ColdTransferAllocScenario::Enqueue),
+                         "cold-transfer enqueue allocation failure handling failed");
          }},
         {"dormant_reopen_failure_injection_and_fallback", "gpu", nullptr, tr::kDepGpu, true, true, false,
          "Dormant pipeline library reopen failure injection and cold fallback",
