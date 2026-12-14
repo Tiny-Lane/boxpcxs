@@ -3,6 +3,15 @@
 namespace pc_compat::compute_detail::rdna {
 
 namespace {
+// VOP3 and SDWA encode these fields at different offsets. Both scale
+// the floating-point result before clamping it to the unit interval.
+std::string FloatOutput(std::string value, UINT scale, bool clamp)
+{
+    if (scale) value="("+value+")*"+(scale==1 ? "2.0" : scale==2 ? "4.0" : "0.5");
+    if (clamp) value="saturate("+value+")";
+    return "asuint("+value+")";
+}
+
 // SDWA selects a subword before the instruction interprets signedness.
 // Keep all shifts in range, including the whole-DWORD selection.
 std::string SelectedWord(std::string input, UINT selector)
@@ -509,11 +518,13 @@ bool Emitter::Vector(UINT op)
         // SDWA selects a byte or halfword before the integer-to-float
         // conversion. Source extension and conversion signedness differ.
         const UINT extra=Next(), select=(extra>>16)&7;
-        if ((extra&~0xf00ffu)!=0x600 || select>=6) return false;
+        // Require a full destination and a byte or halfword source.
+        // Bits 15:14 are OMOD and bit 13 is CLAMP, not DST_UNUSED.
+        if ((extra&~0xfe0ffu)!=0x600 || select>=6) return false;
         const auto word=SelectedWord(Read(256+(extra&255),0),extra>>16);
         const auto number=kind>=0x191 ? "(("+word+">>"+Bits((kind-0x191)*8)+")&255u)" :
                           kind==0x185 ? "asint("+word+")" : word;
-        Put(dst,"asuint(float("+number+"))");
+        Put(dst,FloatOutput("float("+number+")",(extra>>14)&3,(extra&0x2000)!=0));
         return valid;
     }
     if (unary && a==249 && (kind==0x187 || kind==0x188)) {
@@ -731,8 +742,10 @@ bool Emitter::Vector(UINT op)
         return valid;
     }
     const auto uniform = [&](UINT reg) { return reg<256 || state.uniform[reg-256]; };
-    const bool uniformInputs = !masked && uniform(a) &&
-        (single || uniform(extended ? b : 256+((op>>9)&255))) &&
+    // SDWA's selector word can change both register banks. Prove
+    // uniformity on the resolved operands before a destination aliases one.
+    const bool uniformInputs = !masked && uniform(source0) &&
+        (single || uniform(source1)) &&
         (kind!=0x140 && kind!=0x141 && (kind<0x144 || kind>0x147) &&
          kind!=0x14b && kind!=0x151 && kind!=0x154 && kind!=0x157 || uniform(c)) &&
         (kind!=0x11f && kind!=0x12b || state.uniform[dst]);
@@ -924,6 +937,7 @@ bool Emitter::Vector(UINT op)
         }
         Put(dst,expr,true);
         if (codeFacts) codeFacts->v[dst].bits=bits;
+        if (uniformInputs) state.uniform.set(dst);
         return valid;
     }
     case 0x11f:
@@ -1011,9 +1025,7 @@ bool Emitter::Vector(UINT op)
     case 0x1b6: expr="cos(6.283185307179586f*"+x+")"; break;
     default: return false;
     }
-    if (scale) expr="("+expr+")*"+(scale==1 ? "2.0" : scale==2 ? "4.0" : "0.5");
-    if (clamp) expr="saturate("+expr+")";
-    Put(dst,"asuint("+expr+")");
+    Put(dst,FloatOutput(std::move(expr),scale,clamp));
     if (uniformInputs) state.uniform.set(dst);
     return valid;
 }

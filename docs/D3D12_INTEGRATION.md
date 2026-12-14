@@ -523,10 +523,24 @@ requires bounded output counts, vertex positions and triangle indices.
 Dynamic mesh allocation, unsupported resource shapes, native amplification
 programs and unhandled instructions still reject the native translation.
 
+Vertex and pixel programs can read the first active lane when the source
+VGPR is provably uniform. SDWA integer-to-float conversion selects and
+extends the component, then scales the result before applying saturation.
+[Pixel control flow](../d3d12_xs/translated/native_graphics_wave.h)
+uses a scalar VCC test only when the comparison and mask operations
+prove that all active lanes agree. Forward branches intersect incoming
+definitions. Nested loop headers retain only uniform values that stay
+uniform on the back edge. A changed assumption requires another lowering
+pass. An EXECZ arm can load an image under its lane mask, but a descriptor
+defined only inside the arm cannot be used after the join.
+
 The graphics proxy retains a binding plan for shaders compiled against
 the original root. PSO creation matches stage visibility, register, space, type and table
 ordinal against the root catalog. Draw recording checks live table leases,
-all required constant words and the selected sampler. A pixel shader can
+all required constant words and the selected sampler. Structured SRVs
+retain their DWORD-aligned guest stride. Recording requires a RAW view
+with a 16-byte aligned base, a matching stride and a whole number of
+elements. An unaligned origin needs an exact aligned shadow. A pixel shader can
 index the sampler heap with a root word scaled by the descriptor size
 (16 bytes) when SFI0 declares the heap. The host uses implicit pixel
 derivatives for ordinary samples. Indirect commands that change root
@@ -537,8 +551,11 @@ colors and an interpolated 8×8 gradient on the GPU. These checks unwrap
 the graphics proxy. The dynamic sampler case submits Draw and ExecuteIndirect
 through the Scarlett command list and queue against the same PSO, then
 checks 32 clamp and 32 wrap pixels. It rejects missing constant words
-and unwritten samplers. A second guest case verifies the 8×8 gradient
-without a descriptor heap. The suite also checks invalid export offsets,
+and unwritten samplers. The same draws check nested wave32 and wave64
+loops, a bypassed load and a selected texel. The guest gradient runs
+both without a descriptor heap and with indexed structured positions.
+An incompatible stride must fail even when the RAW byte range is identical.
+The suite also checks invalid export offsets,
 sparse rows, interleaved P1/P2 pairs, duplicate exports and mismatched
 signature rows. Title submission is checked separately.
 

@@ -388,9 +388,17 @@ bool binding_detail::MatchesNativeViews(
                 if (!compatible || !desc.Buffer.NumElements || desc.Buffer.StructureByteStride ||
                     desc.Buffer.Flags!=D3D12_BUFFER_SRV_FLAG_NONE ||
                     desc.Shader4ComponentMapping!=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING) return false;
-            } else if (resolved.view.encodedStride!=view.stride ||
-                       desc.Format!=DXGI_FORMAT_R32_TYPELESS ||
-                       !(desc.Buffer.Flags&D3D12_BUFFER_SRV_FLAG_RAW)) return false;
+            } else {
+                // FirstElement is measured in DWORDs after conversion,
+                // independently of the guest's structure stride. Only
+                // an aligned RAW publication (or its exact shadow) can
+                // back a ByteAddressBuffer. Reject a structured fallback.
+                if (!view.stride || resolved.view.encodedStride!=view.stride ||
+                    desc.Format!=DXGI_FORMAT_R32_TYPELESS || desc.Buffer.StructureByteStride ||
+                    desc.Buffer.Flags!=D3D12_BUFFER_SRV_FLAG_RAW || (desc.Buffer.FirstElement&3) ||
+                    !desc.Buffer.NumElements || (UINT64{desc.Buffer.NumElements}*4)%view.stride)
+                    return false;
+            }
             if (lease) {
                 const auto& summary = lease->ResourceAccessSummary();
                 if (!summary || std::none_of(summary->bufferEntries.begin(), summary->bufferEntries.end(),

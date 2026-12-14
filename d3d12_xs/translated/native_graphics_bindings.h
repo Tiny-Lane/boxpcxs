@@ -80,12 +80,11 @@ inline bool GraphicsBindings(compute_detail::rdna::Emitter& emitter, Bytes psv, 
                 view.kind=Kind::Constants;
                 storage="ConstantBuffer<Constants> ";
             } else if (type==0x300 && words==4 && ((step==1 && kind==4 && shape==11) ||
-                       (step && !(step&15) && step<=D3D12_REQ_MULTI_ELEMENT_STRUCTURE_SIZE_IN_BYTES &&
+                       (step && !(step&3) && step<=D3D12_REQ_MULTI_ELEMENT_STRUCTURE_SIZE_IN_BYTES &&
                         kind==5 && shape==12))) {
-                // PrepareRawBufferView publishes a DWORD RAW SRV for a
-                // structured view when its start is 16-byte aligned.
-                // Require that for every possible FirstElement and
-                // retain the original stride for vector addressing.
+                // A DWORD stride need not be a multiple of the RAW base
+                // alignment. Keep the guest stride for VMEM. The exact
+                // RAW view, including its start, is checked at draw time.
                 view.kind=Kind::Structured;
                 view.stride=step;
                 storage="ByteAddressBuffer ";

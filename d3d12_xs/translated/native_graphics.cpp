@@ -148,30 +148,73 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps)
         const UINT tag=op>>25;
         const UINT kind=family==0x35 ? (op>>16)&1023 : tag==63 ? 384+((op>>9)&255) :
                         tag==62 ? (op>>17)&255 : 256+tag;
-        if (kind==0x182 || (kind>=0x360 && kind<=0x366) || kind==0x377 || kind==0x378) return false;
+        if (kind==0x182) {
+            // READFIRSTLANE on a proven uniform VGPR is independent of
+            // guest wave width and rasterization. Never substitute the
+            // first host lane for a varying input or the mesh launch ABI.
+            UINT source=op;
+            if (family==0x35 && !ReadPod(e.code,e.pc*4,source)) return false;
+            source&=511;
+            const UINT dest=family==0x35 ? op&255 : (op>>17)&255;
+            if (e.masked || (ps && !ps->flow.loops.empty()) || source<256 || !e.state.uniform[source-256] ||
+                dest>=106 || e.state.pendingScalar[dest]) return false;
+            if (ps) ps->saved[e.waveSize==64 ? dest&~1u : dest]=PixelExecution::Scope::Unknown;
+        }
+        if ((kind>=0x360 && kind<=0x366) || kind==0x377 || kind==0x378) return false;
         if (family!=0x35 && ((op&511)==233 || (op&511)==234 || (op&511)==250)) return false;
         if (kind<256 && (kind&16)) return ps && ps->Select(e,op);
         // An explicit predicate destination can clobber a saved EXEC.
-        const bool predicate=kind<256 || kind==0x30f || kind==0x319 ||
+        const bool predicate=kind<256 || kind==0x30f || kind==0x310 || kind==0x319 ||
                              (kind>=0x128 && kind<=0x12a);
         if (ps && predicate) {
-            if (e.masked) return false;
-            const UINT dst=family!=0x35 ? 106 : kind<256 ? op&255 : (op>>8)&127;
-            if (dst<ps->saved.size()) ps->saved[dst]=PixelExecution::Scope::Unknown;
+            const bool sdwa=family!=0x35 && (op&511)==249;
+            UINT dst=family!=0x35 ? 106 : kind<256 ? op&255 : (op>>8)&127;
+            if (sdwa && kind<256) {
+                UINT extra=0;
+                if (!ReadPod(e.code,e.pc*4,extra)) return false;
+                if (extra&0x8000) dst=(extra>>8)&127;
+            }
+            if (dst>106 || e.state.pendingScalar[dst] ||
+                (e.waveSize==64 && e.state.pendingScalar[dst+1])) return false;
+            if ((e.masked || !ps->flow.loops.empty()) && (dst!=106 || sdwa)) return false;
+            if (e.masked) {
+                if (!ps->join || kind>=256) return false;
+                ps->selectedVcc=true;
+            }
+            ps->flow.Compare(e,op,kind,dst);
+            ps->saved[dst]=PixelExecution::Scope::Unknown;
         }
         return e.Vector(op) && !e.exchange && !e.firstActive && !e.snapshots;
     }
     if (ps) {
         const bool wide=e.waveSize==64;
-        if ((op>>16)==0xd8d4) return ps->Swizzle(e,op);
-        if ((op>>16)==0xbf88) return ps->BranchEmpty(e,op);
-        if ((op>>23)==(wide ? 0x115u : 0x114u)) return ps->Exclude(e,op);
+        if ((op>>16)==(wide ? 0x87eau : 0x876au) ||
+            (!e.masked && (op>>23)==(wide ? 0x115u : 0x114u) && (op&255)==126)) {
+            const UINT dst=(op>>16)&127;
+            if (dst>=ps->saved.size()) return false;
+            ps->saved[dst]=PixelExecution::Scope::Unknown;
+            return ps->flow.MaskOperation(e,op);
+        }
+        if ((op>>8)==(wide ? 0xbeea04u : 0xbeea03u)) {
+            ps->saved[106]=PixelExecution::Scope::Unknown;
+            return ps->flow.MoveVcc(e,op&255);
+        }
+        if ((op>>17)==(0xbf86u>>1))
+            return !ps->outstanding.any() && ps->flow.Branch(e,op);
+        // The latch checks the identity of every incoming SGPR. Keep
+        // EXEC and the rasterizer's helper scope stable across this flow.
+        if (!ps->flow.loops.empty() && family!=0x38 && family!=0x3c && family!=0x3d &&
+            (op>>16)!=0xbf8c && (op>>16)!=0xbf80) return false;
+        const bool allowScopeChange=!ps->flow.Open();
+        if ((op>>16)==0xd8d4) return allowScopeChange && ps->Swizzle(e,op);
+        if ((op>>16)==0xbf88) return allowScopeChange && ps->BranchEmpty(e,op);
+        if ((op>>23)==(wide ? 0x115u : 0x114u)) return allowScopeChange && ps->Exclude(e,op);
         if ((op&0xff80ff00)==(wide ? 0xbe800400u : 0xbe800300u) &&
-            ((op&255)==126 || ((op>>16)&127)==126)) return ps->Move(e,op);
-        if (op==(wide ? 0xbefe0a7eu : 0xbefe097eu)) return ps->Expand(e);
-        if ((op>>16)==(wide ? 0x87feu : 0x877eu)) return ps->Intersect(e,op);
+            ((op&255)==126 || ((op>>16)&127)==126)) return allowScopeChange && ps->Move(e,op);
+        if (op==(wide ? 0xbefe0a7eu : 0xbefe097eu)) return allowScopeChange && ps->Expand(e);
+        if ((op>>16)==(wide ? 0x87feu : 0x877eu)) return allowScopeChange && ps->Intersect(e,op);
         if ((op>>16)==0xbf8c && ps->outstanding.any()) ps->Wait(e,op);
-        if (e.masked && (op>>16)!=0xbf8c && (op>>16)!=0xbf80) return false;
+        if (e.masked && (op>>16)!=0xbf8c && (op>>16)!=0xbf80) return ps->SelectedLoad(e,op);
         if (ps->outstanding.any() && family==0x3d) return false;
     }
     if (family==0x3d || family==0x38 || (family==0x3c && ((op&0x1000) || (ps && !e.masked))) ||
@@ -194,7 +237,8 @@ bool Lower(Program& program, Stage stage, Bytes container, Bytes psv, std::strin
     PixelExports outputs;
     PixelExecution execution;
     MeshExports geometry;
-    if (!link.Read(program.io,stage) || (pixel && !outputs.Prepare(program,container))) return false;
+    if (!link.Read(program.io,stage) ||
+        (pixel && (!outputs.Prepare(program,container) || !execution.flow.Prepare(program.code)))) return false;
     compute_detail::ImageProgram resources;
     Emitter e{program,resources};
     e.pixelShader=pixel;
@@ -221,6 +265,10 @@ bool Lower(Program& program, Stage stage, Bytes container, Bytes psv, std::strin
         if (pixel && !execution.Begin(e)) return false;
         const UINT op=e.Next();
         if (!e.valid || e.body.size()>compute_detail::rdna::kMaxNativeSourceBytes) return false;
+        if (execution.flow.Open() && (op==0xbf810000 || (op>>26)==0x3e ||
+            (op>>26)==0x32 || (op>>8)==0xbefc03)) return false;
+        if (pixel && (op>>17)==(0xbf86u>>1) &&
+            std::any_of(partial.begin(),partial.end(),[](UINT i){return i!=0;})) return false;
         if (ended) {
             if (op!=0xbf9f0000) return false;
             continue;
@@ -289,7 +337,7 @@ bool Lower(Program& program, Stage stage, Bytes container, Bytes psv, std::strin
         // set. A write to any such register breaks the pair.
         for (UINT i=0;i<partial.size();++i) if (partial[i] && e.state.v[i]) return false;
     }
-    if (!ended || e.accessed.count()!=resources.views.size() ||
+    if (!ended || execution.flow.Open() || e.accessed.count()!=resources.views.size() ||
         std::any_of(partial.begin(),partial.end(),[](UINT i){return i!=0;})) return false;
     if (!resources.directSamplerSlots.empty()) {
         Bytes sfi;

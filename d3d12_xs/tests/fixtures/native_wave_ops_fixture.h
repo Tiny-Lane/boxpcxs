@@ -36,6 +36,18 @@ bool CheckNativeAluWidths(const Reject& reject, const CheckPair& checkPair, UINT
         !checkPair(narrow(0x477ff000),canary+0xc0007c00u,0xc0000000) ||
         !checkPair(narrow(0xff800001),canary+0xc000fe00u,0xc0000000)) return false;
 
+    // Clamp follows the scale: saturate(3 * .5) is 1, not .5.
+    // The high half contains 5, scaled by four without saturation.
+    const auto scaled=[](UINT selection) {
+        return TwoTableProgram({
+            0xf4200506,0xfa000000,0xbf8cc07f,0x7e0402ff,0x00050003,
+            0x7e000cf9,selection,0x7e020cf9,0x00058602,0x4a000014,
+            0xe0740000,0x80040000
+        });
+    };
+    if (!checkPair(scaled(0x0004e602),canary+0x3f800000u,0x41a00000u) ||
+        !reject(scaled(0x0004fe02))) return false;
+
     // Select WORD_1 before XOR. XAD adds after XOR. The upper bytes
     // of both MAD factors are ignored, while the addend is full width.
     const auto mixed=[](UINT selection, UINT op) {
