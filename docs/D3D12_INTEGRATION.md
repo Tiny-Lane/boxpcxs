@@ -376,6 +376,11 @@ a branch for each ALU operation. LDS reads, atomics and stores keep
 their access predicates. Scalar
 bit-field extraction accepts a register holding both offset and width.
 V_FLOOR_F32 applies source modifiers before rounding and output scaling afterwards.
+Code-relative scalar loads validate the entire range before replacing
+aliased SGPRs. A sparse VGPR can hold both numeric lanes and descriptor
+identities. Reads require an exact lane and a reaching definition.
+Every loop-carried identity must hold at the back edge. Conditional
+scratch writes cannot initialize a lane at the next loop entry.
 For renamed root constants, require matching slot, space and word count,
 a unique type-correct range at every accessed table ordinal, and both
 an unchanged and a renamed register of the same class within one table.
@@ -389,6 +394,10 @@ If a compact root omits logical keys, require an independent, complete
 physical layout. Verify the contiguous user SGPR allocation, table offsets,
 root constant widths, heap flags and parameter boundaries. A shared
 register of the same class and space must move within its original slot.
+A compact root containing only one table output and matching constants
+can project the sole UAV of a mixed table. This requires full reflection
+of all physical ordinals in the same space, the same root slots and a
+relocated UAV. Dispatch still checks the entire table and write lease.
 Ambiguous keys, unrelated tables and holes cannot establish that identity.
 On this path, missing static sampler keys require validated inline state.
 
@@ -703,6 +712,9 @@ fault UAV. Quad helpers supply derivatives without publishing faults.
 Implicit samples under narrowed EXEC require defined whole-quad
 coordinates before computing gradients. Direct and indirect draws use
 the same validation and keep the upload alive through retirement.
+For a divergent scalar arm the emitter places spatial gradients before
+the split only when every coordinate is ready in all four lanes and no
+arm has overwritten it. Sampler handles and reads stay inside the arm.
 Indirect commands that change root
 arguments require additional validation and are rejected on this path.
 
@@ -763,6 +775,10 @@ Additional cases exercise SGPR and VGPR half operands, separately rounded
 MAC, branch-selected sampler heaps and static sampler aliases. A physical
 remap can equate static sampler states only with a complete compact PRIV
 table consistent with FSSM ordinals and PSV registers and spaces.
+If re-enumeration drops a static state, a moved table, an unchanged
+used sampler and a reversal of shared registers in the same space are
+required. The host PSO owns the original compact state. The instruction
+must match its complete inline sampler words.
 
 Both GPU cases use the ordinary runtime build. Select the test executable
 and the case through `build.ps1 -Tests` and `-TestArgs`. The compute and

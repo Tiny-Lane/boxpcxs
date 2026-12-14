@@ -20,7 +20,9 @@ enum class PackedCase { Gradient, Clipped, WidthMismatch, ReadPadding, BadClipMa
                         DiamondFirst, DiamondSecond, DiamondMissing, DiamondNullMask, DiamondColor,
                         ScalarPair, ScalarPairOdd, ScalarPairMissing,
                         InnerFirst, InnerSecond, InnerStale, InnerCrossed,
-                        Remainder, RemainderMissing, CrossingTaken, CrossingFallthrough, CrossingMissing };
+                        Remainder, RemainderMissing, CrossingTaken, CrossingFallthrough, CrossingMissing,
+                        DeepSelection, DeepMissing, DeepStale, DirectSave, DirectSaveMissing,
+                        VoteSave, VoteOutside };
 
 // One PARAM carries a half3 and a half1. The third component ends a
 // dword early, so the following element starts in dword two. The same
@@ -72,7 +74,9 @@ inline std::vector<uint8_t> PackedVaryingShader(bool vertex,PackedCase mode)
     const bool vote=mode==PackedCase::DelayedVote || mode==PackedCase::DelayedInverseVote ||
                     mode==PackedCase::ReplacedVote;
     const bool parent=mode==PackedCase::LiveParent || mode==PackedCase::StaleParent;
-    const bool live=mode==PackedCase::LiveMode || coverage || nested || vote || parent;
+    const bool deep=mode==PackedCase::DeepSelection || mode==PackedCase::DeepMissing ||
+                    mode==PackedCase::DeepStale;
+    const bool live=mode==PackedCase::LiveMode || coverage || nested || vote || parent || deep;
     const bool diamond=mode>=PackedCase::DiamondFirst && mode<=PackedCase::DiamondColor;
     if (!vertex && diamond) {
         // Kill red > .25, then select the surviving columns. The empty
@@ -111,6 +115,48 @@ inline std::vector<uint8_t> PackedVaryingShader(bool vertex,PackedCase mode)
             mode==PackedCase::CrossingFallthrough ? 0xbf068180u : 0xbf068080u,0xbf840004,
             mode==PackedCase::CrossingMissing ? 0xbf800000u : 0x7e1a0304u,
             0xbf068180,0xbf840002,0x7e080280,0x7e1a0304,0x7e08030d});
+    }
+    if (!vertex && (mode==PackedCase::VoteSave || mode==PackedCase::VoteOutside)) {
+        // A uniform vote enters a nested AND_SAVEEXEC. Branching to
+        // the restore itself would read s12 without a reaching save.
+        ps.insert(ps.end()-3,{0x7e180304,0xbe8a047e,0x7c2208ff,0x3e800000,0xbf880008,
+                              0x7e080280,0x7d840ef2,0x87ea6a7e,
+                              mode==PackedCase::VoteSave ? 0xbf860004u : 0xbf860003u,
+                              0xbe8c246a,0xbf880001,0x7e08030c,0xbefe040c,0xbefe040a});
+    }
+    if (!vertex && (mode==PackedCase::DirectSave || mode==PackedCase::DirectSaveMissing)) {
+        // AND_SAVEEXEC has no first-arm bypass. EXECZ skips only
+        // the opposite arm, which must also define the local v12.
+        ps.insert(ps.end()-3,{0xbe8a047e,0x7c2208ff,0x3e800000,0xbf880009,
+                              0x7c0208ff,0x3f000000,0xbe8c246a,0x7e180304,0x8afe7e0c,
+                              0xbf880001,mode==PackedCase::DirectSave ? 0x7e180304u : 0xbf800000u,
+                              0xbefe040c,0x7e08030c,0xbefe040a});
+    }
+    if (!vertex && deep) {
+        // Save live columns after the kill. Each inner EXECZ targets
+        // its own opposite arm. Only the deepest split has no branch.
+        // All twelve levels must prove v12 before the outer read.
+        std::vector<UINT> codeWords{0xbe8e047e,0x7c2208ff,0xbf800000,0xbf880000};
+        std::array<size_t,11> splits{};
+        for (UINT i=0;i<=splits.size();++i) {
+            codeWords.insert(codeWords.end(),{0xbe90047eu+(i<<17),0x7c2208ff,
+                                             i ? 0xbf800000u : 0x3e000000u});
+            if (i<splits.size()) {
+                splits[i]=codeWords.size();
+                codeWords.push_back(0xbf880000);
+            }
+        }
+        codeWords.push_back(mode==PackedCase::DeepMissing ? 0xbf800000u : 0x7e180304u);
+        for (int i=int(splits.size());i>=0;--i) {
+            if (i<int(splits.size())) codeWords[splits[i]]|=UINT(codeWords.size()-splits[i]-1);
+            const UINT mask=16+2*i;
+            codeWords.insert(codeWords.end(),{0x8afe7e00u|mask,0x7e180304,
+                0xbefe0400u|(mode==PackedCase::DeepStale && i==3 ? mask-2 : mask)});
+        }
+        codeWords.push_back(0x7e08030c);
+        codeWords[3]|=UINT(codeWords.size()-4);
+        codeWords.push_back(0xbefe040e);
+        ps.insert(ps.end()-3,codeWords.begin(),codeWords.end());
     }
     if (!vertex && parent) {
         // A nested test selects no remaining pixels after the red kill.
@@ -405,7 +451,8 @@ inline bool CheckPackedVaryings(void* device,auto create,ID3D12RootSignature* ro
                    Case::DiamondFirst,Case::DiamondSecond,Case::DiamondMissing,Case::DiamondNullMask,Case::DiamondColor,
                    Case::ScalarPair,Case::ScalarPairOdd,Case::ScalarPairMissing,
                    Case::InnerFirst,Case::InnerSecond,Case::InnerStale,Case::InnerCrossed,
-                   Case::Remainder,Case::RemainderMissing}) {
+                   Case::Remainder,Case::RemainderMissing,Case::DeepSelection,Case::DeepMissing,Case::DeepStale,
+                   Case::DirectSave,Case::DirectSaveMissing,Case::VoteSave,Case::VoteOutside}) {
         const auto vs=PackedVaryingShader(true,mode), ps=PackedVaryingShader(false,mode);
         if (vs.empty() || ps.empty()) return false;
         const D3D12_SHADER_BYTECODE vertex{vs.data(),vs.size()}, pixel{ps.data(),ps.size()};
@@ -415,7 +462,7 @@ inline bool CheckPackedVaryings(void* device,auto create,ID3D12RootSignature* ro
         Microsoft::WRL::ComPtr<ID3D12PipelineState> pipeline;
         const HRESULT hr=create(device,&stream,IID_PPV_ARGS(&pipeline));
         const bool kill=mode==Case::LiveMode || mode==Case::LiveParent || mode==Case::NestedKill ||
-                        mode==Case::DiamondFirst || mode==Case::DiamondSecond ||
+                        mode==Case::DiamondFirst || mode==Case::DiamondSecond || mode==Case::DeepSelection ||
                         mode==Case::ConditionalKill || mode==Case::QuadVote ||
                         mode==Case::DelayedVote || mode==Case::DelayedInverseVote;
         const bool valid=mode==Case::Gradient || mode==Case::Clipped || kill ||
@@ -426,7 +473,8 @@ inline bool CheckPackedVaryings(void* device,auto create,ID3D12RootSignature* ro
                          mode==Case::CrossingTaken || mode==Case::CrossingFallthrough ||
                          mode==Case::SelectedSkip || mode==Case::SelectedRun || mode==Case::ScalarPair ||
                          mode==Case::SccSkip || mode==Case::SccRun ||
-                         mode==Case::InnerFirst || mode==Case::InnerSecond || mode==Case::Remainder;
+                         mode==Case::InnerFirst || mode==Case::InnerSecond || mode==Case::Remainder ||
+                         mode==Case::DirectSave || mode==Case::VoteSave;
         if (valid ? (FAILED(hr) || !pipeline || !(mode==Case::Coverage ?
                      CheckPackedCoverage(desktop.Get(),pipeline.Get(),root) :
                      CheckNativeColor(pipeline.Get(),root,mode==Case::Clipped || mode==Case::ProducerClipNegative ||

@@ -139,7 +139,9 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps)
     e.pixelUniformScope=ps && ps->Live();
     // A relative zero S_BRANCH falls through, preserving VCC and EXEC.
     if (ps && op==0xbf820000) return true;
-    if (ps && ps->survivors!=UINT_MAX && !ps->Live() && !ps->join) {
+    // A child EXECZ target still belongs to its enclosing selection.
+    // Its ANDN2 selects sibling lanes and must never discard coverage.
+    if (ps && ps->survivors!=UINT_MAX && !ps->Live() && !ps->join && ps->parents.empty()) {
         const bool wide=e.waveSize==64;
         if ((op>>16)==0xbf80) return true;
         if ((op>>16)==(wide ? 0x87feu : 0x877eu)) return ps->Intersect(e,op);
@@ -216,6 +218,7 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps)
             ps->flow.Compare(e,op,kind,dst);
             ps->saved[dst]=PixelExecution::Scope::Unknown;
             ps->liveParents.reset(dst);
+            ps->selectedCopies.reset(dst);
         }
         return e.Vector(op) && !e.exchange && !e.firstActive && !e.snapshots;
     }
@@ -241,6 +244,7 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps)
                     if (dst==106) ps->selectedVote=kind==15 && (a==126 || b==126);
                 }
                 ps->saved[dst]=PixelExecution::Scope::Unknown;
+                ps->selectedCopies.reset(dst);
                 return ps->flow.MaskOperation(e,op);
             }
         }
@@ -287,7 +291,10 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps)
         // Uniform branches do not split a quad. Require retirement
         // before the branch joins and keep loop latches free of DS.
         if ((op>>16)==0xd8d4) return ps->flow.loops.empty() && ps->Swizzle(e,op);
-        if ((op>>16)==0xbf88) return (allowScopeChange || ps->localSave!=UINT_MAX) && ps->BranchEmpty(e,op);
+        // A selected scalar arm has its own saved EXEC. BranchEmpty
+        // checks that its restore dominates both enclosing joins.
+        if ((op>>16)==0xbf88) return (allowScopeChange || ps->localSave!=UINT_MAX || ps->flow.Selected()) &&
+                                     ps->BranchEmpty(e,op);
         if ((op>>8)==(wide ? 0x8afe7eu : 0x8a7e7eu)) return ps->Complement(e,op);
         if ((op>>23)==(wide ? 0x115u : 0x114u)) return ps->Exclude(e,op);
         if ((op&0xff80ff00)==(wide ? 0xbe800400u : 0xbe800300u) &&
@@ -330,17 +337,32 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps)
 bool PixelPartition(Emitter& e, PixelExecution& ps, GraphicsWaveFlow& wave, size_t edge, UINT op)
 {
     using Scope=PixelExecution::Scope;
-    if (e.waveSize!=64 || !ps.quadInputs || ps.join || ps.flow.Open() || ps.outstanding.any() ||
-        ps.localSave!=UINT_MAX || ps.expanded!=UINT_MAX || ps.nullPath ||
-        !(ps.scope==Scope::Quad || (ps.scope==Scope::LiveQuad && ps.Live())) ||
+    if (e.waveSize!=64 || !ps.flow.loops.empty() || ps.outstanding.any() ||
+        ps.expanded!=UINT_MAX || ps.nullPath || ps.inlineRestore ||
         (ps.emptyPath && edge+1>=ps.emptyPath)) return false;
     const bool masked=e.masked, nonempty=e.state.nonemptyExec;
+    const bool selected=ps.scope==Scope::Selected;
+    if (selected) {
+        // The EXECNZ latch and its restore both belong to the current
+        // EXECZ arm. A bypass must never observe the private SGPRs.
+        // A uniform arm can enclose the selection only when its own
+        // saved EXEC survives until after the inner restore and join.
+        if (!masked || !ps.CanNest() || edge+1>=ps.join ||
+            (ps.flow.Open() && (ps.localSave==UINT_MAX || !ps.flow.Contains(ps.join+1))) ||
+            !ps.bypass || ps.selectedCopies.count()<2) return false;
+    } else if (ps.flow.Open() || ps.localSave!=UINT_MAX || ps.join || !ps.parents.empty() || !ps.quadInputs ||
+               !(ps.scope==Scope::Quad || (ps.scope==Scope::LiveQuad && ps.Live()))) return false;
+    const auto& quadOperands=selected ? ps.QuadOperands() : e.state.v;
     const auto parent=[&](UINT reg) {
-        return reg<106 && ps.Mask(e,reg)==ps.scope && (!masked || ps.liveParents[reg]);
+        if (reg>=106 || !e.IsPredicate(reg) || e.state.pendingScalar[reg] ||
+            e.state.pendingScalar[reg+1]) return false;
+        if (selected) return ps.selectedCopies.test(reg) && ps.selectedPredicates.test(reg);
+        return ps.Mask(e,reg)==ps.scope && (!masked || ps.liveParents[reg]);
     };
     wave.partition=GraphicsWaveFlow::Partition{edge};
-    // Inactive *quads* need not have defined coordinates or heap keys.
-    // No lane inside an executing quad diverges before SampleGrad.
+    // Keep the key, descriptor snapshot and dimensions query inside
+    // EXEC. For a sub-quad mask only the image decoder may guard the
+    // sample, after it has evaluated the gradients on all four lanes.
     if (masked) e.body+="if(active){\n";
     while (e.pc<=edge) {
         if ((op&0xff80ff00)==0xbe803a00) {
@@ -349,9 +371,14 @@ bool PixelPartition(Emitter& e, PixelExecution& ps, GraphicsWaveFlow& wave, size
             wave.masks[remaining]=wave.exec;
             ps.saved[remaining]=Scope::Unknown;
             ps.liveParents.reset(remaining);
+            ps.selectedCopies.reset(remaining);
+            if (remaining==ps.subset) ps.subset=UINT_MAX;
             ps.flow.uniform.reset(remaining);
         }
-        if (!wave.PartitionInstruction(e,op) || !e.valid || e.pc>edge) return false;
+        const bool quadRead=selected && op>>26==0x3c;
+        if (quadRead) e.body+="}\n";
+        if (!wave.PartitionInstruction(e,op,&quadOperands) || !e.valid || e.pc>edge) return false;
+        if (quadRead) e.body+="if(active){\n";
         op=e.Next();
     }
     // The last class's SGPR values cannot escape this lowering. Also
@@ -359,7 +386,7 @@ bool PixelPartition(Emitter& e, PixelExecution& ps, GraphicsWaveFlow& wave, size
     const auto& writes=wave.partition->writes;
     for (UINT i=0;i<106;++i) if (writes[i]) {
         const UINT pair=i&~1u;
-        if (pair==ps.survivors) return false;
+        if (pair==ps.survivors || (selected && !ps.TemporaryWord(e,i))) return false;
         ps.saved[pair]=Scope::Unknown;
         ps.liveParents.reset(pair);
         ps.flow.uniform.reset(pair);
@@ -369,6 +396,7 @@ bool PixelPartition(Emitter& e, PixelExecution& ps, GraphicsWaveFlow& wave, size
     if (!e.valid || (restore>>8)!=0xbefe04 || !parent(restore&255) ||
         !e.Instruction(restore)) return false;
     wave.restore.reset();
+    if (selected) ps.localCompare=true; // SCC is undefined on the bypass
     e.masked=masked;
     e.state.nonemptyExec=nonempty;
     if (masked) e.body+="}scc=false;\n"; // empty EXEC at the final latch

@@ -311,7 +311,8 @@ inline bool FinishGraphicsBindings(compute_detail::rdna::Emitter& emitter,
             source+="void writeView"+to_string(id)+"(uint x){uint n;"+name+
                     ".GetDimensions(n);if(n!=0u)"+name+"[0u]=x;}\n";
         }
-        if (view.kind==Kind::Structured) emitter.DeclareRecordCount(UINT(id),measurements);
+        if (view.kind==Kind::Structured || view.kind==Kind::BufferUav)
+            emitter.DeclareRecordCount(UINT(id),measurements);
         else if ((imageUav || emitter.measured[id]) && !emitter.DeclareImage(UINT(id),name,measurements))
             return false;
     }

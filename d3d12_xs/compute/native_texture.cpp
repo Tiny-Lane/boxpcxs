@@ -25,19 +25,20 @@ std::string Emitter::DimensionWord(UINT src, UINT needed)
     if (!state.descriptorDefined[src] || (!heap && (tag<0 || tag>=HeapBuffer))) return {};
     const UINT word=heap ? src%4 : UINT(tag)%8;
     UINT index=UINT(tag)/8;
-    // The table binding proves a byte-address SRV and its logical
+    // The table binding proves a byte-address SRV or UAV and its logical
     // stride. Neither an unbounded root SRV nor a direct heap tag does.
     if (!heap && word==2 && index<out.views.size()) {
         // NUM_RECORDS is measured on the RAW twin when a typed access
         // specialized the primary entry first.
         UINT structured=index;
-        if (out.views[index].kind!=Kind::Structured)
+        if (out.views[index].kind==Kind::UintSrv)
             for (UINT i=0;i<out.views.size();++i)
                 if (out.views[i].kind==Kind::Structured &&
                     out.views[i].table==out.views[index].table &&
                     out.views[i].ordinal==out.views[index].ordinal) structured=i;
-        if (out.views[structured].kind==Kind::Structured) {
-            if (!out.views[structured].stride || !UseView(structured,Kind::Structured)) return {};
+        const auto type=out.views[structured].kind;
+        if (type==Kind::Structured || type==Kind::BufferUav) {
+            if (!out.views[structured].stride || !UseView(structured,type)) return {};
             RequireIdentity(src,1);
             measured.set(structured);
             return "records"+to_string(structured);
@@ -446,11 +447,25 @@ bool Emitter::SampleImage(UINT op, UINT arg, const ImageShape& shape,
         // for implicit derivatives. Read only proven whole-quad inputs
         // before the active branch. No helper forms an inactive handle.
         if (implicit) {
-            if (quadInputs) for (UINT i=0;i<components;++i)
-                if (!(*quadInputs)[address.Source(packed ? i/2 : i)-256]) return false;
+            const bool split=quadSplit!=std::string::npos;
+            if (quadInputs || split) for (UINT i=0;i<components;++i) {
+                const UINT reg=address.Source(packed ? i/2 : i)-256;
+                if (!(split ? quadSources : *quadInputs)[reg]) return false;
+            }
             const auto type=components==1 ? std::string("float") : "float"+to_string(components);
-            const auto spatial=array ? "("+coords+").xy" : coords;
-            body+=type+" spatial="+spatial+",gx=ddx_coarse(spatial),gy=ddy_coarse(spatial);\n";
+            if (split) {
+                // Only the spatial inputs dominate both arms. Do not move
+                // the array slice, sampler handle or resource access.
+                const auto uv=array ? "float2("+component(0)+","+component(1)+")" : coords;
+                const auto vars=type+" "+name+"UV="+uv+","+name+"X=ddx_coarse("+name+
+                    "UV),"+name+"Y=ddy_coarse("+name+"UV);\n";
+                body.insert(quadSplit,vars);
+                quadSplit+=vars.size();
+                body+=type+" gx="+name+"X,gy="+name+"Y;\n";
+            } else {
+                const auto spatial=array ? "("+coords+").xy" : coords;
+                body+=type+" spatial="+spatial+",gx=ddx_coarse(spatial),gy=ddy_coarse(spatial);\n";
+            }
         }
         body+="if(active){";
     }

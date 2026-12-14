@@ -381,7 +381,7 @@ bool Emitter::Run(UINT config, UINT wave)
             continue;
         }
         declarations+="r"+to_string(i)+"="+handle+";\n";
-        if (type==Kind::Structured) DeclareRecordCount(UINT(i),declarations);
+        if (type==Kind::Structured || type==Kind::BufferUav) DeclareRecordCount(UINT(i),declarations);
     }
     if (!direct && program.resources) out.source+="[WaveSize(32)]";
     out.source +=

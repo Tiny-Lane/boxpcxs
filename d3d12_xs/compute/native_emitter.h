@@ -366,6 +366,10 @@ struct Emitter {
     // After PS coverage shrinks, a value can still agree across the
     // entire remaining parent EXEC. It cannot be inferred in a sub-arm.
     bool pixelUniformScope = false;
+    // A selected pixel branch can still sample implicit LOD when its
+    // coordinates have the same definition at the dominating quad point.
+    size_t quadSplit = std::string::npos;
+    std::bitset<256> quadSources;
     bool usesTruncation = false;
     bool selectWrites = false;
     UINT temp = 0;
@@ -459,6 +463,7 @@ struct Emitter {
     }
     void DefineVector(UINT dst, bool packed, bool laneWrite=false)
     {
+        if (quadSplit!=std::string::npos) quadSources.reset(dst);
         if (out.registerFaults)
             for (const auto& loop:loops) if (loop.unavailable[dst]) valid=false;
         if (state.codeFacts) {

@@ -130,7 +130,7 @@ struct GraphicsWaveFlow {
         size_t edge;
         UINT key=UINT_MAX, scalar=UINT_MAX, descriptor=UINT_MAX;
         Words inputs{}, writes{};
-        bool selected=false, read=false, drained=false;
+        bool selected=false, keyOverwritten=false, read=false, drained=false;
     };
     std::map<size_t,size_t> partitions;
     std::optional<Partition> partition;
@@ -755,7 +755,7 @@ struct GraphicsWaveFlow {
         return true;
     }
 
-    bool PartitionInstruction(Emitter& e,UINT op)
+    bool PartitionInstruction(Emitter& e,UINT op,const std::bitset<256>* quadOperands=nullptr)
     {
         auto& group=*partition;
         const UINT head=op>>16, family=op>>26;
@@ -819,10 +819,16 @@ struct GraphicsWaveFlow {
                 group.descriptor=dst;
             } else if (scalar!=125) return false;
             for (UINT i=dst;i<dst+width;++i) {
-                // SMEM snapshots its own offset at issue. Only the
-                // descriptor consuming the key may overwrite that SGPR.
-                if (e.state.pendingScalar[i] || (group.writes[i] &&
-                    (i!=group.scalar || scalar!=group.scalar))) return false;
+                // SMEM snapshots its offset at issue. After the unique
+                // keyed load has consumed it, this load or a later fixed
+                // sampler load may reuse the key SGPR exactly once. Never
+                // overlap an earlier descriptor, even after a wait.
+                if (e.state.pendingScalar[i]) return false;
+                if (group.writes[i]) {
+                    if (i!=group.scalar || group.descriptor==UINT_MAX || group.keyOverwritten)
+                        return false;
+                    group.keyOverwritten=true;
+                }
                 group.writes.set(i);
             }
             Invalidate(dst,width,true);
@@ -840,11 +846,11 @@ struct GraphicsWaveFlow {
                 const UINT kind=family==0x38 ? (op>>18)&255 : (op>>16)&7;
                 if ((kind>=4 && (kind<12 || kind>15)) || (arg>>24!=128 && arg>>24!=125)) return false;
             }
-            // A PS partition starts with whole quads, and its equality
-            // test keeps every participating lane. Compute derivatives
-            // before branching on the per-lane descriptor's type.
+            // Selected lanes may form different descriptor classes.
+            // Compute derivatives from the proven whole-quad inputs
+            // before branching on EXEC or the per-lane descriptor type.
             if (image && e.pixelShader) {
-                if ((op&0x1000) || !e.Image(op,&e.state.v) || !e.valid) return false;
+                if ((op&0x1000) || !quadOperands || !e.Image(op,quadOperands) || !e.valid) return false;
             } else if (!e.Instruction(op) || !e.valid) return false;
             // PublishLoad ages earlier results and marks exactly the new
             // DWORDs as age 1. Use its validated DMASK, D16 packing,

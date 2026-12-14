@@ -142,7 +142,8 @@ enum class NativeLinkCase {
     StaticAndHeap, StaticWrongAddress, StaticWrongVisibility, PositionOnly,
     DynamicSampler, DynamicSamplerPending, DynamicSamplerMissingFeature,
     LiveQuadVarying, PixelPartition, PixelWrongKey, PixelWrongRestore,
-    SelectedCompare, SelectedOverwrite, PixelWrongVisibility, DynamicSamplerStaleMask
+    SelectedCompare, SelectedOverwrite, PixelWrongVisibility, DynamicSamplerStaleMask,
+    NestedTexture, NestedWrongRestore, NestedMissingGradient, SplitGradient, SplitChangedUV
 };
 
 inline bool UsesStaticSampler(NativeLinkCase link)
@@ -191,13 +192,20 @@ inline bool UsesDynamicPixelSampler(NativeLinkCase link)
            link==Case::DynamicSamplerMissingFeature || link==Case::DynamicSamplerStaleMask;
 }
 
+inline bool UsesNestedTexture(NativeLinkCase link)
+{
+    using Case=NativeLinkCase;
+    return link==Case::NestedTexture || link==Case::NestedWrongRestore || link==Case::NestedMissingGradient;
+}
+
 inline bool UsesPixelSampler(NativeLinkCase link)
 {
     using Case=NativeLinkCase;
-    return UsesDynamicPixelSampler(link) || UsesStaticSampler(link) ||
+    return UsesDynamicPixelSampler(link) || UsesStaticSampler(link) || UsesNestedTexture(link) ||
            link==Case::RootSampler || link==Case::MisalignedSampler || link==Case::Loop32 ||
            link==Case::Loop64 || link==Case::VaryingLatch || link==Case::BadBackEdge ||
            link==Case::MaskedImage || link==Case::PendingImage ||
+           link==Case::SplitGradient || link==Case::SplitChangedUV ||
            link==Case::ScalarMask32 || link==Case::ScalarMask64 || link==Case::MissingElseWord ||
            link==Case::OverwrittenSave || link==Case::EscapedMask || link==Case::WaveScc;
 }
@@ -481,6 +489,7 @@ inline std::vector<uint8_t> NativeGraphicsShader(bool vertex, bool green, bool c
         }
     }
     const bool sample=!vertex && UsesPixelSampler(link);
+    const bool nested=sample && UsesNestedTexture(link);
     if (sample) {
         // Capture root word 1, overwrite the adjacent word with the high
         // half of the SRV table and scale the index to a sampler offset.
@@ -488,7 +497,23 @@ inline std::vector<uint8_t> NativeGraphicsShader(bool vertex, bool green, bool c
             link==Case::MisalignedSampler ? 0x8f0e830fu : 0x8f0e840fu,0xf4080406,0x1c000000,
             mov(0,255),0x3fa00000,mov(1,240),0xbf8cc07f,0xf0800f08,0x00800400,
             0xbf8c3f70,0xffffffff,0xffffffff,0xbf810000};
-        if (UsesDynamicPixelSampler(link)) {
+        if (nested) {
+            // Retain position.y before the ordinary sample replaces v1.
+            // Nested EXECZ limits the second sample to rows 1..6. Only
+            // v13 defined before both selections can supply a gradient.
+            ps.insert(ps.begin(),{0xbea8047e,0xbefe0a7e,mov(3,257),0xbe96030c,0xbe970380});
+            const bool late=link==Case::NestedMissingGradient;
+            ps.insert(ps.end()-3,{mov(14,257),late ? mov(11,128) : mov(13,256),
+                0xbea0047e,0x7c2206f2,0xbf880015,late ? mov(13,256) : mov(11,128),
+                0xbea2047e,0x7c2806ff,0x40e00000,0xbf88000f,
+                0xbea4047e,0xbea6047e,0x7e24050b,0x7da41612,
+                // Sample the directly indexed SRV after the fixed clamp
+                // sampler s[16:19] reuses its already captured key s18.
+                0xf40c060b,0x24000000,0xf4080406,0xfa000000,0xbf8cc07f,
+                0xf0800208,0x0086060d,0xbea63a26,0xbf89fff5,
+                link==Case::NestedWrongRestore ? 0xbefe0422u : 0xbefe0424u,
+                0xbf8c3f70,0xbefe0422,0xbefe0420,0x87fe287e});
+        } else if (UsesDynamicPixelSampler(link)) {
             // Masking the supplied index makes the selector a computed
             // SGPR, no longer a root word. Issue the descriptor only in
             // the selected arm. Both draws must observe their own slot.
@@ -526,6 +551,14 @@ inline std::vector<uint8_t> NativeGraphicsShader(bool vertex, bool green, bool c
             if (link==Case::OverwrittenSave) ps[ps.size()-7]=0x8780026a;
             if (link==Case::EscapedMask) ps.insert(ps.end()-3,{0xd5010005,0x0009e480});
             if (link==Case::WaveScc) ps.insert(ps.end()-3,{0xbf840001,mov(4,128)});
+        } else if (link==Case::SplitGradient || link==Case::SplitChangedUV) {
+            // Only the selected scalar arm can produce the final color.
+            // Overwriting v1 in that arm invalidates its dominating value.
+            ps.insert(ps.begin(),{0xbea8047e,0xbefe0a7e});
+            ps.insert(ps.end()-3,{mov(4,128),mov(5,128),0xbe94047e,0x7da40880,
+                0xbf880006,0xbf068080,0xbf840004,
+                link==Case::SplitChangedUV ? mov(1,128) : 0xbf800000u,
+                0xf0800f08,0x00800400,0xbf8c3f70,0xbefe0414,0x87fe287e});
         } else if (link==Case::MaskedImage || link==Case::PendingImage) {
             // The selected draw reads G from texel (6,0) and gathers
             // G at A16 (1.25,.5) with clamp. Both must contribute.
@@ -598,7 +631,7 @@ inline std::vector<uint8_t> NativeGraphicsShader(bool vertex, bool green, bool c
     const auto& words = vertex ? vs : ps;
     std::vector<uint32_t> raw((16+code)/4 + words.size() +
                               (typedHeap || pixelPartition ? 15 : cbv || structured || rootSrv || counter ? 10 :
-                               sample ? (UsesStaticSampler(link) ? 35 : 25) : 0));
+                               sample ? (UsesStaticSampler(link) ? 35 : nested ? 30 : 25) : 0));
     raw[0]=0x4d535346; raw[1]=0x101; raw[2]=static_cast<uint32_t>(raw.size()*4-16);
     auto* p = raw.data()+4;
     p[0]=6;
@@ -619,8 +652,8 @@ inline std::vector<uint8_t> NativeGraphicsShader(bool vertex, bool green, bool c
     }
     if (!vertex) {
         if (link==Case::Loop32 || link==Case::ScalarMask32) r[5]|=32;
-        if (sample) r[5]|=12u<<16; // s8:11 carry the table, constants and sampler heap.
-        if (link==Case::PositionOnly || counter) {
+        if (sample) r[5]|=(nested ? 13u : 12u)<<16; // optional resource heap in s12
+        if (link==Case::PositionOnly || counter || nested) {
             if (counter) r[5]|=10u<<16;
             io[0x134/4]=0x300;
         } else if (row) {
@@ -710,13 +743,15 @@ inline std::vector<uint8_t> NativeGraphicsShader(bool vertex, bool green, bool c
         return blob;
     }
     if (sample) {
-        r[10]=code+r[2]; r[12]=r[10]+60; r[14]=3; r[15]=2;
-        const UINT binding[]{3,0,1,3,8, 0,0,2,7,0x109, 6,0,1,0,11,
-                             2,0,7,0,0x10904, 0x300,0,3,4,0x808};
-        std::memcpy(p+r[10]/4,binding,sizeof(binding));
+        r[10]=code+r[2]; r[14]=nested ? 4 : 3; r[12]=r[10]+20*r[14]; r[15]=2;
+        const UINT binding[]{3,0,1,3,8, 0,0,2,7,0x109, 6,0,1,0,11, 5,0,1,0,12};
+        const UINT used[]{2,0,7,0,0x10904, 0x300,0,3,4,0x808};
+        std::memcpy(p+r[10]/4,binding,20*r[14]);
+        std::memcpy(p+r[12]/4,used,sizeof(used));
         const UINT psv[]{0x30565350,112,52,0,0,0,0,0,UINT32_MAX,0,0,0,0,0,0,0,
                          2,24,2,0,7,7,13,0,3,1,3,3,2,0};
-        return withFeatures(psv,link==Case::DynamicSamplerMissingFeature ? 0u : 0x04000000u);
+        return withFeatures(psv,link==Case::DynamicSamplerMissingFeature ? 0u :
+                               nested ? 0x06000000u : 0x04000000u);
     }
     if (rootSrv) {
         // The layout reserves two address words. The used resource
@@ -1162,7 +1197,8 @@ inline bool CheckNativeColor(ID3D12PipelineState* pipeline, ID3D12RootSignature*
         const bool killed=secondKill ? (x>=3 || y>=4) :
                           (link==NativeLinkCase::Discard32 || link==NativeLinkCase::Discard64 ||
                            link==NativeLinkCase::VoteKeep || reenter) && x>=3;
-        const auto want = sample ? (x<4 ? 0xff00ff00u : expectGpuFault ? 0xffff0000u : 0xff0000ffu) :
+        const auto extraBlue=UsesNestedTexture(link) && y>0 && y<7 ? 0xff0000u : 0u;
+        const auto want = sample ? (extraBlue | (x<4 ? 0xff00ff00u : expectGpuFault ? 0xffff0000u : 0xff0000ffu)) :
                           killed ? 0xffff0000u : expected ? expected : gradient;
         if (ok && actual != want) std::fprintf(stderr,"pixel (%u,%u) expected %08X got %08X\n",x,y,want,actual);
         ok &= actual==want;
@@ -1273,6 +1309,11 @@ inline bool CheckNativeVaryings(void* device, auto create, ID3D12RootSignature* 
     if (FAILED(serialize(&desc,blob.ReleaseAndGetAddressOf(),nullptr)) ||
         FAILED(createRoot(device,0,blob->GetBufferPointer(),blob->GetBufferSize(),IID_PPV_ARGS(&withSampler))))
         return false;
+    Microsoft::WRL::ComPtr<ID3D12RootSignature> withBothHeaps;
+    desc.Desc_1_0.Flags|=indexed;
+    if (FAILED(serialize(&desc,blob.ReleaseAndGetAddressOf(),nullptr)) ||
+        FAILED(createRoot(device,0,blob->GetBufferPointer(),blob->GetBufferSize(),IID_PPV_ARGS(&withBothHeaps))))
+        return false;
     D3D12_STATIC_SAMPLER_DESC fixed{};
     fixed.AddressU=fixed.AddressV=fixed.AddressW=D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
     fixed.MaxAnisotropy=1;
@@ -1301,7 +1342,7 @@ inline bool CheckNativeVaryings(void* device, auto create, ID3D12RootSignature* 
                       Case::DynamicSampler, Case::DynamicSamplerPending, Case::DynamicSamplerMissingFeature,
                       Case::DynamicSamplerStaleMask,
                       Case::Loop32, Case::Loop64, Case::VaryingLatch, Case::BadBackEdge,
-                      Case::MaskedImage, Case::PendingImage,
+                      Case::MaskedImage, Case::PendingImage, Case::SplitGradient, Case::SplitChangedUV,
                       Case::IndexedStructured, Case::VaryingFirstLane, Case::VaryingBufferIndex, Case::InvalidStride,
                       Case::TypedHeap, Case::HeapMissingFlag, Case::HeapMissingFeature, Case::HeapMetadataConflict,
                       Case::HeapPendingDescriptor, Case::HeapPendingBias, Case::HeapVaryingBias,
@@ -1320,11 +1361,12 @@ inline bool CheckNativeVaryings(void* device, auto create, ID3D12RootSignature* 
                       Case::ImageCounter, Case::ImageMax64, Case::MissingAtomic64Flag, Case::MissingAtomic64Sfi,
                       Case::QuadBeforeCoverage, Case::LiveQuadVarying, Case::PixelPartition,
                       Case::PixelWrongKey, Case::PixelWrongRestore, Case::PixelWrongVisibility, Case::SelectedCompare,
-                      Case::SelectedOverwrite, Case::PositionOnly, Case::Multiple}) {
+                      Case::SelectedOverwrite, Case::NestedTexture, Case::NestedWrongRestore,
+                      Case::NestedMissingGradient, Case::PositionOnly, Case::Multiple}) {
         bytes=base;
         auto* selectedRoot=(link==Case::IndexedCbv || link==Case::MissingCbvWait) ? withCbv.Get() : root;
         const bool sample=UsesPixelSampler(link);
-        if (sample) selectedRoot=withSampler.Get();
+        if (sample) selectedRoot=UsesNestedTexture(link) ? withBothHeaps.Get() : withSampler.Get();
         if (link==Case::PixelCounter || link==Case::QuadCounter || link==Case::ImageCounter ||
             link==Case::ImageMax64 || link==Case::MissingAtomic64Flag || link==Case::MissingAtomic64Sfi)
             selectedRoot=withCounter.Get();
@@ -1368,8 +1410,8 @@ inline bool CheckNativeVaryings(void* device, auto create, ID3D12RootSignature* 
                            link==Case::SecondDiscard32 || link==Case::SecondDiscard64 ||
                            link==Case::VoteKeep || link==Case::VoteRemove || link==Case::ArmInterpolation ||
                            link==Case::ReenterQuad32 || link==Case::ReenterQuad64 || link==Case::PixelPartition ||
-                           link==Case::SelectedCompare || link==Case::Loop32 ||
-                           link==Case::Loop64 || link==Case::MaskedImage;
+                           link==Case::SelectedCompare || link==Case::NestedTexture || link==Case::Loop32 ||
+                           link==Case::Loop64 || link==Case::MaskedImage || link==Case::SplitGradient;
         if (bytes != original || (valid ?
             FAILED(hr) || !pipeline || !CheckNativeColor(pipeline.Get(),selectedRoot,0,link,device) ||
             (link==Case::DynamicSampler && !CheckNativeColor(pipeline.Get(),selectedRoot,0,link,device,false,0,true)) :

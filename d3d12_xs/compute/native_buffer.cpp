@@ -95,17 +95,27 @@ bool Emitter::ScalarLoad(UINT op)
         (graphicsStage && state.s[scalar]>=RootWord && state.s[scalar]<RootSamplerOffset));
     if (fixed) offset+=addend;
     if (offset%4) return false;
-    if (kind==0 && state.s[base]==CodeLow && state.s[base+1]==CodeHigh) {
-        if (!fixed || dst>=106 || !schedule.tableStart) return false;
-        // Use the original code-relative byte address, never a host VA.
-        // LARP code_dword clamps an out-of-range index to the last word.
+    if (kind<=4 && state.s[base]==CodeLow && state.s[base+1]==CodeHigh) {
+        const UINT width=1u<<kind;
+        if (!fixed || !schedule.tableStart || dst+width>106 ||
+            dst%(std::min)(width,4u) || state.pendingScalar[base] || state.pendingScalar[base+1])
+            return false;
+        for (UINT i=0;i<width;++i) if (state.pendingScalar[dst+i]) return false;
         const auto first=schedule.tableStart, count=program.code.size()/4-first;
         if (!count || count>4096) return false;
+        RequireIdentity(base,2);
+        // S_LOAD_DWORD[X2/X4/X8/X16] can overwrite its own address.
+        // Snapshot the original code-relative byte offset once. As in
+        // LARP code_smem/code_dword, each component clamps separately
+        // after adding its own displacement in 32-bit byte arithmetic.
         readsCode=true;
-        body+=S(dst)+"=codeWords[min(("+Read(base,0)+"+"+Bits(offset)+
-              "-"+Bits(static_cast<UINT>(first*4))+")>>2,"+Bits(static_cast<UINT>(count-1))+")];\n";
-        state.s[dst]=Data;
-        state.pendingScalar.set(dst);
+        body+="{uint rel="+Read(base,0)+"+"+Bits(offset)+"-"+Bits(UINT(first*4))+";\n";
+        for (UINT i=0;i<width;++i) {
+            body+=S(dst+i)+"=codeWords[min((rel+"+Bits(4*i)+")>>2,"+Bits(UINT(count-1))+")];\n";
+            state.s[dst+i]=Data;
+            state.pendingScalar.set(dst+i);
+        }
+        body+="}\n";
         return valid;
     }
     if (kind == 2 || kind == 3) {

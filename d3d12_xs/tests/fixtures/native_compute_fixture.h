@@ -417,6 +417,53 @@ inline std::vector<uint8_t> NativeUnusedAnchor(uint8_t packed=0x78, uint8_t head
     return AttachComputePriv(code,priv);
 }
 
+// The creation root declares a single UAV. The shader consumes a
+// structured SRV first and writes to the second physical descriptor.
+// A second independently used output makes the projection ambiguous.
+inline std::vector<uint8_t> NativeProjectedOutput(bool ambiguous=false, uint8_t packed=0xc0)
+{
+    std::vector<UINT> words{
+        0xbe860305,0xbe850380,0xf4080302,0xfa000000,0xf4080402,0xfa000020
+    };
+    if (ambiguous) words.insert(words.end(),{0xf4080602,0xfa000040});
+    words.insert(words.end(),{0xbf8cc07f,0xf4200506,0xfa00000c,0xbf8cc07f,
+                              0x7e000214,0x4a000006,0xe0700000,0x80040000});
+    if (ambiguous) words.insert(words.end(),{0xe0700004,0x80060000});
+    words.push_back(0xbf810000);
+    constexpr UINT code=416;
+    std::vector<UINT> raw((16+code)/4+words.size());
+    raw[0]=0x4d535346; raw[1]=0x101; raw[2]=code+UINT(words.size()*4);
+    auto* p=raw.data()+4;
+    p[0]=6;
+    for (UINT i=2;i<24;++i) p[i]=0xdeadbeef;
+    p[24]=112;
+    auto* r=p+28;
+    r[0]=code; r[2]=UINT(words.size()*4);
+    r[10]=256; r[12]=336; r[14]=r[15]=ambiguous ? 4u : 3u;
+    r[20]=7; r[30]=6u<<1; r[31]=r[32]=r[33]=1;
+    const UINT layout[]{
+        3,0,1,7,4, 3,8,1,6,4, 0,0,1,10,0x105, 3,16,1,5,4,
+        2,0,10,0,0x10504, 0x303,8,6,16,0x404, 0x300,0,7,16,0x404, 0x303,16,5,16,0x404
+    };
+    std::memcpy(p+64,layout,sizeof(layout));
+    std::memcpy(p+code/4,words.data(),words.size()*4);
+    const auto base=PackNativeShader(raw,5);
+    const UINT psv[]{0x30565350,136,52,0,0,0,0,0,UINT32_MAX,5,0,0,1,1,1,0,
+                     3,24, 5,3,7,7,12,0, 2,0,10,10,13,0, 8,3,6,6,12,0};
+    UINT extra[std::size(psv)+6]{};
+    std::memcpy(extra,psv,sizeof(psv));
+    extra[1]=160; extra[16]=4;
+    const UINT second[]{8,3,5,5,12,0};
+    std::memcpy(extra+std::size(psv),second,sizeof(second));
+    const uint8_t priv[]{
+        0xdc,0xe2,2,0,0,9,0,0,
+        uint8_t(ambiguous ? 0x3c : 0x2c),0,0x10,0,0xe0,
+        uint8_t(ambiguous ? 0x20 : 0x10),0,uint8_t(ambiguous ? 0xd4 : packed),0,0,
+        5,5
+    };
+    return AttachComputePriv(ambiguous ? AttachComputePsv(base,extra) : AttachComputePsv(base,psv),priv);
+}
+
 // Read s6-4 into s6, replacing the offset. Load two words from element
 // v0 into v0:v1. The second store uses a separate index to test bounds.
 inline std::vector<uint8_t> IndexedBufferShader(uint32_t wait=0xbf8c3f70,

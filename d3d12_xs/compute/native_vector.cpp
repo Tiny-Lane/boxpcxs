@@ -550,17 +550,20 @@ bool Emitter::Vector(UINT op)
             // A reload of the same SGPR must not change a saved word.
             if (state.pendingScalar[a]) return false;
             RequireIdentity(a,1);
-            state.EditSpills()[key]=state.s[a];
+            auto& words=state.EditSpills();
+            // Splitting a known numeric vector preserves its other words.
+            // An uninitialized VGPR has no implicit zero-valued lanes.
+            if (state.v[dst] && !masked)
+                for (UINT i=0;i<waveSize;++i) words[dst*64+i]=Data;
+            words[key]=state.s[a];
             DefineVector(dst,false,true);
             return true;
         }
         const auto value=ScalarWord(a);
-        if (state.spills && state.spills->contains(key)) {
-            state.EditSpills().erase(key);
-            if (state.spills->empty()) state.spills.reset();
-        }
-        // VGPRs start at zero. A lane write invalidates both the uniform
-        // value and any snapshot taken by an earlier READLANE.
+        if (!valid) return false;
+        // Data proves that this particular lane holds a runtime word.
+        // Keep the write itself here, before the SGPR can be reused.
+        if (!state.v[dst]) state.EditSpills()[key]=Data;
         body+="if((lane&"+Bits(waveSize-1)+")=="+Bits(lane)+")"+V(dst)+"="+value+";\n";
         DefineVector(dst,false,true);
         return valid;
@@ -568,18 +571,25 @@ bool Emitter::Vector(UINT op)
     if (kind==0x360) {
         UINT lane=0;
         const bool dynamic=b<106;
-        if ((op&0xff00) || dst>=106 || a<256 || (arg>>18) ||
+        if ((op&0xff00) || dst>=106 || state.pendingScalar[dst] || a<256 || (arg>>18) ||
             (!dynamic && (!native_shader::InlineBits(b,lane) || lane>=waveSize))) return false;
-        if (state.HasSpill(a-256)) {
+        const bool sparse=state.HasSpill(a-256);
+        if (sparse) {
             // A dynamic selection could mix views or even data and
             // descriptors. Only restore an unambiguous static word.
-            if (dynamic || state.PendingVector(a-256) || state.pendingScalar[dst]) return false;
+            if (dynamic || state.PendingVector(a-256)) return false;
             const auto it=state.spills->find((a-256)*64+lane);
-            if (it==state.spills->end() || it->second==Unknown) return false;
-            state.s[dst]=it->second;
-            state.descriptorDefined[dst]=pc;
-            return true;
+            if (it==state.spills->end()) return false;
+            if (it->second!=Data) {
+                if (it->second<0 || it->second>=HeapBuffer) return false;
+                state.s[dst]=it->second;
+                state.descriptorDefined[dst]=pc;
+                return true;
+            }
         }
+        // Only the selected lane has been proven numeric for a sparse
+        // VGPR. Never expose the whole register through Read or Lanes.
+        const auto source=sparse ? V(a-256) : Read(a,0);
         // The SGPR may be the result of FF1 and may alias the scalar
         // destination. Address the guest wave, including inactive lanes.
         const auto index=dynamic ? "("+Read(b,0)+"&"+Bits(waveSize-1)+")" : Bits(lane);
@@ -589,8 +599,8 @@ bool Emitter::Vector(UINT op)
         // word of a disabled lane. Publish all lanes through pickWord
         // in this case, even on a single wave32.
         if (!masked && waveSize==32 && !(threads%32) && program.resources)
-            word="WaveReadLaneAt("+Read(a,0)+","+index+")";
-        else if (!masked && !guarded && threads==waveSize && loops.empty())
+            word="WaveReadLaneAt("+source+","+index+")";
+        else if (!sparse && !masked && !guarded && threads==waveSize && loops.empty())
             word=Lanes(a-256)+"["+index+"]";
         else {
             if (threads%waveSize) return false;
@@ -599,7 +609,7 @@ bool Emitter::Vector(UINT op)
             word="picked"+to_string(temp++);
             // READLANE ignores EXEC. Publish all lanes of each guest
             // wave and rendezvous again before scratch can be reused.
-            body+="uint "+word+"=pickWord("+Read(a,0)+",lane,"+index+");\n";
+            body+="uint "+word+"=pickWord("+source+",lane,"+index+");\n";
             BeginBlock(pc-2);
         }
         state.s[dst]=Data;
@@ -724,7 +734,10 @@ bool Emitter::Vector(UINT op)
     if ((kind>=0x303 && kind<=0x305) || (kind>=0x307 && kind<=0x30c) || kind==0x314)
         return HalfAlu(*this,op,arg,kind,dst,2,true);
     const UINT scale = extended ? (arg>>27)&3 : 0;
-    if (extended && (op&0x7800)) return false;
+    // F16 comparisons occupy the upper eight slots of each U32/U64
+    // compare bank. OP_SEL names the two source halves, never the mask.
+    const bool halfCompare=kind<0x100 && (kind&0xc8)==0xc8;
+    if (extended && (op&(halfCompare ? 0x6000u : 0x7800u))) return false;
     const bool single = unary || (kind>=0x180 && kind<0x200);
     if (unary && a==249 && (kind==0x185 || kind==0x186 || (kind>=0x191 && kind<=0x194))) {
         // SDWA selects a byte or halfword before the integer-to-float
@@ -776,7 +789,13 @@ bool Emitter::Vector(UINT op)
     if (madLiteral && (extended || a==255)) return false;
     const UINT literal = (a==255 || (extended && (b==255 || c==255)) || madLiteral) ? Next() : 0;
     auto value = [&](UINT src, UINT bit) {
-        std::string word = Read(src,literal);
+        // A numeric VALU source can be a mask propagated through SALU
+        // selects. Reassemble all bits before predicating the destination:
+        // lanes outside EXEC still supply their scalar bits. ScalarWord
+        // synchronizes both halves of a guest wave64 when necessary.
+        const bool ballot=!graphicsStage && IsPredicate(waveSize==32 ? src : src&~1u) &&
+            threads && waveSize && !(threads%waveSize);
+        std::string word = ballot ? ScalarWord(src,literal) : Read(src,literal);
         if (absMask&bit) word = "("+word+"&0x7fffffffu)";
         if (neg&bit) word = "("+word+"^0x80000000u)";
         return word;
@@ -882,14 +901,45 @@ bool Emitter::Vector(UINT op)
         const bool update=kind&16, integer=kind>=0x80 && !(kind&8);
         const bool class32=(kind&~16u)==0x88;
         const bool wide=integer && (kind&32), sign=integer && !(kind&64);
-        if ((kind>=32 && !integer && !class32) || clamp || scale ||
+        if ((kind>=32 && !integer && !class32 && !halfCompare) || clamp || scale ||
             (class32 && ((absMask|neg)&2)) ||
             (extended && (c || (neg&4) || (absMask&4))) || (integer && (absMask || neg))) return false;
         const UINT rhs=extended ? b : 256+((op>>9)&255);
         UINT target=extended ? dst : update ? 126 : 106;
         std::string left,right;
         WordPair lhs64,rhs64;
-        if (compare && a==249) {
+        if (halfCompare) {
+            UINT sources[]{a,rhs}, high=extended ? (op>>11)&3 : 0;
+            UINT absolute=absMask, negate=neg;
+            if (compare && a==249) {
+                const UINT extra=Next();
+                if (extra&0x48480000u) return false;
+                if (extra&0x8000) target=(extra>>8)&127;
+                else if (extra&0x7f00) return false;
+                sources[0]=(extra&255)+((extra&0x800000) ? 0 : 256);
+                if (extra>>31) sources[1]-=256;
+                for (UINT i=0;i<2;++i) {
+                    const UINT field=extra>>(16+8*i), word=field&7;
+                    if (word<4 || word>6 || sources[i]==255) return false;
+                    if (word==5) high|=1u<<i;
+                    if (field&16) negate|=1u<<i;
+                    if (field&32) absolute|=1u<<i;
+                }
+            }
+            // Widen before applying the common ordered/unordered tests.
+            // Every finite binary16 value, including subnormals, is
+            // exactly representable in binary32.
+            const auto operand=[&](UINT i) {
+                const UINT bit=1u<<i;
+                auto v=HalfOperand(*this,sources[i],literal);
+                v="f16tof32("+v+((high&bit) ? ">>16)" : "&65535u)");
+                if (absolute&bit) v="abs("+v+")";
+                if (negate&bit) v="(-"+v+")";
+                return v;
+            };
+            left=operand(0);
+            right=operand(1);
+        } else if (compare && a==249) {
             const UINT ext=Next(), src0=(ext&255)+((ext>>23&1) ? 0 : 256);
             const UINT src1=(ext>>31) ? rhs-256 : rhs;
             if (!integer || wide || (ext&0x70700000u) || ((ext>>16)&7)==7 ||
@@ -907,7 +957,7 @@ bool Emitter::Vector(UINT op)
         }
         if (!valid || (update ? target!=126 : (target>106 || (waveSize==64 && (target&1)))))
             return false;
-        const UINT codeBits=kind&15;
+        const UINT codeBits=halfCompare ? (kind&7)|((kind&32)>>2) : kind&15;
         const bool invert=!integer && !class32 && codeBits>=8;
         const UINT rel=invert ? 15-codeBits : codeBits;
         const char* tests[]{"","<","==","<=",">","!=",">=",""};
@@ -928,7 +978,8 @@ bool Emitter::Vector(UINT op)
         else {
             // Ordered not-equal excludes NaNs. Complement the ordered
             // relation for the corresponding unordered predicates.
-            const auto x="asfloat("+left+")", y="asfloat("+right+")";
+            const auto x=halfCompare ? left : "asfloat("+left+")";
+            const auto y=halfCompare ? right : "asfloat("+right+")";
             if (rel==7) expr="(!isnan("+x+")&&!isnan("+y+"))";
             else if (rel==5) expr="("+x+"<"+y+"||"+x+">"+y+")";
             else expr=x+tests[rel]+y;
@@ -948,7 +999,7 @@ bool Emitter::Vector(UINT op)
                         if (edge.zeros[rhs-256]) state.whenVccFull|=edge.words;
                 }
             }
-            if (codeFacts && !integer && !class32 && !invert && !absMask && !neg) {
+            if (codeFacts && !integer && !class32 && !halfCompare && !invert && !absMask && !neg) {
                 auto& range=codeFacts->range;
                 const bool constantLeft=rhs>=256 && rhs-256==range.scale.product;
                 UINT limit=0;

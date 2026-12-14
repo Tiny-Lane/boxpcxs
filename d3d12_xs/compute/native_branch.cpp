@@ -63,10 +63,25 @@ bool Emitter::CloseLoop(size_t target, UINT kind)
         if ((state.s[i]==LoopInput || state.s[i]==CodeLow || state.s[i]==CodeHigh) &&
             state.literals[i]!=loop.literals[i]) return false;
     }
-    // A lane used to restore a descriptor must still refer to the same
-    // table word when the next iteration starts.
-    if (loop.spills!=state.spills &&
-        (!loop.spills || !state.spills || *loop.spills!=*state.spills)) return false;
+    // Every available header lane must retain its identity. An already
+    // sparse VGPR can gain numeric scratch lanes inside the loop: a
+    // missing header key cannot be read until WRITELANE defines it.
+    if (loop.spills!=state.spills) {
+        if (!loop.spills || !state.spills) return false;
+        for (const auto& [key,tag]:*loop.spills) {
+            const auto it=state.spills->find(key);
+            if (it==state.spills->end() || it->second!=tag) return false;
+        }
+        for (const auto& [key,tag]:*state.spills) {
+            if (loop.spills->contains(key)) continue;
+            const auto first=loop.spills->lower_bound(key&~63u);
+            // A conditional scratch write merges to Unknown. It is
+            // unreadable just like the absent header lane. READLANE
+            // still requires a new, definite definition before use.
+            if ((tag!=Data && tag!=Unknown) || first==loop.spills->end() ||
+                first->first/64!=key/64) return false;
+        }
+    }
     // Every lane executes the latch, including waves parked at an exit
     // or skipping this loop altogether. Only backedges reset their PC.
     const auto id=to_string(target);

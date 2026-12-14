@@ -7,6 +7,58 @@ namespace pc_compat::test_fixtures {
 template<class Reject, class CheckPair>
 bool CheckNativeHalfAlu(const Reject& reject, const CheckPair& checkPair, UINT canary)
 {
+    // NUM_RECORDS comes from the visible UAV (one 16-byte element),
+    // independently of the SRV (two elements). The adjacent control
+    // word cannot be read as a length.
+    const auto records=[](UINT word) {
+        return TwoTableProgram({
+            0xf4200506,0xfa000000,0xbf8cc07f,0x7da80000u|word,
+            0x7e000214,0x7e020212,0xe0740000,0x80040000
+        });
+    };
+    if (!checkPair(records(18),canary,1) || !reject(records(19))) return false;
+
+    // The compact CMPX compares +1 with a positive half subnormal.
+    // VOP3 selects the high half, applies ABS and compares with +1.
+    // NaN takes the unordered branch only.
+    const auto halfTest=[](UINT op,UINT bits) {
+        return TwoTableProgram({
+            0xf4200506,0xfa000000,0xbf8cc07f,0x7e0402ff,bits,
+            0x7db804ff,0x00003c00,op,258u|(242u<<9),
+            0x7e000214,0xd5010001,128u|(6u<<9)|(22u<<18),0xe0740000,0x80040000
+        });
+    };
+    if (!checkPair(halfTest(0xd4cc0916,0xc0000001),canary,20) ||
+        !checkPair(halfTest(0xd4cc0916,0x7e000001),canary,0) ||
+        !checkPair(halfTest(0xd4ec0916,0x7e000001),canary,20) ||
+        !reject(halfTest(0xd4cc4916,0xc0000001))) return false;
+
+    // Pass 2.0 through VCC_LO and a saved predicate. Only lane zero
+    // executes FMAC, but lane 30 still contributes its bit to the word.
+    const auto ballotMac=[](UINT threads) {
+        return TwoTableProgram({
+            0xf4200506,0xfa000000,0xbf8cc07f,0xbe9503ff,0x40000000,
+            0xbe9603ff,0x40400000,0xbf069406,0x856a1615,0xbf068106,0x85176a16,
+            0x7e0402f2,0x7e0202f6,0x7da40080,0xd52b0001,0x20002f02,
+            0x7e000214,0xe0740000,0x80040000
+        },9,threads,0,0,0,1,6,true);
+    };
+    if (!checkPair(ballotMac(32),canary,0x40000000u) || !reject(ballotMac(31))) return false;
+
+    // VCC is both SRC0 and SDST. Select lane zero from the old VCC,
+    // retain all bits of the pre-intersection EXEC (including wave64's
+    // upper half) and test SCC from the nonempty result.
+    const auto saveVcc=[](bool single,UINT save) {
+        return TwoTableProgram({
+            0xf4200506,0xfa000000,0xbf8cc07f,0x7d840080,save,0x85168006,
+            0x7e000214,0x4a000016,single ? 0x7e02026au : 0x7e02026bu,
+            0xe0740000,0x80040000
+        },9,single ? 32u : 64u,0,0,0,1,6,single);
+    };
+    if (!checkPair(saveVcc(true,0xbeea3c6a),canary+20,UINT_MAX) ||
+        !checkPair(saveVcc(false,0xbeea246a),canary+20,UINT_MAX) ||
+        !reject(saveVcc(false,0xbeeb246a))) return false;
+
     // SDWA reads s23.hi (-2), VOP3 reads v2.lo (+1) and negates it.
     // A wait after the conversion cannot satisfy its scalar dependency.
     const auto widen=[](UINT select, UINT setup=0xbe9703ff, UINT data=0xc0004000) {
@@ -151,6 +203,40 @@ bool CheckNativeAluWidths(const Reject& reject, const CheckPair& checkPair, UINT
     if (!reject(spill(17)) || !reject(spill(6)) || !reject(spill(13,0x7e040280)) ||
         !reject(spill(13,0xbe8c0380,2)) || !checkPair(spill(13),canary,20)) return false;
 
+    // v2 holds a descriptor component and the original value of s6.
+    // Reverse the write order on wave64 and read across host waves.
+    // Reusing both SGPRs must not change either saved word.
+    const auto mixedLanes=[](bool w32, UINT index, bool pending=false, bool conditional=false) {
+        const UINT desc=0x0001000c, data=6u|((128u+(w32 ? 4u : 47u))<<9);
+        std::vector<UINT> words{0xd7610002,w32 ? desc : data};
+        if (conditional) words.insert(words.end(),{0xbf069406,0xbf840002});
+        words.insert(words.end(),{0xd7610002,w32 ? data : desc,0xbe8c0380,0xbe860380});
+        if (pending) words.insert(words.end(),{0xf4200586,0xfa000000});
+        words.insert(words.end(),{
+            0xd7600016,258u|(index<<9),0xd760000c,0x00010102,
+            0xf4200506,0xfa000000,0xbf8cc07f,0x7da40080,
+            0x7e000214,0x7e020216,0xe0740000,0x80040000
+        });
+        return TwoTableProgram(words,9,w32 ? 32 : 64,0,0,0,1,6,w32);
+    };
+    if (!checkPair(mixedLanes(true,132),canary,20) || !checkPair(mixedLanes(false,175),canary,20) ||
+        !reject(mixedLanes(true,133)) || !reject(mixedLanes(true,6)) ||
+        !reject(mixedLanes(true,132,true)) || !reject(mixedLanes(true,132,false,true))) return false;
+
+    // The iteration counter may use an empty lane, but not the
+    // descriptor lane read at the start of every iteration.
+    const auto laneLoop=[](UINT lane) {
+        const UINT index=(128u+lane)<<9;
+        return TwoTableProgram({
+            0xd7610002,0x0001000c,0xbe8c0380,0xbe950380,
+            0xd760000c,0x00010102,0x81158115,0xd7610002,21u|index,
+            0xd7600016,258u|index,0xbf068215,0xbf84fff7,
+            0xf4200506,0xfa000000,0xbf8cc07f,0x7da40080,
+            0x7e000214,0x7e020216,0xe0740000,0x80040000
+        },9,32,0,0,0,1,6,true);
+    };
+    if (!checkPair(laneLoop(1),canary,2) || !reject(laneLoop(0))) return false;
+
     // FF1 supplies a dynamic lane in the upper half of a guest wave64.
     // The source mask, returned SGPR and selected VGPR are independent.
     const auto dynamic=[](bool w32) {
@@ -224,6 +310,38 @@ inline std::vector<uint8_t> CheckedRelativeLoop(UINT source=0x7e0a0214)
 template<class Reject, class CheckPair>
 bool CheckNativeWaveOps(const Reject& reject, const CheckPair& checkPair, UINT canary)
 {
+    // Relocate both halves of a table SRV, overwrite its source, then
+    // consume the copy. Mixing in the UAV tail must fail at the load.
+    const auto moveBuffer=[](bool wave32, UINT high=0xbe96040e, UINT wait=0xbf8cc07f) {
+        return TwoTableProgram({
+            0xf4080302,0xfa000000,wait,0xbe94040c,high,0xbe8c0380,
+            0xf424060a,0xfa000000,0xbf8cc07f,0x7e000218,0x7e020219,0xe0740000,0x80040000
+        },9,1,0,0,0,1,6,wave32);
+    };
+    if (!checkPair(moveBuffer(true),canary,canary+1) ||
+        !checkPair(moveBuffer(false),canary,canary+1) ||
+        !reject(moveBuffer(true,0xbe960412)) || !reject(moveBuffer(false,0xbe96040e,0xbf800000)))
+        return false;
+
+    // GETPC returns word 12, the counted data starts at word 26.
+    // Overwrite the pointer itself and read the last result first:
+    // neither aliasing nor a missing LGKM wait may lose a tail word.
+    const auto codeLoad=[](UINT kind,UINT wait=0xbf8cc07f,UINT high=0x82158015,UINT dst=20) {
+        const UINT width=1u<<kind;
+        return TwoTableProgram({
+            0xf4200a06,0xfa000000,0xbf8cc07f,0xbe941f00,0x8014ff14,4u*(26u-12u),high,
+            0xf400000au|(kind<<18)|(dst<<6),0xfa000000,wait,
+            0x7e020200u|(dst+width-1),0x7e000200u|dst,0x4a000028,0xe0740000,0x80040000,
+            0xbf810000,0xbf810000,16,
+            0x200,0x201,0x202,0x203,0x204,0x205,0x206,0x207,
+            0x208,0x209,0x20a,0x20b,0x20c,0x20d,0x20e,0x20f
+        });
+    };
+    for (UINT kind=1;kind<=4;++kind)
+        if (!checkPair(codeLoad(kind),canary+0x200,0x1ff+(1u<<kind))) return false;
+    if (!reject(codeLoad(2,0xbf800000)) || !reject(codeLoad(1,0xbf8cc07f,0xbe950380)) ||
+        !reject(codeLoad(1,0xbf8cc07f,0x82158015,21))) return false;
+
     // A pair must wait for its high DWORD too. Both literal selectors
     // consume the same extension word, leaving the next CSELECT intact.
     const auto scalarPair=[](UINT wait,UINT compare) {

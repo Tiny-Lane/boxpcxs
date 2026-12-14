@@ -451,6 +451,25 @@ bool Emitter::Instruction(UINT op)
     }
     if ((op&0xff80ff00)==0xbe800400) {
         const UINT dst = (op>>16)&127, src = op&255;
+        // A static buffer descriptor can be relocated in two B64 moves.
+        // Preserve its view and component identities, never scalarize a
+        // guest address. Descriptor() still checks all four words at use.
+        if (!graphicsStage && src<105 && !(src&1) && state.s[src]>=0 &&
+            state.s[src]<HeapBuffer && UINT(state.s[src])/8<out.views.size()) {
+            const int tag=state.s[src];
+            const auto type=out.views[UINT(tag)/8].kind;
+            if (type==Kind::Constants || type==Kind::Structured || type==Kind::BufferUav ||
+                type==Kind::UintUav || type==Kind::DwordSrv || type==Kind::UintSrv) {
+                if (dst>=105 || (dst&1) || (tag%8!=0 && tag%8!=2) || state.s[src+1]!=tag+1 ||
+                    state.pendingScalar[src] || state.pendingScalar[src+1] ||
+                    state.pendingScalar[dst] || state.pendingScalar[dst+1]) return false;
+                RequireIdentity(src,2);
+                state.s[dst]=tag;
+                state.s[dst+1]=tag+1;
+                state.descriptorDefined[dst]=state.descriptorDefined[dst+1]=pc;
+                return true;
+            }
+        }
         if (RootWordAt(src,0)) {
             if ((dst&1) || dst>=106 || state.pendingScalar[dst] || state.pendingScalar[dst+1] ||
                 !(RootWordAt(src+1,1) || RootWordAt(src+1,2)) ||
@@ -533,7 +552,10 @@ bool Emitter::Instruction(UINT op)
                          (execOp>=0x3c && execOp<=0x47))) {
         const bool single=execOp>=0x3c;
         const UINT dst=(op>>16)&127;
-        if (single!=(waveSize==32) || dst>=106 || (!single && (dst&1))) return false;
+        // VCC_LO (wave32) or VCC (wave64) can receive the saved EXEC
+        // even when it is also SRC0. A pending load still owns its SGPRs.
+        if (single!=(waveSize==32) || dst>106 || (!single && (dst&1)) ||
+            state.pendingScalar[dst] || (!single && state.pendingScalar[dst+1])) return false;
         const auto next="next"+to_string(temp++);
         // As in LARP's mask combiner SRC0 is the left operand, old
         // EXEC the right. WREXEC publishes the new mask to both outputs.

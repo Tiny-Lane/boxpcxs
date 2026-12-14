@@ -6413,10 +6413,14 @@ bool RunWideTableGpuReadback(TestRunState& s)
         if (FAILED(allocator->Reset()) || FAILED(list->Reset(allocator.Get(),pso.Get()))) return E_UNEXPECTED;
         setRoot(list.Get(),root.Get());
         setHeaps(list.Get(),1,tables);
-        if (!omitFirst) setConstant(list.Get(),2,value,0);
-        for (UINT i=1;i<multi[2].Constants.Num32BitValues;++i) setConstant(list.Get(),2,3u*i,i);
+        const auto& desc=rootDesc.Desc_1_0;
+        const UINT constants=desc.NumParameters-1;
+        if (!omitFirst) setConstant(list.Get(),constants,value,0);
+        for (UINT i=1;i<desc.pParameters[constants].Constants.Num32BitValues;++i)
+            setConstant(list.Get(),constants,3u*i,i);
         setTable(list.Get(),0,gpuStart+UINT64{kRewriteSlot+UINT(reverse)}*increment);
-        setTable(list.Get(),1,gpuStart+UINT64{kRewriteSlot+(reverse ? 0u : ranges[0].NumDescriptors)}*increment);
+        if (constants==2)
+            setTable(list.Get(),1,gpuStart+UINT64{kRewriteSlot+(reverse ? 0u : ranges[0].NumDescriptors)}*increment);
         list->Dispatch(1,1,1);
         if (!reverse) {
             transitionOut(D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -6530,6 +6534,34 @@ bool RunWideTableGpuReadback(TestRunState& s)
         if (!check(actual==canaries[3]+20,"relocated unused entry preserves the active ordinal")) return false;
         root=savedRoot;
         multi[0].DescriptorTable={1,&ranges[0]};
+    }
+    {
+        const auto savedRoot=root;
+        const auto original=rootDesc.Desc_1_0;
+        D3D12_DESCRIPTOR_RANGE outputRange{D3D12_DESCRIPTOR_RANGE_TYPE_UAV,1,9,2,0};
+        D3D12_ROOT_PARAMETER params[]{multi[0],multi[2]};
+        params[0].DescriptorTable={1,&outputRange};
+        rootDesc.Desc_1_0={2,params,0,nullptr,D3D12_ROOT_SIGNATURE_FLAG_NONE};
+        const auto makeRoot=[&] {
+            return SUCCEEDED(s.api.serialize(&rootDesc,rootBlob.ReleaseAndGetAddressOf(),nullptr)) &&
+                   SUCCEEDED(titleDevice->CreateRootSignature(0,rootBlob->GetBufferPointer(),
+                       rootBlob->GetBufferSize(),IID_PPV_ARGS(root.ReleaseAndGetAddressOf())));
+        };
+        if (!check(makeRoot() && createStore(NativeProjectedOutput())==DXGI_ERROR_UNSUPPORTED && !pso,
+                   "reject compact output in a different space")) return false;
+        outputRange.RegisterSpace=3;
+        if (!check(makeRoot() && createStore(NativeProjectedOutput(true))==DXGI_ERROR_UNSUPPORTED && !pso &&
+                   createStore(NativeProjectedOutput(false,0xa0))==DXGI_ERROR_UNSUPPORTED && !pso &&
+                   SUCCEEDED(createStore(NativeProjectedOutput())) && pso &&
+                   recordMulti(21,true)==E_NOTIMPL && SUCCEEDED(recordMulti(21,false)) && submitAndWait() &&
+                   SUCCEEDED(readback->Map(0,nullptr,&mapped)),
+                   "unique compact output, reject ambiguity, PRIV mismatch and wrong live ordinal")) return false;
+        const UINT value=*static_cast<const UINT*>(mapped);
+        readback->Unmap(0,nullptr);
+        if (!check(value==canaries[3]+21,"compact output preserves physical SRV and UAV ordinals")) return false;
+        root=savedRoot;
+        rootDesc.Desc_1_0=original;
+        std::puts("PASS: projected output, full physical table, wrong space and ambiguous output rejection");
     }
     if (!check(CheckNativeVectorRound(createStore,checkPair),"native vector floor and modifiers")) return false;
     const auto rejectNative=[&](std::vector<uint8_t> code) {
