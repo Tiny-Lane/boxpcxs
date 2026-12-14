@@ -751,6 +751,7 @@ def _strip_legacy_pack_child_env(env: Dict[str, str]) -> None:
         "PC_COMPAT_SHADER_TRANSCODER",
         "PC_COMPAT_D3D12_HOST_PREWARM_PSOLIB",
         "PC_COMPAT_D3D12_MENU_PREWARM",
+        "PC_COMPAT_D3D12_SHADER_CACHE_DIR",
     }
     for name in list(env):
         if name.upper() in retired:

@@ -156,7 +156,6 @@ class PassiveChildEnvironmentTests(unittest.TestCase):
         self.assertEqual(child, {
             "PC_COMPAT_D3D12_PSO_CACHE_DIR": "pcpl",
             "PC_COMPAT_XCRDAPI_BCPACK_CACHE_DIR": "bcpack",
-            "PC_COMPAT_D3D12_SHADER_CACHE_DIR": "internal-dxbc",
         })
 
 

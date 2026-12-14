@@ -121,7 +121,7 @@ class MappedRunnerTests(unittest.TestCase):
                 "(Test-Path Env:PC_COMPAT_SHADER_TRANSCODER) -or "
                 "(Test-Path Env:PC_COMPAT_D3D12_HOST_PREWARM_PSOLIB)) { exit 3 }\n"
                 "if ($env:PC_COMPAT_D3D12_PSO_CACHE_DIR -cne $env:SAMPLE_PSO -or "
-                "$env:PC_COMPAT_D3D12_SHADER_CACHE_DIR -cne $env:SAMPLE_NATIVE_CACHE) { exit 4 }\n"
+                "(Test-Path Env:PC_COMPAT_D3D12_SHADER_CACHE_DIR)) { exit 4 }\n"
                 "[IO.File]::WriteAllText($env:PC_COMPAT_TELEMETRY_FILE + '.sync.bin', 'current')\n"
                 "exit 0\n", encoding="utf-8")
             # Use only a process-local PSDrive and a synthetic diagnostic. No target executable.
@@ -129,7 +129,6 @@ class MappedRunnerTests(unittest.TestCase):
             env.update(LAUNCH=str(RUNNER_ROOT / "mapped" / "launch_mapped.ps1"),
                        SAMPLE=str(path), TELEMETRY=str(telemetry),
                        SAMPLE_PSO=str(path.parent / "cache" / "preset-pso"),
-                       SAMPLE_NATIVE_CACHE=str(tmp / "native-shader-cache"),
                        PC_COMPAT_D3D12_SHADER_CACHE_DIR=str(tmp / "native-shader-cache"),
                        PC_COMPAT_D3D12_TRANSLATED_SHADER_PACK="parent-pack")
             proc = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-Command", r"""

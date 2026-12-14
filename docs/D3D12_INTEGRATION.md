@@ -647,6 +647,12 @@ the original graphics register declarations. The standard graphics descriptor
 Replacing any stage discards the caller's cached driver blob on the
 private copy. Desktop-only stages keep their original cache.
 
+The [internal DXBC helpers](../d3d12_xs/translated/translated_runtime_helpers.h)
+reuse at most 64 compiled passes per process, matching source bytes, source
+name, entry, profile, flags and ordered macro definitions. The first use
+requires the system compiler. Only the native pipeline library persists
+between runs. Runner children discard the retired shader directory setting.
+
 Scarlett PSO topology 19 requires a signature-compatible rectangle
 geometry shader and disabled face culling. Topology 32 requires quad
 index expansion on direct draws. Both use triangle state on the host.
