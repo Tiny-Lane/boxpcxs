@@ -7344,6 +7344,25 @@ bool RunWideTableGpuReadback(TestRunState& s)
     titleDevice->CreateUnorderedAccessView(outBuffer.Get(),nullptr,&uav,slotHandle(kRewriteSlot));
     if (!runDispatch(kRewriteSlot,typedValue,false,4)) return false;
     ComPtr<ID3D12PipelineState> indirectPso;
+    // Store different kinds of data under the same GUID on two proxies.
+    // Publication must neither merge the values nor replace either name.
+    constexpr GUID kProxyData{0x36cd23e9,0x3958,0x4625,{0x98,0x84,0xcc,0xe9,0x8a,0x67,0xa8,0x26}};
+    const auto checkProxyData = [&]() {
+        const auto named = [](ID3D12PipelineState* object, const wchar_t* name) {
+            constexpr GUID debugName{0x429b8c22,0x9188,0x4b0c,{0x87,0x42,0xac,0xb0,0xbf,0x85,0xc2,0x00}};
+            wchar_t value[16]{};
+            UINT size = sizeof(value) - sizeof(wchar_t);
+            return SUCCEEDED(object->GetPrivateData(debugName, &size, value)) &&
+                   size == sizeof(wchar_t) * std::wcslen(name) && std::wcscmp(value, name) == 0;
+        };
+        UINT value = 0, bytes = sizeof(value), ifaceBytes = sizeof(IUnknown*);
+        ComPtr<IUnknown> iface;
+        return named(pso.Get(), L"direct") && named(indirectPso.Get(), L"indirect") &&
+               SUCCEEDED(pso->GetPrivateData(kProxyData, &bytes, &value)) &&
+               bytes == sizeof(value) && value == typedValue &&
+               SUCCEEDED(indirectPso->GetPrivateData(kProxyData, &ifaceBytes, iface.GetAddressOf())) &&
+               ifaceBytes == sizeof(IUnknown*) && iface.Get() == root.Get();
+    };
     {
         // Three guest identities share a cold key. Drop the original requester
         // before any wait, then overwrite caller storage while both users live.
@@ -7362,6 +7381,12 @@ bool RunWideTableGpuReadback(TestRunState& s)
         if (!check(createPeer(first, false) && createPeer(pso, true) && createPeer(indirectPso, false) &&
                    first.Get() != pso.Get() && first.Get() != indirectPso.Get() && pso.Get() != indirectPso.Get(),
                    "create distinct native compute proxies for the same key")) return false;
+        UINT missing = 0;
+        if (!check(SUCCEEDED(pso->SetName(L"direct")) && SUCCEEDED(indirectPso->SetName(L"indirect")) &&
+                   SUCCEEDED(pso->SetPrivateData(kProxyData, sizeof(typedValue), &typedValue)) &&
+                   SUCCEEDED(indirectPso->SetPrivateDataInterface(kProxyData, root.Get())) &&
+                   first->GetPrivateData(kProxyData, &missing, nullptr) == DXGI_ERROR_NOT_FOUND &&
+                   checkProxyData(), "isolate names and private data on same-key compute proxies")) return false;
         first.Reset();
         std::fill(callerBytes.begin(), callerBytes.end(), uint8_t{});
         ComPtr<ID3D12Device> owner, nativeOwner;
@@ -7379,6 +7404,7 @@ bool RunWideTableGpuReadback(TestRunState& s)
     uav.Buffer.FirstElement=4;
     titleDevice->CreateUnorderedAccessView(outBuffer.Get(),nullptr,&uav,slotHandle(kRewriteSlot));
     if (!runDispatch(kRewriteSlot,typedValue,false,16)) return false;
+    if (!check(checkProxyData(), "retain separate compute metadata after first use")) return false;
     uav.Buffer.FirstElement=0;
     if (!check(rejectView(4,4), "fixed single-channel store rejects a structured view")) return false;
     uav.Format=DXGI_FORMAT_R32_UINT;

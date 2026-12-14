@@ -741,8 +741,11 @@ same key wait on that generation's completion flag. Up to eight request
 threads compile and validate different keys outside the cache lock.
 Each completion releases one compiler slot. Failure wakes that key's waiters
 and removes the failed generation, so a later request can retry. The compute
-PSO lookup uses the actual host root and DXIL. The proxy retains the guest
-descriptor. New variants use the Windows SDK 10.0.28000.0 x64 DXC and validator.
+PSO lookup uses the actual host root and DXIL. Encodable root signatures
+are interned per device. Deterministic static-sampler disk keys require an
+identified adapter and a primed sampler set. A job promoted by a waiter
+returns to its original thread priority when the promotion ends.
+New variants use the Windows SDK 10.0.28000.0 x64 DXC and validator.
 Resolution probes approved pairs under KitsRoot10 and then ProgramFiles(x86).
 Explicit PC_COMPAT_DXCOMPILER_DLL and PC_COMPAT_DXIL_DLL overrides must
 be supplied together under matching version/x64 directories. Both binaries
@@ -1119,11 +1122,14 @@ DLL content hash. Pipeline identity includes the serialized host root signature,
 ordered host shader bytecode and fixed state. A library hit is not coverage for
 a missing shader recipe.
 
-The opt-in C++ compute cache stores the verified host shader, root signature
-and native library snapshot in one record for the same supported recipe. It
-does not use an additional persistent shader cache. The focused
-`d3d12_xs_shader_contract_test.exe` covers pack-free shader contracts; these
-tests do not establish guest shader coverage or correct title rendering.
+Compute proxies retain the guest descriptor, name and private data per
+object. Metadata access never waits for a shared build. First use promotes
+the keyed background job. Residency calls propagate its failure. Shutdown
+cancels queued background work and drains promoted requests. Compressed
+source is transient and shares a 512 MiB budget. A producer waiting for
+space checks whether commit pressure has paused background compilation
+and returns `E_OUTOFMEMORY` if the queue still cannot admit its input.
+Only the native pipeline library persists compiled pipelines.
 
 Shared resource classification still handles real PSV0 reflection. Direct
 heap access, opaque addressing and incomplete reflection remain conservative

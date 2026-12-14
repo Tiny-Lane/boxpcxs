@@ -8,39 +8,41 @@ namespace pc_compat::d3d12_internal {
 
 namespace {
 
-bool UnwrapPageableIfMaterialized(ID3D12Pageable* object, ID3D12Pageable*& outItem,
+HRESULT UnwrapPageableIfMaterialized(ID3D12Pageable* object, ID3D12Pageable*& outItem,
     ComPtr<ID3D12Heap>& heap) noexcept
 {
     outItem = nullptr;
     if (!object) {
-        return true;
+        return S_OK;
     }
     ComPtr<ID3D12Resource> asRes;
     if (SUCCEEDED(object->QueryInterface(IID_PPV_ARGS(asRes.GetAddressOf()))) && asRes) {
         ID3D12Resource* native = pc_compat::ScarlettResource::UnwrapIfMaterialized(asRes.Get());
         if (!native) {
             // Unmaterialized lazy ScarlettResource: skip without forcing VRAM allocation.
-            return false;
+            return S_FALSE;
         }
         if (GetWritableBufferTileLayout(*native)) heap = ReferenceWritableBufferTileHeap(*native);
         // The heap owns residency for a reserved buffer, while its projection
         // and VA remain valid even if the physical pages are evicted.
         outItem = heap ? static_cast<ID3D12Pageable*>(heap.Get()) : static_cast<ID3D12Pageable*>(native);
-        return true;
+        return S_OK;
     }
     void* allocView = nullptr;
     if (SUCCEEDED(object->QueryInterface(__uuidof(pc_compat::ScarlettCommandAllocator), &allocView)) && allocView) {
         auto* alloc = static_cast<pc_compat::ScarlettCommandAllocator*>(allocView);
         outItem = pc_compat::ScarlettCommandAllocator::Unwrap(alloc);
         alloc->Release();
-        return outItem != nullptr;
+        return outItem ? S_OK : S_FALSE;
     }
-    if (ScarlettDevice::TryUnwrapComputePageable(object, outItem) ||
-        pc_compat::scarlett_pipeline::GraphicsPipelineView::TryUnwrapPageable(object, outItem)) {
-        return outItem != nullptr;
+    // A failed async compile must not turn into a successful empty residency request.
+    const HRESULT compute = ScarlettDevice::TryUnwrapComputePageable(object, outItem);
+    if (compute != S_FALSE) return compute;
+    if (pc_compat::scarlett_pipeline::GraphicsPipelineView::TryUnwrapPageable(object, outItem)) {
+        return outItem ? S_OK : S_FALSE;
     }
     outItem = object;
-    return true;
+    return S_OK;
 }
 
 // Do not materialize lazy resources merely to change residency.
@@ -58,9 +60,9 @@ HRESULT CollectMaterializedPageables(UINT count, ID3D12Pageable* const* objects,
     for (UINT i = 0; i < count; ++i) {
         ID3D12Pageable* item = nullptr;
         ComPtr<ID3D12Heap> heap;
-        if (!UnwrapPageableIfMaterialized(objects[i], item, heap)) {
-            continue;
-        }
+        const HRESULT hr = UnwrapPageableIfMaterialized(objects[i], item, heap);
+        if (FAILED(hr)) return hr;
+        if (hr == S_FALSE) continue;
         if (heap) {
             try {
                 heaps.push_back(std::move(heap));

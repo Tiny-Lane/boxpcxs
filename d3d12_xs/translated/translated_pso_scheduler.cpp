@@ -347,13 +347,6 @@ WorkerAllocation ComputeWorkerAllocation(
     return alloc;
 }
 
-bool BoostingEnabled() noexcept
-{
-    static const bool enabled =
-        pc_compat::ReadEnvBoolFlag(L"PC_COMPAT_D3D12_PSO_WORKER_BOOST", true);
-    return enabled;
-}
-
 bool SetThreadPriorityById(DWORD threadId, int priority) noexcept
 {
     if (threadId == 0u || threadId == GetCurrentThreadId()) {
@@ -985,9 +978,7 @@ struct AsyncPsoCompiler::Impl {
 
     void BoostJobWorkerIfRunning(const Job& job, bool up) noexcept
     {
-        if (!BoostingEnabled()) {
-            return;
-        }
+        // Promotion and the matching restore follow the same job lifetime.
         const DWORD tid = job.executingThreadId.load(std::memory_order_acquire);
         if (tid == 0u) {
             return;

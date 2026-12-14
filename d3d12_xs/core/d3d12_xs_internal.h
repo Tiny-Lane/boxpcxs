@@ -2682,7 +2682,8 @@ struct ScarlettDevice {
         ID3D12PipelineState* initialState, REFIID iid, void** out);
     static void FormatComputeHashHex(bool hasHash, const std::array<unsigned char, 16>& hash, char (&out)[33]) noexcept;
     static ID3D12PipelineState* UnwrapComputePipelineProxy(ID3D12PipelineState* pipeline) noexcept;
-    static bool TryUnwrapComputePageable(ID3D12Pageable* object, ID3D12Pageable*& outNative) noexcept;
+    // S_FALSE identifies a foreign object. A failed pending PSO returns its build error.
+    static HRESULT TryUnwrapComputePageable(ID3D12Pageable* object, ID3D12Pageable*& outNative) noexcept;
     static HRESULT STDMETHODCALLTYPE CreateComputePipelineState(
         ScarlettDevice* self, const D3D12_COMPUTE_PIPELINE_STATE_DESC* desc, REFIID iid, void** out);
     static HRESULT STDMETHODCALLTYPE CreateComputePipelineStateX(

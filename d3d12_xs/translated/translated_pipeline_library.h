@@ -279,7 +279,6 @@ public:
     // and their queued library stores have succeeded.
     HRESULT PublishPrewarmSnapshot() noexcept;
     [[nodiscard]] PipelineLibraryTelemetry Telemetry() const noexcept;
-    [[nodiscard]] bool StaticSamplerDiskCacheAllowed() const noexcept;
     [[nodiscard]] bool IsWarmLibrary() const noexcept;
     [[nodiscard]] bool IsWarmCacheServing() const noexcept;
     // Configured shard count for this library; telemetry reports the

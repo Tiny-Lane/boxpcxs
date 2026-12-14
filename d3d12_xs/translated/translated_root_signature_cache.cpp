@@ -69,18 +69,6 @@ using Microsoft::WRL::ComPtr;
 constexpr size_t kRootSigShardCount = 32u;
 constexpr size_t kMaxRootSigsPerShard = 256u; // 8,192 total interned root signatures
 
-bool RootSigCacheEnabled() noexcept
-{
-    const auto readEnv = []() noexcept -> bool {
-        wchar_t buf[16]{};
-        const DWORD len = GetEnvironmentVariableW(
-            L"PC_COMPAT_D3D12_ROOT_SIG_CACHE", buf, static_cast<DWORD>(std::size(buf)));
-        return !(len == 1u && buf[0] == L'0');
-    };
-    static const bool enabled = readEnv();
-    return enabled;
-}
-
 // ---------------------------------------------------------------------------
 // Per-device cached feature flags (SM 6.6, OPTIONS19 AnisoFilterWithPointMip,
 // Raytracing Tier 1.1). Definite answers are cached per feature; a failed
@@ -481,9 +469,8 @@ try
         return E_INVALIDARG;
     }
 
-    const bool useCache = RootSigCacheEnabled();
     RootSigKey key{};
-    const bool keyValid = useCache && EncodeRootSignatureContentKey(device, desc, key);
+    const bool keyValid = EncodeRootSignatureContentKey(device, desc, key);
     auto& pool = GlobalRootSigInternPool();
 
     if (keyValid) {

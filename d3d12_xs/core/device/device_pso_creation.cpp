@@ -8,13 +8,16 @@
 #include "../queue_state/queue_async_sync.h"
 #include "../../../common/pc_compat_config.h"
 #include "../../../common/pc_compat_hash.h"
+#include "../../scarlett_object_private_data.h"
 #include "../../scarlett_resource_format_policy.h"
 #include "../../../common/sha256.h"
 #include "../../../third_party/libdeflate/include/libdeflate.h"
 #include "../../scarlett_sync_diagnostics.h"
 
 #include <array>
+#include <chrono>
 #include <climits>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
@@ -242,21 +245,24 @@ public:
         return rem;
     }
 
+    // Multiple identities can share the same compiled PSO. Keep guest data
+    // and names local even after publication, and never promote work merely
+    // to set a name. Host reflection remains private to the compiled PSO.
     HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID g, UINT* sz, void* d) override
     {
-        return WithNative([&](auto* pso) { return pso->GetPrivateData(g, sz, d); });
+        return privateData_.GetPrivateData(g, sz, d);
     }
     HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID g, UINT sz, const void* d) override
     {
-        return WithNative([&](auto* pso) { return pso->SetPrivateData(g, sz, d); });
+        return privateData_.SetPrivateData(g, sz, d);
     }
     HRESULT STDMETHODCALLTYPE SetPrivateDataInterface(REFGUID g, const IUnknown* d) override
     {
-        return WithNative([&](auto* pso) { return pso->SetPrivateDataInterface(g, d); });
+        return privateData_.SetPrivateDataInterface(g, d);
     }
     HRESULT STDMETHODCALLTYPE SetName(LPCWSTR n) override
     {
-        return WithNative([&](auto* pso) { return pso->SetName(n); });
+        return privateData_.SetName(n);
     }
     HRESULT STDMETHODCALLTYPE GetDevice(REFIID riid, void** ppvDevice) override
     {
@@ -355,6 +361,7 @@ private:
     HRESULT originalDescStatus_ = E_NOTIMPL;
     ComPtr<ID3D12RootSignature> originalRoot_;
     std::shared_ptr<const std::vector<uint8_t>> originalShader_, originalCache_;
+    ScarlettObjectPrivateData privateData_;
 };
 #ifdef _MSC_VER
 #pragma warning(pop)
@@ -366,13 +373,16 @@ static_assert(sizeof(AsyncComputePsoIdentity) >= 0x38u);
 // transient compressed bytes while queued. The identity always hashes
 // the exact source consumed by DXC, independent of its storage format.
 struct ComputeBuild {
-    static inline std::atomic<size_t> retained{0};
+    static inline std::mutex budgetMutex;
+    static inline std::condition_variable spaceAvailable;
+    static inline size_t retained = 0;
     static constexpr size_t limit = 512ull << 20;
     size_t bytes = 0, unpacked = 0;
     compute_detail::NativeComputeOutput output;
     const PsoDigest sourceDigest;
 
-    explicit ComputeBuild(compute_detail::NativeComputeOutput&& input)
+    ComputeBuild(compute_detail::NativeComputeOutput&& input,
+                 const translated_shader_cache::AsyncPsoCompiler& compiler)
         : output(std::move(input)),
           sourceDigest(ComputeSha256Array(output.source.data(), output.source.size()))
     {
@@ -389,20 +399,30 @@ struct ComputeBuild {
                 text = std::string(compressed.data(), n);
             }
         }
-        // Backpressure never creates extra compilers on title threads.
+        // A paused background queue cannot free space until a consumer
+        // promotes work. Do not block that same producer indefinitely.
         bytes = text.capacity();
-        size_t used = retained.load(std::memory_order_relaxed);
-        for (;;) {
-            if (used && (bytes > limit || used > limit - bytes)) {
-                retained.wait(used, std::memory_order_relaxed);
-                used = retained.load(std::memory_order_relaxed);
-            } else if (retained.compare_exchange_weak(used, used + bytes, std::memory_order_relaxed)) break;
+        if (bytes > limit) throw std::bad_alloc();
+        std::unique_lock lock(budgetMutex);
+        while (retained > limit - bytes) {
+            if (spaceAvailable.wait_for(lock, std::chrono::milliseconds(250)) != std::cv_status::timeout)
+                continue;
+            // A scheduler callback can release a build under its own
+            // lock. Never acquire the scheduler lock under budgetMutex.
+            lock.unlock();
+            const bool paused = compiler.WorkerPoolTelemetry().commitPressure;
+            lock.lock();
+            if (paused && retained > limit - bytes) throw std::bad_alloc();
         }
+        retained += bytes;
     }
     ComputeBuild(const ComputeBuild&) = delete;
     ~ComputeBuild() {
-        retained.fetch_sub(bytes, std::memory_order_relaxed);
-        retained.notify_all();
+        {
+            std::lock_guard lock(budgetMutex);
+            retained -= bytes;
+        }
+        spaceAvailable.notify_all();
     }
 
     HRESULT Compile()
@@ -487,7 +507,12 @@ HRESULT QueueComputePipeline(
         pending->done.store(true, std::memory_order_release);
         pending->done.notify_all();
     };
-    return compiler->SubmitPhased(std::move(key), std::move(phases));
+    // A creation alone is speculative. First use of any coalesced proxy
+    // promotes the shared job by key. Shutdown may cancel only unclaimed
+    // queued prewarms, publishing the cancellation to all their waiters.
+    PsoBuildExecutionOptions options{};
+    options.priority = PsoCompilePriority::BackgroundPrewarm;
+    return compiler->SubmitPhased(std::move(key), std::move(phases), options);
 }
 
 HRESULT WrapComputePipeline(
@@ -596,7 +621,7 @@ HRESULT TryCreateNativeComputeX(
                 auto compiler = fast->psoState->EnsureTranslatedCompiler(self->desktop.Get(), &library);
                 if (compiler) {
                     outTr.synthesizedRootSignature = bool(translated.root);
-                    auto build = std::make_shared<ComputeBuild>(std::move(translated));
+                    auto build = std::make_shared<ComputeBuild>(std::move(translated), *compiler);
                     return WrapComputePipeline(self, nullptr, iid, out, &desc, outTr.inspection,
                         sourceSlot, nullptr, compiler, build, outTr.synthesizedRootSignature);
                 }
@@ -1967,17 +1992,21 @@ ID3D12PipelineState* ScarlettDevice::UnwrapComputePipelineProxy(ID3D12PipelineSt
     return pipeline;
 }
 
-bool ScarlettDevice::TryUnwrapComputePageable(
+HRESULT ScarlettDevice::TryUnwrapComputePageable(
     ID3D12Pageable* object, ID3D12Pageable*& outNative) noexcept
 {
+    outNative = nullptr;
     void* rawProxy = nullptr;
     if (!object || FAILED(object->QueryInterface(kScarlettComputePsoProxyIid, &rawProxy)) || !rawProxy) {
-        return false;
+        return S_FALSE;
     }
     auto* proxy = static_cast<AsyncComputePsoIdentity*>(rawProxy);
-    outNative = proxy->NativePipeline();
+    const HRESULT hr = proxy->WithNative([&](ID3D12PipelineState* native) noexcept {
+        outNative = native;
+        return native ? S_OK : E_UNEXPECTED;
+    });
     proxy->Release();
-    return true;
+    return hr;
 }
 
 HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateComputePipelineState(

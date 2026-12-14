@@ -168,8 +168,6 @@ bool IsPipelineLibraryTestProcess() noexcept
 
 namespace {
 
-constexpr size_t kMaxComputeHistoryEntries = 8192u;
-constexpr size_t kMaxComputeHistoryFileBytes = 2u * 1024u * 1024u;
 constexpr size_t kMaxActiveDedupPerShard = 16u;
 static_assert(kMaxActiveDedupPerShard > 0u);
 
@@ -206,23 +204,6 @@ struct AtomicStageTiming {
         };
     }
 };
-
-// Priming static samplers deterministically populates the driver's
-// process-local static sampler table in canonical pack order at device startup,
-// so cross-process .psolib reuse for static-sampler PSOs is safe on all verified
-// adapters (including NVIDIA) unless explicitly disabled via
-// PC_COMPAT_D3D12_STATIC_SAMPLER_DISK_CACHE=0.
-bool IsStaticSamplerDiskCacheAllowedForVendor(uint32_t vendorId) noexcept
-{
-    if (vendorId == 0u) {
-        return false;
-    }
-    const auto readEnv = []() noexcept {
-        return pc_compat::ReadEnvBoolFlag(L"PC_COMPAT_D3D12_STATIC_SAMPLER_DISK_CACHE", true);
-    };
-    static const bool allow = readEnv();
-    return allow;
-}
 
 // Configurable read-only ID3D12PipelineLibrary1 shard count. Spreading loads
 // across multiple read-only libraries created over the same mapped snapshot
@@ -737,7 +718,9 @@ struct TranslatedPipelineLibrary::Impl {
         const uint64_t effectiveDriverVersion =
             driverVersion != 0u ? driverVersion : adapter.driverVersion;
         header = MakeStablePipelineCacheHeader(adapter, effectiveDriverVersion, flags);
-        staticSamplerDiskCacheAllowed = IsStaticSamplerDiskCacheAllowedForVendor(adapter.vendorId);
+        // The adapter must be identified. Key creation separately checks
+        // that the device primed every static sampler in canonical order.
+        staticSamplerDiskCacheAllowed = adapter.vendorId != 0u;
         // A SOFTWARE or REMOTE adapter has no reboot-stable hardware
         // identity worth persisting, and a zero module content hash means
         // the filename cannot separate compatibility-module builds. Both
@@ -1591,7 +1574,6 @@ TranslatedPipelineLibrary::~TranslatedPipelineLibrary() { SaveIfDirty(true); }
 HRESULT TranslatedPipelineLibrary::Status() const noexcept { return impl_->status; }
 const std::filesystem::path& TranslatedPipelineLibrary::Path() const noexcept { return impl_->path; }
 bool TranslatedPipelineLibrary::CanPersistToDisk() const noexcept { return impl_->writerStatus == S_OK; }
-bool TranslatedPipelineLibrary::StaticSamplerDiskCacheAllowed() const noexcept { return impl_->staticSamplerDiskCacheAllowed; }
 bool TranslatedPipelineLibrary::IsWarmLibrary() const noexcept { return impl_->warmOnDisk; }
 bool TranslatedPipelineLibrary::IsWarmCacheServing() const noexcept { return impl_->IsWarmServing(); }
 uint32_t TranslatedPipelineLibrary::LibraryShardCount() const noexcept { return impl_->configuredShardCount; }
