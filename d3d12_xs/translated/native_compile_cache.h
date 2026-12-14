@@ -23,6 +23,7 @@ class GraphicsStageBucket {
 public:
     struct Entry {
         Stage stage;
+        UINT consumerFlatRows;
         std::string bytes;
         HostCode code;
         UINT rows;
@@ -30,22 +31,22 @@ public:
     };
     using Hit = std::shared_ptr<const Entry>;
 
-    Hit Find(Stage stage, std::string_view bytes)
+    Hit Find(Stage stage, std::string_view bytes, UINT consumerFlatRows=0)
     {
         const std::lock_guard lock(mutex_);
-        return FindLocked(stage, bytes);
+        return FindLocked(stage, bytes, consumerFlatRows);
     }
 
     void Publish(Stage stage, std::string_view bytes, const HostCode& code, UINT rows,
-                 const GraphicsSignature& signature)
+                 const GraphicsSignature& signature, UINT consumerFlatRows=0)
     {
         const size_t host = code ? code->size() : 0;
         if (bytes.empty() || bytes.size() > budget || host > budget - bytes.size()) return;
-        auto candidate = std::make_shared<const Entry>(Entry{stage, std::string(bytes), code, rows, signature});
+        auto candidate = std::make_shared<const Entry>(Entry{stage, consumerFlatRows, std::string(bytes), code, rows, signature});
         std::array<Hit, slots> retired;
         const std::lock_guard lock(mutex_);
         // Another caller can finish the same stage while we lower it.
-        if (FindLocked(stage, bytes)) return;
+        if (FindLocked(stage, bytes, consumerFlatRows)) return;
         const size_t weight = bytes.size() + host;
         while (used_ == slots || retained_ + weight > budget) {
             auto& old = entries_[--used_];
@@ -64,10 +65,11 @@ private:
     std::array<Hit, slots> entries_{};
     size_t used_ = 0, retained_ = 0;
 
-    Hit FindLocked(Stage stage, std::string_view bytes)
+    Hit FindLocked(Stage stage, std::string_view bytes, UINT consumerFlatRows)
     {
         for (size_t i = 0; i < used_; ++i) {
-            if (entries_[i]->stage != stage || entries_[i]->bytes != bytes) continue;
+            if (entries_[i]->stage != stage || entries_[i]->consumerFlatRows != consumerFlatRows ||
+                entries_[i]->bytes != bytes) continue;
             if (i) std::rotate(entries_.begin(), entries_.begin() + i, entries_.begin() + i + 1);
             return entries_[0];
         }

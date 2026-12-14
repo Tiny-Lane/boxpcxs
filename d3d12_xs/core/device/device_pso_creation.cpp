@@ -1005,7 +1005,8 @@ struct GraphicsStages {
                            producer ? native_shader::Stage::Vertex : native_shader::Stage::Pixel;
         UINT unused=0;
         if (host || !native_shader::TranslateGraphics(bc, stage, host, task ? unused : producer ? vsRows : psRows,
-                                        task ? &amplificationIO : producer ? &vertexIO : &pixelIO))
+                                        task ? &amplificationIO : producer ? &vertexIO : &pixelIO,
+                                        producer ? pixelIO.flatRows : 0u))
             return DXGI_ERROR_UNSUPPORTED;
         if (producer) mesh=ms;
         bc = {host->data(), host->size()};
@@ -1580,6 +1581,8 @@ HRESULT TranslateScarlettPipelineStateStream(
     size_t rootOffset=SIZE_MAX;
     size_t cullOffset=SIZE_MAX;
     size_t topologyOffset=SIZE_MAX, gsOffset=SIZE_MAX;
+    size_t producerOffset=SIZE_MAX;
+    UINT producerTag=0;
     D3D12_PRIMITIVE_TOPOLOGY_TYPE topology{};
     bool hasDepthStencilSubobject = false;
     bool hasDsOptions = false;
@@ -1629,8 +1632,18 @@ HRESULT TranslateScarlettPipelineStateStream(
                     gsOffset=out.desktopBytes.size()+alignUp(sizeof(UINT),payloadAlign);
                 }
                 if (bc.BytecodeLength > 0u) {
-                    const HRESULT prepareHr = out.stages.Prepare(desktopTag, bc);
-                    if (FAILED(prepareHr)) return prepareHr;
+                    // A PS can follow its producer in the guest stream.
+                    // Defer the producer until its interpolation contract
+                    // is known. Store an offset across vector reallocations.
+                    if (desktopTag==D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS ||
+                        desktopTag==D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS) {
+                        if (producerOffset!=SIZE_MAX) return E_INVALIDARG;
+                        producerOffset=out.desktopBytes.size()+alignUp(sizeof(UINT),payloadAlign);
+                        producerTag=desktopTag;
+                    } else {
+                        const HRESULT prepareHr = out.stages.Prepare(desktopTag, bc);
+                        if (FAILED(prepareHr)) return prepareHr;
+                    }
                     out.hasAnyShader = true;
                     if (rawTag == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS) {
                         out.hasComputeShader = true;
@@ -1766,6 +1779,13 @@ HRESULT TranslateScarlettPipelineStateStream(
             if (FAILED(validationHr)) return validationHr;
         }
         offset = (nextOff <= srcBytes.size()) ? nextOff : srcBytes.size();
+    }
+    if (producerOffset!=SIZE_MAX) {
+        D3D12_SHADER_BYTECODE producer{};
+        std::memcpy(&producer,out.desktopBytes.data()+producerOffset,sizeof(producer));
+        const HRESULT prepareHr=out.stages.Prepare(producerTag,producer);
+        if (FAILED(prepareHr)) return prepareHr;
+        std::memcpy(out.desktopBytes.data()+producerOffset,&producer,sizeof(producer));
     }
     if (topologyOffset!=SIZE_MAX) {
         const HRESULT topologyHr=out.stages.LowerTopology(topology);
@@ -2167,8 +2187,8 @@ HRESULT STDMETHODCALLTYPE CreateGraphicsPipelineStateWithOomRecovery(
         sanitizedDesc.Flags = TranslateScarlettPipelineStateFlags(pDesc->Flags);
         // X validates its extension list before entering here. Process
         // each populated stage once, before driver retries, on our copy.
-        HRESULT hr = stages.Prepare(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS, sanitizedDesc.VS);
-        if (SUCCEEDED(hr)) hr = stages.Prepare(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, sanitizedDesc.PS);
+        HRESULT hr = stages.Prepare(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, sanitizedDesc.PS);
+        if (SUCCEEDED(hr)) hr = stages.Prepare(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS, sanitizedDesc.VS);
         if (SUCCEEDED(hr)) hr = stages.Prepare(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DS, sanitizedDesc.DS);
         if (SUCCEEDED(hr)) hr = stages.Prepare(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_HS, sanitizedDesc.HS);
         if (SUCCEEDED(hr)) hr = stages.Prepare(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS, sanitizedDesc.GS);

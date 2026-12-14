@@ -69,17 +69,12 @@ struct MeshExports {
     size_t clipPc=0;
     UINT clipWords=0;
 
-    // DS_SWIZZLE reads the VGPR of another guest invocation, not LDS.
-    // In a mesh group SV_GroupIndex supplies the guest lane even when a
-    // wave spans two host waves. Snapshot a run of independent exchanges
-    // together, sharing a row across different selectors of one source.
-    template<class Flow> bool Swizzle(Emitter& e,UINT op,const Flow& flow)
+    // Group barriers must execute outside every per-invocation guard.
+    // A single outer EXEC arm can be closed and reopened here. A scalar
+    // branch or loop could leave different guest waves at different PCs.
+    template<class Flow> bool CanExchange(const Emitter& e,const Flow& flow) const
     {
-        const UINT arg=e.Next(), src=arg&255, dst=arg>>24;
-        if (!e.valid || (arg&0xffff00) || e.state.PendingVector(dst) ||
-            (e.waveSize!=32 && e.waveSize!=64) || primitiveEnd) return false;
-        // Only the outermost EXEC guard can be closed and reopened at a
-        // group rendezvous. An enclosing scalar arm may differ by wave.
+        if ((e.waveSize!=32 && e.waveSize!=64) || primitiveEnd) return false;
         if (!flow.Full()) {
             if (!e.masked || !flow.Selected() || flow.arms.size()!=1 || !flow.loops.empty() ||
                 flow.partition || flow.deferredBarrier || flow.narrowing || flow.restore ||
@@ -88,7 +83,28 @@ struct MeshExports {
                  flow.arms.front().branch!=Flow::Branch::Subset)) return false;
             // A parked scalar in this scope has a local HLSL declaration.
             for (const auto& save:flow.parked) if (save.depth) return false;
-        } else if (e.masked || flow.Open()) return false;
+        } else if (e.masked || e.guarded || flow.Open()) return false;
+        return true;
+    }
+
+    // Each site owns its words until shader retirement. Slow readers in
+    // one host wave cannot race a subsequent exchange in another.
+    bool ReserveWaveWord(const Emitter& e,std::string& slot)
+    {
+        slot="firstWords["+e.Bits(firstLaneWords)+"+lane/"+e.Bits(e.waveSize)+"]";
+        firstLaneWords+=(lanes+e.waveSize-1)/e.waveSize;
+        return localWords+firstLaneWords+exchangeWords<=28672/4;
+    }
+
+    // DS_SWIZZLE reads the VGPR of another guest invocation, not LDS.
+    // In a mesh group SV_GroupIndex supplies the guest lane even when a
+    // wave spans two host waves. Snapshot a run of independent exchanges
+    // together, sharing a row across different selectors of one source.
+    template<class Flow> bool Swizzle(Emitter& e,UINT op,const Flow& flow)
+    {
+        const UINT arg=e.Next(), src=arg&255, dst=arg>>24;
+        if (!e.valid || (arg&0xffff00) || e.state.PendingVector(dst) ||
+            !CanExchange(e,flow)) return false;
         if (e.Read(256+src,0).empty() || !e.valid) return false;
         const auto it=std::find(exchangeSources.begin(),exchangeSources.end(),src);
         const UINT row=static_cast<UINT>(it-exchangeSources.begin());
@@ -197,6 +213,12 @@ struct MeshExports {
         return true;
     }
 
+    // A Boolean held by the selected lanes is a complete guest mask
+    // only if all unrepresented bits are known clear. A compare clears
+    // inactive bits. A complement against all ones loses that property.
+    std::bitset<128> zeroOutside;
+    size_t maskDomain=0;
+    bool countable=false;
     template<class Flow> bool Observe(Emitter& e,Flow& flow)
     {
         using compute_detail::ReadPod;
@@ -214,6 +236,15 @@ struct MeshExports {
             image={};
         }
         if (!PrimitiveGuard(e,flow,op)) return false;
+        const bool selected=e.waveSize==64 && flow.Selected() && flow.arms.size()==1 &&
+                            flow.loops.empty() && !flow.partition;
+        if (!selected || maskDomain!=flow.exec.definition) zeroOutside.reset();
+        maskDomain=flow.exec.definition;
+        const auto confined=[&](UINT reg) {
+            return reg==126 || reg==128 || (reg<=106 && zeroOutside[reg] && e.IsPredicate(reg));
+        };
+        // Read the source provenance before a scalar destination aliases it.
+        countable=selected && (op&0xff80ff00)==0xbe801000 && confined(op&255);
         // An incoming value remains valid through a split only if neither
         // path writes it. Never publish one arm's definition at the join.
         // Packing within the proven singleton is local to that same arm.
@@ -226,6 +257,7 @@ struct MeshExports {
                                            flow.arms.front().branch==Flow::Branch::Else);
         group.EnterScalarEdge(straight ? flow.arms.front().end : 0);
         const auto scalar=[&](UINT dst,Fact value=Fact{}) {
+            zeroOutside.reset(dst&~1u);
             if (!whole && value.tag!=None) {
                 const bool pack=value.tag==Shifted || value.tag==Counts;
                 if (!pack || flow.arms.size()!=1 || flow.arms.front().branch!=Flow::Branch::Exec)
@@ -390,13 +422,19 @@ struct MeshExports {
                 }
             } else if ((op>>23)==0x113 && (a==193 || b==193))
                 result={Complement,UINT_MAX,UINT_MAX,a==193 ? b : a};
-            scalar(dst,result);
             const UINT tag=op>>23;
+            const bool bounded=selected && dst<=106 && !(dst&1) &&
+                ((tag==0x10f && (confined(a) || confined(b))) ||
+                 (tag==0x115 && confined(a)) ||
+                 ((tag==0x10b || tag==0x111 || tag==0x113) && confined(a) && confined(b)) ||
+                 (tag==0x17d && b==4 && confined(a)));
+            scalar(dst,result);
             if (tag==0x11f || tag==0x10b || tag==0x10f || tag==0x111 || tag==0x113 ||
                 tag==0x115 || (tag==0x17d && (b==4 || b==0x24))) {
                 if (dst==127) return false;
                 scalar(dst+1);
             }
+            if (bounded) zeroOutside.set(dst);
         } else if (!(op>>31) || family==0x35 || family==0x33) {
             // V_NOP has no destination. Its reserved VDST field must
             // not invalidate an unrelated live lane ID (often v0).
@@ -446,6 +484,7 @@ struct MeshExports {
                     group.Scalar(target,varies,e.waveSize==64 ? 2u : 1u);
                     if (target<128) scalar(target);
                     if (e.waveSize==64 && target<127) scalar(target+1);
+                    if (selected && target<=106 && !(target&1)) zeroOutside.set(target);
                 }
             } else if (op>>16==0xd760) {
                 // A fixed READLANE restores one SGPR, even though its
@@ -524,21 +563,48 @@ struct MeshExports {
 
     template<class Flow> bool Instruction(Emitter& e, UINT op, const Flow& flow)
     {
+        if ((op&0xff80ff00)==0xbe801000) {
+            // Count every set bit in a proven EXEC subset, including
+            // those belonging to the other half of a logical Wave64.
+            const UINT src=op&255, dst=(op>>16)&127;
+            if (!countable || dst>=106 || e.state.pendingScalar[dst] ||
+                !CanExchange(e,flow) || (src!=126 && !e.IsPredicate(src))) return false;
+            const auto test=e.PredicateSource(src);
+            std::string slot;
+            if (!e.valid || !ReserveWaveWord(e,slot)) return false;
+            e.body+="}\nif((lane&"+e.Bits(e.waveSize-1)+")==0u)"+slot+"=0u;\n"
+                    "GroupMemoryBarrierWithGroupSync();\n"
+                    "if(active&&"+test+")InterlockedAdd("+slot+",1u);\n"
+                    "GroupMemoryBarrierWithGroupSync();\nif(active){\n"+
+                    e.S(dst)+"="+slot+";scc="+e.S(dst)+"!=0u;\n";
+            e.state.s[dst]=compute_detail::rdna::Data;
+            e.state.scc=e.state.uniformScc=true;
+            e.state.knownScc=-1;
+            return true;
+        }
         if ((op&0xfe01ff00)==0x7e000500 && e.state.v[op&255]) {
-            // A logical wave may span multiple host waves. At a converged
-            // instruction lane zero of each guest wave supplies its SGPR.
-            // Give each site its own words so that a later store cannot
-            // race a slow reader, including in a partial final wave.
             const UINT src=op&255, dst=(op>>17)&255;
-            if (dst>=106 || e.state.pendingScalar[dst] || e.masked ||
-                !flow.Full() || flow.Open() || e.guarded || e.state.pendingBuffer[src]) return false;
+            if (dst>=106 || e.state.pendingScalar[dst] || !CanExchange(e,flow)) return false;
             const auto word=e.Read(256+src,0);
-            if (!e.valid) return false;
-            const auto slot="firstWords["+e.Bits(firstLaneWords)+"+lane/"+e.Bits(e.waveSize)+"]";
-            firstLaneWords+=(lanes+e.waveSize-1)/e.waveSize;
-            if (localWords+firstLaneWords>28672/4) return false;
-            e.body+="if((lane&"+e.Bits(e.waveSize-1)+")==0u)"+slot+"="+word+";\n"
-                    "GroupMemoryBarrierWithGroupSync();\n"+e.S(dst)+"="+slot+";\n";
+            std::string slot;
+            if (!e.valid || !ReserveWaveWord(e,slot)) return false;
+            const auto first="if((lane&"+e.Bits(e.waveSize-1)+")==0u)";
+            if (e.masked) {
+                // Elect the lowest active group index separately for
+                // every guest wave. An empty wave never reads a value.
+                // Both host halves must rendezvous before the elected
+                // invocation publishes its word, and before any read.
+                std::string index;
+                if (!ReserveWaveWord(e,index)) return false;
+                e.body+="}\n"+first+index+"=~0u;\nGroupMemoryBarrierWithGroupSync();\n"
+                        "if(active)InterlockedMin("+index+",lane);\n"
+                        "GroupMemoryBarrierWithGroupSync();\n"
+                        "if(lane=="+index+")"+slot+"="+word+";\n"
+                        "GroupMemoryBarrierWithGroupSync();\nif(active){\n";
+            } else {
+                e.body+=first+slot+"="+word+";\nGroupMemoryBarrierWithGroupSync();\n";
+            }
+            e.body+=e.S(dst)+"="+slot+";\n";
             e.state.s[dst]=compute_detail::rdna::Data;
             return true;
         }

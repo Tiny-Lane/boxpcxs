@@ -22,7 +22,7 @@ struct GraphicsLinkage {
     bool barycentrics=false;
     enum class HalfMode { NearestEven, TowardZero, Ambiguous };
     HalfMode halfMode=HalfMode::NearestEven;
-    UINT compactClip=0;
+    UINT compactClip=0, outputFlat=0;
     std::array<uint8_t,rowCount> channels{};
     // One-based signature component per physical halfword. A zero is
     // padding, never a source of data. A signature element always begins
@@ -312,7 +312,10 @@ struct GraphicsLinkage {
         const bool half=(halfRows&(1u<<row))!=0;
         if (compactClip && (clipRows&(1u<<row)))
             return "float"+std::to_string(std::popcount(compactClip))+" attr"+n+":SV_ClipDistance0";
-        return (half ? "uint" : "float")+std::to_string(half ? (width+1)/2 : width)+
+        // Two short outputs may share a register only when the PS
+        // interpolation qualifiers agree. Integer half pairs are already flat.
+        const std::string qualifier=(outputFlat&(1u<<row)) ? "nointerpolation " : "";
+        return qualifier+(half ? "uint" : "float")+std::to_string(half ? (width+1)/2 : width)+
                " attr"+n+":TEXCOORD"+n;
     }
 

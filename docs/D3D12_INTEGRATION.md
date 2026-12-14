@@ -601,6 +601,12 @@ expands both endpoints for rounding and flush-to-zero. The final address
 proof includes the displacement, alignment and every loaded DWORD within
 the declared table. Masked lanes cannot issue table reads.
 
+On a complete compute wave, scalar operations can read a predicate as a
+DWORD and write a single VCC word. Wave64 requires a defined opposite
+half. Mesh READFIRSTLANE elects the lowest active guest lane, and BCNT
+requires proof that no unrepresented lane contributes a set bit. Both
+operations synchronize only after the workgroup has reconverged.
+
 The [native program reader](../d3d12_xs/translated/native_program.cpp)
 checks the compressed length, stage directory, executable bounds and
 resource tables for compute, vertex, pixel, amplification and mesh shaders. Both frontends
@@ -651,7 +657,13 @@ values fail at PSO creation.
 Vertex fetch
 and vertex ID feed the VS. The signature links interpolated and flat rows.
 PS exports carry the target mask and depth flag into pipeline validation.
-The bounded stage cache compares the full guest container and stage. Each
+A terminal EXP_NULL requires a validated kill or a real UAV store without
+color, depth or mask output. DB_SHADER_CONTROL selects early depth testing
+when requested and compatible with those exports. At an EXEC split the
+untouched complement can reuse a uniform VGPR from the parent until another
+selection or reconvergence invalidates that proof.
+The bounded stage cache compares the full guest container, stage and
+consumer flat-row mask for a VS or MS. Each
 bucket shares a 32 KiB bytecode budget across four entries and evicts
 the least recently used entry first. It reuses successful translations
 and deterministic unsupported results.
@@ -715,6 +727,11 @@ register when consuming position or user parameters. A position-only
 PS can therefore use either producer with additional outputs. For user
 parameters, linkage checks the entire prefix up to the last PS row,
 including holes, component masks, packed half channels and clip semantics.
+The PS is prepared before the VS or MS in both creation paths. Stream
+translation saves the producer offset while parsing other subobjects.
+Short rows can share a register only if their host interpolation modes
+match. A flat floating-point PS input therefore marks the corresponding
+producer row `nointerpolation`. Packed half pairs already travel as integers.
 The producer may append unconsumed rows. An extra POS1 still controls
 clipping when the PS omits the trailing clip parameter. Two equally wide
 rows cannot trade clip and ordinary semantics. Explicit half interpolation uses shader

@@ -13,7 +13,7 @@ enum class PackedCase { Gradient, Clipped, WidthMismatch, ReadPadding, BadClipMa
                         DelayedVote, DelayedInverseVote, ReplacedVote,
                         ConditionalKill, LostCoverage, LiveParent, StaleParent,
                         SharedTail, SharedForward, SharedUndefined, SharedLiteral,
-                        QuadVote, QuadRemove, QuadVarying, NarrowBypass, DifferentBypass,
+                        QuadVote, QuadRemove, QuadVarying, QuadClobber, NarrowBypass, DifferentBypass,
                         NarrowComplement, PartialComplement,
                         SelectedSkip, SelectedRun, SelectedMissing, SelectedVarying,
                         SccSkip, SccRun, SccMissing, SccEscaped,
@@ -100,7 +100,7 @@ inline std::vector<uint8_t> PackedVaryingShader(bool vertex,PackedCase mode)
     const bool coverage=mode==PackedCase::Coverage || mode==PackedCase::MissingKill ||
                         mode==PackedCase::NullColor || mode==PackedCase::NullDepth;
     const bool quad=mode==PackedCase::QuadVote || mode==PackedCase::QuadRemove ||
-                    mode==PackedCase::QuadVarying;
+                    mode==PackedCase::QuadVarying || mode==PackedCase::QuadClobber;
     const bool simple=mode==PackedCase::ConditionalKill || mode==PackedCase::LostCoverage || quad;
     const bool nested=simple || mode==PackedCase::NestedKill || mode==PackedCase::NestedBypass ||
                       mode==PackedCase::BadNestedRestore || mode==PackedCase::BadNestedExit;
@@ -290,15 +290,18 @@ inline std::vector<uint8_t> PackedVaryingShader(bool vertex,PackedCase mode)
             // update the original coverage mask in s[10:11].
             ps.insert(ps.end()-3,{0xbf068080,0xbf840009,0xbe8c047e,0x7c2208ff,0x3e800000,
                                   mode==PackedCase::LostCoverage ? 0x8a8e7e0au : 0x8a8a7e0au,
-                                  quad ? 0xbf840016u : 0xbf840008u,
+                                  quad ? 0xbf840017u : 0xbf840008u,
                                   0xbe840a0a,0x87fe047e,0xbe840a0a,0x87fe040c,0x87fe0a7e});
             if (quad) {
                 // Select all remaining quads. A uniform v12 decides if
                 // all live columns survive or all are removed. The same
                 // vote on the interpolated red cannot use lane-local VCC.
                 ps.insert(ps.end()-4,{mode==PackedCase::QuadVarying ? 0x7e180304u : 0x7e180281u,
-                                      0xbe8e047e,0x7c2208ff,0xbf800000,0xbf880007,
-                                      mode==PackedCase::QuadRemove ? 0x7d841880u : 0x7d841881u,
+                                      0xbe8e047e,0x7c2208ff,0xbf800000,
+                                      // The MOV is before EXECZ. s3 is free, but
+                                      // s11 would destroy the survivor mask.
+                                      mode==PackedCase::QuadClobber ? 0xbe8b0381u : 0xbe830381u,0xbf880007,
+                                      mode==PackedCase::QuadRemove ? 0x7d841880u : 0x7d841803u,
                                       0x87ea6a7e,0xbf870004,0x8a8a7e0a,0xbf840008,
                                       0xbe820a0a,0x87fe027e,0xbe820a0a,0x87fe020e});
             }
@@ -640,7 +643,7 @@ inline bool CheckPackedVaryings(void* device,auto create,ID3D12RootSignature* ro
                    Case::DelayedVote,Case::DelayedInverseVote,Case::ReplacedVote,
                    Case::ConditionalKill,Case::LostCoverage,Case::LiveParent,Case::StaleParent,
                    Case::SharedTail,Case::SharedForward,Case::SharedUndefined,Case::SharedLiteral,
-                   Case::QuadVote,Case::QuadRemove,Case::QuadVarying,Case::NarrowBypass,Case::DifferentBypass,
+                   Case::QuadVote,Case::QuadRemove,Case::QuadVarying,Case::QuadClobber,Case::NarrowBypass,Case::DifferentBypass,
                    Case::NarrowComplement,Case::PartialComplement,Case::CrossingTaken,Case::CrossingFallthrough,Case::CrossingMissing,
                    Case::SelectedSkip,Case::SelectedRun,
                    Case::SelectedMissing,Case::SelectedVarying,

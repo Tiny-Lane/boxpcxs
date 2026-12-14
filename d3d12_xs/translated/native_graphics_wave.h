@@ -744,7 +744,7 @@ struct PixelExecution {
     // A uniform value on selected pixels is not uniform on their parent.
     // Only proven arithmetic with no EXEC or control change extends this
     // interval. Any other instruction ends it, including a masked rewrite.
-    std::bitset<256> selectedUniform;
+    std::bitset<256> selectedUniform, oppositeUniform;
     size_t uniformEnd=0;
     UINT inlineRestore=0;
     std::array<uint8_t,256> age{};
@@ -1024,6 +1024,13 @@ struct PixelExecution {
 
     bool Select(Emitter& e, UINT op, bool save=false)
     {
+        // The first split leaves the opposite lanes' VGPRs untouched.
+        // Narrowing again can put lanes that already ran part of the
+        // first arm into the complement. A kill can do the same, so
+        // keep this proof local to a single split with stable coverage.
+        oppositeUniform.reset();
+        if (scope!=Scope::Selected && survivors==UINT_MAX && flow.loops.empty())
+            oppositeUniform=e.state.uniform & e.state.v;
         // Compact CMPX with an inline value consults exactly one VGPR.
         // SDWA and extended compares need separate operand proofs.
         UINT literal=0;
@@ -1733,7 +1740,15 @@ struct PixelExecution {
         }
         ++e.pc;
         UINT restore=0;
-        return BranchEmpty(e,next) && compute_detail::ReadPod(e.code,join*4,restore) && restore==expected;
+        if (!BranchEmpty(e,next) || !compute_detail::ReadPod(e.code,join*4,restore) || restore!=expected)
+            return false;
+        // ANDN2 selects precisely the untouched lanes. Only the local
+        // arithmetic interval may use their entry values. The EXECZ
+        // bypass and the restored parent retain the merged facts.
+        selectedUniform=oppositeUniform & e.state.v;
+        oppositeUniform.reset();
+        uniformEnd=e.pc;
+        return true;
     }
 
     bool Exclude(Emitter& e, UINT op)

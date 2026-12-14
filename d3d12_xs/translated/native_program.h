@@ -54,6 +54,9 @@ struct GraphicsSignature {
     // varyingMasks already retains the component count. Keep the row
     // identity as well, since an ordinary parameter can be just as wide.
     UINT clipRows=0, halfRows=0;
+    // Flat float inputs affect DXC register packing even if the producer
+    // and consumer have identical logical row masks.
+    UINT flatRows=0;
     UINT compactClip=0;
     UINT payloadBytes=0;
     bool directBufferRead=false, directTextureRead=false;
@@ -79,7 +82,7 @@ struct Program {
 HRESULT Unpack(Bytes part, Stage stage, Program& out);
 HRESULT Compile(std::string source, Stage stage, bool heapIndexed, HostCode& out);
 bool TranslateGraphics(const D3D12_SHADER_BYTECODE& bc, Stage stage, HostCode& out, UINT& varyingRows,
-                       GraphicsSignature* signature = nullptr) noexcept;
+                       GraphicsSignature* signature = nullptr, UINT consumerFlatRows = 0) noexcept;
 
 // Inline operands are register bit patterns. A later instruction decides
 // whether to interpret those bits as an integer or a floating-point value.

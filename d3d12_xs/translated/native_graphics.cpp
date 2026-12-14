@@ -23,7 +23,8 @@ using std::to_string;
 struct PixelExports {
     UINT slots=0, targets=0, depthKind=0;
     std::array<UINT,8> widths{}, masks{}, types{};
-    bool depth=false, coverageOnly=false, coverageExport=false;
+    bool depth=false, coverageOnly=false, storeOnly=false, nullExport=false;
+    bool writesUav=false, earlyDepth=false;
 
     bool Prepare(Program& program, Bytes container)
     {
@@ -35,6 +36,13 @@ struct PixelExports {
         // With no color/depth outputs a kill-only PS can still affect
         // coverage. Only KILL_ENABLE and the Z_ORDER field are modeled.
         coverageOnly=!mask && (db&~0x30u)==0x40u;
+        // UAV-only programs may also set execution controls for
+        // hierarchical failure and depth testing. EXP_NULL carries
+        // no value and cannot replace a depth, stencil or mask export.
+        storeOnly=!mask && !(db&~0x1630u);
+        // DB_SHADER_CONTROL.DEPTH_BEFORE_SHADER, as in LARP early_depth.
+        // Late testing would let rejected fragments modify the UAV.
+        earlyDepth=(db&0x1000u) && !(db&0x107u);
         std::array<UINT,8> starts{};
         for (UINT i=0;i<8;++i) {
             masks[i]=(mask>>(4*i))&15;
@@ -81,7 +89,7 @@ struct PixelExports {
     {
         // Some compilers emit dense physical slots even for a sparse
         // logical signature. Decide once over all exports, never per slot.
-        if (!slots && !depth && !coverageExport) return false;
+        if (!slots && !depth && !nullExport) return false;
         if (depth!=bool(depthKind)) return false;
         if (slots!=targets && slots!=(1u<<std::popcount(targets))-1) return false;
         UINT remaining=slots;
@@ -152,8 +160,14 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps,
     if (ps && compute_detail::FallthroughSopp(op)) return e.Instruction(op);
     // A child EXECZ target still belongs to its enclosing selection.
     // Its ANDN2 selects sibling lanes and must never discard coverage.
+    // CMPX narrows EXEC but cannot suppress a scalar immediate move.
+    // Let the regular selected-word path check the destination pair,
+    // including saved coverage and the local parent, before writing.
+    UINT immediate=0;
+    const bool scalarConstant=(op&0xff80ff00u)==0xbe800300u && ((op>>16)&127)<106 &&
+                              ((op&255)==255 || InlineBits(op&255,immediate));
     if (ps && ps->survivors!=UINT_MAX && !ps->Live() && !ps->join && ps->parents.empty() &&
-        !(vector && ps->LiveSelection())) {
+        !((vector || scalarConstant) && ps->LiveSelection())) {
         const bool wide=e.waveSize==64;
         if ((op>>16)==0xbf80) return true;
         // The empty-wave epilogue may still retire earlier memory
@@ -457,9 +471,7 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps,
                 return dst<106 && !e.state.pendingScalar[dst] && e.Instruction(op);
             // A literal MOV after CMPX is wave-wide even on empty EXEC.
             // Only an actual EXECZ bypass makes its definition local.
-            UINT bits=0;
-            if (ps->scope==PixelExecution::Scope::Selected && dst<106 &&
-                (src==255 || InlineBits(src,bits))) {
+            if (ps->scope==PixelExecution::Scope::Selected && scalarConstant) {
                 if (!ps->TemporaryWord(e,dst) || !e.Instruction(op)) return false;
                 if (!ps->join) ps->temporaryScalars.reset(dst);
                 return true;
@@ -667,7 +679,7 @@ bool PixelPartition(Emitter& e, PixelExecution& ps, GraphicsWaveFlow& wave, size
 }
 
 bool Lower(Program& program, Stage stage, Bytes container, Bytes psv, std::string& source,
-           UINT& varyingRows, GraphicsSignature& signature)
+           UINT& varyingRows, GraphicsSignature& signature, UINT consumerFlatRows)
 {
     if (stage==Stage::Amplification) {
         varyingRows=0;
@@ -685,6 +697,10 @@ bool Lower(Program& program, Stage stage, Bytes container, Bytes psv, std::strin
     if (!link.Read(program.io,stage,container) ||
         (pixel && (!outputs.Prepare(program,container) ||
                    !execution.flow.Prepare(e.code,waveFlow.partitions)))) return false;
+    // Keep the producer's guest export mapping independent of the PS.
+    // Only the host declaration uses the consumer interpolation mode.
+    signature.flatRows=pixel ? (link.flat & ~link.halfRows) : consumerFlatRows;
+    link.outputFlat=consumerFlatRows;
     e.graphicsStage=true;
     e.pixelShader=pixel;
     UINT flags=0;
@@ -754,6 +770,7 @@ bool Lower(Program& program, Stage stage, Bytes container, Bytes psv, std::strin
             if (mesh && (!payload.Instruction(e,op,handled) || !e.valid)) return false;
             if (handled) continue;
             if (mesh && (op==0xbf900009 || (op>>8)==0xbefc03 || (op>>23)==0x175 || (op>>26)==0x36 ||
+                (op&0xff80ff00)==0xbe801000 ||
                 (op>>16)==0xd765 || (op>>16)==0xd766 || (op&0xff80ffff)==0x9380ff03 ||
                 ((op&0xfe01ff00)==0x7e000500 && (e.state.v[op&255] ||
                  ((op&255)==5 && !e.state.payloadLow[5] && !e.state.payloadHigh[5]))))) {
@@ -781,13 +798,14 @@ bool Lower(Program& program, Stage stage, Bytes container, Bytes psv, std::strin
                 continue;
             }
             if (pixel && op==0xf8001890) {
-                // LARP's Target::Null carries no data. The live edge's
-                // discard is the complete observable result. Check both
-                // the declared outputs and the terminal instruction.
+                // Require an observable operation on the live edge.
+                // The empty-wave kill terminal was handled above.
+                const bool kill=outputs.coverageOnly && execution.discarded;
+                const bool store=outputs.storeOnly && outputs.writesUav && !execution.discarded;
                 UINT end=0;
-                if (!outputs.coverageOnly || outputs.coverageExport || !execution.discarded ||
-                    extra || !ReadPod(e.code,e.pc*4,end) || end!=0xbf810000) return false;
-                outputs.coverageExport=true;
+                if ((!kill && !store) || outputs.nullExport || extra ||
+                    !ReadPod(e.code,e.pc*4,end) || end!=0xbf810000) return false;
+                outputs.nullExport=true;
                 continue;
             }
             if (!width || mask!=(1u<<width)-1) return false;
@@ -884,6 +902,7 @@ bool Lower(Program& program, Stage stage, Bytes container, Bytes psv, std::strin
         const UINT uniformWrite=pixel ? execution.UniformWrite(e,op) : UINT_MAX;
         if (!link.AllowsRounding(op) ||
             !RegisterInstruction(e,op,pixel ? &execution : nullptr,partial)) return false;
+        if (pixel && e.hasStore) outputs.writesUav=true;
         if (uniformWrite!=UINT_MAX) e.state.uniform.set(uniformWrite);
         if (quadLoad!=UINT_MAX) e.state.quadUniform.set(quadLoad);
         if (!e.valid) return false;
@@ -938,6 +957,7 @@ bool Lower(Program& program, Stage stage, Bytes container, Bytes psv, std::strin
     signature.compactClip=link.compactClip;
     signature.halfRows=link.halfRows;
     if (e.usesTruncation) source+=truncateHelper;
+    if (pixel && outputs.earlyDepth) source+="[earlydepthstencil]\n";
     source+=mesh ? geometry.Entry(link,signature.payloadBytes!=0) : "void main("+args+")";
     constexpr std::string_view opening="{uint s[106],v[256],m0;bool mask[108],active=true,scc;\n";
     const auto bytes=source.size()+opening.size()+e.body.size()+1;
@@ -952,7 +972,7 @@ bool Lower(Program& program, Stage stage, Bytes container, Bytes psv, std::strin
 } // namespace
 
 bool TranslateGraphics(const D3D12_SHADER_BYTECODE& bc, Stage stage, HostCode& out, UINT& varyingRows,
-                       GraphicsSignature* signature) noexcept
+                       GraphicsSignature* signature, UINT consumerFlatRows) noexcept
 try {
     out.reset();
     varyingRows=UINT_MAX;
@@ -960,13 +980,14 @@ try {
     if (!bc.pShaderBytecode || (stage!=Stage::Vertex && stage!=Stage::Pixel &&
                                stage!=Stage::Mesh && stage!=Stage::Amplification))
         return false;
+    if (consumerFlatRows && stage!=Stage::Vertex && stage!=Stage::Mesh) return false;
     // Different streams routinely share a stage. A hash chooses a bucket,
-    // but reuse requires equal stage and every byte of the guest container.
+    // but reuse requires equal stage, consumer packing and guest bytes.
     // No caller pointer, root, PSO or device is retained by this cache.
     static std::array<GraphicsStageBucket, 1024> buckets;
     const std::string_view bytes(static_cast<const char*>(bc.pShaderBytecode), bc.BytecodeLength);
     auto& bucket = buckets[std::hash<std::string_view>{}(bytes) % buckets.size()];
-    if (const auto hit=bucket.Find(stage,bytes)) {
+    if (const auto hit=bucket.Find(stage,bytes,consumerFlatRows)) {
         varyingRows=hit->rows;
         if (signature) *signature=hit->signature;
         out=hit->code;
@@ -984,14 +1005,14 @@ try {
     UINT rows = UINT_MAX;
     HostCode code;
     GraphicsSignature io{};
-    const bool supported = SUCCEEDED(hr) && Lower(program,stage,container,chunks.psv0Chunk,source,rows,io);
+    const bool supported = SUCCEEDED(hr) && Lower(program,stage,container,chunks.psv0Chunk,source,rows,io,consumerFlatRows);
     // Cache deterministic rejections, never compiler or allocation failures.
     // Typed 64-bit texture atomics need SM 6.6 even on an ordinary
     // descriptor table. Keep root heap flags independent of the target.
     const bool needs66=io.dynamicSampler || !io.layout.samplers.empty() || io.directBufferRead || io.directTextureRead ||
         std::any_of(io.layout.views.begin(),io.layout.views.end(),[](const auto& v){return v.atomic64;});
     if (supported && FAILED(Compile(std::move(source), stage, needs66, code))) return false;
-    bucket.Publish(stage,bytes,code,rows,io);
+    bucket.Publish(stage,bytes,code,rows,io,consumerFlatRows);
     varyingRows = rows;
     if (signature) *signature=io;
     out = std::move(code);
