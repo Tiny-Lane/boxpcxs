@@ -3,6 +3,7 @@
 #include "gpu_pass_profiler.h"
 #include "binding/binding_internal.h"
 #include "binding/cmdlist_binding_internal.h"
+#include "binding/native_view_access.h"
 #include "binding/pre_resolved_binding.h"
 #include "binding/compute_pso_demand.h"
 #include "binding/uav_shadow_copy.h"
@@ -343,7 +344,8 @@ static bool FloatBufferFormat(DXGI_FORMAT format, UINT stride, UINT channels) no
 bool binding_detail::MatchesNativeViews(
     std::span<const translated_shader_cache::NativeView> views, UINT slot, UINT count,
     const ScarlettDescriptorBridge& bridge, const ScarlettDescriptorBridge::DynamicTableLease* lease,
-    UINT64 handle, ID3D12DescriptorHeap* visible, std::span<uint32_t> viewMask) noexcept
+    UINT64 handle, ID3D12DescriptorHeap* visible, std::span<uint32_t> viewMask,
+    std::vector<NativeUavBinding>* uavs) noexcept
 {
     using Kind = translated_shader_cache::NativeView::Kind;
     using Token = ScarlettDescriptorBridge::CpuMirrorToken;
@@ -353,6 +355,7 @@ bool binding_detail::MatchesNativeViews(
         const auto& view=views[viewIndex];
         if (view.table!=slot) continue;
         matched=true;
+        if (!ValidNativeAtomicView(view)) return false;
         const UINT i=view.ordinal;
         if (i>=count) return false;
         const auto address=handle+i*sizeof(Token);
@@ -461,6 +464,15 @@ bool binding_detail::MatchesNativeViews(
                     ScarlettDescriptorBridge::UavMirrorInspection::Resource || !resource) return mismatch("staging");
                 bound=resource.Get();
             }
+            // The caller consumes this snapshot only if the entire table
+            // passes. Never reread a mutable mirror to select a writer.
+            if (uavs) {
+                try {
+                    uavs->push_back({ComPtr<ID3D12Resource>{bound},desc});
+                } catch (...) {
+                    return false;
+                }
+            }
             if (view.kind==Kind::UintUav) {
                 if (desc.ViewDimension==D3D12_UAV_DIMENSION_BUFFER && desc.Format==DXGI_FORMAT_R32_TYPELESS) {
                     // A fixed one-DWORD store can use the RAW view's byte
@@ -501,6 +513,13 @@ bool binding_detail::MatchesNativeViews(
                              view.kind == Kind::SurfaceArray ? D3D12_UAV_DIMENSION_TEXTURE2DARRAY :
                              view.kind == Kind::Surface ? D3D12_UAV_DIMENSION_TEXTURE2D :
                                                          D3D12_UAV_DIMENSION_TEXTURE3D;
+            if (view.scalarUintUav || view.atomic64) {
+                // SM 6.6 represents one uint64_t texel with two UINT words.
+                const auto format=view.atomic64 ? DXGI_FORMAT_R32G32_UINT : DXGI_FORMAT_R32_UINT;
+                if (desc.ViewDimension!=D3D12_UAV_DIMENSION_TEXTURE2D || desc.Format!=format)
+                    return mismatch(view.atomic64 ? "image-uint64-atomic" : "image-uint-atomic");
+                continue;
+            }
             if ((view.kind==Kind::Surface || view.uint4) && desc.ViewDimension==dim &&
                 desc.Format==DXGI_FORMAT_R32_UINT) {
                 if (!selectAlternate()) return mismatch("image-uint-store");
@@ -526,7 +545,6 @@ static bool MatchesNativeArguments(
     const scarlett_compute::RootSignatureCatalog::Entry& root,
     const scarlett_compute::ComputeCommandRecording& recording, UINT& failedSlot) noexcept
 {
-    using Kind=translated_shader_cache::NativeView::Kind;
     if (!plan.RequiresNativeViews() || plan.cs.userData.empty() || !plan.rootDescriptors.empty())
         return false;
     // Preserve the guest argument that failed, before a rejected list
@@ -557,10 +575,8 @@ static bool MatchesNativeArguments(
     }
     for (const auto& view:plan.nativeViews) {
         if (!root.AcceptsDescriptorTable(view.table)) return reject("view-type",view.table);
-        const auto expected=view.kind==Kind::Constants ? D3D12_DESCRIPTOR_RANGE_TYPE_CBV :
-            (view.kind==Kind::Structured || view.kind==Kind::UintSrv ||
-             NativeSrvShape(view.kind).published!=TextureViewDimension::Unknown) ?
-            D3D12_DESCRIPTOR_RANGE_TYPE_SRV : D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
+        const auto [expected,access]=binding_detail::ClassifyNativeTableView(view.kind);
+        if (!access) return reject("view-kind",view.table,view.ordinal);
         UINT64 end=0;
         bool found=false;
         for (const auto& range:root.params[view.table].ranges) {

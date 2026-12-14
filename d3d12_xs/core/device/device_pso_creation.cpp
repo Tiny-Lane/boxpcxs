@@ -1,6 +1,7 @@
 #include "device_internal.h"
 #include "../../compute/compute_internal.h"
 #include "../../translated/native_program.h"
+#include "../binding/native_view_access.h"
 #include "../queue_state/queue_async_sync.h"
 #include "../../../common/pc_compat_config.h"
 #include "../../../common/pc_compat_hash.h"
@@ -367,6 +368,22 @@ HRESULT WrapNativeComputePipelineForTitle(
     const HRESULT hr = proxy->QueryInterface(iid, out);
     proxy->Release();
     return hr;
+}
+
+// Shader bytecode is shared across devices. Check support on the device that
+// will own the PSO, even when the translation was already cached.
+bool SupportsTypedAtomic64(ID3D12Device* device) noexcept
+{
+    D3D12_FEATURE_DATA_SHADER_MODEL model{D3D_SHADER_MODEL_6_6};
+    D3D12_FEATURE_DATA_D3D12_OPTIONS1 integer{};
+    D3D12_FEATURE_DATA_D3D12_OPTIONS9 typed{};
+    return device &&
+        SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL,&model,sizeof(model))) &&
+        model.HighestShaderModel>=D3D_SHADER_MODEL_6_6 &&
+        SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1,&integer,sizeof(integer))) &&
+        integer.Int64ShaderOps &&
+        SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS9,&typed,sizeof(typed))) &&
+        typed.AtomicInt64OnTypedResourceSupported;
 }
 
 // Shared host PSO creation for extended, deserialized and native compute inputs.
@@ -938,6 +955,7 @@ struct GraphicsStages {
             if (v.InputSlot>=D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT) return false;
             p->inputElements.push_back({v.InputSlot,v.AlignedByteOffset,v.Format,v.InputSlotClass});
         }
+        bool hasTableUav=false, needsAtomic64=false;
         const auto include=[&](const auto& io, cache::TranslatedStagePlan& stage, cache::Stage kind) {
             stage.stage=kind;
             const auto& src=io.layout;
@@ -953,6 +971,8 @@ struct GraphicsStages {
             for (size_t i=0;i<src.views.size();++i) {
                 const auto& v=src.views[i];
                 const auto [reg,space]=io.registers[i];
+                if (!binding_detail::ValidNativeAtomicView(v)) return false;
+                needsAtomic64|=v.atomic64;
                 if (v.kind==cache::NativeView::Kind::RootSrv) {
                     // A root VA has no heap ordinal. Merge only after checking
                     // register identity and visibility for each consuming stage.
@@ -972,8 +992,12 @@ struct GraphicsStages {
                     continue;
                 }
                 if (!entry || !entry->AcceptsDescriptorTable(v.table) || !visible(v.table)) return false;
-                const bool cbv=v.kind==cache::NativeView::Kind::Constants;
-                const auto type=cbv ? D3D12_DESCRIPTOR_RANGE_TYPE_CBV : D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+                // Original graphics roots have no compute-only view selector.
+                // Every physical ordinal must match its single declared type.
+                const auto [type,access]=binding_detail::ClassifyNativeTableView(v.kind);
+                if (!access || v.alternateUav) return false;
+                const bool cbv=type==D3D12_DESCRIPTOR_RANGE_TYPE_CBV;
+                hasTableUav|=type==D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
                 UINT64 end=0;
                 bool found=false;
                 for (const auto& range:entry->params[v.table].ranges) {
@@ -995,10 +1019,7 @@ struct GraphicsStages {
                 }
                 it->hasCbv|=cbv;
                 it->descriptors=(std::max)(it->descriptors,UINT(v.ordinal)+1);
-                it->accessFlags|=cbv ? kShaderTableAccessCbv :
-                    (v.kind==cache::NativeView::Kind::Structured || v.kind==cache::NativeView::Kind::UintSrv)
-                    ? kShaderTableAccessBufferSrv :
-                    kShaderTableAccessTextureSrv;
+                it->accessFlags|=access;
                 auto& tables=p->rootDescriptors;
                 if (std::none_of(tables.begin(),tables.end(),[&](auto& t){return t.titleSlot==v.table;}))
                     tables.push_back({v.table,v.table,D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,true});
@@ -1025,6 +1046,19 @@ struct GraphicsStages {
         };
         if (!include(vertexIO,mesh ? p->ms : p->vs,mesh ? cache::Stage::Mesh : cache::Stage::Vertex) ||
             (pixel && !include(pixelIO,p->ps,cache::Stage::Pixel))) return false;
+        // These views are root-table registers, not ResourceDescriptorHeap
+        // lookups. Only heap-indexed atomics additionally require OPTIONS11.
+        if (needsAtomic64 && !SupportsTypedAtomic64(device->desktop.Get())) return false;
+        if (hasTableUav) {
+            // Classify both stages from the validated host programs. A read-only
+            // UAV declaration does not prove a write, and an unparsed companion
+            // stage would make every writer opaque to the alias tracker.
+            const auto inspect=[](auto& stage,const auto& code) {
+                return cache::ParseShaderPsv0Counts(*code,stage.psv0) &&
+                       stage.psv0.dxilOpsParsed && !stage.psv0.dxilOpsInvalid;
+            };
+            if (!inspect(mesh ? p->ms : p->vs,vertex) || (pixel && !inspect(p->ps,pixel))) return false;
+        }
         if (!ExtendRoot(device,root,layout->rootSrvs,*p)) return false;
         p->nativeLayout=std::move(layout);
         plan=std::move(p);
@@ -1044,10 +1078,21 @@ struct GraphicsStages {
         if (amplification && (!mesh || !amplificationIO.payloadBytes || !amplificationIO.layout.views.empty() ||
             !amplificationIO.layout.samplers.empty() || !amplificationIO.layout.constants.empty())) return false;
         if (vertexIO.payloadBytes!=amplificationIO.payloadBytes) return false;
-        if (!vertex || !root || inputs < vertexIO.inputElements || (!vertexIO.inputElements && inputs) ||
-            (psRows != UINT_MAX &&
-                (vsRows!=psRows || vertexIO.varyingMasks!=pixelIO.varyingMasks ||
-                 vertexIO.halfRows!=pixelIO.halfRows || vertexIO.clipRows!=pixelIO.clipRows))) return false;
+        if (!vertex || !root || inputs < vertexIO.inputElements || (!vertexIO.inputElements && inputs))
+            return false;
+        if (psRows!=UINT_MAX) {
+            // DXC assigns registers in declaration order. An unconsumed
+            // suffix (including a clip distance) cannot move any PS input.
+            // A hole or an extra row before the last input can, so compare
+            // the complete prefix, including its unused row positions.
+            if (!psRows || vsRows==UINT_MAX) return false;
+            const UINT changed=(vsRows^psRows) | (vertexIO.halfRows^pixelIO.halfRows) |
+                               (vertexIO.clipRows^pixelIO.clipRows);
+            UINT remaining=psRows;
+            for (UINT row=0;remaining;++row,remaining>>=1)
+                if ((changed&(1u<<row)) || vertexIO.varyingMasks[row]!=pixelIO.varyingMasks[row])
+                    return false;
+        }
         if (!pixel) return !count && depth != DXGI_FORMAT_UNKNOWN;
         if (count > D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT || (pixelIO.colorTargets >> count) ||
             (pixelIO.writesDepth && depth == DXGI_FORMAT_UNKNOWN)) return false;

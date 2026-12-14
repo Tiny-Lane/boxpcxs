@@ -17,10 +17,18 @@ namespace pc_compat::d3d12_internal {
 
 namespace binding_detail {
 
+// Keep the same physical UAV that passed the descriptor checks until
+// graphics has recorded its hazards, even for unleased direct handles.
+struct NativeUavBinding {
+    ComPtr<ID3D12Resource> resource;
+    D3D12_UNORDERED_ACCESS_VIEW_DESC desc;
+};
+
 bool MatchesNativeViews(
     std::span<const translated_shader_cache::NativeView> views, UINT slot, UINT count,
     const ScarlettDescriptorBridge& bridge, const ScarlettDescriptorBridge::DynamicTableLease* lease,
-    UINT64 handle, ID3D12DescriptorHeap* visible, std::span<uint32_t> viewMask) noexcept;
+    UINT64 handle, ID3D12DescriptorHeap* visible, std::span<uint32_t> viewMask,
+    std::vector<NativeUavBinding>* uavs = nullptr) noexcept;
 
 inline binding_common::BindingCacheVersion CaptureBindingCacheVersion(
     const ScarlettCommandList& list) noexcept

@@ -9,6 +9,7 @@
 #include "binding/uav_shadow_copy.h"
 #include "binding/root_buffer_range.h"
 #include "binding/translated_ia.h"
+#include "cmdlist/cmdlist_barriers_state.h"
 #include "cmdlist/cmdlist_core_internal.h"
 #include "uma/uma_buffer_refresh.h"
 #include "uma/uma_native_root_cbv.h"
@@ -1434,6 +1435,7 @@ struct GfxResolveTableTlsScratch {
     std::array<pc_compat::ScarlettDescriptorBridge::CpuMirrorToken,
                kTableScanBatchSlots> scanPrefix;
     cmdlist_binding_detail::AliasTableAccess aliasAccess;
+    std::vector<binding_detail::NativeUavBinding> nativeUavs;
 };
 
 GfxResolveTableTlsScratch* GetGfxResolveTableTlsScratch() noexcept
@@ -1881,6 +1883,7 @@ try
                 active->aliasAccess.writers.clear();
                 active->aliasAccess.writerBounds.clear();
                 active->aliasAccess.textures.clear();
+                active->nativeUavs.clear();
             }
             if (tls) {
                 tls->inUse = false;
@@ -2076,6 +2079,16 @@ try
         resolvedCount = (std::min)(resolvedCount, lease->Count());
         refreshAccessLease = lease.Get();
     }
+    auto* const nativeUavs = state.plan.nativeLayout && tableMayAccessUav ? &activeScratch->nativeUavs : nullptr;
+    if (const auto& layout=state.plan.nativeLayout) {
+        // Validate before scheduling writes or barriers. A sparse table can
+        // contain unrelated UAVs between two ordinals used by this shader.
+        if (type!=D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV || !native.ptr || out.heap!=state.boundViewHeap ||
+            !binding_detail::MatchesNativeViews(layout->views,request.tableSlot,resolvedCount,
+                *state.list.descriptors,lease.Get(),titleHandle,out.heap,{},nativeUavs) ||
+            (nativeUavs && nativeUavs->empty())) return false;
+        out.gpu=native;
+    }
     if (type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) {
         TraceProbeGraphicsTable(state, lease.Get(), request.tableSlot, resolvedCount);
         if (tableMayAccessBufferSrv) {
@@ -2136,12 +2149,24 @@ try
             !postScan->hasNonTokenNonZero && !postScan->hasLazyToken &&
             !postScan->hasPendingRawToken && !postScan->hasDeferredUmaTexToken &&
             postScan->lastUavSlot == 0u;
-        if (!aliasFreeFast) {
-            cmdlist_binding_detail::ScanTableAliasAccessInto(
-                state.list.descriptors.get(), titleHandle, aliasSpan,
-                postScan, true, false, postPreScanned, activeScratch->aliasAccess,
-                nullptr, lease.Get());
-            ApplyTableAliasAccess(state, activeScratch->aliasAccess, snapshotBounds, tableMayAccessUav);
+        if (!aliasFreeFast || nativeUavs) {
+            auto& access=activeScratch->aliasAccess;
+            if (nativeUavs && !tableMayAccessTextureSrv) {
+                access.complete=true;
+            } else {
+                cmdlist_binding_detail::ScanTableAliasAccessInto(
+                    state.list.descriptors.get(), titleHandle, aliasSpan,
+                    postScan, !nativeUavs, false, postPreScanned, access,
+                    nullptr, lease.Get());
+            }
+            if (nativeUavs) {
+                for (const auto& binding:*nativeUavs) {
+                    auto* const resource=binding.resource.Get();
+                    if (!lease && !RetainResource(state.list,resource)) return false;
+                    cmdlist_binding_detail::AppendTableUavAccess(access,resource,binding.desc,true);
+                }
+            }
+            ApplyTableAliasAccess(state,access,snapshotBounds,tableMayAccessUav);
         }
     }
     if (tableCount == 8u && TraceTranslatedGfxDrawsEnabled()) {
@@ -2243,18 +2268,14 @@ try
         return false;
     }
     out.resolvedSpan = resolvedCount;
-    if (const auto& layout=state.plan.nativeLayout) {
-        if (out.isSampler || !native.ptr || out.heap!=state.boundViewHeap ||
-            !binding_detail::MatchesNativeViews(layout->views,request.tableSlot,resolvedCount,
-                *state.list.descriptors,lease.Get(),titleHandle,out.heap,{})) return false;
-        out.gpu=native;
-    }
     if (lease) {
         const auto* const leaseRaw = lease.Get();
         if (state.list.AppendDynamicTableLeaseUnique(std::move(lease)) == UINT_MAX) {
             return false;
         }
-        if (leaseRaw) {
+        // Native graphics publishes the exact buffer writer ranges after a
+        // successful draw. A lease-wide pass would also mark unused holes.
+        if (leaseRaw && !nativeUavs) {
             RecordListDeferredLeaseUavWrites(
                 state.list.cachedDesktopDevice.Get(),
                 &state.list,
@@ -2276,6 +2297,40 @@ try
         if (mayHaveShadow && !RecordUavShadowPreSyncForDirectTable(state, titleHandle, resolvedCount)) {
             return false;
         }
+    }
+    if (nativeUavs && !activeScratch->aliasAccess.textures.empty()) {
+        // Shadow pre-sync already put those physical destinations in UAV.
+        // Use compute's subresource tracker for the remaining exact views.
+        auto& textures=activeScratch->aliasAccess.textures;
+        std::erase_if(textures,[&](const auto& texture) {
+            return std::any_of(state.uavShadowSynced.begin(),state.uavShadowSynced.end(),
+                [&](const auto& item){ return item.entry.shadowResource.Get()==texture.resource.Get(); });
+        });
+        for (auto& view:textures) {
+            auto* const resource=view.resource.Get();
+            const auto desc=resource->GetDesc();
+            const UINT slices=desc.Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE3D ? 1u : desc.DepthOrArraySize;
+            if (!view.write || view.mipCount!=1 || view.firstMip>=desc.MipLevels ||
+                view.firstSlice>=slices || !view.sliceCount || view.sliceCount>slices-view.firstSlice ||
+                !(desc.Flags&D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)) return false;
+            // A guest-owned UAV transition must survive the draw. Never
+            // steal a bound RTV/DSV or take over a split transition.
+            bool explicitUav=false;
+            for (UINT i=0;i<view.sliceCount;++i) {
+                const UINT sub=view.firstMip+(view.firstSlice+i+view.plane*slices)*desc.MipLevels;
+                const auto host=cmdlist_barrier_state::QueryResourceHostState(state.list,resource,sub);
+                if (host.splitTransitionInFlight || host.fixedHeapState ||
+                    (host.state!=D3D12_RESOURCE_STATE_COMMON && host.state!=D3D12_RESOURCE_STATE_UNORDERED_ACCESS))
+                    return false;
+                const bool owned=host.trackedStatefulTransition && host.state==D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+                if (i && owned!=explicitUav) return false;
+                explicitUav=owned;
+            }
+            if (explicitUav) view.resource.Reset();
+        }
+        state.lastTableResolveHr=cmdlist_binding_detail::PrepareComputeTextureViews(state.list,textures,{});
+        if (FAILED(state.lastTableResolveHr)) return false;
+        state.nativeTextureUavsPrepared|=!textures.empty();
     }
     if (state.cachedTableCount < state.cachedTables.size()) {
         state.cachedTables[state.cachedTableCount++] =
@@ -3773,6 +3828,13 @@ void EmitMergedPostDrawBarriers(
     }
     if (total > 0u) {
         desktop->ResourceBarrier(total, merged.data());
+    }
+    if (resolvers.nativeTextureUavsPrepared) {
+        // Match the compute handoff. Finish UAV ordering before returning
+        // these tracked textures to their resting state for copies or SRVs.
+        // Leave unrelated render targets and depth attachments in place.
+        for (UINT i=0;i<resolvers.aliasTwinWrittenSourceCount;++i)
+            resolvers.list.textureStates.RestoreResource(*desktop,resolvers.aliasTwinWrittenSources[i]);
     }
 }
 

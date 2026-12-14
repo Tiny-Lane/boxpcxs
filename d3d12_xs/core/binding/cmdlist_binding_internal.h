@@ -219,6 +219,10 @@ HRESULT PrepareComputeTextureViews(
 
 void AppendUniqueResource(std::vector<ID3D12Resource*>& resources, ID3D12Resource* resource);
 
+void AppendTableUavAccess(AliasTableAccess& access, ID3D12Resource* resource,
+                          const D3D12_UNORDERED_ACCESS_VIEW_DESC& view, bool collectUavTextures,
+                          const UavAccessEntry* storedFacts = nullptr);
+
 void ScanTableAliasAccessInto(
     const pc_compat::ScarlettDescriptorBridge* descriptors,
     UINT64 titleHandle,

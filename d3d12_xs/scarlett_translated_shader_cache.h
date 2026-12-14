@@ -678,6 +678,12 @@ struct NativeView {
     // Pure stores and packed images with only X reads can use a second handle.
     // One dispatch-local root bit chooses it from the immutable leased view.
     bool alternateUav = false;
+    // A DWORD IMAGE_ATOMIC requires an exact R32_UINT surface. It cannot use the
+    // packed-vector or dispatch-selected scalar fallback of ordinary stores.
+    bool scalarUintUav = false;
+    // PSV UsedByAtomic64 plus a matching wide MIMG instruction require a
+    // single 64-bit atomic texel, bound as R32G32_UINT under SM 6.6.
+    bool atomic64 = false;
 };
 
 // Bits are indexed by compact view index, never by the guest's potentially

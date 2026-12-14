@@ -159,6 +159,7 @@ struct TranslatedResolvers {
     std::vector<ID3D12Resource*> aliasTwinWrittenSources;
     UINT aliasTwinWrittenSourceCount = 0u;
     std::vector<ComputeBufferAliasWriter> bufferUavWriters;
+    bool nativeTextureUavsPrepared = false;
     bool incompleteTableAccess = false;
     bool titleRootResolved = false;
     bool recordedUmaUploads = false;

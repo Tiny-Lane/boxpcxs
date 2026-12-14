@@ -336,6 +336,76 @@ void AppendUniqueResource(std::vector<ID3D12Resource*>& resources, ID3D12Resourc
     }
 }
 
+// Graphics can supply the exact checked view without scanning unused table
+// ordinals. Compute also passes pre-parsed facts from a published lease.
+void AppendTableUavAccess(AliasTableAccess& access, ID3D12Resource* resource,
+                          const D3D12_UNORDERED_ACCESS_VIEW_DESC& view, bool collectUavTextures,
+                          const UavAccessEntry* storedFacts)
+{
+    AppendUniqueResource(access.writers, resource);
+    const bool defaultView = view.ViewDimension == D3D12_UAV_DIMENSION_UNKNOWN;
+    bool isBufferView = false;
+    bool fetchedDesc = false;
+    bool rangeValid = false;
+    D3D12_RESOURCE_DESC resDesc{};
+    UINT64 elemBytes = 0ull;
+    UINT64 beginBytes = 0ull;
+    UINT64 rawSpanBytes = 0ull;
+    if (storedFacts != nullptr) {
+        isBufferView = storedFacts->isBufferView;
+        fetchedDesc = storedFacts->fetchedResourceDesc;
+        resDesc = storedFacts->resourceDesc;
+        elemBytes = storedFacts->elemBytes;
+        beginBytes = storedFacts->beginBytes;
+        rawSpanBytes = storedFacts->rawSpanBytes;
+        rangeValid = storedFacts->rangeValid;
+    } else {
+        ParseNativeUavViewBasic(resource, view, false, isBufferView, fetchedDesc,
+            resDesc, elemBytes, beginBytes, rawSpanBytes, rangeValid);
+    }
+    if (isBufferView) {
+        ComputeBufferAliasWriter writer{resource};
+        if (rangeValid) {
+            writer.begin = beginBytes;
+            writer.end = writer.begin + rawSpanBytes;
+        }
+        access.writerBounds.push_back(writer);
+    }
+    if (collectUavTextures) {
+        if (defaultView && fetchedDesc && resDesc.Dimension >= D3D12_RESOURCE_DIMENSION_TEXTURE1D &&
+            resDesc.Dimension <= D3D12_RESOURCE_DIMENSION_TEXTURE3D) {
+            access.textures.push_back({ComPtr<ID3D12Resource>{resource}, 0u, 1u, 0u,
+                resDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D
+                    ? 1u : resDesc.DepthOrArraySize, 0u, true});
+            return;
+        }
+        switch (view.ViewDimension) {
+        case D3D12_UAV_DIMENSION_TEXTURE1D:
+            access.textures.push_back({ComPtr<ID3D12Resource>{resource}, view.Texture1D.MipSlice, 1u, 0u, 1u, 0u, true});
+            break;
+        case D3D12_UAV_DIMENSION_TEXTURE1DARRAY:
+            access.textures.push_back({ComPtr<ID3D12Resource>{resource}, view.Texture1DArray.MipSlice, 1u,
+                view.Texture1DArray.FirstArraySlice, view.Texture1DArray.ArraySize, 0u, true});
+            break;
+        case D3D12_UAV_DIMENSION_TEXTURE2D:
+            access.textures.push_back({ComPtr<ID3D12Resource>{resource}, view.Texture2D.MipSlice, 1u,
+                0u, 1u, view.Texture2D.PlaneSlice, true, view.Format});
+            break;
+        case D3D12_UAV_DIMENSION_TEXTURE2DARRAY:
+            access.textures.push_back({ComPtr<ID3D12Resource>{resource}, view.Texture2DArray.MipSlice, 1u,
+                view.Texture2DArray.FirstArraySlice, view.Texture2DArray.ArraySize,
+                view.Texture2DArray.PlaneSlice, true, view.Format});
+            break;
+        case D3D12_UAV_DIMENSION_TEXTURE3D:
+            access.textures.push_back({ComPtr<ID3D12Resource>{resource}, view.Texture3D.MipSlice, 1u, 0u, 1u,
+                0u, true, view.Format, view.Texture3D.FirstWSlice});
+            break;
+        default:
+            break;
+        }
+    }
+}
+
 void ScanTableAliasAccessInto(
     const pc_compat::ScarlettDescriptorBridge* descriptors,
     UINT64 titleHandle,
@@ -383,73 +453,12 @@ void ScanTableAliasAccessInto(
     const auto appendUavWrite = [&](ID3D12Resource* resource, const D3D12_UNORDERED_ACCESS_VIEW_DESC& view,
                                     bool mayHaveCounter, UINT relativeSlot, UINT kindAndGen,
                                     AliasTableScanGap* writerGap, const UavAccessEntry* storedFacts) {
-        AppendUniqueResource(access.writers, resource);
-        const bool defaultView = view.ViewDimension == D3D12_UAV_DIMENSION_UNKNOWN;
-        bool isBufferView = false;
-        bool fetchedDesc = false;
-        bool rangeValid = false;
-        D3D12_RESOURCE_DESC resDesc{};
-        UINT64 elemBytes = 0ull;
-        UINT64 beginBytes = 0ull;
-        UINT64 rawSpanBytes = 0ull;
-        if (storedFacts != nullptr) {
-            isBufferView = storedFacts->isBufferView;
-            fetchedDesc = storedFacts->fetchedResourceDesc;
-            resDesc = storedFacts->resourceDesc;
-            elemBytes = storedFacts->elemBytes;
-            beginBytes = storedFacts->beginBytes;
-            rawSpanBytes = storedFacts->rawSpanBytes;
-            rangeValid = storedFacts->rangeValid;
-        } else {
-            ParseNativeUavViewBasic(resource, view, false, isBufferView, fetchedDesc,
-                resDesc, elemBytes, beginBytes, rawSpanBytes, rangeValid);
-        }
-        if (isBufferView) {
-            ComputeBufferAliasWriter writer{resource};
-            if (rangeValid) {
-                writer.begin = beginBytes;
-                writer.end = writer.begin + rawSpanBytes;
-            }
-            access.writerBounds.push_back(writer);
-        }
+        AppendTableUavAccess(access,resource,view,collectUavTextures,storedFacts);
         // The inspection enumerates the primary buffer only. Keep the
         // write set incomplete when a separate counter could be written.
         if (mayHaveCounter) {
             access.complete = false;
             if (writerGap) writerGap->Note("uav-counter-untracked", relativeSlot, kindAndGen, &view, resource);
-        }
-        if (collectUavTextures) {
-            if (defaultView && fetchedDesc && resDesc.Dimension >= D3D12_RESOURCE_DIMENSION_TEXTURE1D &&
-                resDesc.Dimension <= D3D12_RESOURCE_DIMENSION_TEXTURE3D) {
-                access.textures.push_back({ComPtr<ID3D12Resource>{resource}, 0u, 1u, 0u,
-                    resDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D
-                        ? 1u : resDesc.DepthOrArraySize, 0u, true});
-                return;
-            }
-            switch (view.ViewDimension) {
-            case D3D12_UAV_DIMENSION_TEXTURE1D:
-                access.textures.push_back({ComPtr<ID3D12Resource>{resource}, view.Texture1D.MipSlice, 1u, 0u, 1u, 0u, true});
-                break;
-            case D3D12_UAV_DIMENSION_TEXTURE1DARRAY:
-                access.textures.push_back({ComPtr<ID3D12Resource>{resource}, view.Texture1DArray.MipSlice, 1u,
-                    view.Texture1DArray.FirstArraySlice, view.Texture1DArray.ArraySize, 0u, true});
-                break;
-            case D3D12_UAV_DIMENSION_TEXTURE2D:
-                access.textures.push_back({ComPtr<ID3D12Resource>{resource}, view.Texture2D.MipSlice, 1u,
-                    0u, 1u, view.Texture2D.PlaneSlice, true, view.Format});
-                break;
-            case D3D12_UAV_DIMENSION_TEXTURE2DARRAY:
-                access.textures.push_back({ComPtr<ID3D12Resource>{resource}, view.Texture2DArray.MipSlice, 1u,
-                    view.Texture2DArray.FirstArraySlice, view.Texture2DArray.ArraySize,
-                    view.Texture2DArray.PlaneSlice, true, view.Format});
-                break;
-            case D3D12_UAV_DIMENSION_TEXTURE3D:
-                access.textures.push_back({ComPtr<ID3D12Resource>{resource}, view.Texture3D.MipSlice, 1u, 0u, 1u,
-                    0u, true, view.Format, view.Texture3D.FirstWSlice});
-                break;
-            default:
-                break;
-            }
         }
     };
     const auto inspect = [&](const Bridge::CpuMirrorToken& token, UINT relativeSlot = UINT_MAX) {
