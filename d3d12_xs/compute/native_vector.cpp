@@ -182,12 +182,39 @@ bool Emitter::PermutedBinary(UINT op, UINT dst, UINT src)
     if (threads%32 || !program.resources) return false;
     const UINT ext=Next(), ctrl=(ext>>8)&511, n=ctrl&15;
     const UINT tag=op>>25;
-    const bool move=tag==63, floating=tag==3 || tag==15 || tag==16;
+    const bool move=tag==63, floating=tag==3 || tag==4 || tag==5 || tag==6 || tag==7 || tag==8 ||
+                                     tag==15 || tag==16 || tag==31;
     const auto a=Read(256+(ext&255),0);
     const auto b=move ? std::string{} : Read(256+((op>>9)&255),0);
-    std::string result;
+    std::string result, product;
     switch (tag) {
     case 3: result="asuint(asfloat(value)+asfloat("+b+"))"; break;
+    // Tags 4, 5, 7, 8, 17, 18, 22, 24, 26, 30, 38 and 39 use the same
+    // 0x100+tag kinds as the non-DPP cases in Vector below. DPP permutes
+    // source 0 only, so value is source 0 and b is source 1 throughout.
+    case 4: result="asuint(asfloat(value)-asfloat("+b+"))"; break;
+    case 5: result="asuint(asfloat("+b+")-asfloat(value))"; break;
+    case 7: result="asuint(legacyMul(asfloat(value),asfloat("+b+")))"; break;
+    case 8: result="asuint(asfloat(value)*asfloat("+b+"))"; break;
+    case 6: case 31: {
+        // The accumulator is the pre-instruction destination on this
+        // lane. value is already the permuted source snapshot, and the
+        // precise product is formed below before the masked write.
+        const auto acc=Read(256+dst,0);
+        if (!valid || state.HasSpill(dst)) return false;
+        product="product"+to_string(temp++);
+        result="asuint("+product+"+asfloat("+acc+"))";
+        break;
+    }
+    case 17: case 18:
+        result=std::string("asuint(")+(tag==17 ? "min" : "max")+"(asint(value),asint("+b+")))";
+        break;
+    case 22: result=b+">>(value&31u)"; break;
+    case 24: result="asuint(asint("+b+")>>(value&31u))"; break;
+    case 26: result=b+"<<(value&31u)"; break;
+    case 30: result="~("+b+"^value)"; break;
+    case 38: result="value-"+b; break;
+    case 39: result=b+"-value"; break;
     case 15: case 16:
         result=std::string("asuint(")+(tag==15 ? "min" : "max")+"(asfloat(value),asfloat("+b+")))";
         break;
@@ -234,10 +261,11 @@ bool Emitter::PermutedBinary(UINT op, UINT dst, UINT src)
     if (partial && (!state.v[dst] || state.pendingBuffer[dst])) return false;
     body+="{uint l=WaveGetLaneIndex(),k="+pick+";uint value=WaveReadLaneAt("+a+",k);";
     if (!fetchInactive && masked) body+="if(!WaveReadLaneAt(active,k))value=0u;";
-    if (!inside.empty()) {
-        if (zero) body+="if(!("+inside+"))value=0u;";
-        else body+="if("+inside+")";
-    }
+    if (!inside.empty() && zero) body+="if(!("+inside+"))value=0u;";
+    if (!product.empty())
+        body+="precise float "+product+"="+(tag==6 ?
+            "legacyMul(asfloat(value),asfloat("+b+"))" : "asfloat(value)*asfloat("+b+")")+";\n";
+    if (!inside.empty() && !zero) body+="if("+inside+")";
     // SV_GroupIndex identifies rows 2 and 3 in the upper host half
     // of wave64. A second guest wave32 instead restarts at row 0.
     if (maskRows) body+="if(("+Bits(rows)+">>((lane>>4)&"+Bits(waveSize/16-1)+"))&1u)";
@@ -678,9 +706,12 @@ bool Emitter::Vector(UINT op)
     const bool selected=!extended && !compare && a==249;
     UINT select0=6, select1=6, source0=a, source1=extended ? b : 256+((op>>9)&255);
     if (selected) {
-        if (kind!=0x109 && kind!=0x10b && kind!=0x113 && kind!=0x114 &&
+        if (kind!=0x101 && kind!=0x103 && kind!=0x104 && kind!=0x105 && kind!=0x106 &&
+            kind!=0x107 && kind!=0x108 && kind!=0x109 && kind!=0x10b && kind!=0x10f &&
+            kind!=0x110 && kind!=0x111 && kind!=0x112 && kind!=0x113 && kind!=0x114 &&
             kind!=0x116 && kind!=0x118 && kind!=0x11a && kind!=0x11b && kind!=0x11c &&
-            kind!=0x11d && kind!=0x11e && kind!=0x125 && kind!=0x126 && kind!=0x127 && kind!=0x1b7) return false;
+            kind!=0x11d && kind!=0x11e && kind!=0x11f && kind!=0x125 && kind!=0x126 &&
+            kind!=0x127 && kind!=0x12b && kind!=0x1b7) return false;
         const UINT extra=Next();
         if ((extra&0x7070ff00u)!=0x600 || ((extra>>16)&7)==7 ||
             ((extra>>24)&7)==7 || (single && (extra>>24))) return false;
@@ -1040,7 +1071,8 @@ bool Emitter::Vector(UINT op)
         };
         // Each lane may choose either operand, so retain their union.
         const UINT bits=codeFacts && !absMask && !neg ?
-            PossibleBits(source0,literal)|PossibleBits(source1,literal) : UINT_MAX;
+            SelectedBits(PossibleBits(source0,literal),select0)|
+            SelectedBits(PossibleBits(source1,literal),select1) : UINT_MAX;
         Put(dst,condition+"?"+second+":"+first,!absMask && !neg &&
             packed(a) && packed(extended ? b : 256+((op>>9)&255)));
         if (codeFacts) codeFacts->v[dst].bits=bits;
@@ -1204,7 +1236,7 @@ bool Emitter::Vector(UINT op)
     }
     CodeIndexRange::Scale product;
     UINT conversion=UINT_MAX;
-    if (codeFacts && !absMask && !neg && !scale && !clamp &&
+    if (codeFacts && !absMask && !neg && !scale && !clamp && (select0&7)==6 && (select1&7)==6 &&
         (kind==0x107 || kind==0x108 || kind==0x14b)) {
         const UINT input=source0>=256 ? source0 : source1;
         UINT multiplier=0,bias=0;

@@ -160,25 +160,36 @@ bool Emitter::ScalarBinary(UINT op)
         } else state.s[dst]=Data;
         return valid;
     }
-    if (kind==0 || kind==4) {
-        if (dst>=106 || (kind==4 && !UniformScc())) return false;
-        const auto tag=kind==0 ? CodeLow : CodeHigh;
-        const bool address=(a<106 && state.s[a]==tag) || (b<106 && state.s[b]==tag);
+    if (kind==0 || kind==1 || kind==4 || kind==5) {
+        // S_SUB_U32/S_SUBB_U32 are the subtract counterparts of
+        // S_ADD_U32/S_ADDC_U32: the carry-in forms consume SCC before
+        // publishing the outgoing carry or borrow.
+        const bool subtract=kind==1 || kind==5;
+        if (dst>=106 || ((kind==4 || kind==5) && !UniformScc())) return false;
+        const auto tag=kind<=1 ? CodeLow : CodeHigh;
+        const bool fromLeft=a<106 && state.s[a]==tag;
+        const bool address=subtract ? fromLeft :
+            (fromLeft || (b<106 && state.s[b]==tag));
         int knownCarry=-1;
         if (address) {
-            const bool fromLeft=a<106 && state.s[a]==tag;
             const UINT base=CodeWord(fromLeft ? a : b);
             UINT delta=0;
+            const UINT carryIn=UINT((kind==4 || kind==5) && state.knownScc==1);
             const bool exact=base!=UINT_MAX && state.Constant(fromLeft ? b : a,literal,delta) &&
-                (kind==0 || state.knownScc>=0);
-            const UINT64 sum=UINT64{base}+delta+UINT(kind==4 && state.knownScc==1);
-            state.literals[dst]=exact ? static_cast<UINT>(sum) : UINT_MAX;
+                (kind<=1 || state.knownScc>=0);
+            const UINT64 result=subtract ? UINT64{base}-delta-carryIn :
+                UINT64{base}+delta+carryIn;
+            state.literals[dst]=exact ? static_cast<UINT>(result) : UINT_MAX;
             state.descriptorDefined[dst]=pc;
-            if (exact) knownCarry=int(sum>>32);
+            if (exact) knownCarry=int(subtract ? UINT64{delta}+carryIn>base : result>>32);
         }
-        // S_ADDC_U32 consumes SCC before publishing the outgoing carry.
-        body+="{uint a="+left+",b="+right+",c="+(kind==4 ? "uint(scc)" : "0u")+
-              ",sum=a+b; scc=sum<a||sum+c<sum;"+S(dst)+"=sum+c;}\n";
+        if (!subtract) {
+            body+="{uint a="+left+",b="+right+",c="+(kind==4 ? "uint(scc)" : "0u")+
+                  ",sum=a+b; scc=sum<a||sum+c<sum;"+S(dst)+"=sum+c;}\n";
+        } else {
+            body+="{uint a="+left+",b="+right+",c="+(kind==5 ? "uint(scc)" : "0u")+
+                  ";scc=a<b||(a-b)<c;"+S(dst)+"=a-b-c;}\n";
+        }
         state.s[dst]=address ? tag : Data;
         state.scc=state.uniformScc=true;
         state.knownScc=knownCarry;
@@ -347,30 +358,46 @@ bool Emitter::Instruction(UINT op)
         return true;
     }
     const UINT sop1=op&0xff80ff00;
-    if (sop1==0xbe801500 || sop1==0xbe801700) {
+    if (sop1==0xbe801500 || sop1==0xbe801700 || sop1==0xbe801600) {
         const UINT dst=(op>>16)&127, src=op&255;
         if (dst>=106) return false;
-        const auto word=ScalarWord(src,src==255 ? Next() : 0);
         // HLSL numbers bits from the LSB. FLBIT numbers from the MSB
         // and leaves SCC unchanged, including the no-bit sentinel.
-        const auto value=sop1==0xbe801700 ? "asint("+word+")" : word;
-        body+="{int i=firstbithigh("+value+");"+S(dst)+"=i<0?~0u:31u-uint(i);}\n";
+        // The B64 form applies the same numbering to the word pair,
+        // with the high half carrying positions 32 through 63.
+        if (sop1==0xbe801600) {
+            std::string lo,hi;
+            if (!ScalarPairWords(*this,src,lo,hi) || !valid) return false;
+            body+=S(dst)+"=("+hi+")!=0u?31u-uint(firstbithigh("+hi+")):("+lo+
+                  ")!=0u?32u+(31u-uint(firstbithigh("+lo+"))):~0u;\n";
+        } else {
+            const auto word=ScalarWord(src,src==255 ? Next() : 0);
+            const auto value=sop1==0xbe801700 ? "asint("+word+")" : word;
+            body+="{int i=firstbithigh("+value+");"+S(dst)+"=i<0?~0u:31u-uint(i);}\n";
+        }
         state.s[dst]=Data;
         return valid;
     }
-    if (sop1==0xbe800f00 || sop1==0xbe801300 || sop1==0xbe801000 || sop1==0xbe801400) {
+    if (sop1==0xbe800f00 || sop1==0xbe801300 || sop1==0xbe801000 || sop1==0xbe801400 ||
+        sop1==0xbe800d00 || sop1==0xbe800e00) {
         const UINT dst=(op>>16)&127, src=op&255;
-        const bool wide=sop1==0xbe801000 || sop1==0xbe801400;
+        const bool wide=sop1==0xbe801000 || sop1==0xbe801400 || sop1==0xbe800e00;
         const bool count=sop1==0xbe800f00 || sop1==0xbe801000;
+        // BCNT0 counts the zero bits of the B32/B64 source. Like BCNT1
+        // it publishes the nonzero test of its result in SCC.
+        const bool countZero=sop1==0xbe800d00 || sop1==0xbe800e00;
         if (dst>=106) return false;
         std::string lo,hi;
         if (!wide) {
             lo=ScalarWord(src,src==255 ? Next() : 0);
         } else if (!ScalarPairWords(*this,src,lo,hi)) return false;
         if (!valid) return false;
-        if (count) {
-            body+=S(dst)+"=countbits("+lo+")";
+        if (count || countZero) {
+            body+=S(dst)+"=";
+            if (countZero) body+=wide ? "64u-(" : "32u-";
+            body+="countbits("+lo+")";
             if (wide) body+="+countbits("+hi+")";
+            if (countZero && wide) body+=")";
             body+=";scc="+S(dst)+"!=0u;\n";
             state.scc=state.uniformScc=true;
             state.knownScc=-1;
@@ -399,6 +426,21 @@ bool Emitter::Instruction(UINT op)
         state.scc=state.uniformScc=true;
         state.knownScc=known ? int(bits!=UINT_MAX) : -1;
         return valid;
+    }
+    if (sop1==0xbe800800) {
+        // S_NOT_B64 is the pair form of S_NOT_B32 above. Snapshot both
+        // halves before either destination word is written, and let
+        // SCC report whether either inverted half is nonzero.
+        const UINT dst=(op>>16)&127, src=op&255;
+        if ((dst&1) || dst>=106 || state.pendingScalar[dst] || state.pendingScalar[dst+1]) return false;
+        std::string lo,hi;
+        if (!ScalarPairWords(*this,src,lo,hi) || !valid) return false;
+        body+="{uint notLo=~("+lo+"),notHi=~("+hi+");"+S(dst)+"=notLo;"+S(dst+1)+"=notHi;"+
+              "scc=(notLo|notHi)!=0u;}\n";
+        state.s[dst]=state.s[dst+1]=Data;
+        state.scc=state.uniformScc=true;
+        state.knownScc=-1;
+        return true;
     }
     if ((op&0xff80ff00)==0xbe800400) {
         const UINT dst = (op>>16)&127, src = op&255;
@@ -565,6 +607,54 @@ bool Emitter::Instruction(UINT op)
         for (UINT bit=0;bit<32;++bit) reversed|=((word>>bit)&1u)<<(31-bit);
         state.SetConstant(dst,reversed);
         body+=S(dst)+"="+Bits(reversed)+";\n";
+        return valid;
+    }
+    if (sop1==0xbe800c00) {
+        // S_BREV_B64 exchanges the halves of the S_BREV_B32 reversal
+        // and, like the B32 form, leaves SCC unchanged. Snapshot both
+        // source halves before either destination word is written.
+        const UINT dst=(op>>16)&127, src=op&255;
+        if ((dst&1) || dst>=106 || state.pendingScalar[dst] || state.pendingScalar[dst+1] ||
+            (src<106 && state.pendingScalar[src]) || (src<105 && state.pendingScalar[src+1])) return false;
+        std::string lo,hi;
+        if (!ScalarPairWords(*this,src,lo,hi) || !valid) return false;
+        body+="{uint srcLo="+lo+",srcHi="+hi+";"+S(dst)+"=reversebits(srcHi);"+
+              S(dst+1)+"=reversebits(srcLo);}\n";
+        state.s[dst]=state.s[dst+1]=Data;
+        return true;
+    }
+    if (sop1==0xbe801900 || sop1==0xbe801a00 || sop1==0xbe803400) {
+        // S_SEXT_I32_I8/I16 sign-extends the low byte or word and leaves
+        // SCC unchanged. S_ABS_I32 negates a negative input in two's
+        // complement arithmetic and publishes result!=0 in SCC.
+        const UINT dst=(op>>16)&127, src=op&255;
+        if (dst>=106) return false;
+        const UINT literal=src==255 ? Next() : 0;
+        const auto word=ScalarWord(src,literal);
+        if (!valid) return false;
+        UINT bits=0;
+        const bool known=state.Constant(src,literal,bits);
+        if (sop1==0xbe803400) {
+            body+="{uint v=("+word+");"+S(dst)+"=(v&"+Bits(0x80000000u)+
+                  ")!=0u?0u-v:v;scc="+S(dst)+"!=0u;}\n";
+            if (known) {
+                const UINT result=(bits&0x80000000u) ? 0u-bits : bits;
+                state.SetConstant(dst,result);
+                state.knownScc=int(result!=0);
+            } else {
+                state.s[dst]=Data;
+                state.knownScc=-1;
+            }
+            state.scc=state.uniformScc=true;
+        } else {
+            const UINT width=sop1==0xbe801900 ? 8u : 16u, shift=32-width;
+            body+=S(dst)+"=asuint(asint(("+word+")<<"+to_string(shift)+"u)>>"+to_string(shift)+");\n";
+            if (known) {
+                UINT result=bits&((1u<<width)-1u);
+                if (result&(1u<<(width-1))) result|=~0u<<width;
+                state.SetConstant(dst,result);
+            } else state.s[dst]=Data;
+        }
         return valid;
     }
     if ((op&0xff80ff00)==0xbe800300) {
