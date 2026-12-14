@@ -97,6 +97,12 @@ struct GraphicsWaveFlow {
     struct SharedTail {
         Edge active;
         size_t restore;
+        // A nested scalar branch can be the only edge into the tail.
+        // In that case the sibling keeps EXEC but jumps to the restore.
+        std::string route;
+        bool siblingSkipped=false;
+        std::bitset<108> scalarWrites{};
+        bool writesM0=false;
     };
     struct Arm {
         size_t end;
@@ -621,25 +627,49 @@ struct GraphicsWaveFlow {
             child.end!=split.tail->restore || child.parent!=split.parent ||
             exec.kind!=Kind::Subset || child.inverse) return false;
         auto& active=split.tail->active;
-        active.Merge(e.state,masks,localUniform,copied);
+        const auto& route=split.tail->route;
+        if (route.empty()) active.Merge(e.state,masks,localUniform,copied);
+        else {
+            // The sibling does not reach the tail. Its pending reads
+            // and definitions join only at the final EXEC restoration.
+            if (!split.tail->siblingSkipped) return false;
+            Join(child,e);
+            child.incoming=std::move(e.state);
+            child.masks=masks;
+            child.copies=std::move(copied);
+            child.uniformAtSplit=localUniform;
+        }
         e.state=std::move(active.state);
         masks=active.masks;
         localUniform=active.uniform;
         copied=std::move(active.copies);
-        // The first arm was already merged with its bypass in Jump.
-        // Its pending writes still belong to the eventual reconvergence.
+        conditional={};
+        SplitParkedPairs();
+        exec={Kind::Subset,UINT_MAX,UINT_MAX,UINT_MAX,e.pc};
+        child.entryWord.fill(0);
+        e.body+="}\n}\n";
+        if (!route.empty()) {
+            // EXEC alone cannot identify this edge. Keep a scalar arm
+            // around the subset so mesh exchange cannot suspend it and
+            // accidentally include active lanes that skipped the tail.
+            e.body+="if("+route+"){\nif(active){\n";
+            split.end=child.end;
+            split.tail.reset();
+            return true;
+        }
+        // Both active edges run the common tail, including its waits.
+        // Meet only the two EXECZ bypasses here. Writes made under
+        // either mask still invalidate escaping scalar identities.
+        child.scalarWrites|=split.tail->scalarWrites;
+        child.writesM0|=split.tail->writesM0;
         child.incoming.Merge(split.incoming);
         child.copies.Merge(split.copies);
-        child.entryWord.fill(0);
         child.uniformAtSplit&=split.uniformAtSplit;
         for (size_t i=0;i<child.masks.size();++i)
             if (child.masks[i]!=split.masks[i]) child.masks[i]={};
         split=std::move(child);
         arms.pop_back();
-        conditional={};
-        SplitParkedPairs();
-        exec={Kind::Subset,UINT_MAX,UINT_MAX,UINT_MAX,e.pc};
-        e.body+="}\n}\nif(active){\n";
+        e.body+="if(active){\n";
         return true;
     }
 
@@ -884,24 +914,57 @@ struct GraphicsWaveFlow {
         conditional={};
         if (delta>=32768) return Latch(e,op);
         if (e.pc+delta>=e.code.size()/4) return false;
-        const size_t target=e.pc+delta;
+        size_t target=e.pc+delta;
         if (!loops.empty() && target>loops.back().edge) return ExitLoop(e,kind,target);
         const bool inForward=!arms.empty() && arms.back().forward &&
                              (loops.empty() || arms.size()>loops.back().depth);
         if (kind==0xbf82) {
             if (inForward) return ForwardJump(e,target,nullptr);
+            // A nested uniform vote may branch over the entire sibling
+            // to a block before the shared restore. Preserve the state
+            // at that vote, not the state at either exit to the restore.
+            if (arms.size()>=3 && arms.back().branch==Branch::Scalar &&
+                arms[arms.size()-2].branch==Branch::Subset) {
+                auto& split=arms[arms.size()-3];
+                const auto& child=arms[arms.size()-2];
+                auto& voteArm=arms.back();
+                if (split.sharedRestore && split.branch==Branch::Scalar && e.pc==split.end) {
+                    if (target!=child.end || voteArm.end<=e.pc || voteArm.end>=target ||
+                        voteArm.parent!=exec || voteArm.sharedRestore || child.inverse ||
+                        child.parent!=split.parent || split.tail || !loops.empty()) return false;
+                    target=voteArm.end;
+                    const auto route="tailEdge"+std::to_string(e.temp++);
+                    split.tail=std::make_unique<SharedTail>(SharedTail{
+                        {std::move(voteArm.incoming),voteArm.masks,voteArm.uniformAtSplit,
+                         std::move(voteArm.copies)},child.end,route});
+                    e.body.insert(split.opening,"bool "+route+"=false;\n");
+                    e.body+="}else{"+route+"=true;}\n";
+                    arms.pop_back();
+                }
+            }
             if (arms.size()>=2 && arms.back().branch==Branch::Subset) {
                 auto& outer=arms[arms.size()-2];
+                if (outer.tail && !outer.tail->route.empty() && e.pc==outer.end &&
+                    outer.branch==Branch::Else && target==outer.tail->restore) {
+                    outer.tail->siblingSkipped=true;
+                    return true;
+                }
                 if (outer.sharedRestore && outer.branch==Branch::Scalar && e.pc==outer.end) {
-                    // An earlier active join has its own reaching
-                    // definitions. Save them before meeting the bypass.
-                    const auto& child=arms.back();
+                    auto& child=arms.back();
                     if (target>child.end || target<=e.pc || outer.parent!=child.parent) return false;
-                    if (target<child.end) {
+                    if (target<child.end && !outer.tail) {
+                        // An active path going to the shared block has
+                        // not reached the restore. Merging it with EXECZ
+                        // now would resurrect pre-wait SMEM at the exit.
                         outer.tail=std::make_unique<SharedTail>(
-                            SharedTail{{e.state,masks,localUniform,copied},child.end});
-                    }
-                    Join(child,e);
+                            SharedTail{{std::move(e.state),masks,localUniform,std::move(copied)},child.end});
+                        outer.tail->scalarWrites=child.scalarWrites;
+                        outer.tail->writesM0=child.writesM0;
+                        e.state=std::move(child.incoming);
+                        masks=child.masks;
+                        localUniform=child.uniformAtSplit;
+                        copied=std::move(child.copies);
+                    } else Join(child,e);
                     exec=outer.parent;
                     e.masked=!Full();
                     arms.pop_back();
@@ -1653,9 +1716,15 @@ struct GraphicsWaveFlow {
         if (narrowing && head!=0xbf88) return false;
         if (alternate && !narrowing) {
             conditional={};
-            localUniform.reset();
             if ((op&0xffffff00)!=0x8afe7e00 || !e.IsPredicate(a) ||
                 !e.Instruction(op)) return false;
+            // The complement is a subset of the same saved EXEC. Keep
+            // only complete parent words still present on both edges.
+            // Invalidate removes first-arm writes from uniformAtSplit,
+            // so a local constant never becomes a sibling's vote.
+            if (alternate->parent.kind==Kind::Prefix || alternate->parent.kind==Kind::Subset)
+                localUniform=alternate->uniformAtSplit & e.state.v & alternate->incoming.v;
+            else localUniform.reset();
             narrowing=alternate->parent;
             exec={Kind::Subset,UINT_MAX,UINT_MAX,UINT_MAX,e.pc};
             return true;

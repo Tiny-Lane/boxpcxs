@@ -233,6 +233,7 @@ struct PixelFlow {
         // A converged diamond may restore coverage on each arm. Keep
         // the incoming helper-domain proof for the not-yet-emitted arm.
         bool restored=false, otherRestored=false, quadInputs=false;
+        size_t split=std::string::npos;
     };
     std::vector<Arm> arms;
     std::map<size_t,size_t> latches;
@@ -407,7 +408,7 @@ struct PixelFlow {
         enum Truth { Either, Clear, Set };
         std::array<Truth,107> masks{};
         Predicates written;
-        bool missing=false, scoped=false;
+        bool missing=false, scoped=false, knownCompare=false;
         const bool wide=e.waveSize==64;
         const auto read=[&](UINT r) {
             if (r==126 || r==193) return Set;
@@ -422,7 +423,10 @@ struct PixelFlow {
             const UINT head=op>>16, a=op&255, b=(op>>8)&255;
             if (head==0xbf86 || head==0xbf87) {
                 const auto end=pc+1+(op&65535);
-                if (!missing || (op&0x8000) || !written[106] ||
+                // A zero sentinel may guard the first scalar use *after*
+                // the vote as well. Only extend a real forward region
+                // when this predecessor provably takes that edge.
+                if ((!missing && !knownCompare) || (op&0x8000) || !written[106] ||
                     masks[106]!=(head==0xbf87 ? Set : Clear) || (e.masked && !scoped) ||
                     end>=e.code.size()/4 || (arms.size()>1 && end>arms[arms.size()-2].end))
                     return false;
@@ -457,6 +461,7 @@ struct PixelFlow {
                 if (!bypass.v[src] || !bypass.zero[src] || bypass.PendingVector(src) ||
                     !InlineBits(op&511,bits)) return false;
                 value=(!bits)==((op&0xfffe0000u)==0x7d840000u) ? Set : Clear;
+                knownCompare=true;
                 dst=106;
                 scoped=true;
             } else {
@@ -616,20 +621,48 @@ struct PixelFlow {
     // Retain the completed edge for the meet at the common target.
     bool Alternate(Emitter& e, size_t target)
     {
+        // Several uniform guards can have a common ELSE. In particular,
+        // extending a proven bypass to its vote target exposes such a
+        // join after CFG layout. Only the path reaching S_BRANCH skips
+        // ELSE. Remember that edge before closing the nested conditions,
+        // and meet all bypass states before lowering the shared block.
+        while (arms.size()>1 && arms.back().end==e.pc && arms[arms.size()-2].end==e.pc &&
+               target>e.pc) {
+            auto& inner=arms.back();
+            auto& outer=arms[arms.size()-2];
+            if (inner.alternate || outer.alternate || inner.selected || outer.selected ||
+                outer.restored || inner.restored || outer.split>e.body.size() ||
+                inner.rounding!=outer.rounding) return false;
+            const auto flag="reached"+std::to_string(e.temp++);
+            e.body.insert(outer.split,"bool "+flag+"=false;\n");
+            e.body+=flag+"=true;\n}}\nif("+flag+"){\n";
+            outer.incoming.Merge(inner.incoming);
+            outer.incoming.conditional.reset();
+            outer.conditions&=inner.conditions;
+            arms.pop_back();
+        }
         if (arms.empty() || arms.back().alternate || arms.back().end!=e.pc ||
             target<=e.pc || target>=e.code.size()/4 ||
             (arms.size()>1 && target>arms[arms.size()-2].end) ||
             (!loops.empty() && target>loops.back().end)) return false;
         auto& arm=arms.back();
-        // An alignment-only else has no definitions of its own.
-        // Keep the bypass as the incoming edge through the padding.
+        // Padding and counter waits define no registers. Apply waits to
+        // the bypass alone so a later guard can still reason about the
+        // two predecessors separately. Never retire a load on the arm
+        // that jumped over the wait, or cross an independent loop header.
         if (!arm.selected) {
             size_t i=e.pc;
             UINT pad=0;
-            while (i<target && compute_detail::ReadPod(e.code,i*4,pad) && pad==0xbf800000) ++i;
+            while (i<target && !latches.contains(i) && i!=scalarHeader &&
+                   compute_detail::ReadPod(e.code,i*4,pad) &&
+                   (pad==0xbf800000 || pad>>16==0xbf8c)) ++i;
             if (i==target) {
+                while (e.pc<target) {
+                    const UINT op=e.Next();
+                    if (op>>16==0xbf8c) arm.incoming.WaitCounters(op);
+                }
                 arm.end=target;
-                return true;
+                return e.valid;
             }
         }
         std::swap(arm.incoming,e.state);
@@ -676,6 +709,7 @@ struct PixelFlow {
             const auto target=e.pc+(op&65535);
             if (arms.size()>=8 || target>=e.code.size()/4 || !Contains(target)) return false;
             arms.push_back({target,e.state,uniform,false,false,false,rounding});
+            arms.back().split=e.body.size();
             if (scalar) e.body+=nonzero ? "if(!scc){\n" : "if(scc){\n";
             else e.body+=nonzero ? "if(!mask[106]){\n" : "if(mask[106]){\n";
             return true;
@@ -827,8 +861,15 @@ struct PixelExecution {
                e.state.s[src]==compute_detail::rdna::PixelParameter;
     }
 
+    // A constant SCC latch inside an EXECZ interval can be unfolded
+    // without forming a host loop. The enclosing selection must still
+    // own EXEC after every nested restore on every pass.
+    struct SelectedRepeat { size_t header, edge, exit, depth; };
+    std::optional<SelectedRepeat> repeat;
+
     bool Begin(Emitter& e)
     {
+        if (repeat && (e.pc<repeat->header || e.pc>repeat->edge)) return false;
         if (e.pc>=flow.scalarHeader && e.pc<=flow.scalarEdge) {
             if (scope!=Scope::Covered || e.masked || e.hasStore || outstanding.any()) return false;
             // The latch must not inherit a known SCC from the preheader.
@@ -973,6 +1014,21 @@ struct PixelExecution {
                 break;
             }
             if (parent.join!=e.pc || !Resume(e)) return false;
+        }
+        if (const auto it=flow.latches.find(e.pc); it!=flow.latches.end() &&
+            scope==Scope::Selected && join) {
+            UINT latch=0;
+            if (drain || !e.masked || flow.Open() || it->second>=join ||
+                outstanding.any() || e.state.pendingScalar.any() ||
+                !compute_detail::ReadPod(e.code,it->second*4,latch) ||
+                (latch>>17)!=(0xbf84u>>1)) return false;
+            if (repeat && (repeat->header!=e.pc || repeat->depth!=parents.size() ||
+                           repeat->exit!=join)) return false;
+            repeat=SelectedRepeat{e.pc,it->second,join,parents.size()};
+            localCompare=false;
+            e.state.scc=e.state.uniformScc=false;
+            e.state.knownScc=-1;
+            return true;
         }
         const bool stableLive=Live() && !join && parents.empty() && !testSurvivors &&
                               !retiredSurvivors && localSave==UINT_MAX && expanded==UINT_MAX &&
@@ -1167,6 +1223,8 @@ struct PixelExecution {
             !e.IsPredicate(op&255) || !e.Instruction(op) || !e.masked) return false;
         flow.uniform.reset(dst);
         saved[dst]=beforeSelect;
+        savedAt=e.pc;
+        savedParent=dst;
         liveParents.set(dst,beforeSelect==Scope::Surviving || beforeSelect==Scope::LiveQuad);
         if (flow.Open()) localSave=dst;
         return e.valid;
@@ -1806,8 +1864,245 @@ struct PixelExecution {
         return true;
     }
 
+    // A shrinking EXEC loop is not a kill. Each lane leaves when its
+    // own bit is cleared and retains its last VGPRs until reconvergence.
+    // Scalar temporaries, in contrast, belong to the last guest trip
+    // and cannot be published as individual lane results.
+    struct Drain {
+        size_t edge;
+        UINT remaining, restore, parent;
+        std::bitset<108> writes, induction;
+        PixelFlow::State entry;
+    };
+    std::unique_ptr<Drain> drain;
+    size_t savedAt=SIZE_MAX;
+    UINT savedParent=UINT_MAX;
+
+    bool DrainBody(Emitter& e, Drain& loop)
+    {
+        using namespace compute_detail::rdna;
+        const bool wide=e.waveSize==64;
+        // Prove progress by evaluating the exit predicate on the trip
+        // where an unconditional unit counter reaches UINT_MAX. Even an
+        // unknown unsigned bound must fail a strict greater-than there.
+        // Predicated moves keep facts common to both incoming lanes.
+        std::bitset<256> zero, limit;
+        std::bitset<108> zeroWord, clearMask, setMask;
+        bool falseScc=false, terminal=false;
+        UINT inner=UINT_MAX;
+        size_t restoreAt=0;
+        for (size_t pc=e.pc;pc<loop.edge-1;) {
+            UINT words[2]{};
+            const auto count=(std::min)(size_t(2),loop.edge-1-pc);
+            std::memcpy(words,e.code.data()+pc*4,count*4);
+            const auto n=compute_detail::InstructionLength({words,count},0);
+            if (!n || n>loop.edge-1-pc) return false;
+            pc+=n;
+            const UINT op=words[0], head=op>>16, tag=op>>23;
+            const UINT a=op&255, b=(op>>8)&255;
+            UINT dst=head&127, width=1;
+            bool isZero=false, clear=false, set=false, increment=false, save=false;
+            if (head==0xbf80 || head==0xbf8c || op>>8==0xbefd03) continue;
+            if (head>=0xbf00 && head<=0xbf0b) {
+                falseScc=head==0xbf08 && b<106 && loop.induction[b];
+                continue;
+            }
+            if (op>>8==(wide ? 0xbefe04u : 0xbefe03u)) {
+                if (inner==UINT_MAX || a!=inner || (restoreAt && restoreAt!=pc-1)) return false;
+                inner=UINT_MAX;
+                restoreAt=0;
+                falseScc=false;
+                zeroWord.reset();
+                clearMask.reset();
+                setMask.reset();
+                continue;
+            }
+            if (head==0xbf88) {
+                if (inner==UINT_MAX || restoreAt || (op&0x8000)) return false;
+                restoreAt=pc+(op&65535);
+                continue;
+            }
+            if (op>>26==0x3d) {
+                const UINT kind=(op>>18)&255;
+                if (kind<8 || kind>12) return false;
+                width=1u<<(kind-8);
+                dst=(op>>6)&127;
+                if (dst+width>106) return false;
+            } else if (op>>25==62 || op>>26==0x35) {
+                // An older VM read may still be in flight across the
+                // loop. Carry it to the exit, never overwrite its result.
+                if (head==0xd54b || head==0xd501) {
+                    if (e.state.PendingVector(a)) return false;
+                    zero.reset(a);
+                    limit.reset(a);
+                    continue;
+                }
+                // CMPX changes EXEC without a saved parent.
+                const UINT kind=op>>25==62 ? (op>>17)&255 : head&1023;
+                if (kind>=256 || (kind&16) || (op>>25==62 &&
+                    ((op&511)==249 || (op&511)==250))) return false;
+                dst=op>>25==62 ? 106 : a;
+                width=1+UINT(wide);
+                if (op>>25==62) {
+                    const UINT v=(op>>9)&255;
+                    UINT bits=0;
+                    if (native_shader::InlineBits(op&511,bits)) {
+                        clear=kind==0xc2 && bits!=0 && zero[v];
+                        set=kind==0xc3 && limit[v];
+                    }
+                }
+            } else if (((op&0xfe01fe00)==0x7e000200 || op>>25==27 ||
+                        op>>25==3 || op>>25==7) && (op&511)!=250 && (op&511)!=249) {
+                const UINT v=(op>>17)&255, src=op&511;
+                if (e.state.PendingVector(v)) return false;
+                const bool move=(op&0xfe01fe00)==0x7e000200;
+                zero.set(v,move && (src==128 || (src<106 && zeroWord[src])) &&
+                         (inner==UINT_MAX || zero[v]));
+                limit.set(v,move && src<106 && loop.induction[src] &&
+                          (inner==UINT_MAX || limit[v]));
+                continue;
+            } else if (tag==0x102 && a==dst && b==129 && dst<106 &&
+                       !loop.writes[dst] && inner==UINT_MAX) {
+                increment=true;
+            } else if (tag==0x102 || tag==0x103 || tag==0x11e || tag==0x10a ||
+                      (op&0xff80ff00u)==0xbe800300u) {
+                isZero=tag==0x10a && falseScc && b==128;
+            } else if ((op&0xff80ff00u)==(wide ? 0xbe802400u : 0xbe803c00u)) {
+                if (inner!=UINT_MAX || dst>=106) return false;
+                terminal=pc==loop.edge-1;
+                if (terminal && (dst!=loop.parent || a>=108 || !setMask[a])) return false;
+                save=true;
+                width=1+UINT(wide);
+            } else if (tag==(wide ? 0x111u : 0x110u) || tag==(wide ? 0x113u : 0x112u)) {
+                width=1+UINT(wide);
+                set=tag==(wide ? 0x113u : 0x112u) && b==193 && a<108 && clearMask[a];
+            } else return false;
+            if (dst>106 || dst+width>108 || (wide && width==2 && (dst&1))) return false;
+            for (UINT i=dst;i<dst+width;++i) {
+                const UINT pair=wide ? i&~1u : i;
+                if (pair==inner || loop.induction[i]) return false;
+                loop.writes.set(i);
+                zeroWord.reset(i);
+                clearMask.reset(pair);
+                setMask.reset(pair);
+            }
+            if (save) inner=dst;
+            if (increment) loop.induction.set(dst);
+            falseScc=false;
+            zeroWord.set(dst,isZero);
+            clearMask.set(dst,clear);
+            setMask.set(dst,set);
+        }
+        if (!terminal || inner!=loop.parent || restoreAt || loop.induction.count()!=1) return false;
+        for (UINT i=0;i<108;++i) if (loop.writes[i]) {
+            const UINT pair=wide ? i&~1u : i;
+            if (pair==loop.remaining || pair==loop.restore || pair==survivors) return false;
+            if (loop.induction[i]) {
+                const int tag=e.state.s[i];
+                if (tag!=Data && tag!=Zero && tag!=Immediate) return false;
+                e.state.s[i]=Data;
+            } else e.state.s[i]=Unknown;
+            e.state.wordWhen[i]=e.state.wholeMask[i]=0;
+            saved[pair]=Scope::Unknown;
+            liveParents.reset(pair);
+        }
+        return true;
+    }
+
+    bool DrainExec(Emitter& e, UINT op)
+    {
+        const bool wide=e.waveSize==64;
+        const UINT mask=op&255;
+        if (join || flow.Open() || !parents.empty() || outstanding.any() ||
+            e.state.pendingScalar.any() || e.state.spills || mask>=106 ||
+            mask!=((op>>16)&127) || ((op>>8)&255)!=126 || mask==survivors ||
+            (beforeSelect!=Scope::Quad && beforeSelect!=Scope::LiveQuad &&
+             beforeSelect!=Scope::Covered && beforeSelect!=Scope::Surviving)) return false;
+        // Only a decoded AND_SAVEEXEC can own the immediately following
+        // exclusion. A literal at the preceding DWORD cannot qualify.
+        if (savedAt!=e.pc-1) return false;
+        const UINT parent=savedParent;
+        if (parent==mask || Mask(e,parent)!=beforeSelect || !e.IsPredicate(mask)) return false;
+        const bool live=beforeSelect==Scope::LiveQuad || beforeSelect==Scope::Surviving;
+        if (!drain) {
+            const auto it=flow.latches.find(e.pc+1);
+            if (it==flow.latches.end() || it->second<=e.pc+3 || Mask(e,mask)!=beforeSelect ||
+                (live && !liveParents[mask])) return false;
+            const auto edge=it->second;
+            UINT restore=0, latch=0, update=0;
+            if (!compute_detail::ReadPod(e.code,(edge+1)*4,restore) ||
+                !compute_detail::ReadPod(e.code,edge*4,latch) ||
+                !compute_detail::ReadPod(e.code,(edge-1)*4,update) || update!=op ||
+                latch>>16!=0xbf85 || (restore>>8)!=(wide ? 0xbefe04u : 0xbefe03u)) return false;
+            const UINT resume=restore&255;
+            if (resume>=106 || resume==mask || resume==parent || Mask(e,resume)!=beforeSelect ||
+                (live && !liveParents[resume]) || !e.Instruction(op)) return false;
+            const UINT skip=e.Next(), intersection=e.Next();
+            if (skip>>16!=0xbf84 || e.pc-1+(skip&65535)!=edge+1 ||
+                intersection>>16!=(wide ? 0x87feu : 0x877eu) ||
+                !(((intersection&255)==parent && ((intersection>>8)&255)==mask) ||
+                  ((intersection&255)==mask && ((intersection>>8)&255)==parent))) return false;
+            e.body+="[loop]while("+e.Mask(mask)+"){\n";
+            if (!e.Instruction(intersection)) return false;
+            FinishSelection(e);
+            scope=beforeSelect;
+            e.masked=live;
+            saved[mask]=Scope::Unknown;
+            liveParents.reset(mask);
+            drain=std::make_unique<Drain>();
+            drain->edge=edge;
+            drain->remaining=mask;
+            drain->parent=parent;
+            drain->restore=resume;
+            drain->entry=e.state;
+            if (!DrainBody(e,*drain)) return false;
+            // Forget loop-carried facts before the first read, including
+            // old literals and uniformity across lanes that already left.
+            flow.uniform.reset();
+            e.state.uniform.reset();
+            e.state.zero.reset();
+            e.state.packed.reset();
+            e.state.quadUniform.reset();
+            e.state.aligned16.reset();
+            e.ResetVectorFacts();
+            return true;
+        }
+        if (e.pc!=drain->edge || mask!=drain->remaining || parent!=drain->parent ||
+            !e.Instruction(op) || !e.IsPredicate(mask)) return false;
+        for (UINT i=0;i<106;++i) if (drain->induction[i] &&
+            e.state.s[i]!=compute_detail::rdna::Data) return false;
+        const UINT latch=e.Next(), restore=e.Next();
+        if (!e.valid || latch>>16!=0xbf85 || (restore&255)!=drain->restore ||
+            Mask(e,drain->restore)!=beforeSelect) return false;
+        e.body+="}\n";
+        FinishSelection(e);
+        scope=beforeSelect;
+        e.masked=live;
+        e.body+="active="+e.Mask(drain->restore)+";\n";
+        e.state.Merge(drain->entry);
+        e.state.uniform.reset();
+        e.state.quadUniform.reset();
+        drain->writes.set(mask);
+        if (wide) drain->writes.set(mask+1);
+        for (UINT i=0;i<108;++i) if (drain->writes[i]) {
+            e.state.s[i]=compute_detail::rdna::Unknown;
+            e.state.wordWhen[i]=e.state.wholeMask[i]=0;
+            saved[wide ? i&~1u : i]=Scope::Unknown;
+            liveParents.reset(wide ? i&~1u : i);
+        }
+        flow.uniform.reset();
+        flow.execVote=false;
+        e.state.scc=e.state.uniformScc=false;
+        e.state.knownScc=-1;
+        e.state.conditional.reset();
+        drain.reset();
+        return true;
+    }
+
     bool Exclude(Emitter& e, UINT op)
     {
+        if (scope==Scope::Selected && (drain || flow.latches.contains(e.pc+1)))
+            return DrainExec(e,op);
         selectedSurvivors=false;
         const UINT dst=(op>>16)&127, src=op&255;
         if (flow.Open() && survivors==UINT_MAX) {
@@ -1863,7 +2158,7 @@ struct PixelExecution {
 
     bool End(Emitter& e, bool& ended)
     {
-        if (join || !parents.empty() || outstanding.any()) return false;
+        if (drain || repeat || join || !parents.empty() || outstanding.any()) return false;
         if (!emptyPath) {
             if (e.masked) return false;
         } else if (!nullPath) {
@@ -2015,6 +2310,18 @@ struct PixelExecution {
     {
         const auto distance=static_cast<int16_t>(op);
         const bool scalar=(op>>17)==(0xbf84u>>1);
+        if (repeat && scalar && distance<0) {
+            // Use the same expansion and iteration limits as Compute.
+            // A data-dependent or non-terminating latch is rejected.
+            if (e.pc-1!=repeat->edge || e.pc-repeat->header!=size_t(-distance) ||
+                join!=repeat->exit || parents.size()!=repeat->depth || flow.Open() ||
+                outstanding.any() || e.state.pendingScalar.any() || !SelectedScc(e) ||
+                e.state.knownScc<0) return false;
+            for (UINT i=0;i<256;++i) if (e.state.PendingVector(i)) return false;
+            if (!e.Branch(op)) return false;
+            if (e.pc!=repeat->header) repeat.reset();
+            return true;
+        }
         if (!join || distance<=0 || outstanding.any() || flow.arms.size()>=8) return false;
         if (scalar) {
             if (!SelectedScc(e)) return false;
@@ -2198,10 +2505,11 @@ struct PixelExecution {
 
     // Snapshot inputs before a packed result can alias its source.
     // The caller publishes the fact only after normal decoding succeeds.
-    UINT UniformWrite(const Emitter& e,UINT op) const
+    UINT UniformWrite(const Emitter& e,UINT op,UINT& width) const
     {
         const bool load=(op&0xffffc000u)==0xe0300000u;
-        if (!load && (op>>16)!=0xd711 && (op&0xfffff0ffu)!=0xf0800008u) return UINT_MAX;
+        const bool bias=(op&0xfffff0ffu)==0xf0940008u;
+        if (!load && (op>>16)!=0xd711 && !bias && (op&0xfffff0ffu)!=0xf0800008u) return UINT_MAX;
         if (join || !parents.empty() || flow.Selected() || !flow.loops.empty() ||
             scope==Scope::Selected || (e.masked && !Live())) return UINT_MAX;
         UINT arg=0;
@@ -2231,21 +2539,28 @@ struct PixelExecution {
             };
             return same(arg&511) && same((arg>>9)&511) ? op&255 : UINT_MAX;
         }
-        // A16 2D implicit sampling consumes exactly one packed UV.
-        // Identical coordinates across complete quads give identical
-        // derivatives. Exclude NSA, TFE, dynamic views and sampler heaps.
-        if ((arg&0xfc000000u)!=0x40000000u || !std::has_single_bit((op>>8)&15u) ||
-            !e.state.uniform[arg&255] || (scope!=Scope::Quad && scope!=Scope::LiveQuad) ||
+        // A16 packs UV into one word. Identical UVs on complete quads
+        // imply identical derivatives. A direct SRV loaded by scalar
+        // SMEM has one captured offset. Per-lane waterfall descriptors
+        // are private to PixelPartition and cannot escape its join.
+        const UINT coord=arg&255, count=1+UINT(bias)+UINT(!(arg&0x40000000u));
+        if ((arg&0xbc000000u) || coord+count>256 ||
+            (scope!=Scope::Quad && scope!=Scope::LiveQuad) ||
             !quadInputs || e.quadSplit!=std::string::npos) return UINT_MAX;
+        for (UINT i=0;i<count;++i) if (!e.state.uniform[coord+i]) return UINT_MAX;
         const UINT base=((arg>>16)&31)*4, ss=((arg>>21)&31)*4;
         if (base>98 || ss>102) return UINT_MAX;
         const UINT index=UINT(e.state.s[base])/8;
-        if (index>=e.out.views.size() ||
-            e.out.views[index].kind!=compute_detail::rdna::Kind::Texture2D) return UINT_MAX;
+        if (e.state.s[base]!=Emitter::HeapWord(base,0,true) &&
+            (index>=e.out.views.size() ||
+             e.out.views[index].kind!=compute_detail::rdna::Kind::Texture2D)) return UINT_MAX;
         for (UINT i=0;i<4;++i) {
             UINT bits=0;
             if (!e.state.Constant(ss+i,0,bits)) return UINT_MAX;
         }
+        // SampleImage validates the complete descriptor, sampler, DMASK
+        // and destination span before these facts become visible.
+        width=std::popcount((op>>8)&15u);
         return (arg>>8)&255;
     }
 

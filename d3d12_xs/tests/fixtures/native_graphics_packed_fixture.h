@@ -29,12 +29,17 @@ enum class PackedCase { Gradient, Clipped, WidthMismatch, ReadPadding, BadClipMa
                         VotePartition, VotePartitionStale, SelectedMode, EscapedMode, ResetMode,
                         ParentVote, ParentVarying, InlineVote, EscapedInlineVote,
                         UniformPack, VaryingPack, GuardLoad, GuardBypass, GuardUnknown, GuardEscape,
+                        GuardShared, GuardFallthrough, GuardMissing,
                         ColdTaken, ColdBypass, ColdSecondEntry, ColdLiteral,
                         ArmPartition, ArmPartitionStale, ArmParent, ArmWrongParent,
                         RotatedLoop, RotatedLiteral, SharedElseFirst, SharedElseSecond, SharedElseMissing,
                         PixelSpill, PixelSpillMissing, PixelSpillClobbered, ModeAgree, ModeDisagree,
                         RetiredCoverage, RetiredRestore, RetiredNullMask, LiveLoop, LiveLoopSplit,
-                        ExitFirst, ExitSecond, ExitLatch, ExitUndefined, ExitLiteral };
+                        DrainLoop, DrainWrongMask, DrainEscape, DrainStalled, RepeatStalled,
+                        ExitFirst, ExitSecond, ExitLatch, ExitUndefined, ExitLiteral,
+                        TailEnter, TailSkip, TailSibling, TailUndefined,
+                        TailWaitFirst, TailWaitSecond, TailWaitMissing, TailWaitBypass,
+                        InverseVoteTaken, InverseVoteFallthrough, InverseVoteLocal };
 
 // One PARAM carries a half3 and a half1. The third component ends a
 // dword early, so the following element starts in dword two. The same
@@ -70,6 +75,69 @@ inline std::vector<uint8_t> PackedVaryingShader(bool vertex,PackedCase mode)
                       0x8114c114,0xbf068014,0xbf84fff9,clip(!first && !second),0xbf820004,
                       mode==PackedCase::ExitUndefined ? 0xbf800000u : clip(first),0xbf820002,
                       0x7e1e02ff,second ? 0x3f800000u : 0xbf800000u});
+    }
+    if (vertex && mode>=PackedCase::TailEnter && mode<=PackedCase::TailUndefined) {
+        // Both siblings save EXEC and converge at the same restore.
+        // The nested vote alone reaches v14=v15. Its input is private
+        // to that edge; a definition in the sibling cannot replace it.
+        const bool sibling=mode==PackedCase::TailSibling, skip=mode==PackedCase::TailSkip;
+        const bool missing=mode==PackedCase::TailUndefined;
+        const auto at=std::find(vs.begin(),vs.end(),0x7e1c02f2u);
+        if (at==vs.end()) return {};
+        *at=0x7e1c02f3;
+        vs.insert(at+1,{sibling ? 0xbf068180u : 0xbf068080u,0xbf840008,
+                        0xbe8a047e,0x7da416f2,0xbf88000b,
+                        missing ? 0xbf800000u : skip ? 0x7e1e02f3u : 0x7e1e02f2u,
+                        skip ? 0xbf068180u : 0xbf068080u,0xbf850007,
+                        skip ? 0x7e1c02f2u : 0x7e1c02f3u,0xbf820006,
+                        0xbe8a047e,0x7da416f2,0xbf880003,
+                        missing ? 0x7e1e02f2u : sibling ? 0x7e1c02f2u : 0x7e1c02f3u,
+                        0xbf820001,0x7e1c030f,0xbefe040a});
+    }
+    if (vertex && mode>=PackedCase::TailWaitFirst && mode<=PackedCase::TailWaitBypass) {
+        // Each active arm issues an SMEM pair. A single LGKM wait at
+        // the common block permits reusing s20:21 as a predicate after
+        // restore. Moving the first load above EXECZ leaves a real
+        // bypass with an outstanding write, even with the common wait.
+        const bool second=mode==PackedCase::TailWaitSecond;
+        const bool missing=mode==PackedCase::TailWaitMissing;
+        const bool bypass=mode==PackedCase::TailWaitBypass;
+        const auto at=std::find(vs.begin(),vs.end(),0x7e1c02f2u);
+        if (at==vs.end()) return {};
+        *at=0x7e1c02f3;
+        const auto getPc=at+1-vs.begin();
+        vs.insert(at+1,{0xbe881f00,0x8008ff08,0u,0x82098009,
+                        second ? 0xbf068180u : 0xbf068080u,0xbf840006,
+                        0xbe8a047e,0x7da416f2,0xbf88000a,0xf4040504,0xfa000000,0xbf820005,
+                        0xbe8a047e,0x7da416f2,0xbf880004,0xf4040504,0xfa000008,
+                        missing ? 0xbf8c3f70u : 0xbf8cc07fu,
+                        missing ? 0x7e1c02f2u : 0x7e1c0214u,0xbefe040a,0x8994c17e});
+        if (bypass) {
+            vs[getPc+6]=0xf4040504;
+            vs[getPc+7]=0xfa000000;
+            vs[getPc+8]=0xbe8a047e;
+            vs[getPc+9]=0x7da416f2;
+            vs[getPc+10]=0xbf880008;
+        }
+        vs.insert(vs.end(),{0xbf810000,4u});
+        vs[getPc+2]=static_cast<UINT>((vs.size()-getPc-1)*4);
+        vs.insert(vs.end(),{second ? 0xbf800000u : 0x3f800000u,0u,
+                            second ? 0x3f800000u : 0xbf800000u,0u,0xbf810000});
+    }
+    if (vertex && mode>=PackedCase::InverseVoteTaken && mode<=PackedCase::InverseVoteLocal) {
+        // Write v15 in the parent EXEC. VCCNZ in the complementary
+        // child must see that exact word. A first-child constant cannot
+        // stand in for the varying parent value on the bypass.
+        const bool local=mode==PackedCase::InverseVoteLocal;
+        const bool taken=mode==PackedCase::InverseVoteTaken;
+        const auto at=std::find(vs.begin(),vs.end(),0x7e1c02f2u);
+        if (at==vs.end()) return {};
+        *at=taken ? 0x7e1c02f2u : 0x7e1c02f3u;
+        vs.insert(at+1,{0xbe8a047e,0x7da416f2,0xbf88000c,
+                        local ? 0x7e1e0300u : taken ? 0x7e1e02f2u : 0x7e1e0280u,
+                        0xbe8c047e,0x7da41680,0xbf880001,local ? 0x7e1e02f2u : 0xbf800000u,
+                        0x8afe7e0c,0xbf880004,0x7d841ef2,0x87ea6a7e,0xbf870001,
+                        taken ? 0x7e1c02f3u : 0x7e1c02f2u,0xbefe040c,0xbefe040a});
     }
     const UINT x=mode==PackedCase::ReadPadding ? 0x145u : 0x105u, y=0x85;
     std::vector<UINT> ps{
@@ -470,6 +538,27 @@ inline std::vector<uint8_t> PackedVaryingShader(bool vertex,PackedCase mode)
                               mode==PackedCase::ScalarPairOdd ? 0xbf138003u : 0xbf138002u,
                               0xbf850001,0x7e080280,0xbf120402,0xbf850001,0x7e0a0280});
     }
+    if (!vertex && mode>=PackedCase::DrainLoop && mode<=PackedCase::RepeatStalled) {
+        // One set of columns exits on entry and keeps red. The rest
+        // write zero on trip one and restore red on trip two. The last
+        // trip's scalar counter cannot escape as a per-lane value.
+        ps.insert(ps.end()-3,{0xbe8a047e,0xbe8c047e,0xbe940380,
+                              0x7c0208ff,0x3e800000,0xd501000c,0x01aa0880,
+                              0xbe8e246a,0x8a8a7e0a,0xbf840012,
+                              0x87fe0a0e,mode==PackedCase::DrainStalled ? 0x81148014u : 0x81148114u,
+                              0x7e1a0214,0x7e1c0280,0x7d861a80,0xbe80246a,0xbf880003,
+                              0xbf081482,0x850280c1,0x7e1c0202,0xbefe0400,
+                              0x7d841cc1,0x8980c16a,0xd501000c,0x00020880,0xbe8e2400,
+                              mode==PackedCase::DrainWrongMask ? 0x8a8c7e0cu : 0x8a8a7e0au,
+                              0xbf85ffee,0xbefe040c,
+                              mode==PackedCase::DrainEscape ? 0x7e080214u : 0x7e08030cu});
+        // A second loop adds 0.5 to alpha twice within one EXECZ
+        // selection. A constant false compare would never exit.
+        ps.insert(ps.end()-3,{0xbe90047e,0x7c2208ff,0xbf800000,0xbf880007,
+                              0xbe940380,0x7e1a0280,0x81148114,0x061a1af0,
+                              mode==PackedCase::RepeatStalled ? 0xbf068180u : 0xbf068214u,
+                              0xbf84fffc,0x7e0e030d,0xbefe0410});
+    }
     if (!vertex && liveLoop) {
         // Three complete trips write alpha one on every surviving
         // pixel. A CMPX in place of the increment would change the
@@ -516,10 +605,21 @@ inline std::vector<uint8_t> PackedVaryingShader(bool vertex,PackedCase mode)
         ps.insert(ps.end()-3,{0x7e1a0304,
                               mode==PackedCase::GuardUnknown ? 0x7e1802c1u : 0x7e180280u,
                               0xbf068080,mode==PackedCase::GuardLoad ? 0xbf840004u : 0xbf850004u,
-                              0xbe940381,0x7e1802c1,0x7e080280,0xbf820001,0xbf800000,
+                              0xbe940381,0x7e1802c1,0x7e080280,0xbf820001,
+                              mode==PackedCase::GuardLoad ? 0xbf800000u : 0xbf8cc07fu,
                               0x7d8418c1,0x8980c16a,0xbf068014,0x8582807e,
                               0x88800002,0x87ea007e,0xbf870001,0x7e08030d});
         if (mode==PackedCase::GuardEscape) ps.insert(ps.end()-3,0xbf068014u);
+    }
+    if (!vertex && mode>=PackedCase::GuardShared && mode<=PackedCase::GuardMissing) {
+        // Only the loaded edge defines s20, and its first use occurs
+        // after a vote. Both the bypass and the vote can reach ELSE.
+        // A read of s20 in that block would lack a reaching definition.
+        ps.insert(ps.end()-3,{0x7e1a0304,0x7e080280,0x7e180280,0xbf068080,
+                              mode==PackedCase::GuardFallthrough ? 0xbf840002u : 0xbf850002u,
+                              0xbe940381,0x7e1802c1,0x7d8418c1,0x8aea6a7e,
+                              0xbf870004,0xbf068114,0xbf840001,0x7e08030d,0xbf820001,
+                              mode==PackedCase::GuardMissing ? 0x7e080214u : 0x7e08030du});
     }
     if (!vertex && (mode==PackedCase::RotatedLoop || mode==PackedCase::RotatedLiteral)) {
         // Three trips through the body, only two through the update.
@@ -700,12 +800,17 @@ inline bool CheckPackedVaryings(void* device,auto create,ID3D12RootSignature* ro
                    Case::SelectedMode,Case::EscapedMode,Case::ResetMode,Case::ParentVote,Case::ParentVarying,
                    Case::InlineVote,Case::EscapedInlineVote,
                    Case::UniformPack,Case::VaryingPack,Case::GuardLoad,Case::GuardBypass,Case::GuardUnknown,Case::GuardEscape,
+                   Case::GuardShared,Case::GuardFallthrough,Case::GuardMissing,
                    Case::ColdTaken,Case::ColdBypass,Case::ColdSecondEntry,Case::ColdLiteral,
                    Case::ArmPartition,Case::ArmPartitionStale,Case::ArmParent,Case::ArmWrongParent,
                    Case::RotatedLoop,Case::RotatedLiteral,Case::SharedElseFirst,Case::SharedElseSecond,
                    Case::SharedElseMissing,Case::RetiredCoverage,Case::RetiredRestore,Case::RetiredNullMask,
                    Case::LiveLoop,Case::LiveLoopSplit,Case::ExitFirst,Case::ExitSecond,
-                   Case::ExitLatch,Case::ExitUndefined,Case::ExitLiteral}) {
+                   Case::ExitLatch,Case::ExitUndefined,Case::ExitLiteral,
+                   Case::DrainLoop,Case::DrainWrongMask,Case::DrainEscape,Case::DrainStalled,Case::RepeatStalled,
+                   Case::TailEnter,Case::TailSkip,Case::TailSibling,Case::TailUndefined,
+                   Case::TailWaitFirst,Case::TailWaitSecond,Case::TailWaitMissing,Case::TailWaitBypass,
+                   Case::InverseVoteTaken,Case::InverseVoteFallthrough,Case::InverseVoteLocal}) {
         const auto vs=PackedVaryingShader(true,mode), ps=PackedVaryingShader(false,mode);
         if (vs.empty() || ps.empty()) return false;
         const D3D12_SHADER_BYTECODE vertex{vs.data(),vs.size()}, pixel{ps.data(),ps.size()};
@@ -721,9 +826,14 @@ inline bool CheckPackedVaryings(void* device,auto create,ID3D12RootSignature* ro
                         mode==Case::RetiredCoverage || mode==Case::LiveLoop;
         const bool valid=mode==Case::Gradient || mode==Case::PixelSpill || mode==Case::ModeAgree ||
                          mode==Case::ExitFirst || mode==Case::ExitSecond || mode==Case::ExitLatch ||
+                         mode==Case::InverseVoteTaken || mode==Case::InverseVoteFallthrough ||
+                         mode==Case::TailWaitFirst || mode==Case::TailWaitSecond ||
+                         mode==Case::DrainLoop || mode==Case::TailEnter ||
+                         mode==Case::TailSkip || mode==Case::TailSibling ||
                          mode==Case::Clipped || mode==Case::InlineVote || kill ||
                          mode==Case::SharedElseFirst || mode==Case::SharedElseSecond ||
                          mode==Case::UniformPack || mode==Case::GuardLoad || mode==Case::GuardBypass ||
+                         mode==Case::GuardShared || mode==Case::GuardFallthrough ||
                          mode==Case::ColdTaken || mode==Case::ColdBypass || mode==Case::ArmPartition || mode==Case::ArmParent ||
                          mode==Case::RotatedLoop || mode==Case::SelectedMode || mode==Case::ResetMode || mode==Case::ParentVote ||
                          mode==Case::Coverage || mode==Case::Complement || mode==Case::DirectArm ||

@@ -240,13 +240,14 @@ enum class NativeLinkCase {
     LiveSplit32, LiveSplit64, LiveChangedVote, LiveMissingWord, LiveStaleParent,
     LiveIf, LiveElse, LiveBadNull, LiveBadMask, LiveEscapesArm,
     ScalarBits, ScalarBallot, NestedScc, NestedStale, StaticScc, StaleScc, EndlessScc, LiteralSccTarget, SpillImage, SpillWrongWord, SpillMissingLane,
-    DppLiveVote, DppLiveVarying
+    DppLiveVote, DppLiveVarying, BiasVote, BiasVarying
 };
 
 inline bool UsesStaticSampler(NativeLinkCase link)
 {
     return link==NativeLinkCase::SpillImage || link==NativeLinkCase::SpillWrongWord ||
-           link==NativeLinkCase::SpillMissingLane ||
+           link==NativeLinkCase::SpillMissingLane || link==NativeLinkCase::BiasVote ||
+           link==NativeLinkCase::BiasVarying ||
            link==NativeLinkCase::StaticAndHeap || link==NativeLinkCase::StaticWrongAddress ||
            link==NativeLinkCase::StaticWrongVisibility;
 }
@@ -889,6 +890,15 @@ inline std::vector<uint8_t> NativeGraphicsShader(bool vertex, bool green, bool c
             // green on both halves, so wrapping it would clear alpha.
             ps.insert(ps.end()-3,{0xb0140092,0xbe9503ff,0x100000,0xbe9603ff,0x04000000,
                 0xbe970380,0xf0800208,0x00a00800,0xbf8c3f70,mov(7,264)});
+            if (link==Case::BiasVote || link==Case::BiasVarying) {
+                // Use the second packed result (green) as a whole-wave
+                // branch. A varying bias cannot justify that branch even
+                // though this test texture happens to have a single mip.
+                ps.insert(ps.begin(),{0xbea8047e,0xbefe0a7e,mov(12,256)});
+                ps.insert(ps.end()-3,{mov(13,link==Case::BiasVote ? 128 : 268),
+                    mov(14,256),mov(15,257),0xf0940308,0x00a0100d,0xbf8c3f70,
+                    0x7d8422f2,0xbf870001,mov(7,128),0x87fe287e});
+            }
         } else if (link==Case::ScalarMask32 || link==Case::ScalarMask64 || link==Case::MissingElseWord ||
             link==Case::OverwrittenSave || link==Case::EscapedMask || link==Case::WaveScc) {
             // The scalar diamond defines v21 on both arms. SCC selects
@@ -1081,7 +1091,7 @@ inline std::vector<uint8_t> NativeGraphicsShader(bool vertex, bool green, bool c
     if (!vertex) {
         if (link==Case::Loop32 || link==Case::ScalarMask32) r[5]|=32;
         if (sample) r[5]|=(nested ? 13u : 12u)<<16; // optional resource heap in s12
-        if (link==Case::PositionOnly || counter || nested) {
+        if (link==Case::PositionOnly || counter || nested || link==Case::BiasVote || link==Case::BiasVarying) {
             if (counter) r[5]|=10u<<16;
             io[0x134/4]=0x300;
             if (UsesFlatGradient(link)) {
@@ -1813,7 +1823,7 @@ inline bool CheckNativeVaryings(void* device, auto create, ID3D12RootSignature* 
     }
     for (Case link : {Case::Multiple, Case::MissingExport, Case::DuplicateExport,
                       Case::StaticAndHeap, Case::StaticWrongAddress, Case::StaticWrongVisibility,
-                      Case::SpillImage, Case::SpillWrongWord, Case::SpillMissingLane,
+                      Case::SpillImage, Case::SpillWrongWord, Case::SpillMissingLane, Case::BiasVote, Case::BiasVarying,
                       Case::UnknownParameter, Case::WrongRows, Case::DuplicateRow,
                       Case::DuplicateAttribute, Case::MaskedChannel, Case::MismatchedPair,
                       Case::ReplacedBarycentric, Case::PixelPosition, Case::InvalidFlatSource,
@@ -1908,7 +1918,7 @@ inline bool CheckNativeVaryings(void* device, auto create, ID3D12RootSignature* 
                            link==Case::SdwaVote || link==Case::QuadCoverage ||
                            link==Case::Discard32 || link==Case::Discard64 || link==Case::IndexedCbv ||
                            link==Case::RootSampler || link==Case::VertexSamplerGroup || link==Case::DynamicSampler ||
-                           link==Case::StaticAndHeap || link==Case::SpillImage || link==Case::IndexedStructured ||
+                           link==Case::StaticAndHeap || link==Case::BiasVote || link==Case::SpillImage || link==Case::IndexedStructured ||
                            link==Case::TypedHeap || link==Case::PixelCounter || link==Case::ImageCounter ||
                            link==Case::SelectedCounter || link==Case::NullCounter || link==Case::NullCounterLate ||
                            (link==Case::ImageMax64 && atomic64) ||

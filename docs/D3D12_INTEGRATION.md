@@ -820,6 +820,9 @@ result ends the proof. Flat pixel inputs can also prove agreement within
 one quad through register arithmetic and a fixed structured SRV read.
 This allows implicit gradients in a descriptor partition selected by
 complete quads. It cannot justify a wave-wide vote or first-lane read.
+For a bias sample over intact quads, a fixed sampler, a scalar resource
+and wave-uniform coordinates and bias establish the same result in every
+lane. This proof applies to each returned channel.
 For descriptor partitions, the compiler checks
 the key, remaining mask and final EXEC restore. Per-lane descriptor
 selection requires the same key for each resource in the partition.
@@ -834,7 +837,17 @@ Pending VM reads may cross a latch if the header starts with a full VM
 wait. The exit path must retire them independently. Forward branches intersect incoming
 definitions. Acyclic regions with shared tails use common postdominators
 to order both paths before the join. Guards sharing an ELSE arm each
-enter it with their own register definitions. A comparison in a pair of
+contribute to the intersection of bypass states. A wait in that arm
+retires reads only on paths that execute it. A zero guard can defer a
+scalar read until a uniform vote excludes every undefined path.
+Pixel loops with a shrinking EXEC preserve the last VGPR values of
+exiting lanes. The induction step must progress to a proven exit before
+wraparound. Loop-local scalars cannot escape. Selected fixed-trip SCC
+loops use the same bounded expansion as compute programs.
+VS and MS keep scalar edges into shared tails separate from EXECZ
+bypasses until the join. Complementary partitions preserve parent
+uniformity only for unmodified words fully defined on both paths.
+A comparison in a pair of
 fall-through EXEC partitions cannot replace the saved parent mask or
 pass its predicate into the opposite arm. Branch targets must land on instruction
 boundaries. This includes two crossing conditional branches with no
