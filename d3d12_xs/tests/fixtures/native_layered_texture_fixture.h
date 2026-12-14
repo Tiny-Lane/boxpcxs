@@ -97,23 +97,25 @@ inline std::vector<uint8_t> ArrayA16LoadShader(UINT load=0xf0001f2a, UINT tail=6
     return TwoViewShader(words,4,true,false,true,7);
 }
 
-// v4:v7 = ((x+.5)/4, (y+.5)/4, float(z), 1.0). Sample back into
+// v4:v7 = ((x+.5)/4, (y+.5)/4, float(z), LOD or bias). Sample back into
 // v4:v7. Untouched destination words must keep the original operands.
-// The NSA form exchanges X and Y, keeping slice and LOD independent.
+// NSA exchanges X and Y for LOD, or moves the bias before U,V,slice.
 inline std::vector<uint8_t> ArraySampleShader(UINT op, UINT tail=0x7e000000,
-                                              UINT store=0xf0201f28, UINT extra=0)
+                                              UINT store=0xf0201f28, UINT extra=0,
+                                              UINT last=0x3f800000)
 {
     const bool a16=(extra&0x40000000)!=0;
+    const bool bias=((op>>18)&127)==0x25;
     const uint32_t words[]{
         0xbe850380,0xf40c0202,0xfa000000,0xf40c0402,0xfa000040,
         0xb0000092,0xbe8103ff,0x100000,0xbe8203ff,0x04000000,0xbe830380,
         0x7e080d00,0x7e0a0d01,0x060808f0,0x060a0af0,
-        0x0e0808ff,0x3e800000,0x0e0a0aff,0x3e800000,0x7e0c0d02,0x7e0e02f2,
+        0x0e0808ff,0x3e800000,0x0e0a0aff,0x3e800000,0x7e0c0d02,0x7e0e02ff,last,
         // A16 packs XY into v4 and the array slice into low v5.
         // Leave high v5 nonzero to detect a full-word slice read.
         a16 ? 0x7e081504u : 0xbf800000u,a16 ? 0xd58a4004u : 0xbf800000u,
         a16 ? 0x00000105u : 0xbf800000u,a16 ? 0x7e0a1506u : 0xbf800000u,
-        0xbf8cc07f,op,extra|((op&2) ? 0x00020405u : 0x00020404u),tail,
+        0xbf8cc07f,op,extra|(bias ? 0x00020407u : (op&2) ? 0x00020405u : 0x00020404u),tail,
         0xbf8c3f70,store,0x00040400u|(extra&0x80000000u),0xbf810000
     };
     return TwoViewShader(words,4,true,true,true,7);
@@ -122,19 +124,29 @@ inline std::vector<uint8_t> ArraySampleShader(UINT op, UINT tail=0x7e000000,
 // Seven addresses span two NSA words. X and Y are transposed, slice
 // remains independent, and a gradient of two texels selects mip one.
 inline std::vector<uint8_t> ArrayGradientShader(bool coarse, UINT tail=0x00000604,
-                                                UINT op=0xf0880f2c)
+                                                UINT op=0xf0880f2c, bool a16=false)
 {
+    const bool cube=((op>>3)&7)==3;
     const uint32_t words[]{
         0xbe850380,0xf40c0202,0xfa000000,0xf40c0402,0xfa000040,
         0xb0000092,0xbe8103ff,0x100000,0xbe8203ff,0x04000000,0xbe830380,
         0x7e080d00,0x7e0a0d01,0x060808f0,0x060a0af0,
         0x0e0808ff,0x3e800000,0x0e0a0aff,0x3e800000,0x7e0c0d02,
         0x7e0e02ff,coarse ? 0x3f000000u : 0x3e800000u,
-        0x7e100280,0x7e1202ff,0x3e800000,0xbf8cc07f,
-        op,0x00020407,0x05090808,tail, // (v7,v8), (v8,v9), (v5,v4,v6)
+        0x7e100280,0x7e1202ff,0x3e800000,
+        // Cube coordinates start at one. The coarser read addresses
+        // faces 2..5, exercising both signs of all three major axes.
+        cube ? 0x060808f2u : 0xbf800000u,cube ? 0x060a0af2u : 0xbf800000u,
+        cube && coarse ? 0x060c0cf4u : 0xbf800000u,
+        // A16 packs only the position. Keep the four gradients at
+        // full precision and drop the unused high half of the slice.
+        a16 ? 0x7e081504u : 0xbf800000u,a16 ? 0xd58a4004u : 0xbf800000u,
+        a16 ? 0x00000105u : 0xbf800000u,a16 ? 0x7e0a1506u : 0xbf800000u,
+        0xbf8cc07f,op,a16 ? 0x40020407u : 0x00020407u,
+        a16 ? 0x04090808u : 0x05090808u,tail, // (v7,v8), (v8,v9), position
         0xbf8c3f70,0xf0201f28,0x00040400,0xbf810000
     };
-    return TwoViewShader(words,4,true,true,true,7);
+    return TwoViewShader(words,4,true,true,true,7,cube ? 5 : 7);
 }
 
 // The 1D load and sample supply RG and BA respectively. A cube sample
@@ -260,9 +272,12 @@ bool CheckNativeLayeredTexture(ID3D12Device* device, CommandQueueFixture& copy,
         create(ArraySampleShader(0xf0900f28,0x7e000000,0xf0201f10))!=DXGI_ERROR_UNSUPPORTED ||
         create(ArraySampleShader(0xf0900f2a,0x01070604))!=DXGI_ERROR_UNSUPPORTED ||
         create(ArraySampleShader(0xf0900f2a,0x00080604))!=DXGI_ERROR_UNSUPPORTED ||
+        create(ArraySampleShader(0xf0940f2a,0x00080504))!=DXGI_ERROR_UNSUPPORTED || // undefined slice
         create(ArrayGradientShader(true,0x00010604))!=DXGI_ERROR_UNSUPPORTED ||
         create(ArrayGradientShader(true,0x00000604,0xf0880f2a))!=DXGI_ERROR_UNSUPPORTED ||
         create(ArrayGradientShader(true,0x00001e04))!=DXGI_ERROR_UNSUPPORTED ||
+        create(ArrayGradientShader(true,0x00010604,0xf0880f1c))!=DXGI_ERROR_UNSUPPORTED ||
+        create(ArrayGradientShader(true,0x00000605,0xf0880f2c,true))!=DXGI_ERROR_UNSUPPORTED ||
         create(ArraySampleShader(0xf11c0328))!=DXGI_ERROR_UNSUPPORTED ||
         create(DirectLayerShader(slot,0xf0001718,true))!=DXGI_ERROR_UNSUPPORTED ||
         create(ArraySampleShader(0xf09c0f2a,0x00000604,0xf0201f28,0x40000000))!=DXGI_ERROR_UNSUPPORTED)
@@ -437,6 +452,18 @@ bool CheckNativeLayeredTexture(ID3D12Device* device, CommandQueueFixture& copy,
            SUCCEEDED(create(ArraySampleShader(0xf090052a,0x00070604))) && verify(5,true) &&
            SUCCEEDED(create(ArrayGradientShader(false))) && verify(15,true,0) &&
            SUCCEEDED(create(ArrayGradientShader(true))) && verify(15,true,1) &&
+           SUCCEEDED(create(ArrayGradientShader(true,5,0xf0880f2c,true))) && verify(15,false,1) &&
+           SUCCEEDED(create(ArrayGradientShader(false,0x604,0xf0880f1c))) && verify(15,true,0,Source::Cube) &&
+           SUCCEEDED(create(ArrayGradientShader(true,0x604,0xf0880f1c))) && verify(15,true,1,Source::Cube) &&
+           SUCCEEDED(create(ArrayGradientShader(true,5,0xf0880f1c,true))) && verify(15,false,1,Source::Cube) &&
+           // The 4 consecutive X lanes give mip 1 before bias. A16
+           // takes -1 from the low half of v7, not its positive FP32
+           // interpretation. The following NSA words still start at U.
+           SUCCEEDED(create(ArraySampleShader(0xf0940f2a,0x00060504))) && verify(15,false,1) &&
+           SUCCEEDED(create(ArraySampleShader(0xf0940f2a,0x00060504,0xf0201f28,0,0xbf800000))) &&
+           verify(15,false,0) &&
+           SUCCEEDED(create(ArraySampleShader(0xf0940f2a,0x00000504,0xf0201f28,0x40000000,0x3f80bc00))) &&
+           verify(15,false,0) &&
            SUCCEEDED(create(ArraySampleShader(0xf09c0f28))) && verify(15,false,0) &&
            SUCCEEDED(create(ArraySampleShader(0xf09c0f28,0x7e000000,0xf0201f28,0x40000000))) &&
            verify(15,false,0) &&
