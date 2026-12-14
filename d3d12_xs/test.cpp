@@ -6720,9 +6720,36 @@ bool RunWideTableGpuReadback(TestRunState& s)
     createSRV(titleDeviceVoid,pool.Get(),&inputDesc,slotHandle(kRewriteSlot));
     if (!check(SUCCEEDED(createStore(packedRead)) && pso && recordMulti(20,false)==E_NOTIMPL,
                "reject R32_UINT alias for D16 float vector load")) return false;
+    if (!check(SUCCEEDED(createStore(NativePrefixFloatRead())) && pso && recordMulti(20,false)==E_NOTIMPL,
+               "reject R32_UINT alias for XY float SRV")) return false;
+    {
+        // Both packed source words must exist, even when the verified
+        // output format stores only the first component.
+        auto scalarOut=uav;
+        scalarOut.Buffer.StructureByteStride=0;
+        scalarOut.Buffer.NumElements=1;
+        scalarOut.Format=DXGI_FORMAT_R32G32_FLOAT;
+        titleDevice->CreateUnorderedAccessView(outBuffer.Get(),nullptr,&scalarOut,slotHandle(kRewriteSlot+1));
+        if (!check(rejectNative(NativeD16StorePrefix(true)) && SUCCEEDED(createStore(NativeD16StorePrefix())) &&
+                   pso && recordMulti(20,false)==E_NOTIMPL,"D16 high word and bound arity")) return false;
+        scalarOut.Format=DXGI_FORMAT_R32_FLOAT;
+        scalarOut.Buffer.NumElements=2;
+        titleDevice->CreateUnorderedAccessView(outBuffer.Get(),nullptr,&scalarOut,slotHandle(kRewriteSlot+1));
+        if (!check(checkPair(NativeD16StorePrefix(),0x3f800000u,0x3f000000u),
+                   "D16 XYZW store into a validated scalar float UAV")) return false;
+        titleDevice->CreateUnorderedAccessView(outBuffer.Get(),nullptr,&uav,slotHandle(kRewriteSlot+1));
+    }
     inputDesc.Format=DXGI_FORMAT_R16G16B16A16_FLOAT;
     createSRV(titleDeviceVoid,pool.Get(),&inputDesc,slotHandle(kRewriteSlot));
     if (!check(checkPair(packedRead,canaries[2],canaries[3]),"D16 packed float buffer load")) return false;
+    inputDesc.Format=DXGI_FORMAT_R32G32_FLOAT;
+    createSRV(titleDeviceVoid,pool.Get(),&inputDesc,slotHandle(kRewriteSlot));
+    if (!check(checkPair(NativePrefixFloatRead(),canaries[2],canaries[0]),
+               "FORMAT_X followed by XY on one float SRV")) return false;
+    inputDesc.Format=DXGI_FORMAT_R32G32B32A32_FLOAT;
+    createSRV(titleDeviceVoid,pool.Get(),&inputDesc,slotHandle(kRewriteSlot));
+    if (!check(checkPair(NativePrefixFloatRead(true),canaries[5],canaries[0]),
+               "FORMAT_XY followed by XYZW on one float SRV")) return false;
     inputDesc.Format=DXGI_FORMAT_UNKNOWN;
     inputDesc.Buffer.StructureByteStride=16;
     createSRV(titleDeviceVoid,pool.Get(),&inputDesc,slotHandle(kRewriteSlot));
@@ -6855,6 +6882,18 @@ bool RunWideTableGpuReadback(TestRunState& s)
         if (!check(makeRoot() && rejectNative(NativeSoleOutput(false,0xe0)) &&
                    checkPair(NativeSoleOutput(false),20,0x3f400000u),
                    "renamed UAV and root word must agree with both physical records")) return false;
+        // The registered table can have an unused suffix, but its class
+        // and physical ordinals must match the projected UAV prefix.
+        sole.NumDescriptors=2;
+        if (!check(makeRoot() && rejectNative(NativeSoleOutput(false,0xe0)) &&
+                   checkPair(NativeSoleOutput(false),20,0x3f400000u),
+                   "renamed UAV prefix in wider registered table, PRIV agreement")) return false;
+        D3D12_DESCRIPTOR_RANGE tail[]{{D3D12_DESCRIPTOR_RANGE_TYPE_UAV,1,9,3,0},
+                                     {D3D12_DESCRIPTOR_RANGE_TYPE_SRV,1,7,3,1}};
+        params[0].DescriptorTable={2,tail};
+        if (!check(makeRoot() && rejectNative(NativeSoleOutput(false)),
+                   "incompatible public suffix")) return false;
+        params[0].DescriptorTable={1,&sole};
         createSRV(titleDeviceVoid,pool.Get(),&inputDesc,slotHandle(kRewriteSlot));
         sole={D3D12_DESCRIPTOR_RANGE_TYPE_SRV,1,7,3,0};
         if (!check(makeRoot() && rejectNative(NativeSoleOutput(true,0xe0)),

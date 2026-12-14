@@ -535,7 +535,9 @@ static bool ProvesOutputProjection(const NativeRootLayout& layout,
 // The public table can retain a prefix in physical order while both
 // register namespaces are renamed. This needs two independent arguments:
 // a reflected constants block and a table with a UAV at the same offset.
-// An extra physical suffix must consist entirely of reflected outputs.
+// An extra shader suffix must consist entirely of reflected outputs.
+// Conversely, a wider registered UAV table can leave trailing descriptors
+// unused. The extra slots must not introduce aliases or another class.
 // No sampler, second table or unreflected ordinal can supply the proof.
 static bool ProvesRenamedPrefix(const NativeRootLayout& layout,
     std::span<const ProvidedRootBinding> bindings, std::span<const NativeTableRange> ranges) noexcept
@@ -544,6 +546,22 @@ static bool ProvesRenamedPrefix(const NativeRootLayout& layout,
     const UINT slot=layout.params[0].descriptors ? 0u : 1u;
     const UINT count=layout.params[slot].descriptors;
     if (!count || !layout.params[1-slot].constantCount || ranges.size()!=count+1u) return false;
+    // HasPhysicalRemap already checked physical density and range ends.
+    // For a wider public table require a single UAV namespace with unique
+    // names, including the unused suffix. It cannot anchor a relocation.
+    const bool wider=std::any_of(bindings.begin(),bindings.end(),[&](const auto& b) {
+        return b.slot==slot && b.tableOffset+b.numDescriptors>count;
+    });
+    if (wider) {
+        for (size_t i=0;i<bindings.size();++i) {
+            const auto& b=bindings[i];
+            if (b.slot!=slot) continue;
+            if (b.rangeType!=D3D12_DESCRIPTOR_RANGE_TYPE_UAV) return false;
+            for (const auto& prev:bindings.first(i))
+                if (prev.slot==slot && b.baseReg<prev.baseReg+prev.numDescriptors &&
+                    prev.baseReg<b.baseReg+b.numDescriptors) return false;
+        }
+    }
     bool constant=false, output=false;
     std::bitset<ImageProgram::maxViews> seen;
     for (const auto& v:ranges) {
@@ -563,7 +581,7 @@ static bool ProvesRenamedPrefix(const NativeRootLayout& layout,
         bool assigned=false;
         for (const auto& b:bindings) {
             if (b.slot!=slot) continue;
-            if (b.tableOffset+b.numDescriptors>count || b.space!=v.space) return false;
+            if (b.space!=v.space) return false;
             if (v.ordinal<b.tableOffset || v.ordinal-b.tableOffset>=b.numDescriptors) continue;
             if (assigned || b.rangeType!=v.type ||
                 b.baseReg+(v.ordinal-b.tableOffset)==v.reflectedRegister) return false;

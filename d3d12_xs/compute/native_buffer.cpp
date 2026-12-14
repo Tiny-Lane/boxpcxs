@@ -457,29 +457,37 @@ bool Emitter::Buffer(UINT op)
         const auto r="r"+to_string(index), id=to_string(temp++);
         const auto element=indexEnabled ? Read(256+addr,0) : "0u";
         view.variableAddress|=indexEnabled;
-        const bool graphicsSrv=graphicsStage && read && view.kind==Kind::UintSrv;
+        const bool typedSrv=read && view.kind==Kind::UintSrv;
+        const bool graphicsSrv=graphicsStage && typedSrv;
         if (graphicsSrv || d16 || (read && (channels>1 || view.floatChannels)) ||
             (!read && view.floatChannels==channels)) {
-            // Read a prefix of an established float view. Stores still
-            // require exact arity and Close validates the actual format.
-            const bool prefix=graphicsSrv || (read && view.floatChannels>channels);
-            // Graphics declares the SRV after all accesses. FORMAT_X
+            // An SRV is declared after all accesses on every stage. FORMAT_X
             // alone still requires R32_UINT, but a later XY/XYZ/XYZW
-            // read can prove a wider float view. Emit asuint(.x) even
-            // for the first read to preserve its bits in either case.
-            // Only this SRV path can carry the earlier DWORD requirement.
-            if ((view.bytes && !(graphicsSrv && view.bytes==4)) ||
-                (!prefix && view.floatChannels && view.floatChannels!=channels)) return false;
+            // read can prove a wider float view. Compute resolves early
+            // scalar reads when the final view declaration is known.
+            const bool prefix=graphicsSrv || (read && view.floatChannels>channels);
+            // FORMAT_D16_XYZW can supply more components than the bound
+            // UAV contains. Keep the established width (checked exactly
+            // by FloatBufferFormat at Close) and validate *all* packed
+            // input words. Never truncate a store to a wider destination.
+            const bool excess=!read && d16 && view.floatChannels && view.floatChannels<channels;
+            if ((view.bytes && !(typedSrv && view.bytes==4)) ||
+                (!typedSrv && !prefix && !excess && view.floatChannels && view.floatChannels!=channels)) return false;
             if (graphicsSrv && !d16 && channels==1 && !view.floatChannels) view.bytes=4;
-            else view.floatChannels=(std::max)(view.floatChannels,static_cast<uint8_t>(channels));
+            else if (!excess) view.floatChannels=(std::max)(view.floatChannels,static_cast<uint8_t>(channels));
+            const UINT count=excess ? view.floatChannels : channels;
+            if (excess) {
+                for (UINT i=(count+1)/2;i<regs;++i) Read(256+data+i,0);
+                if (!valid) return false;
+            }
             view.alternateUav=false;
-            const auto suffix=channels==1 ? std::string{} : to_string(channels);
+            const auto suffix=count==1 ? std::string{} : to_string(count);
             const auto value="typed"+id;
             const auto guard="if("+std::string(masked ? "active&&" : "")+element+"<count"+id+") ";
             body+="uint count"+id+";"+r+".GetDimensions(count"+id+");\n";
             if (!read) {
                 body+=guard+r+"["+element+"]=float"+suffix+"(";
-                for (UINT i=0;i<channels;++i) {
+                for (UINT i=0;i<count;++i) {
                     // A preceding FORMAT load fixes the float arity.
                     // Preserve DWORD lane bits for the non-D16 store.
                     if (i) body+=",";
@@ -493,6 +501,8 @@ bool Emitter::Buffer(UINT op)
             }
             body+="uint"+suffix+" "+value+"=0u;"+guard+value+"=asuint("+r+"["+element+"]";
             if (prefix && channels<4) body.append(".xyzw",channels+1);
+            else if (typedSrv && channels<4)
+                typedReads.push_back({body.size(),body.size(),index,channels});
             body+=");\n";
             if (d16) {
                 const auto packed="halfBits"+id;
@@ -531,7 +541,11 @@ bool Emitter::Buffer(UINT op)
         const auto guard="if("+std::string(masked ? "active&&" : "")+element+"<count"+id+") ";
         if (read) {
             const auto word="typed"+id;
-            body+="uint "+word+"=0u;"+guard+word+"="+r+"["+element+"];\n";
+            body+="uint "+word+"=0u;"+guard+word+"=";
+            const auto begin=body.size();
+            body+=r+"["+element+"]";
+            if (typedSrv) typedReads.push_back({begin,body.size(),index,0});
+            body+=";\n";
             PublishLoad(data,1,word);
             return valid;
         }

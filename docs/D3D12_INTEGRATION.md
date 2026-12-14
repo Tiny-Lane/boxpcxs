@@ -305,7 +305,9 @@ A compact descriptor table can use an unaccessed register as evidence
 of a physical shift only when the complete PRIV and FSSM declarations
 agree and every used PSV binding keeps its type and space.
 When both root constants and outputs change names, physical ordinals
-must prove a unique, contiguous prefix with a reflected output. A
+must prove a unique, contiguous prefix with a reflected output. A wider
+registered table may retain an unused suffix only when its UAV ranges
+share one space and have distinct registers and physical slots. A
 heap-only output instead requires exact static bindings, including unused
 slots, matching direct-index flags and the SFI0 resource heap feature.
 The emitter still requires an actual write.
@@ -315,11 +317,13 @@ mirror before creating a nonuniform handle. An invalid class or heap slot
 faults the submission. An element outside a valid view follows the guest
 out-of-range store rule.
 Vector FORMAT reads and D16 transfers use a float-compatible binding with
-the requested channel count. Graphics SRV reads share the widest required
-format. An earlier FORMAT_X reads its X bits from that same view. Without
-a wider or D16 access the X-only SRV still requires R32_UINT at Close.
-D16 packs two half channels per VGPR in
-little-endian order, rounding to nearest even. MTBUF carries its own Ufmt
+the requested channel count. Compute and graphics SRV reads share the
+widest required format. An earlier FORMAT_X reads its X bits from that
+same view. Without a wider or D16 access the X-only SRV still requires
+R32_UINT at Close. D16 packs two half channels per VGPR in little-endian
+order, rounding to nearest even. A D16 store can supply excess components
+only when the UAV already has a known float width. The decoder checks
+all packed source words and Close requires that exact destination width. MTBUF carries its own Ufmt
 and unpacks the original bytes, including the two encodings of SNORM -1.
 The vector address selects a record and field. SOFFSET shifts the base
 in bytes and is checked against the remaining extent before addition.

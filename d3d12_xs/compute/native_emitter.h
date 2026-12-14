@@ -386,6 +386,11 @@ struct Emitter {
     // may gain one opposite-kind twin sharing the same table slot.
     std::bitset<ImageProgram::maxViews> dwordSrv;
     ViewSet measured;
+    // The widest typed read determines the final compute SRV declaration.
+    // Record expression bounds in the append-only body. A zero width
+    // denotes an unresolved FORMAT_X that still uses the uint path.
+    struct TypedRead { size_t begin, end; UINT view, width; };
+    std::vector<TypedRead> typedReads;
     std::string body;
     size_t pc = 0;
     bool valid = true, reachable = true, guarded = false, hasStore = false, reduces = false;

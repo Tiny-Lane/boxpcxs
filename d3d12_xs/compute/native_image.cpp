@@ -398,14 +398,35 @@ bool Emitter::Run(UINT config, UINT wave)
         out.source+="lane=(WaveReadLaneFirst(lane)&~31u)+WaveGetLaneIndex();"
             "local=uint3(lane%"+Bits(x)+",(lane/"+Bits(x)+")%"+Bits(y)+",lane/"+Bits(x*y)+");\n";
     }
-    const auto bytes=out.source.size()+declarations.size()+body.size()+1;
+    // A later wider load on this same view requires a component
+    // selector. An initially untyped X also needs a bit-preserving
+    // conversion. Other views retain their original compiler input.
+    constexpr std::string_view cast="asuint(";
+    const auto widened=[&](const TypedRead& load) {
+        return out.views[load.view].floatChannels>load.width;
+    };
+    auto bytes=out.source.size()+declarations.size()+body.size()+1;
+    for (const auto& load:typedReads) if (widened(load))
+        bytes+=load.width ? load.width+1 : cast.size()+3;
     if (bytes>kMaxNativeSourceBytes) {
         out.rejection={"source-size"};
         return false;
     }
     out.source.reserve(bytes);
     out.source += declarations;
-    out.source += body;
+    size_t cursor=0;
+    for (const auto& load:typedReads) {
+        if (!widened(load)) continue;
+        out.source.append(body,cursor,load.begin-cursor);
+        if (load.width) out.source.append(".xyzw",load.width+1);
+        else {
+            out.source+=cast;
+            out.source.append(body,load.begin,load.end-load.begin);
+            out.source+=".x)";
+        }
+        cursor=load.end;
+    }
+    out.source.append(body,cursor);
     out.source += '}';
     out.rejection={};
     return true;

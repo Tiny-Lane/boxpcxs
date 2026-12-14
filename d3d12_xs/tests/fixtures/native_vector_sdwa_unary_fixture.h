@@ -7,6 +7,17 @@ namespace pc_compat::test_fixtures {
 template<class Reject, class CheckPair>
 bool CheckNativeSdwaUnary(const Reject& reject, const CheckPair& checkPair, UINT canary)
 {
+    // V_BFM_B32 aliases the width source. Both counts wrap at bit 5.
+    const auto field=[](UINT width,UINT shift,UINT extra=0) {
+        return TwoTableProgram({
+            0xf4200506,0xfa000000,0xbf8cc07f,0x7e020214,0x7e0002ff,width,
+            0xd7630000u|extra,256u|((128u+shift)<<9),0xe0740000,0x80040000
+        },9,1,0,0,0,1,6,true);
+    };
+    if (!checkPair(field(35,36),0x70u,canary) ||
+        !checkPair(field(32,0),0u,canary) ||
+        !checkPair(field(4,31),0x80000000u,canary) ||
+        !reject(field(3,0,0x8000))) return false;
     // v2 holds the literal source and v1 the canary in s20. The SDWA
     // word selects a byte or halfword of v2, or of s20 when the SGPR
     // bit is set, before the unary operation. The destination is the

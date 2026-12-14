@@ -1336,6 +1336,13 @@ bool Emitter::Vector(UINT op)
         body+="}\n";
         return valid;
     }
+    case 0x363:
+        // V_BFM_B32 wraps both counts independently. Width 32 encodes
+        // an empty field, and bits shifted past the DWORD are discarded.
+        if (absMask || neg || clamp || scale || c) return false;
+        Put(dst,"((1u<<(("+first+")&31u))-1u)<<(("+second+")&31u)",true);
+        if (uniformInputs) state.uniform.set(dst);
+        return valid;
     case 0x364:
         // BCNT counts the whole DWORD. The optional accumulator is
         // independent of the guest lane, unlike the MBCNT operations.

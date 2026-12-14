@@ -38,7 +38,7 @@ inline std::vector<uint8_t> PrefixCodeTable(UINT limit=9)
 
 template<size_t N>
 inline std::vector<uint8_t> PackNativeBufferPair(const UINT (&words)[N], UINT stride, UINT type, UINT shape,
-                                            bool rootSrv=false)
+                                            bool rootSrv=false, bool typedOutput=false)
 {
     constexpr UINT layout=256, used=layout+40, code=used+40;
     std::vector<UINT> raw((16+code+sizeof(words))/4);
@@ -60,13 +60,14 @@ inline std::vector<uint8_t> PackNativeBufferPair(const UINT (&words)[N], UINT st
     r[31]=r[32]=r[33]=1;
     const UINT bindings[]{
         rootSrv ? 1u : 3u,0,rootSrv ? 2u : 1u,7,4, 3,0,1,6,rootSrv ? 0x106u : 0x105u,
-        rootSrv ? 0x100u : 0x300u,0,7,stride,0x404, 0x303,0,6,16,rootSrv ? 0x10604u : 0x10504u
+        rootSrv ? 0x100u : 0x300u,0,7,stride,0x404, 0x303,0,6,typedOutput ? 4u : 16u,
+        rootSrv ? 0x10604u : 0x10504u
     };
     std::memcpy(p+layout/4,bindings,sizeof(bindings));
     std::memcpy(p+code/4,words,sizeof(words));
     const UINT psv[]{
         0x30565350,112,52,0,0,0,0,0,UINT32_MAX,5,0,0,1,1,1,0,
-        2,24, type,3,7,7,shape,0, 8,3,6,6,12,0
+        2,24, type,3,7,7,shape,0, typedOutput ? 6u : 8u,3,6,6,typedOutput ? 10u : 12u,0
     };
     return AttachComputePsv(PackNativeShader(raw,5),psv);
 }
@@ -95,6 +96,34 @@ inline std::vector<uint8_t> NativeRawBufferRead(UINT stride=4, UINT load=0xe0302
         0xe0740000,0x80040000,0xbf810000
     };
     return PackNativeBufferPair(words,stride,3,10);
+}
+
+// Read the prefix at element one before the full vector at zero.
+// Return the last prefix component and the first full-width component.
+inline std::vector<uint8_t> NativePrefixFloatRead(bool wide=false)
+{
+    const UINT words[]{
+        0xbe880305,0xbe890380,0xbe850380,
+        0xf4080302,0xfa000000,0xf4080404,0xfa000000,0xbf8cc07f,
+        0x7e060281,wide ? 0xe0042000u : 0xe0002000u,0x80030003,
+        wide ? 0xe00c0000u : 0xe0040000u,wide ? 0x80030200u : 0x80030100u,0xbf8c3f70,
+        0xe0740000,wide ? 0x80040100u : 0x80040000u,0xbf810000
+    };
+    return PackNativeBufferPair(words,4,3,10);
+}
+
+// u6 is a scalar float UAV. Load its X, then present four halves per
+// store. The second packed word is still required even for a scalar view.
+inline std::vector<uint8_t> NativeD16StorePrefix(bool missingHigh=false)
+{
+    const UINT words[]{
+        0xbe880305,0xbe890380,0xbe850380,
+        0xf4080302,0xfa000000,0xf4080404,0xfa000000,0xbf8cc07f,
+        0xe2000000,0x80040400,0xe0000000,missingHigh ? 0x80030600u : 0x80030500u,0xbf8c3f70,
+        0x7e0802ff,0x38003c00,0xe21c0000,0x80040400,
+        0x7e000281,0x7e0802ff,0x3c003800,0xe21c2000,0x80040400,0xbf810000
+    };
+    return PackNativeBufferPair(words,4,3,10,false,true);
 }
 
 // S_CSELECT consumes the complete descriptor DWORD, then V_MOV reads
