@@ -73,6 +73,33 @@ bool CheckNativeBranchSoppGap(const Reject& reject, const CheckPair& checkPair, 
     if (!checkPair(barrierLoop(false,false),canary,2u) ||
         !reject(barrierLoop(true,false)) || !reject(barrierLoop(false,true)) ||
         !reject(barrierLoop(false,false,0xbf800000))) return false;
+    // One edge saves both scalar words, increments only the saved high
+    // word and restores the pair. Both edges then spill to opposite
+    // halves of a guest wave64. Neither word is an EXEC predicate.
+    const auto scalarPair=[](bool bypass, UINT high=0xbe950395, UINT wait=0xbf8cc07f) {
+        return TwoTableProgram({
+            0xf4200506,0xfa000000,high,wait,bypass ? 0xbf069406u : 0xbf068106u,0xbf850005,
+            0xbe960414,0xbe940380,0xbe950380,0x81178117,0xbe940416,
+            0xd7610002,0x00010214,0xd7610002,0x00015e15,
+            0xd7600018,0x00010302,0xd7600019,0x00015f02,
+            0x7da40080,0x7e000218,0x7e020219,0xe0740000,0x80040000
+        },9,64);
+    };
+    if (!checkPair(scalarPair(false),canary,22u) || !checkPair(scalarPair(true),canary,21u) ||
+        !reject(scalarPair(false,0xbf800000)) || !reject(scalarPair(false,0xbe950395,0xbf800000)))
+        return false;
+    // ADDK changes VCC_HI from four to zero for an SMEM offset. Then
+    // INT_MIN - 1 sets overflow and MULK by -1 must preserve that SCC.
+    // VCC_LO retains lane zero throughout all the high-half updates.
+    const auto offsetPair=[](UINT threads, UINT init=0x7d840080) {
+        return TwoTableProgram({
+            init,0xb06b0004,0xb7ebfffc,0xf4200506,0xd6000000,0xbf8cc07f,
+            0x886b80ff,0x80000000,0xb7ebffff,0xb86bffff,0x85168006,
+            0x7e04026a,0x7e06026b,0x7da40080,0x4a000414,0x4a020616,0xe0740000,0x80040000
+        },9,threads);
+    };
+    if (!checkPair(offsetPair(64),canary+1u,0x80000015u) ||
+        !reject(offsetPair(63)) || !reject(offsetPair(64,0xbf800000))) return false;
     // Non-canonical immediates of the zero-only forms, a non-default
     // s_round_mode (round16 bits 3:2 = 3, the reference example
     // immediate 12), and s_denorm_mode (37), which stays rejected at

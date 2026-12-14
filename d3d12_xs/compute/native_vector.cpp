@@ -484,7 +484,9 @@ bool HalfAlu(Emitter& e, UINT op, UINT arg, UINT kind, UINT dst, UINT count, boo
             return false;
     }
     if (keep && (e.state.PendingVector(dst) || e.state.HasSpill(dst))) return false;
-    bool uniform=!e.masked && (!keep || e.state.uniform[dst]);
+    // As with full-width VALU, agreement on a stable live pixel
+    // domain is sufficient. A retained half must also agree.
+    bool uniform=(!e.masked || e.pixelUniformScope) && (!keep || e.state.uniform[dst]);
     std::optional<UINT> literal;
     std::array<std::string,3> values;
     for (UINT i=0;i<count;++i) {

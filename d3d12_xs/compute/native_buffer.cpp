@@ -230,7 +230,9 @@ bool Emitter::ScalarLoad(UINT op)
     // the ballot before marking any overlapping destination pending.
     const bool vccOffset=(scalar==106 || (scalar==107 && waveSize==64)) && !graphicsStage &&
                          threads && waveSize && !(threads%waveSize) && IsPredicate(106);
-    if (!fixed && !dynamic && !vccOffset) return false;
+    // Numeric graphics VCC words already contain a full scalar byte
+    // offset. Never let a predicate or pending half enter this path.
+    if (!fixed && !dynamic && !vccOffset && !GraphicsVccWord(scalar)) return false;
     const auto scalarAddress=fixed ? std::string{} : vccOffset ? ScalarWord(scalar) : Read(scalar,0);
     if (!valid) return false;
     if (state.s[base]==HeapWord(base,0,false)) {

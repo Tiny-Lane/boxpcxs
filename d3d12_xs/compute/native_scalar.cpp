@@ -115,9 +115,14 @@ bool Emitter::ScalarBinary(UINT op)
     if (dst<106 && state.pendingScalar[dst]) return false;
     const bool logic32=kind>=14 && kind<=28 && !(kind&1);
     const bool logic64=kind>=15 && kind<=29 && (kind&1);
-    const bool numericVcc=CanWriteVccWord(*this,dst) &&
+    // A graphics invocation can retain the actual DWORD written by
+    // SALU. It cannot reconstruct a previous ballot from its own lane.
+    const bool graphicsWord=graphicsStage && (dst==106 || (waveSize==64 && dst==107)) &&
+                            (kind==2 || kind==3 || kind==38 || kind==53);
+    if (graphicsWord && state.pendingScalar[dst]) return false;
+    const bool numericVcc=graphicsWord || (CanWriteVccWord(*this,dst) &&
         (kind==2 || kind==3 || kind==30 || kind==32 || preservesScc ||
-         ((waveSize==64 || a==255 || b==255) && logic32));
+         ((waveSize==64 || a==255 || b==255) && logic32)));
     const bool mask32=!numericVcc && waveSize==32 && (kind==10 || logic32) &&
         (dst==126 || dst==106 || a==126 || b==126 || IsPredicate(a) || IsPredicate(b) ||
          // OR with inline -1 has no ordinary mask operand to select the
@@ -390,8 +395,9 @@ bool Emitter::ScalarBinary(UINT op)
         }
         return valid;
     }
-    const auto target=numericVcc ? "vccWord"+to_string(temp++) : dst==124 ? std::string("m0") : S(dst);
-    if (numericVcc) body+="uint "+target+";\n";
+    const bool ballotWord=numericVcc && !graphicsWord;
+    const auto target=ballotWord ? "vccWord"+to_string(temp++) : dst==124 ? std::string("m0") : S(dst);
+    if (ballotWord) body+="uint "+target+";\n";
     if (preservesScc) {
         if (dst==124) return false;
         // S_BFM_B32 masks both shift counts. Width 32 therefore makes
@@ -410,7 +416,21 @@ bool Emitter::ScalarBinary(UINT op)
         body += target+"="+result+";";
         body += "scc="+target+"!=0;\n";
     }
-    if (numericVcc) {
+    if (graphicsWord) {
+        // Keep the peer word, including an opaque predicate half, but
+        // invalidate every proof derived from the old complete ballot.
+        usesVccWords=true;
+        state.s[dst]=Data;
+        state.wholeMask[106]=state.wordWhen[dst]=state.vccVote=0;
+        state.ResetVote();
+        pixelParentPredicates.reset(106);
+        if (state.codeFacts) {
+            auto& facts=state.EditCodeFacts();
+            facts.noCarry.reset(106);
+            facts.carries[106]={};
+            facts.range.WritePredicate(106);
+        }
+    } else if (ballotWord) {
         WriteVccWord(*this,dst,target);
     } else if (dst==124) {
         state.hasM0=true;
@@ -652,7 +672,17 @@ bool Emitter::Instruction(UINT op)
         }
         // SGPR mask pairs and VCC can move without changing EXEC.
         if ((dst&1) || (dst>106 && dst!=126)) return false;
-        if (waveSize==32) {
+        // A wave64 SGPR save/restore can just copy two scalar words.
+        // Converting those words to a ballot loses bits on a tail wave
+        // and disagrees with a bypass edge retaining the numeric pair.
+        // Preserve the separate handling of actual masks and addresses.
+        const auto numeric=[](int tag) {
+            return tag==Data || tag==Aligned16 || tag==BoundedOffset ||
+                   tag==LoopInput || tag==Zero || tag==Immediate;
+        };
+        const bool numericPair=!graphicsStage && dst<106 && src<105 && !(src&1) &&
+                               numeric(state.s[src]) && numeric(state.s[src+1]);
+        if (waveSize==32 || numericPair) {
             if (dst<106 && (state.pendingScalar[dst] || state.pendingScalar[dst+1])) return false;
             std::string lo,hi;
             if (!ScalarPairWords(*this,src,lo,hi)) return false;
@@ -868,23 +898,35 @@ bool Emitter::Instruction(UINT op)
         body += S(dst)+"="+Bits(bits)+";\n";
         return true;
     }
-    if ((op>>23)==0x16f) {
+    if ((op>>23)==0x16f || (op>>23)==0x170) {
+        // ADDK and MULK read their destination before updating it. A VCC
+        // half can carry an SMEM byte offset: collect the original ballot
+        // across the complete guest wave, then replace only that half.
         const UINT reg=(op>>16)&127;
-        if (reg>=106) return false;
-        const auto operand=Read(reg,0), value=Bits(static_cast<UINT>(static_cast<int16_t>(op)));
-        body+="{uint sum="+operand+"+"+value+";scc=((("+operand+"^sum)&("+value+
-            "^sum))>>31)!=0;"+S(reg)+"=sum;}\n";
-        state.scc=state.uniformScc=true;
-        state.knownScc=-1;
-        state.s[reg]=Data;
-        return valid;
-    }
-    if ((op>>23)==0x170) {
-        const UINT reg=(op>>16)&127;
-        if (reg>=106) return false;
-        const UINT multiplier=static_cast<UINT>(static_cast<int16_t>(op));
-        body+=S(reg)+"="+Read(reg,0)+"*"+Bits(multiplier)+";\n";
-        state.s[reg]=Data;
+        const bool add=(op>>23)==0x16f;
+        if (reg>=106 && (!CanWriteVccWord(*this,reg) || !IsPredicate(106))) return false;
+        const auto operand=NumericWord(reg,0), value=Bits(static_cast<UINT>(static_cast<int16_t>(op)));
+        if (!valid) return false;
+        // Preserve the ordinary SGPR compiler input. Only the ballot
+        // write requires a snapshot for multiplication.
+        if (!add && reg<106) {
+            body+=S(reg)+"="+operand+"*"+value+";\n";
+            state.s[reg]=Data;
+            return true;
+        }
+        const std::string result=add ? "sum" : "product";
+        body+="{uint "+result+"="+operand+(add ? "+" : "*")+value+";";
+        if (add) {
+            body+="scc=((("+operand+"^sum)&("+value+"^sum))>>31)!=0;";
+            state.scc=state.uniformScc=true;
+            state.knownScc=-1;
+        }
+        if (reg>=106) WriteVccWord(*this,reg,result);
+        else {
+            body+=S(reg)+"="+result+";";
+            state.s[reg]=Data;
+        }
+        body+="}\n";
         return valid;
     }
     if ((op&0xff80ff00)==0xbe800b00) {

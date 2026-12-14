@@ -511,6 +511,7 @@ struct PixelFlow {
         enum Truth { Either, Clear, Set };
         std::array<Truth,107> masks{};
         Predicates written;
+        std::bitset<106> laneWords;
         bool missing=false, scoped=false, knownCompare=false;
         const bool wide=e.waveSize==64;
         const auto read=[&](UINT r) {
@@ -542,17 +543,38 @@ struct PixelFlow {
                         bypass.wordWhen[i]=bypass.wholeMask[i]=0;
                     }
                 }
+                for (UINT i=0;i<laneWords.size();++i) if (laneWords[i]) {
+                    // No reaching definition on this incoming edge. Do
+                    // not reuse the destination's pre-branch value either.
+                    arm.conditions.reset(wide ? i&~1u : i);
+                    bypass.s[i]=compute_detail::rdna::Unknown;
+                    bypass.wordWhen[i]=bypass.wholeMask[i]=0;
+                }
                 bypass.scc=bypass.uniformScc=false;
                 bypass.knownScc=-1;
                 arm.end=end;
                 return true;
+            }
+            if ((op&0xfe01ff00u)==0x7e000500u) {
+                // READFIRSTLANE is an arbitrary word on this edge. The
+                // vote below must hold for *every* possible first lane.
+                // Its only permitted consumer here is a scalar compare,
+                // and the other edge still needs an actual uniform VGPR.
+                const UINT dst=(op>>17)&255, src=op&255;
+                if (!knownCompare || dst>=106 || bypass.pendingScalar[dst] ||
+                    !bypass.v[src] || bypass.PendingVector(src) || !e.state.v[src] ||
+                    !e.state.uniform[src] || e.state.PendingVector(src) ||
+                    written[wide ? dst&~1u : dst]) return false;
+                laneWords.set(dst);
+                continue;
             }
             if (head>=0xbf00 && head<=0xbf0b) {
                 // The bypass may still own a nonnumeric descriptor or
                 // mask in this slot. It never needs to materialize it.
                 UINT ignored=0;
                 if (a>=106 || b<128 || b>208 || bypass.pendingScalar[a] ||
-                    bypass.s[a]==compute_detail::rdna::Data || bypass.Constant(a,0,ignored)) return false;
+                    (!laneWords[a] && (bypass.s[a]==compute_detail::rdna::Data ||
+                                      bypass.Constant(a,0,ignored)))) return false;
                 missing=true;
                 continue;
             }
@@ -589,6 +611,7 @@ struct PixelFlow {
             }
             if (dst>106 || bypass.pendingScalar[dst] ||
                 (wide && ((dst&1) || bypass.pendingScalar[dst+1]))) return false;
+            if (dst<106 && (laneWords[dst] || (wide && laneWords[dst+1]))) return false;
             written.set(dst);
             masks[dst]=value;
         }
@@ -870,7 +893,10 @@ struct PixelExecution {
     std::array<Scope,107> saved{};
     std::bitset<256> incoming, outstanding, firstArm, survivorInputs;
     std::bitset<256> incomingPacked, incomingZero, incomingQuad;
-    std::bitset<106> temporaryScalars;
+    // Numeric VCC halves obey the same EXECZ lifetime as SGPR data.
+    // Keep both bits in every nested bypass snapshot.
+    using ScalarWrites=std::bitset<108>;
+    ScalarWrites temporaryScalars;
     // A uniform value on selected pixels is not uniform on their parent.
     // Only proven arithmetic and scalar scheduling instructions with
     // unchanged EXEC can extend this interval.
@@ -897,7 +923,7 @@ struct PixelExecution {
         size_t join;
         std::unique_ptr<PixelFlow::State> bypass;
         std::bitset<256> incoming,packed,zero,first;
-        std::bitset<106> scalars;
+        ScalarWrites scalars;
         PixelFlow::Predicates predicates;
         bool compare;
         bool sharedRestore=false;
@@ -1148,6 +1174,10 @@ struct PixelExecution {
         const bool stableLive=Live() && !join && parents.empty() && !testSurvivors &&
                               !retiredSurvivors && localSave==UINT_MAX && expanded==UINT_MAX &&
                               outstanding.none() && !discarded && !nullExport;
+        // A masked latch can only re-enter its original live domain.
+        // In particular no temporary selection, pending swizzle, helper
+        // expansion or unconsumed EXEC save may cross the back edge.
+        if (MaskedLoop() && e.pc==flow.loops.back().end && !stableLive) return false;
         return (outstanding&e.state.v).none() && flow.Begin(e,stableLive);
     }
 
@@ -1216,12 +1246,22 @@ struct PixelExecution {
                Mask(e,parents.back().mask)==Scope::Selected;
     }
 
+    bool MaskedLoop() const { return !flow.loops.empty() && flow.loops.back().masked; }
+
+    bool LoopParent(const Emitter& e) const
+    {
+        const auto parent=scope==Scope::Selected ? beforeSelect : scope;
+        return localSave<106 && liveParents[localSave] && Mask(e,localSave)==parent &&
+               (parent==Scope::Surviving || parent==Scope::LiveQuad);
+    }
+
     bool Select(Emitter& e, UINT op, bool save=false)
     {
-        // The live loop header carries the same EXEC through every
-        // iteration. A split could otherwise leave a different set of
-        // helper lanes at its next implicit derivative.
-        if (!flow.loops.empty() && flow.loops.back().masked) return false;
+        // An EXEC split inside a live scalar loop is temporary. Either
+        // save the whole parent now or narrow a freshly saved parent.
+        // Move validates the exact pair and retires it before the latch.
+        if (MaskedLoop() && (Live() && save ? !CanSave(e,(op>>16)&127) :
+                             !LoopParent(e))) return false;
         // The first split leaves the opposite lanes' VGPRs untouched.
         // Narrowing again can put lanes that already ran part of the
         // first arm into the complement. A kill can do the same, so
@@ -1351,9 +1391,10 @@ struct PixelExecution {
         return src<saved.size() && e.IsPredicate(src) ? saved[src] : Scope::Unknown;
     }
 
-    bool TemporaryWord(const Emitter& e, UINT reg)
+    bool TemporaryWord(const Emitter& e, UINT reg, bool numericVcc=false)
     {
-        if (reg>=106 || e.state.pendingScalar[reg]) return false;
+        if (reg>=106 && (!numericVcc || (reg!=106 && !(e.waveSize==64 && reg==107)))) return false;
+        if (e.state.pendingScalar[reg]) return false;
         const UINT pair=e.waveSize==64 ? reg&~1u : reg;
         // An SGPR may hold a dead EXEC copy. Keep every enclosing
         // restore protected, and kill the entire saved identity on a
@@ -1373,9 +1414,9 @@ struct PixelExecution {
     // A selected SMEM value may exist only on this side of EXECZ.
     // Keep scalar reads and writes in that domain, including a numeric
     // CSELECT that reads its destination before overwriting it.
-    bool SelectedWord(Emitter& e, UINT op, bool writesScc=false)
+    bool SelectedWord(Emitter& e, UINT op, bool writesScc=false, bool numericVcc=false)
     {
-        if (!join || scope!=Scope::Selected || !TemporaryWord(e,(op>>16)&127)) return false;
+        if (!join || scope!=Scope::Selected || !TemporaryWord(e,(op>>16)&127,numericVcc)) return false;
         if (writesScc) {
             if (!CompareScalar(e,op)) return false;
         } else {
@@ -1458,8 +1499,9 @@ struct PixelExecution {
 
     bool Move(Emitter& e, UINT op)
     {
-        if (!flow.loops.empty() && flow.loops.back().masked) return false;
         const UINT src=op&255, dst=(op>>16)&127;
+        if (MaskedLoop() && (Live() ? src!=126 || localSave!=UINT_MAX || !CanSave(e,dst) :
+                             scope!=Scope::Selected || !LoopParent(e))) return false;
         const auto contents=Mask(e,src);
         if (dst==126 && !join && !parents.empty()) {
             if (src!=parents.back().mask || !Resume(e)) return false;
@@ -2255,6 +2297,9 @@ struct PixelExecution {
 
     bool BranchNoSurvivors(const Emitter& e, UINT op)
     {
+        // Removing coverage would change the loop's live parent, even
+        // when a later WQM happens to recreate the same helper quads.
+        if (MaskedLoop()) return false;
         const auto distance=static_cast<int16_t>(op);
         if (!testSurvivors || distance<=0) return false;
         // Every exclusion must target the same terminal, side-effect
@@ -2821,12 +2866,34 @@ struct PixelExecution {
         auto quad="uint "+value+"=";
         if (pick[0]==pick[1] && pick[1]==pick[2] && pick[2]==pick[3])
             quad+="QuadReadLaneAt("+x+","+e.Bits(pick[0])+");\n";
-        else {
+        else if ((1u^pick[1])==pick[0] && (2u^pick[2])==pick[0] && (3u^pick[3])==pick[0]) {
             // Exchange operators avoid assuming the wave's lane index
             // is the screen-space corner number.
-            for (UINT lane=1;lane<4;++lane) if ((lane^pick[lane])!=pick[0]) return false;
             constexpr const char* swaps[]{"","QuadReadAcrossX","QuadReadAcrossY","QuadReadAcrossDiagonal"};
             quad+=std::string(swaps[pick[0]])+"("+x+");\n";
+        } else {
+            // Arbitrary QUAD_PERM includes row/column broadcasts. Use
+            // the lane ID only as an identity token, never as a spatial
+            // coordinate. Issue all reads before selecting a corner so
+            // that helpers participate even across a selected EXEC.
+            const auto lane="lane"+id, copies="corner"+id;
+            quad="uint "+lane+"=WaveGetLaneIndex();\n";
+            std::array<bool,4> used{};
+            for (auto srcLane:pick) {
+                if (used[srcLane]) continue;
+                used[srcLane]=true;
+                quad+="uint "+copies+"_"+std::to_string(srcLane)+"=QuadReadLaneAt("+x+","+e.Bits(srcLane)+");\n";
+            }
+            // HLSL 2021 short-circuits nested ternaries. Resolve each
+            // corner identity before the conditional selection as well.
+            const auto own="ownCorner"+id+"_";
+            std::string select;
+            for (UINT i=0;i<3;++i) if (pick[i]!=pick[3]) {
+                const auto test=own+std::to_string(i);
+                quad+="bool "+test+"="+lane+"==QuadReadLaneAt("+lane+","+e.Bits(i)+");\n";
+                select+=test+"?"+copies+"_"+std::to_string(pick[i])+":";
+            }
+            quad+="uint "+value+"="+select+copies+"_"+std::to_string(pick[3])+";\n";
         }
         e.body+=e.AcrossPixelPaths(quad);
         // A permutation cannot break agreement across complete active

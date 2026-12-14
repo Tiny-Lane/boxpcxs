@@ -456,6 +456,7 @@ struct Emitter {
     bool valid = true, reachable = true, guarded = false, hasStore = false, reduces = false;
     bool masked = false;
     bool graphicsStage = false;
+    bool usesVccWords = false;
     bool pixelShader = false;
     // After PS coverage shrinks, a value can still agree across the
     // entire remaining parent EXEC. It cannot be inferred in a sub-arm.
@@ -552,9 +553,15 @@ struct Emitter {
     bool AppendCodeTable(std::string& source) const;
     bool AppendGroupHelpers();
     bool AppendComputeSource(UINT x, UINT y, UINT z);
+    bool GraphicsVccWord(UINT src) const
+    {
+        return graphicsStage && usesVccWords && (src==106 || (waveSize==64 && src==107)) &&
+               state.s[src]==Data && !state.pendingScalar[src];
+    }
     std::string Read(UINT src, UINT literal, UINT needed=UINT_MAX)
     {
         if (src==124 && state.hasM0) return "m0";
+        if (GraphicsVccWord(src)) return S(src);
         if (src<106 && state.pendingScalar[src]) { valid=false; return {}; }
         if (src < 106 && ((state.s[src]>=RootWord && state.s[src]<RootSampler) ||
                           state.s[src]==Data || state.s[src]==Aligned16 || state.s[src]==BoundedOffset || state.s[src]==LoopInput ||

@@ -116,6 +116,10 @@ struct GraphicsWaveFlow {
         std::unique_ptr<Forward> forward;
         bool inverse=false;
         std::bitset<256> uniformAtSplit{};
+        // A masked register ALU can replace the value on selected
+        // lanes while the exact complement retains its old input.
+        // This narrower fact must never contribute to the final join.
+        std::bitset<256> inactiveUniform{};
         // Both edges independently narrowed EXEC and must reach the
         // same restore with the identical parent mask.
         bool sharedRestore=false;
@@ -126,6 +130,11 @@ struct GraphicsWaveFlow {
         // Outer guards already dirty when the copy was made must
         // remain dirty even if an inner arm puts back its own input.
         std::array<uint8_t,106> entryDepth{};
+        // A scalar diamond may restore a borrowed parent word in both
+        // arms. Retain the first arm's source until the second confirms
+        // the same reaching definition, independently of its value tag.
+        struct Restore { uint8_t dst,src; bool both=false; };
+        std::vector<Restore> restores;
         SamplerWords copies;
     };
     Scope exec{Kind::All};
@@ -600,6 +609,20 @@ struct GraphicsWaveFlow {
             localUniform=arm.uniformAtSplit;
         }
         e.state.Merge(arm.incoming);
+        if (arm.branch==Branch::Else && !arm.sharedRestore && !arm.forward &&
+            !arm.restores.empty() && arms.size()>=2 && &arm==&arms.back()) {
+            const auto& parent=arms[arms.size()-2];
+            for (const auto& copy:arm.restores) {
+                const auto dst=copy.dst, src=copy.src;
+                // entryWord is invalidated on every source write in either
+                // arm. Even an identical numeric tag cannot recreate it.
+                if (!copy.both || parent.entryWord[src]!=dst+1 ||
+                    e.state.pendingScalar[src] || e.state.pendingScalar[dst] ||
+                    e.state.s[dst]!=parent.incoming.s[dst]) continue;
+                for (size_t i=parent.entryDepth[src];i+1<arms.size();++i)
+                    arms[i].scalarWrites.reset(dst);
+            }
+        }
         copied.Merge(arm.copies);
         e.state.conditional.reset();
         for (size_t i=0;i<masks.size();++i)
@@ -647,6 +670,7 @@ struct GraphicsWaveFlow {
         SplitParkedPairs();
         exec={Kind::Subset,UINT_MAX,UINT_MAX,UINT_MAX,e.pc};
         child.entryWord.fill(0);
+        child.inactiveUniform.reset();
         e.body+="}\n}\n";
         if (!route.empty()) {
             // EXEC alone cannot identify this edge. Keep a scalar arm
@@ -1136,6 +1160,17 @@ struct GraphicsWaveFlow {
                 restoring[i]=0;
             }
             for (auto& arm:arms) {
+                if (!arm.restores.empty()) {
+                    // Only the last write on each edge can restore the
+                    // original. A later write to the saved copy also
+                    // retires the proof, including in a nested guard.
+                    const auto hit=[&](UINT reg){return reg>=first && reg-first<width;};
+                    std::erase_if(arm.restores,[&](const Arm::Restore& copy) {
+                        return hit(copy.src) || (arm.branch!=Branch::Else && hit(copy.dst));
+                    });
+                    if (arm.branch==Branch::Else)
+                        for (auto& copy:arm.restores) if (hit(copy.dst)) copy.both=false;
+                }
                 if (arm.branch==Branch::Scalar)
                     for (UINT i=first;i<first+width && i<106;++i) arm.entryWord[i]=0;
                 if (arm.branch==Branch::Exec || arm.branch==Branch::Subset ||
@@ -1157,11 +1192,14 @@ struct GraphicsWaveFlow {
                 if (!copied.words.empty()) copied.words.erase(i);
                 for (auto& loop:loops) if (loop.advance) loop.advance->vectorWrites.set(i);
                 // Preserve scalar-branch snapshots for their ordinary
-                // meet. A masked write invalidates all enclosing lane
-                // partitions, including a later complement of this arm.
+                // meet. ObserveWrites may re-establish a fact for the
+                // immediate complement, never for an enclosing split.
                 for (auto& arm:arms)
                     if (arm.branch==Branch::Subset || arm.branch==Branch::Complement ||
-                        arm.branch==Branch::Predicated) arm.uniformAtSplit.reset(i);
+                        arm.branch==Branch::Predicated) {
+                        arm.uniformAtSplit.reset(i);
+                        arm.inactiveUniform.reset(i);
+                    }
                 // A later masked write can preserve availability but
                 // never preserves the old constant on every lane.
                 for (auto& def:definitions) def.zeros.reset(i);
@@ -1219,7 +1257,11 @@ struct GraphicsWaveFlow {
                                 (tag==0x17d && (sub==4 || sub==6 || sub==8 || sub==0xa ||
                                  sub==0xc || sub==0x1c || sub==0x1e || sub==0x1f || sub==0x2d ||
                                  (sub>=0x24 && sub<=0x2b) || (sub>=0x37 && sub<=0x3a)));
-                Invalidate((op>>16)&127,pair ? 2u : 1u,true);
+                const UINT dst=(op>>16)&127;
+                if ((dst==106 || dst==107) &&
+                    (tag==0x102 || tag==0x103 || tag==0x126 || tag==0x135))
+                    masks[106]={}; // A numeric half invalidates the previous ballot.
+                Invalidate(dst,pair ? 2u : 1u,true);
             }
         } else if (family==0x33) {
             // Packed VOP3P shares neither the VOP3 compare opcode
@@ -1243,7 +1285,25 @@ struct GraphicsWaveFlow {
                     Invalidate(target,2,true);
                     masks[target]={};
                 }
-                Invalidate(ext ? op&255 : (op>>17)&255,1,kind==0x182 || kind==0x360);
+                const UINT dst=ext ? op&255 : (op>>17)&255;
+                const bool scalar=kind==0x182 || kind==0x360;
+                bool retained=false;
+                if (!scalar && e.masked && Selected() && e.state.v[dst] &&
+                    !e.state.PendingVector(dst)) {
+                    const auto& arm=arms.back();
+                    // Only an ordinary single-result ALU goes through
+                    // Put's inactive-lane preservation. A nested split,
+                    // lane write or outstanding load cannot certify it.
+                    const auto any=[](UINT){return true;};
+                    retained=!arm.inverse &&
+                        (arm.branch==Branch::Subset || arm.branch==Branch::Predicated) &&
+                        (arm.parent.kind==Kind::Prefix || arm.parent.kind==Kind::Subset) &&
+                        (arm.uniformAtSplit[dst] || arm.inactiveUniform[dst]) &&
+                        arm.incoming.v[dst] && !arm.incoming.PendingVector(dst) &&
+                        UniformAlu(e,op,any,any);
+                }
+                Invalidate(dst,1,scalar);
+                if (retained) arms.back().inactiveUniform.set(dst);
             }
         }
         return true;
@@ -1600,11 +1660,22 @@ struct GraphicsWaveFlow {
         const bool scalar=arm.branch==Branch::Scalar && !arm.forward && !arm.sharedRestore &&
                           arms.size()>=2;
         // Never let a preheader alias certify a different loop trip.
-        if ((!scalar && arm.branch!=Branch::Subset && arm.branch!=Branch::Exec) ||
-            (!loops.empty() && arms.size()<=loops.back().depth)) return;
+        if (!loops.empty() && arms.size()<=loops.back().depth) return;
         using namespace compute_detail::rdna;
         const int tag=e.state.s[src];
         if (tag!=Data && tag!=Zero && tag!=Immediate && tag!=Aligned16) return;
+        if (scalar || (arm.branch==Branch::Else && !arm.forward && !arm.sharedRestore && arms.size()>=2)) {
+            const auto& parent=arms[arms.size()-2];
+            if ((parent.branch==Branch::Subset || parent.branch==Branch::Exec) &&
+                parent.entryWord[src]==dst+1 && parent.scalarWrites[dst] &&
+                !parent.incoming.pendingScalar[dst] && parent.incoming.s[dst]==tag &&
+                (tag!=Immediate || parent.incoming.literals[dst]==e.state.literals[src])) {
+                if (scalar) arm.restores.push_back({uint8_t(dst),uint8_t(src)});
+                else for (auto& copy:arm.restores)
+                    if (copy.dst==dst && copy.src==src) copy.both=true;
+            }
+        }
+        if (!scalar && arm.branch!=Branch::Subset && arm.branch!=Branch::Exec) return;
         const auto origin=scalar || arm.scalarWrites[src] ? arm.entryWord[src] : uint8_t(src+1);
         if (!origin || arm.incoming.s[origin-1]!=tag ||
             (tag==Immediate && arm.incoming.literals[origin-1]!=e.state.literals[src])) return;
@@ -1732,13 +1803,14 @@ struct GraphicsWaveFlow {
             conditional={};
             if ((op&0xffffff00)!=0x8afe7e00 || !e.IsPredicate(a) ||
                 !e.Instruction(op)) return false;
-            // The complement is a subset of the same saved EXEC. Keep
-            // only complete parent words still present on both edges.
-            // Invalidate removes first-arm writes from uniformAtSplit,
-            // so a local constant never becomes a sibling's vote.
+            // Begin verified both the saved mask and its identity at
+            // the split. The complement reads the pre-arm VGPR, never
+            // a uniform value first produced inside the selected arm.
             if (alternate->parent.kind==Kind::Prefix || alternate->parent.kind==Kind::Subset)
-                localUniform=alternate->uniformAtSplit & e.state.v & alternate->incoming.v;
+                localUniform=(alternate->uniformAtSplit | alternate->inactiveUniform) &
+                             e.state.v & alternate->incoming.v;
             else localUniform.reset();
+            alternate->inactiveUniform.reset();
             narrowing=alternate->parent;
             exec={Kind::Subset,UINT_MAX,UINT_MAX,UINT_MAX,e.pc};
             return true;

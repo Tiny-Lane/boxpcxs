@@ -124,7 +124,12 @@ struct PixelExports {
 enum class ScalarEffect { None, Word, WordAndScc };
 ScalarEffect ScalarWordEffect(UINT op)
 {
-    if (((op>>16)&127)>=106) return ScalarEffect::None;
+    const UINT dst=(op>>16)&127;
+    if (dst>=106) {
+        if (dst<=107 && (op>>23==0x126 || op>>23==0x135)) return ScalarEffect::Word;
+        if (dst<=107 && (op>>23==0x102 || op>>23==0x103)) return ScalarEffect::WordAndScc;
+        return ScalarEffect::None;
+    }
     if ((op&0xff80ff00)==0xbe800b00) return ScalarEffect::Word;
     if ((op&0xff80ff00)==0xbe800700) return ScalarEffect::WordAndScc;
     switch (op>>23) {
@@ -236,10 +241,12 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps,
             }
         }
         if (kind==0x360 || kind==0x361) {
-            // Descriptors and scalar snapshots in fixed VGPR lanes
-            // survive SGPR reuse. Keep the save and restore outside
-            // conditional HLSL scopes so the snapshot dominates its use.
-            if (!ps || e.masked || ps->flow.Open() || ps->join || ps->outstanding.any())
+            // READLANE and WRITELANE ignore EXEC. After a kill, each
+            // invocation still carries the same scalar snapshot in the
+            // straight-line live region. Never lift it over a bypass,
+            // a local partition or an HLSL scope boundary.
+            if (!ps || (e.masked && !ps->Live()) || ps->flow.Open() || ps->join ||
+                !ps->parents.empty() || ps->outstanding.any() || ps->drain)
                 return false;
             const UINT dst=op&255;
             if (kind==0x361) {
@@ -254,6 +261,10 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps,
                 const UINT pair=e.waveSize==64 ? dst&~1u : dst;
                 if (dst>=106 || pair==ps->survivors || pair==ps->expanded ||
                     pair==ps->localSave || e.IsPredicate(pair)) return false;
+                ps->saved[pair]=PixelExecution::Scope::Unknown;
+                ps->flow.uniform.reset(pair);
+                ps->liveParents.reset(pair);
+                ps->selectedCopies.reset(pair);
             }
             return e.Vector(op);
         }
@@ -373,6 +384,21 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps,
     // code-relative pair while the original instruction positions survive.
     const bool getPc=(op&0xff80ffffu)==0xbe801f00u;
     const UINT salu=op>>23;
+    if (ps && ((op>>16)&127)>=106 && ScalarWordEffect(op)!=ScalarEffect::None) {
+        // A selected write cannot escape to helper or bypass lanes.
+        // Keep VCC ballots and coverage saves distinct from raw words.
+        if (ps->survivors==106 || ps->expanded==106 || ps->localSave==106) return false;
+        ps->flow.execVote=false;
+        ps->selectedVote=false;
+        if (e.masked && !ps->Live())
+            return ps->SelectedWord(e,op,ScalarWordEffect(op)==ScalarEffect::WordAndScc,true);
+        if (ps->join) return false;
+        ps->saved[106]=PixelExecution::Scope::Unknown;
+        ps->liveParents.reset(106);
+        ps->selectedCopies.reset(106);
+        ps->flow.uniform.reset(106);
+        return e.Instruction(op) && e.valid;
+    }
     const bool add=salu==0x100 || salu==0x104;
     const auto addressOperand=[&](UINT src) {
         return src<106 && e.state.s[src]==(salu==0x100 ? compute_detail::rdna::CodeLow :
@@ -1000,7 +1026,9 @@ bool Lower(Program& program, Stage stage, Bytes container, Bytes psv, std::strin
     if (e.usesTruncation) source+=truncateHelper;
     if (pixel && outputs.earlyDepth) source+="[earlydepthstencil]\n";
     source+=mesh ? geometry.Entry(link,signature.payloadBytes!=0) : "void main("+args+")";
-    constexpr std::string_view opening="{uint s[106],v[256],m0;bool mask[108],active=true,scc;\n";
+    const std::string_view opening=e.usesVccWords ?
+        "{uint s[108],v[256],m0;bool mask[108],active=true,scc;\n" :
+        "{uint s[106],v[256],m0;bool mask[108],active=true,scc;\n";
     const auto bytes=source.size()+opening.size()+e.body.size()+1;
     if (bytes>compute_detail::rdna::kMaxNativeSourceBytes) return false;
     source.reserve(bytes);

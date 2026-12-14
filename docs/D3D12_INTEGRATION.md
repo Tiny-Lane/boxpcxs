@@ -688,7 +688,14 @@ The original dividend and all scaled terms must survive every incoming edge.
 On a complete compute wave, scalar operations can read a predicate as a
 DWORD and write a single VCC word. Wave64 requires a defined opposite
 half. Packed and half-precision VALU operands use the same ballot
-reconstruction before extracting a subword. Mesh READFIRSTLANE elects
+reconstruction before extracting a subword. A numeric S_MOV_B64 preserves
+both scalar words even when some guest lanes do not exist. Graphics SALU
+can write numeric VCC halves for arithmetic and scalar buffer offsets.
+An overwritten half invalidates the previous ballot. A temporary word
+defined only under selected EXEC cannot escape an EXECZ bypass. Compute
+ADDK on a complete VCC half updates signed overflow. MULK leaves SCC
+unchanged. Both preserve the opposite half of a 64-lane ballot.
+Mesh READFIRSTLANE elects
 the lowest active guest lane, and BCNT
 requires proof that no unrepresented lane contributes a set bit. Both
 operations synchronize only after the workgroup has reconverged.
@@ -854,11 +861,22 @@ Uniform alternatives can each restore covered execution from whole-quad
 mode. Both arms must agree at the join before the shader can export.
 A parent vote remains uniform across that split only if no arm replaced
 its predicate. DPP16 moves support full row and bank masks with quad-local
-broadcasts and exchanges in whole-quad execution. They issue no LGKM
-request. DS_SWIZZLE exchanges in loops must retire before the latch
+broadcasts, exchanges and arbitrary four-corner selections in whole-quad
+execution. Lane IDs identify the current corner through a quad read without
+assuming a particular host lane ordering. DPP issues no LGKM request.
+DS_SWIZZLE exchanges in loops must retire before the latch
 and cannot enter the loop pending. Inside a selected branch the four
 corners reconverge before the exchange. A disabled source contributes
-zero and only the recorded active path receives a write.
+zero and only the recorded active path receives a write. A scalar loop
+over surviving pixels can temporarily narrow EXEC if the matching save
+restores the original live domain before the back edge.
+A straight-line live pixel path can spill a scalar into a fixed guest
+lane and recover it after SGPR reuse. A different lane or a snapshot
+whose definition does not dominate the read cannot supply the value.
+For vertex and mesh programs, an exact complementary partition may use
+an untouched inactive lane's incoming uniform value. The proof ends at
+reconvergence. A scalar conditional restores a borrowed parent register
+only when both edges copy back the same surviving definition.
 An integer texel load from a fixed SRV preserves wave uniformity when
 all address operands, including any mip, agree on every iteration.
 Pixel BCNT and bit scans accept numeric words and preserve the
