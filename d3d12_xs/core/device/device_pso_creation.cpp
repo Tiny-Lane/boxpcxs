@@ -996,10 +996,11 @@ struct GraphicsStages {
     // physical tables and original registers together so direct and
     // indirect recording can resolve them through the same lease path.
     bool Plan(ScarlettDevice* device, ID3D12RootSignature* root, D3D12_INPUT_LAYOUT_DESC inputs,
-              UINT count, const DXGI_FORMAT* targets, DXGI_FORMAT depth) noexcept
+              UINT count, const DXGI_FORMAT* targets, DXGI_FORMAT depth, const D3D12_BLEND_DESC& blend,
+              const D3D12_DEPTH_STENCIL_DESC& ds) noexcept
     try {
         namespace cache=translated_shader_cache;
-        if (!Linked(root,inputs.NumElements,count,targets,depth)) return false;
+        if (!Linked(root,inputs.NumElements,count,targets,depth,blend,ds)) return false;
         if (!Translated()) return true;
         if (!samples || inputs.NumElements>D3D12_IA_VERTEX_INPUT_STRUCTURE_ELEMENT_COUNT ||
             (inputs.NumElements && !inputs.pInputElementDescs)) return false;
@@ -1134,7 +1135,8 @@ struct GraphicsStages {
     }
 
     bool Linked(ID3D12RootSignature* root, UINT inputs, UINT count,
-                const DXGI_FORMAT* targets, DXGI_FORMAT depth) const noexcept
+                const DXGI_FORMAT* targets, DXGI_FORMAT depth, const D3D12_BLEND_DESC& blend,
+                const D3D12_DEPTH_STENCIL_DESC& ds) const noexcept
     {
         if (!Translated()) return true;
         // A fetch maps ISG1 semantics to desktop IA inputs. The driver
@@ -1160,9 +1162,40 @@ struct GraphicsStages {
                 if ((changed&(1u<<row)) || vertexIO.varyingMasks[row]!=pixelIO.varyingMasks[row])
                     return false;
         }
-        if (!pixel) return !count && depth != DXGI_FORMAT_UNKNOWN;
-        if (count > D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT || (pixelIO.colorTargets >> count) ||
+        if (count > D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT ||
             (pixelIO.writesDepth && depth == DXGI_FORMAT_UNKNOWN)) return false;
+        // Dual-source blending consumes SV_Target1 as a factor for RT0.
+        // The PS keeps both outputs and the binding plan still describes
+        // exactly one attachment. Inactive blend fields cannot justify a
+        // second export or change the linkage of an ordinary MRT shader.
+        const auto usesSecond=[](D3D12_BLEND factor) {
+            return factor==D3D12_BLEND_SRC1_COLOR || factor==D3D12_BLEND_INV_SRC1_COLOR ||
+                   factor==D3D12_BLEND_SRC1_ALPHA || factor==D3D12_BLEND_INV_SRC1_ALPHA;
+        };
+        const auto& rt=blend.RenderTarget[0];
+        if (rt.BlendEnable && (usesSecond(rt.SrcBlend) || usesSecond(rt.DestBlend) ||
+                               usesSecond(rt.SrcBlendAlpha) || usesSecond(rt.DestBlendAlpha))) {
+            return pixel && count==1 && !rt.LogicOpEnable && pixelIO.colorTargets==3 &&
+                   !pixelIO.uintTargets && !pixelIO.intTargets && AcceptsTarget(targets[0],false,false);
+        }
+        // Depth/stencil passes can keep fully masked RTVs with no PS, or
+        // reuse a color-exporting PS with no RTVs. Keep the actual PS (kill,
+        // depth exports and UAV effects), DSV and all declared attachments.
+        // Never infer a missing MRT from this rule on a normal color pass.
+        if ((!pixel && count) || (pixel && !count && pixelIO.colorTargets)) {
+            if (!IsDepthStencilDxgiFormat(depth) || (!ds.DepthEnable && !ds.StencilEnable) ||
+                blend.AlphaToCoverageEnable) return false;
+            if (ds.StencilEnable && depth!=DXGI_FORMAT_D24_UNORM_S8_UINT &&
+                depth!=DXGI_FORMAT_D32_FLOAT_S8X24_UINT) return false;
+            for (UINT i=0;i<D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT;++i) {
+                if (i>=count && !(pixelIO.colorTargets & (1u<<i))) continue;
+                const auto& slot=blend.RenderTarget[blend.IndependentBlendEnable ? i : 0];
+                if (slot.RenderTargetWriteMask || slot.BlendEnable || slot.LogicOpEnable) return false;
+            }
+            return true;
+        }
+        if (!pixel) return depth != DXGI_FORMAT_UNKNOWN;
+        if (pixelIO.colorTargets >> count) return false;
         for (UINT i=0; i<count; ++i) {
             const UINT bit=1u<<i;
             if (!(pixelIO.colorTargets & bit)) continue;
@@ -1588,6 +1621,10 @@ HRESULT TranslateScarlettPipelineStateStream(
             blend, rts.RTFormats, rts.NumRenderTargets);
         if (!appendDesktop(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, &blend,
                            sizeof(blend), alignof(D3D12_BLEND_DESC))) return E_OUTOFMEMORY;
+    } else {
+        // An omitted blend subobject uses RT0 with all channels writable.
+        // A zero-initialized mask would falsely identify a depth-only pass.
+        blend.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
     }
     out.renderFlags = ComputeScarlettPsoRenderFlags(blend, rasterizer, depthStencilDesc.DepthWriteMask);
     if (hasDsOptions) {
@@ -1635,7 +1672,7 @@ HRESULT TranslateScarlettPipelineStateStream(
         !appendDesktop(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO,
                        &cache, sizeof(cache), alignof(D3D12_CACHED_PIPELINE_STATE))) return E_OUTOFMEMORY;
     if (out.desktopBytes.empty() || !out.stages.Plan(
-        self,out.rootSignature,inputs,rts.NumRenderTargets,rts.RTFormats,dsvFormat)) {
+        self,out.rootSignature,inputs,rts.NumRenderTargets,rts.RTFormats,dsvFormat,blend,depthStencilDesc)) {
         return DXGI_ERROR_UNSUPPORTED;
     }
     if (auto* host=out.stages.hostRoot.Get()) {
@@ -2024,12 +2061,13 @@ HRESULT STDMETHODCALLTYPE CreateGraphicsPipelineStateWithOomRecovery(
         }
         stages.samples=sanitizedDesc.SampleDesc.Count;
         stages.sampleMask=sanitizedDesc.SampleMask;
-        if (!stages.Plan(self,sanitizedDesc.pRootSignature, sanitizedDesc.InputLayout,
-                           sanitizedDesc.NumRenderTargets, sanitizedDesc.RTVFormats, sanitizedDesc.DSVFormat)) {
-            return DXGI_ERROR_UNSUPPORTED;
-        }
         pc_compat::translated_shader_cache::detail::SanitizeIntegerRtBlend(
             sanitizedDesc.BlendState, sanitizedDesc.RTVFormats, sanitizedDesc.NumRenderTargets);
+        if (!stages.Plan(self,sanitizedDesc.pRootSignature, sanitizedDesc.InputLayout,
+                           sanitizedDesc.NumRenderTargets, sanitizedDesc.RTVFormats, sanitizedDesc.DSVFormat,
+                           sanitizedDesc.BlendState, sanitizedDesc.DepthStencilState)) {
+            return DXGI_ERROR_UNSUPPORTED;
+        }
         if (stages.Translated()) {
             if (stages.hostRoot) sanitizedDesc.pRootSignature=stages.hostRoot.Get();
             sanitizedDesc.CachedPSO = {};

@@ -2,6 +2,8 @@
 
 #include "native_program.h"
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <compare>
 #include <condition_variable>
@@ -13,6 +15,65 @@
 #include <utility>
 
 namespace pc_compat::native_shader {
+
+// One bucket of the graphics frontend cache. Share the four slots' byte
+// budget so a large stage can displace several small ones without raising
+// the bound. Immutable hits stay alive past eviction and outside the lock.
+class GraphicsStageBucket {
+public:
+    struct Entry {
+        Stage stage;
+        std::string bytes;
+        HostCode code;
+        UINT rows;
+        GraphicsSignature signature;
+    };
+    using Hit = std::shared_ptr<const Entry>;
+
+    Hit Find(Stage stage, std::string_view bytes)
+    {
+        const std::lock_guard lock(mutex_);
+        return FindLocked(stage, bytes);
+    }
+
+    void Publish(Stage stage, std::string_view bytes, const HostCode& code, UINT rows,
+                 const GraphicsSignature& signature)
+    {
+        const size_t host = code ? code->size() : 0;
+        if (bytes.empty() || bytes.size() > budget || host > budget - bytes.size()) return;
+        auto candidate = std::make_shared<const Entry>(Entry{stage, std::string(bytes), code, rows, signature});
+        std::array<Hit, slots> retired;
+        const std::lock_guard lock(mutex_);
+        // Another caller can finish the same stage while we lower it.
+        if (FindLocked(stage, bytes)) return;
+        const size_t weight = bytes.size() + host;
+        while (used_ == slots || retained_ + weight > budget) {
+            auto& old = entries_[--used_];
+            retained_ -= old->bytes.size() + (old->code ? old->code->size() : 0);
+            retired[used_] = std::move(old); // release after unlocking
+        }
+        std::move_backward(entries_.begin(), entries_.begin() + used_, entries_.begin() + used_ + 1);
+        entries_[0] = std::move(candidate);
+        ++used_;
+        retained_ += weight;
+    }
+
+private:
+    static constexpr size_t slots = 4, budget = 32 * 1024;
+    std::mutex mutex_;
+    std::array<Hit, slots> entries_{};
+    size_t used_ = 0, retained_ = 0;
+
+    Hit FindLocked(Stage stage, std::string_view bytes)
+    {
+        for (size_t i = 0; i < used_; ++i) {
+            if (entries_[i]->stage != stage || entries_[i]->bytes != bytes) continue;
+            if (i) std::rotate(entries_.begin(), entries_.begin() + i, entries_.begin() + i + 1);
+            return entries_[0];
+        }
+        return {};
+    }
+};
 
 // Only validated DXIL is shared. Every caller still checks its own root,
 // bindings and pipeline state. Compilation runs on the requesting thread.

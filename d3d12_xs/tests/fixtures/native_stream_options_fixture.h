@@ -58,7 +58,9 @@ inline bool CheckNativeStreamOptions(void* device, auto create, ID3D12RootSignat
     // Mirrors the parser layout: UINT tag, payload aligned to alignof(T)
     // relative to the subobject start, whole record padded to 8 bytes.
     const auto buildStream = [&](const NativeStreamDepthStencilOptions* options,
-                                 bool appendUnknownTag) {
+                                 bool appendUnknownTag,
+                                 const D3D12_GRAPHICS_PIPELINE_STATE_DESC* pass = nullptr,
+                                 bool omitBlend = false) {
         std::vector<uint8_t> bytes;
         const auto appendSubobject = [&bytes, &alignUp]<typename T>(UINT tag, const T& payload) {
             const size_t base = bytes.size();
@@ -95,16 +97,25 @@ inline bool CheckNativeStreamOptions(void* device, auto create, ID3D12RootSignat
         targets.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
         targets.NumRenderTargets = 1u;
 
-        const D3D12_SHADER_BYTECODE vertexBytecode{vsBytes.data(), static_cast<UINT>(vsBytes.size())};
-        const D3D12_SHADER_BYTECODE pixelBytecode{psBytes.data(), static_cast<UINT>(psBytes.size())};
+        D3D12_SHADER_BYTECODE vertexBytecode{vsBytes.data(), vsBytes.size()};
+        D3D12_SHADER_BYTECODE pixelBytecode{psBytes.data(), psBytes.size()};
         const UINT sampleMask = UINT_MAX;
         const DXGI_SAMPLE_DESC sampleDesc{1u, 0u};
         const D3D12_INPUT_LAYOUT_DESC emptyLayout{};
-        const DXGI_FORMAT depthFormat = DXGI_FORMAT_D24_UNORM_S8_UINT;
+        DXGI_FORMAT depthFormat = DXGI_FORMAT_D24_UNORM_S8_UINT;
+        if (pass) {
+            vertexBytecode = pass->VS;
+            pixelBytecode = pass->PS;
+            depthFormat = pass->DSVFormat;
+            depth = pass->DepthStencilState;
+            blend = pass->BlendState;
+            targets.NumRenderTargets = pass->NumRenderTargets;
+            std::copy_n(pass->RTVFormats, targets.NumRenderTargets, targets.RTFormats);
+        }
         appendSubobject(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, root);
         appendSubobject(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS, vertexBytecode);
-        appendSubobject(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, pixelBytecode);
-        appendSubobject(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, blend);
+        if (pixelBytecode.BytecodeLength) appendSubobject(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, pixelBytecode);
+        if (!omitBlend) appendSubobject(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, blend);
         appendSubobject(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, raster);
         appendSubobject(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, depth);
         appendSubobject(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, sampleMask);
@@ -163,7 +174,8 @@ inline bool CheckNativeStreamOptions(void* device, auto create, ID3D12RootSignat
         SUCCEEDED(desktop->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS14, &options14, sizeof(options14))) &&
         options14.IndependentFrontAndBackStencilRefMaskSupported != FALSE;
 
-    const auto drawAndCheck = [&](ID3D12PipelineState* pipeline, UINT expected, const char* caseName) {
+    const auto drawAndCheck = [&](ID3D12PipelineState* pipeline, UINT expected, const char* caseName,
+                                  ID3D12PipelineState* prepass = nullptr, bool discard = false) {
         ID3D12Pageable* unwrapped = nullptr;
         if (!scarlett_pipeline::GraphicsPipelineView::TryUnwrapPageable(pipeline, unwrapped) || !unwrapped) {
             std::fprintf(stderr, "FAIL: %s pipeline has no native PSO to draw with\n", caseName);
@@ -206,13 +218,22 @@ inline bool CheckNativeStreamOptions(void* device, auto create, ID3D12RootSignat
         list->ClearRenderTargetView(rtv, clearColor, 0, nullptr);
         list->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL,
                                     1.0f, 0xFFu, 0, nullptr);
-        list->OMSetRenderTargets(1, &rtv, TRUE, &dsv);
         const D3D12_VIEWPORT viewport{0, 0, static_cast<FLOAT>(size), static_cast<FLOAT>(size), 0, 1};
         const D3D12_RECT rect{0, 0, static_cast<LONG>(size), static_cast<LONG>(size)};
         list->RSSetViewports(1, &viewport);
         list->RSSetScissorRects(1, &rect);
         list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         list->OMSetStencilRef(0x0Fu);
+        if (prepass) {
+            ID3D12Pageable* native = nullptr;
+            if (!scarlett_pipeline::GraphicsPipelineView::TryUnwrapPageable(prepass, native) || !native)
+                return false;
+            list->SetPipelineState(static_cast<ID3D12PipelineState*>(native));
+            list->OMSetRenderTargets(discard ? 0 : 1, discard ? nullptr : &rtv, TRUE, &dsv);
+            list->DrawInstanced(3, 1, 0, 0);
+            list->SetPipelineState(nativePso);
+        }
+        list->OMSetRenderTargets(1, &rtv, TRUE, &dsv);
         list->DrawInstanced(3, 1, 0, 0);
         auto barrier = TransitionBarrier(color.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET,
                                          D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -233,9 +254,10 @@ inline bool CheckNativeStreamOptions(void* device, auto create, ID3D12RootSignat
         for (UINT y = 0; y < size && ok; ++y) {
             for (UINT x = 0; x < size; ++x) {
                 const UINT actual = static_cast<const UINT*>(mapped)[y * (pitch / sizeof(UINT)) + x];
-                if (actual != expected) {
+                const UINT want = discard && x >= 3 ? 0xff000000u : expected;
+                if (actual != want) {
                     std::fprintf(stderr, "FAIL: %s pixel (%u,%u) expected %08X got %08X\n",
-                                 caseName, x, y, expected, actual);
+                                 caseName, x, y, want, actual);
                     ok = false;
                     break;
                 }
@@ -245,6 +267,70 @@ inline bool CheckNativeStreamOptions(void* device, auto create, ID3D12RootSignat
         readback->Unmap(0, &none);
         return ok;
     };
+
+    // A desktop green probe passes EQUAL only where the guest prepass
+    // actually wrote depth zero (PS kill) or stencil 0x0F (no PS).
+    const auto vs = NativeGraphicsShader(true, false);
+    const auto killVs = NativeGraphicsShader(true, false, false, 31, NativeLinkCase::Discard64);
+    const auto killPs = NativeGraphicsShader(false, false, false, 31, NativeLinkCase::Discard64);
+    for (const bool discard : {false, true}) {
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC pass{};
+        const auto& vertex = discard ? killVs : vs;
+        pass.VS = {vertex.data(), vertex.size()};
+        if (discard) pass.PS = {killPs.data(), killPs.size()};
+        pass.NumRenderTargets = discard ? 0 : 1;
+        pass.RTVFormats[0] = pass.RTVFormats[1] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        pass.DSVFormat = DXGI_FORMAT_D24_UNORM_S8_UINT;
+        auto& ds = pass.DepthStencilState;
+        ds.DepthEnable = discard;
+        ds.DepthWriteMask = discard ? D3D12_DEPTH_WRITE_MASK_ALL : D3D12_DEPTH_WRITE_MASK_ZERO;
+        ds.DepthFunc = D3D12_COMPARISON_FUNC_LESS;
+        ds.StencilEnable = !discard;
+        ds.StencilReadMask = ds.StencilWriteMask = 0xff;
+        ds.FrontFace = ds.BackFace = {D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP,
+            D3D12_STENCIL_OP_REPLACE, D3D12_COMPARISON_FUNC_ALWAYS};
+        auto& blend = pass.BlendState;
+        for (auto& rt : blend.RenderTarget) {
+            rt.SrcBlend = rt.SrcBlendAlpha = D3D12_BLEND_ONE;
+            rt.DestBlend = rt.DestBlendAlpha = D3D12_BLEND_ZERO;
+            rt.BlendOp = rt.BlendOpAlpha = D3D12_BLEND_OP_ADD;
+            rt.LogicOp = D3D12_LOGIC_OP_NOOP;
+        }
+        const auto rejected = [&](auto change, bool omitBlend = false) {
+            auto bad = pass;
+            change(bad);
+            ComPtr<ID3D12PipelineState> pipeline;
+            return createFrom(buildStream(nullptr, false, &bad, omitBlend), pipeline) == DXGI_ERROR_UNSUPPORTED &&
+                   !pipeline;
+        };
+        if (!rejected([](auto& p) { p.DSVFormat = DXGI_FORMAT_UNKNOWN; }) ||
+            !rejected([](auto& p) { p.DepthStencilState.DepthEnable = p.DepthStencilState.StencilEnable = FALSE; }) ||
+            !rejected([](auto& p) { p.BlendState.RenderTarget[0].RenderTargetWriteMask = 1; }) ||
+            !rejected([](auto& p) { p.BlendState.RenderTarget[0].BlendEnable = TRUE; }) ||
+            !rejected([](auto& p) { p.BlendState.RenderTarget[0].LogicOpEnable = TRUE; }) ||
+            !rejected([](auto& p) { p.BlendState.AlphaToCoverageEnable = TRUE; }) ||
+            !rejected([](auto&) {}, true)) return false;
+        if (!discard && (!rejected([](auto& p) { p.DSVFormat = DXGI_FORMAT_D16_UNORM; }) ||
+            !rejected([](auto& p) {
+                p.NumRenderTargets = 2;
+                p.BlendState.IndependentBlendEnable = TRUE;
+                p.BlendState.RenderTarget[1].RenderTargetWriteMask = 1;
+            }))) return false;
+        ComPtr<ID3D12PipelineState> prepass, probe;
+        if (FAILED(createFrom(buildStream(nullptr, false, &pass), prepass)) || !prepass) return false;
+        pass.VS = {vsBytes.data(), vsBytes.size()};
+        pass.PS = {psBytes.data(), psBytes.size()};
+        pass.NumRenderTargets = 1;
+        blend.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_GREEN;
+        ds.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+        ds.DepthFunc = D3D12_COMPARISON_FUNC_EQUAL;
+        ds.FrontFace = ds.BackFace = {D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP,
+            D3D12_STENCIL_OP_KEEP, D3D12_COMPARISON_FUNC_EQUAL};
+        if (FAILED(createFrom(buildStream(nullptr, false, &pass), probe)) || !probe ||
+            !drawAndCheck(probe.Get(), 0xff00ff00u, discard ? "discard depth" : "masked RTV stencil",
+                          prepass.Get(), discard)) return false;
+    }
+    std::puts("PASS: zero-RTV PS discard depth, masked RTV stencil without PS, invalid pass rejection");
 
     // 3. Control without 0x1A: front masks apply to the back face, so the
     // EQUAL test (ref 0x0F vs stored 0xFF) fails and the clear color remains.

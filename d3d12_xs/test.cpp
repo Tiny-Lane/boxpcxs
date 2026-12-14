@@ -33,6 +33,7 @@
 #include "tests/fixtures/native_heap_gather_fixture.h"
 #include "tests/fixtures/native_graphics_flow_gap_fixture.h"
 #include "tests/fixtures/native_graphics_sopp_fixture.h"
+#include "tests/fixtures/native_dual_source_fixture.h"
 #include "translated/translated_root_indexed_views.h"
 
 #include <dxgi1_4.h>
@@ -1515,6 +1516,7 @@ bool TestScarlettPipelineStream(void* device, const FARPROC* vtable, ID3DBlob* r
     if (!pc_compat::test_fixtures::CheckNativeGraphicsAtomic64(device, create, root.Get(), bytes, createRoot, serialize)) return false;
     if (!pc_compat::test_fixtures::CheckNativeStreamOptions(device, create, root.Get())) return false;
     if (!pc_compat::test_fixtures::CheckNativeGraphicsSopp(device, create, root.Get(), bytes)) return false;
+    if (!pc_compat::test_fixtures::CheckNativeDualSource(device, create, root.Get(), bytes)) return false;
     {
         using namespace pc_compat::test_fixtures;
         // Keep the pixel bytecode alive through both valid and rejected PSOs.

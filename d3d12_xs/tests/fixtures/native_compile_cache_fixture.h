@@ -16,6 +16,48 @@ inline bool TestNativeCompileCache()
     using native_shader::NativeCompileCache;
     using native_shader::Stage;
     using namespace std::chrono_literals;
+    {
+        // Force collisions without relying on a particular host hash.
+        // The two guest programs differ only after an embedded NUL.
+        native_shader::GraphicsStageBucket bucket;
+        native_shader::GraphicsSignature io{};
+        io.colorTargets = 3;
+        std::string guest(12288, '\0'), other = guest;
+        other.back() = 'x';
+        HostCode blob = std::make_shared<std::vector<uint8_t>>(4096, uint8_t{7});
+        const auto weak = std::weak_ptr(blob);
+        bucket.Publish(Stage::Pixel, guest, blob, 2, io);
+        bucket.Publish(Stage::Pixel, other, {}, UINT_MAX, {});
+        if (bucket.Find(Stage::Vertex, guest)) return false;
+        auto reject = bucket.Find(Stage::Pixel, other);
+        auto hit = bucket.Find(Stage::Pixel, guest);
+        if (!reject || reject->code || !hit || hit->code != blob ||
+            hit->signature.colorTargets != 3 || hit->rows != 2) return false;
+        // The additional 8 KiB exceeds the aggregate limit only when
+        // host bytes are counted. The most recently used stage survives.
+        const std::string meshKey(8192, 'a'), budgetKey(32768, 'b');
+        bucket.Publish(Stage::Mesh, meshKey, {}, UINT_MAX, {});
+        if (bucket.Find(Stage::Pixel, other) || bucket.Find(Stage::Pixel, guest) != hit) return false;
+        bucket.Publish(Stage::Pixel, budgetKey, blob, 3, io);
+        if (bucket.Find(Stage::Pixel, budgetKey) || !bucket.Find(Stage::Mesh, meshKey)) return false;
+        bucket.Publish(Stage::Vertex, budgetKey, {}, UINT_MAX, {});
+        blob.reset();
+        if (bucket.Find(Stage::Mesh, meshKey) || bucket.Find(Stage::Pixel, guest) ||
+            !bucket.Find(Stage::Vertex, budgetKey) || hit->code->front() != 7) return false;
+        hit.reset();
+        if (!weak.expired()) return false;
+        // Races for the same key must occupy only one of the four slots.
+        {
+            std::array<std::jthread, 4> writers;
+            for (auto& writer : writers) writer = std::jthread([&] {
+                bucket.Publish(Stage::Vertex, "first", {}, UINT_MAX, {});
+            });
+        }
+        for (auto key : {"second", "third", "fourth"}) bucket.Publish(Stage::Vertex, key, {}, UINT_MAX, {});
+        if (!bucket.Find(Stage::Vertex, "first")) return false;
+        bucket.Publish(Stage::Vertex, "fifth", {}, UINT_MAX, {});
+        if (bucket.Find(Stage::Vertex, "second") || !bucket.Find(Stage::Vertex, "first")) return false;
+    }
     NativeCompileCache<> cache;
     std::mutex gate;
     std::condition_variable wake;

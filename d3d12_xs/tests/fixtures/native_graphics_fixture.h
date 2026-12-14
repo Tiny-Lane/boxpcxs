@@ -156,7 +156,7 @@ inline std::vector<uint8_t> NativeMeshShader(bool overflow=false, MeshCase mode=
 enum class NativeLinkCase {
     Single, Multiple, MissingExport, DuplicateExport, UnknownParameter, WrongRows,
     DuplicateRow, DuplicateAttribute, MaskedChannel, MismatchedPair, ReplacedBarycentric,
-    PixelPosition, InvalidFlatSource, OverlappingPatch, SparseTargets, Quad, MissingQuadWait,
+    PixelPosition, InvalidFlatSource, OverlappingPatch, SparseTargets, DualSource, Quad, MissingQuadWait,
     Discard32, Discard64, InvalidEmptyPath, IndexedCbv, MissingCbvWait,
     RootSampler, MisalignedSampler, IndexedStructured, VaryingFirstLane, VaryingBufferIndex, InvalidStride,
     PixelCounter, WrongCounterRoot, QuadCounter, ImageCounter, ImageMax64, MissingAtomic64Flag, MissingAtomic64Sfi,
@@ -468,7 +468,6 @@ inline std::vector<uint8_t> NativeGraphicsShader(bool vertex, bool green, bool c
                     0x0e0a06ff,0x3e000000,link==Case::PixelPosition ? 0xc81a1402u : 0xc81a1401u,
                     mov(7,242),0xffffffff,0xffffffff,0xbf810000};
             }
-            if (sparse) ps.insert(ps.end()-1,{0xffffffff,0xffffffff});
             if (link==Case::MaskedInterpolation) {
                 // Only pixels with red > 1/4 copy interpolated Y to blue.
                 ps.insert(ps.end()-3,{0xbe8c047e,0x7c2208ff,0x3e800000,0xbf880003,
@@ -812,6 +811,8 @@ inline std::vector<uint8_t> NativeGraphicsShader(bool vertex, bool green, bool c
             0xbe8e3a0e,0xbf89fff7,link==Case::PixelWrongRestore ? 0xbefe040eu : 0xbefe040cu,
             0xbf8c3f70,0x7e0c0d12,0x0e0c0cff,0x3e000000,0x87fe187e});
     }
+    const bool dualSource=link==Case::DualSource;
+    if (sparse || dualSource) ps.insert(ps.end()-1,{0xffffffff,0xffffffff});
     auto& words = vertex ? vs : ps;
     if (!beforeExport.empty()) words.insert(words.end()-3,beforeExport.begin(),beforeExport.end());
     std::vector<uint32_t> raw((16+code)/4 + words.size() +
@@ -870,14 +871,15 @@ inline std::vector<uint8_t> NativeGraphicsShader(bool vertex, bool green, bool c
             io[0x138/4]=0x50;
             if (kill32) r[5]|=32;
         }
-        if (sparse) {
-            // Logical slots 0 and 2, densely numbered by the export patches.
-            io[0x13c/4]=0xf0f;
+        if (sparse || dualSource) {
+            // The same dense patches can feed sparse RTVs 0/2 or both
+            // blend sources for a single RTV. Source 1 is blue with A=0.
+            io[0x13c/4]=dualSource ? 0xff : 0xf0f;
             patches[0]-=2;
             patches[91]=0xf800000f;
-            patches[101]=patches[0]+(link==Case::SparseTargets ? 2 : 1);
+            patches[101]=patches[0]+(link==Case::OverlappingPatch ? 1 : 2);
             patches[192]=0xf800181f;
-            patches[193]=0x07060706; // constant green, independent of RT0
+            patches[193]=dualSource ? 0x05040505 : 0x07060706;
         }
     }
     std::memcpy(p+code/4,words.data(),words.size()*4);

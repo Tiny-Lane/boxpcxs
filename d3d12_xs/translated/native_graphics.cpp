@@ -1,4 +1,5 @@
 #include "native_graphics_bindings.h"
+#include "native_compile_cache.h"
 #include "native_amplification.h"
 #include "native_graphics_mesh.h"
 #include "native_graphics_payload.h"
@@ -8,7 +9,6 @@
 #include <algorithm>
 #include <array>
 #include <bit>
-#include <mutex>
 #include <string_view>
 
 namespace pc_compat::native_shader {
@@ -853,35 +853,14 @@ try {
     // Different streams routinely share a stage. A hash chooses a bucket,
     // but reuse requires equal stage and every byte of the guest container.
     // No caller pointer, root, PSO or device is retained by this cache.
-    struct Entry {
-        Stage stage{};
-        std::string bytes;
-        HostCode code;
-        UINT rows = UINT_MAX;
-        GraphicsSignature signature;
-    };
-    struct Bucket {
-        std::mutex mutex;
-        std::array<Entry, 4> entries;
-        UINT next = 0;
-    };
-    static std::array<Bucket, 1024> buckets;
+    static std::array<GraphicsStageBucket, 1024> buckets;
     const std::string_view bytes(static_cast<const char*>(bc.pShaderBytecode), bc.BytecodeLength);
     auto& bucket = buckets[std::hash<std::string_view>{}(bytes) % buckets.size()];
-    const auto lookupLocked = [&] {
-        for (const auto& entry : bucket.entries) {
-            if (!entry.bytes.empty() && entry.stage == stage && bytes == entry.bytes) {
-                varyingRows = entry.rows;
-                if (signature) *signature=entry.signature;
-                out = entry.code;
-                return true;
-            }
-        }
-        return false;
-    };
-    {
-        const std::lock_guard lock(bucket.mutex);
-        if (lookupLocked()) return out != nullptr;
+    if (const auto hit=bucket.Find(stage,bytes)) {
+        varyingRows=hit->rows;
+        if (signature) *signature=hit->signature;
+        out=hit->code;
+        return out!=nullptr;
     }
     // Collisions must not serialize decompression or DXC. Compile shares
     // identical sources and the second lookup prevents duplicate entries.
@@ -902,12 +881,7 @@ try {
     const bool needs66=io.dynamicSampler || !io.layout.samplers.empty() || io.directBufferRead || io.directTextureRead ||
         std::any_of(io.layout.views.begin(),io.layout.views.end(),[](const auto& v){return v.atomic64;});
     if (supported && FAILED(Compile(std::move(source), stage, needs66, code))) return false;
-    if (bytes.size() + (code ? code->size() : 0) <= 8192) {
-        Entry candidate{stage, std::string(bytes), code, rows, io};
-        const std::lock_guard lock(bucket.mutex);
-        if (lookupLocked()) return out != nullptr;
-        bucket.entries[bucket.next++ % bucket.entries.size()] = std::move(candidate);
-    }
+    bucket.Publish(stage,bytes,code,rows,io);
     varyingRows = rows;
     if (signature) *signature=io;
     out = std::move(code);

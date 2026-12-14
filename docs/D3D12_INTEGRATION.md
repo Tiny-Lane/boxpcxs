@@ -629,11 +629,18 @@ values fail at PSO creation.
 Vertex fetch
 and vertex ID feed the VS. The signature links interpolated and flat rows.
 PS exports carry the target mask and depth flag into pipeline validation.
-The bounded stage cache compares the full guest container and stage. It
-reuses successful translations and deterministic unsupported results.
+The bounded stage cache compares the full guest container and stage. Each
+bucket shares a 32 KiB bytecode budget across four entries and evicts
+the least recently used entry first. It reuses successful translations
+and deterministic unsupported results.
 Linkage, root and target checks run for each PSO. The compiled blobs
-remain live across driver retries. A vertex-only
-pass requires a depth format and zero color targets.
+remain live across driver retries. Dual-source blending consumes both
+floating-point color exports on a single compatible render target.
+A pass without a pixel shader requires a depth format. Retaining color
+attachments in that pass requires active depth or stencil testing and
+disabled color writes, blending, logic operations and alpha-to-coverage.
+The same checks apply when a color-exporting pixel shader runs without
+color attachments. Its discard, depth and UAV effects still execute.
 
 [Vertex and mesh control flow](../d3d12_xs/translated/native_graphics_flow.h)
 tracks saved EXEC scopes across forward branches. At a scalar loop header
