@@ -1,5 +1,6 @@
 #include "../scarlett_srv_backing.h"
 #include "../scarlett_gpu_written_tracker.h"
+#include "../core/queue_state/queue_state_internal.h"
 #include "../core/uma/uma_budget_trim.h"
 
 #include <memory>
@@ -469,6 +470,20 @@ struct UmaTextureLifecycleHelper {
             out.skippedZeroFineMips = true;
             return out;
         }
+        // Bracket the digest/upload below with the same stable direct sample
+        // used at creation. Only a full-range result can certify the source
+        // PFNs a later cross-VA binding will be rechecked against; a clamped
+        // result holds only a mip subset, and an aliased resolved VA does not
+        // describe the title VA mapping.
+        const auto sampledSourceMapping = (req.newBaseMip == 0u && req.newResolvedVa == req.cohEntry.titleAddr)
+            ? QueryDirectPhysicalSpanCached(req.cohEntry.titleAddr, static_cast<SIZE_T>(req.fullLayout.totalSizeBytes))
+            : mapped_identity::DirectPhysicalSpan{};
+        mapped_identity::DirectPhysicalSpan provenSourceMapping{};
+        const auto validateSampledSourceMapping = [&]() noexcept {
+            UINT64 generation = 0ull;
+            return sampledSourceMapping.Valid() && mapped_identity::TryGetStableMappingGeneration(generation) &&
+                generation == sampledSourceMapping.mappingGeneration ? sampledSourceMapping : mapped_identity::DirectPhysicalSpan{};
+        };
         auto makeUpgradedCoh = [&](bool uploaded, bool hasDigest, uint64_t dLo, uint64_t dHi) noexcept {
             UmaTextureCoherencyEntry c = req.cohEntry;
             c.allocatedBaseMip = req.newBaseMip;
@@ -479,7 +494,7 @@ struct UmaTextureLifecycleHelper {
             c.digestHi = dHi;
             c.lastCheckedFrame = req.curFrame;
             c.xcrdapiWriteEpoch = req.curXcrdapiEpoch;
-            c.lastCheckedXmemGen = req.curXmemGen;
+            c.lastCheckedXmemGen = provenSourceMapping.Valid() ? provenSourceMapping.mappingGeneration : req.curXmemGen;
             c.wantedBaseMip = req.targetBaseMip;
             c.heldBytes = req.newHeldBytes;
             return c;
@@ -523,6 +538,7 @@ struct UmaTextureLifecycleHelper {
         UINT64 droppedSupersededBytes = 0ull;
 
         if (reusedFromStore) {
+            provenSourceMapping = validateSampledSourceMapping();
             upgradedTex = newHosted->resource;
             upVramBytes = newHosted->vramBytes;
             upUploadedOk = true;
@@ -696,15 +712,27 @@ struct UmaTextureLifecycleHelper {
                 return out;
             }
             upUploadedOk = true;
+            provenSourceMapping = validateSampledSourceMapping();
             // Registration stays unconditional so kept parking works without
             // write-notification proof; cross-VA admission is gated on acquire.
+            // A full-range key admits other VAs, so it requires the proven
+            // snapshot above; without it the upgraded texture stays a
+            // sole-binding upload instead of sharing under an empty snapshot.
+            // A clamped key is VA-keyed and keeps the existing admission.
             newHosted = TextureContentStore::Instance().RegisterNewHosted(
                 &self, self.device_.Get(), upgradedTex, upVramBytes, req.newBaseMip, req.effectiveMips,
-                (hasContentDigest && !upHasZeroSubres) ? &newContentKey : nullptr,
+                (hasContentDigest && !upHasZeroSubres &&
+                 (req.newBaseMip != 0u || provenSourceMapping.Valid())) ? &newContentKey : nullptr,
                 req.curFrame, droppedSuperseded, droppedSupersededBytes);
             if (!newHosted) return out;
         }
 
+        if (reusedFromStore && req.newBaseMip == 0u && !provenSourceMapping.Valid()) {
+            // Same gate as a newly registered full texture: the acquired kept
+            // copy must not admit another VA while this binding's snapshot is
+            // empty. The sole binding below still publishes its upload.
+            TextureContentStore::Instance().UnindexHosted(newHosted);
+        }
         const UINT64 resolverEpoch = self.umaTextureResolverEpoch_.load(std::memory_order_acquire);
         const bool sidecarOk = reusedFromStore || AttachUmaSidecarHook(upgradedTex.Get(), req.lookupKey, resolverEpoch);
         std::shared_ptr<HostedUmaTexture> displacedHosted;
@@ -713,6 +741,7 @@ struct UmaTextureLifecycleHelper {
         ScarlettSrvBackingResolver::TextureEvictionFn evictFn = nullptr;
         void* evictCtx = nullptr;
         std::shared_ptr<PhysicalMemoryAccount> upBudget;
+        UINT64 upgradedBindingToken = 0ull;
         const bool publishTracking = !reusedFromStore || reusedWasKept;
         const auto key = ToUmaTextureKey(req.lookupKey);
         {
@@ -729,6 +758,12 @@ struct UmaTextureLifecycleHelper {
                 it->second.hosted = newHosted;
                 it->second.bytes = upVramBytes;
                 it->second.bindingToken = ++self.nextTextureBindingToken_;
+                upgradedBindingToken = it->second.bindingToken;
+                // Publish the snapshot in the same critical section as the
+                // resource and token it describes. A clamped result clears
+                // any wider-range snapshot from the displaced binding.
+                it->second.sampledSourceMapping = (req.newBaseMip == 0u)
+                    ? provenSourceMapping : mapped_identity::DirectPhysicalSpan{};
                 UnlinkBindingCachesLocked(self, key, req.oldResource, displacedHosted && displacedHosted->IsShared());
                 if (sidecarOk) {
                     UmaTextureShardedReadCache::Instance().Insert(req.lookupKey, upgradedTex);
@@ -787,14 +822,22 @@ struct UmaTextureLifecycleHelper {
             out.distinctAliasVa = (aliasVa != 0ull && aliasVa != req.cohEntry.titleAddr) ? aliasVa : 0ull;
             const bool stillNeedsUpgrade =
                 (req.newBaseMip > req.targetBaseMip) || !upUploadedOk || upHasZeroSubres;
+            const bool alreadyShared = TextureContentStore::Instance().IsResourceShared(upgradedTex.Get());
             if (publishTracking &&
-                (stillNeedsUpgrade || IsStreamingCandidateTexture(req.fullLayout, req.cohEntry.totalBytes))) {
-                UmaStreamingRecheckRegistry::Instance().RegisterOrUpdate(
-                    MakeStreamingRecheckEntry(&self, upgradedTex.Get(), req.cohEntry.titleAddr,
-                        req.cohEntry.totalBytes, req.lookupKey, req.targetBaseMip, req.newBaseMip,
-                        req.curXcrdapiEpoch, req.curXmemGen, req.nowMs,
-                        req.isBcCreateFmt, req.newHeldBytes, !stillNeedsUpgrade,
-                        req.curFrame, out.distinctAliasVa));
+                (stillNeedsUpgrade || alreadyShared || IsStreamingCandidateTexture(req.fullLayout, req.cohEntry.totalBytes))) {
+                auto recheckEntry = MakeStreamingRecheckEntry(&self, upgradedTex.Get(), req.cohEntry.titleAddr,
+                    req.cohEntry.totalBytes, req.lookupKey, req.targetBaseMip, req.newBaseMip,
+                    req.curXcrdapiEpoch, provenSourceMapping.Valid() ? provenSourceMapping.mappingGeneration : req.curXmemGen,
+                    req.nowMs, req.isBcCreateFmt, req.newHeldBytes, !stillNeedsUpgrade,
+                    req.curFrame, out.distinctAliasVa);
+                if (alreadyShared) {
+                    // Another VA acquired the indexed texture before the swap
+                    // above, so no later insertion will register this binding
+                    // as the primary source.
+                    recheckEntry.bindingToken = upgradedBindingToken;
+                    recheckEntry.sharedWriteWatch = true;
+                }
+                UmaStreamingRecheckRegistry::Instance().RegisterOrUpdate(recheckEntry);
             }
 
             // Retire immediately-dropped resources safely through retiredResources_ so in-flight GPU lists finish.
@@ -2253,7 +2296,7 @@ HRESULT ScarlettSrvBackingResolver::CreateUmaTextureWithOomRetry(
             }
             return S_OK;
         }
-        if (srv_backing::IsDeviceRemovedHr(hr)) pool.MarkDeviceRemoved(device_.Get());
+        if (d3d12_internal::queue_state_detail::IsDeviceRemovedHResult(hr)) pool.MarkDeviceRemoved(device_.Get());
         outCreated.Reset();
         return FAILED(hr) ? hr : E_FAIL;
     };
@@ -2263,7 +2306,7 @@ HRESULT ScarlettSrvBackingResolver::CreateUmaTextureWithOomRetry(
             device_.Get(), nativeDesc, outCreated, precomputedAllocInfo, outNeedsZeroClear,
             outPlacedBytes);
         if (placedHr == S_OK && outCreated) return S_OK;
-        if (srv_backing::IsDeviceRemovedHr(placedHr)) {
+        if (d3d12_internal::queue_state_detail::IsDeviceRemovedHResult(placedHr)) {
             outCreated.Reset();
             if (outNeedsZeroClear) *outNeedsZeroClear = false;
             if (outPlacedBytes) *outPlacedBytes = 0ull;
