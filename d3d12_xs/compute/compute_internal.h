@@ -46,7 +46,16 @@ struct NativePayload {
 ComputeBytecodeFormat InspectNativeDirectory(std::span<const uint8_t> part,
     NativePayload* single = nullptr) noexcept;
 
+// One diagnostic belongs to one creation request. Reordered blocks have
+// different word offsets from the original input, even on the same thread.
+struct NativeRejection {
+    const char* stage = "none";
+    size_t word = SIZE_MAX;
+    UINT op = 0;
+};
+
 struct NativeComputeOutput {
+    NativeRejection rejection;
     translated_shader_cache::DxilBytecode code;
     Microsoft::WRL::ComPtr<ID3D12RootSignature> root;
     std::shared_ptr<const std::vector<uint8_t>> rootBytes;

@@ -34,7 +34,9 @@ bool Emitter::Run(UINT config, UINT wave)
         if (i<=((config>>11)&3)) Put(i,"local["+to_string(i)+"]");
     }
     bool ended = false;
+    out.rejection={"schedule"};
     if (!schedule.Arrange(code)) return false;
+    out.rejection={"control-flow"};
     headers=schedule.loops;
     boundaries.resize(code.size()/4);
     // The direct forms use VCC or a scalar sentinel comparison.
@@ -99,8 +101,13 @@ bool Emitter::Run(UINT config, UINT wave)
         // Forward jumps skip complete basic blocks. The branch condition
         // is uniform across a wave, including VCCZ and VCCNZ.
         BeginBlock(start);
-        if (!Instruction(op) || !valid || !schedule.Consumed(start,pc) || body.size()>440000) return false;
+        if (!Instruction(op) || !valid || !schedule.Consumed(start,pc) || body.size()>440000) {
+            const bool reordered=schedule.Active() || !epilogue.storage.empty();
+            out.rejection={reordered ? "scheduled-instruction" : "instruction",start,op};
+            return false;
+        }
     }
+    out.rejection={"finalize"};
     if (!ended || (program.resources && !hasStore) || accessed.count()!=out.views.size() ||
         sampled!=!out.samplers.empty()) return false;
     // Each group-index range of 64 lanes has a separate vote. The
@@ -195,6 +202,7 @@ bool Emitter::Run(UINT config, UINT wave)
                       ">>5)+"+to_string(out.views[i].ordinal)+"];\n";
     }
     out.source += body+"}";
+    out.rejection={};
     return true;
 }
 
@@ -206,12 +214,15 @@ using native_shader::Bytes;
 
 bool LowerImageProgram(const native_shader::Program& program, Bytes psv, Bytes root, ImageProgram& out)
 {
+    out.rejection={"group"};
     UINT config=0, flags=0;
     if (!ReadPod(program.io,36,config) || !ReadPod(program.io,40,out.group) ||
         !ReadPod(program.payload,program.record+20,flags)) return false;
     const auto [x,y,z]=out.group;
-    if (!x || !y || !z || x>1024 || y>1024 || z>64 || x*y*z>1024 ||
-        !ReadImageBindings(program,psv,root,out)) return false;
+    if (!x || !y || !z || x>1024 || y>1024 || z>64 || x*y*z>1024) return false;
+    out.rejection={"bindings"};
+    if (!ReadImageBindings(program,psv,root,out)) return false;
+    out.rejection={"user-data"};
     rdna::Emitter emitter{program,out};
     return emitter.Run(config,(flags&32) ? 32 : 64);
 }

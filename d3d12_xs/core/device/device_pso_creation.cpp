@@ -380,7 +380,8 @@ HRESULT TryCreateNativeComputeX(
     void** out,
     pc_compat::ComputeTranslationResult& outTr,
     size_t* outRootBlobSize = nullptr,
-    const ComputeShaderInspection* inspected = nullptr)
+    const ComputeShaderInspection* inspected = nullptr,
+    compute_detail::NativeRejection* rejection = nullptr)
 {
     outTr = {};
     if (outRootBlobSize) {
@@ -412,7 +413,10 @@ HRESULT TryCreateNativeComputeX(
                 static_cast<const uint8_t*>(desc.CS.pShaderBytecode), desc.CS.BytecodeLength});
             const auto status = compute_detail::TranslateNativeCompute(
                 self->desktop.Get(), chunks, root, outTr.inspection, translated);
-            if (FAILED(status)) return status;
+            if (FAILED(status)) {
+                if (rejection) *rejection = translated.rejection;
+                return status;
+            }
             if (translated.root) hostDesc.pRootSignature = translated.root.Get();
             hostDesc.CS = {translated.code.data(), translated.code.size()};
             const auto fast = device_detail::GetOrCreateDeviceFastStateShared(self);
@@ -1354,19 +1358,23 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateComputePipelineStateX(
     void* const callerAddr = _ReturnAddress();
     pc_compat::ComputeTranslationResult tr{};
     size_t rootBlobSize = 0u;
+    compute_detail::NativeRejection rejection{};
     const HRESULT hr = TryCreateNativeComputeX(
         self, *desc, 0x1F0u, "CreateComputePipelineStateX",
-        callerAddr, iid, out, tr, &rootBlobSize);
+        callerAddr, iid, out, tr, &rootBlobSize, nullptr, &rejection);
     if (pc_compat::TraceEnabled()) {
         char hashHex[33]{};
         FormatComputeHashHex(tr.inspection.hasHashChunk, tr.inspection.shaderHash, hashHex);
+        // A null result has no COM identity. Log the destination alongside
+        // its hash so concurrent creations can be matched to the caller.
         pc_compat::Trace(
             "[pc_compat] Scarlett compute pipeline 0x1F0 pso=%p root=%p size=%zu fmt=%u disp=%u "
-            "rs=%u rsBlob=%zu hash=%s -> 0x%08lX",
+            "rs=%u rsBlob=%zu out=%p reject=%s word=%zd op=%08X hash=%s -> 0x%08lX",
             *out, desc->pRootSignature, desc->CS.BytecodeLength,
             static_cast<UINT>(tr.inspection.format),
             static_cast<UINT>(tr.inspection.disposition),
             tr.synthesizedRootSignature ? 1u : 0u, rootBlobSize,
+            out, rejection.stage, static_cast<ptrdiff_t>(rejection.word), rejection.op,
             hashHex, static_cast<DWORD>(hr));
     }
     return hr;

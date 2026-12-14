@@ -10,6 +10,7 @@ struct ImageProgram {
     // A single guest table pointer can address many more descriptors
     // than the number of SGPRs in the user-data window.
     static constexpr UINT maxViews = 128;
+    NativeRejection rejection;
     std::string source;
     std::array<UINT, 3> group{};
     UINT flags = 0;

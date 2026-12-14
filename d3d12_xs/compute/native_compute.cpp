@@ -13,20 +13,28 @@ HRESULT TranslateNativeCompute(ID3D12Device* device, const ParsedDxbcChunks& chu
 {
     namespace cache = translated_shader_cache;
     const Bytes part = chunks.dxilChunk;
+    out.rejection={"root"};
     if (root.empty()) return DXGI_ERROR_UNSUPPORTED;
+    out.rejection={"unpack"};
     native_shader::Program program{};
     const auto unpacked = native_shader::Unpack(part, native_shader::Stage::Compute, program);
     if (FAILED(unpacked)) return unpacked;
     ImageProgram image{};
-    if (!LowerImageProgram(program, chunks.psv0Chunk, root, image)) return DXGI_ERROR_UNSUPPORTED;
+    if (!LowerImageProgram(program, chunks.psv0Chunk, root, image)) {
+        out.rejection=image.rejection;
+        return DXGI_ERROR_UNSUPPORTED;
+    }
+    out.rejection={"group"};
     if (inspection.guestThreadGroupDimensions != std::array<UINT,3>{} &&
         inspection.guestThreadGroupDimensions != image.group) return DXGI_ERROR_UNSUPPORTED;
     const bool indexed = program.resources && image.directRegister==UINT_MAX;
     HostCode host;
+    out.rejection={"compile"};
     const auto hr = native_shader::Compile(std::move(image.source), native_shader::Stage::Compute, indexed, host);
     if (FAILED(hr)) return hr;
     out.code = {host, *host};
     if (indexed) {
+        out.rejection={"host-layout"};
         auto plan = std::make_shared<cache::TranslatedComputePlan>();
         plan->nativeViews = std::move(image.views);
         plan->threadGroupDimensions = image.group;
@@ -60,6 +68,7 @@ HRESULT TranslateNativeCompute(ID3D12Device* device, const ParsedDxbcChunks& chu
     }
     inspection.guestThreadGroupDimensions = image.group;
     inspection.disposition = ComputeTranslationDisposition::TranslatedNativeCompute;
+    out.rejection={};
     return S_OK;
 }
 } // namespace pc_compat::compute_detail

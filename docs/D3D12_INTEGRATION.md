@@ -262,6 +262,17 @@ Each translation owns a [register and control-flow state](../d3d12_xs/compute/na
 [buffer accesses](../d3d12_xs/compute/native_buffer.cpp),
 [texture operations](../d3d12_xs/compute/native_texture.cpp) and
 [branches](../d3d12_xs/compute/native_branch.cpp) compile independently.
+Instruction families run in guest order within a program. A branch join,
+a pending memory operation and a descriptor load can all affect the next
+instruction. Keep those facts in the emitter and test their interactions in
+`wide_table_gpu_readback`. Independent programs may compile in parallel.
+
+With tracing enabled, the [compute PSO creation record](../d3d12_xs/core/device/device_pso_creation.cpp)
+includes the caller output address, shader hash, translation rejection
+stage and HRESULT. The address is meaningful only within the same process
+and before reuse. For `instruction`, `word` indexes the guest code in DWORDs.
+For `scheduled-instruction`, it indexes the reordered code. Use `op` to
+inspect the rejected instruction. A word of -1 indicates a different stage.
 The [compute frontend](../d3d12_xs/compute/native_image.cpp) checks the
 physical FSSM layout against PSV0 and the registered root arguments in the
 [binding reader](../d3d12_xs/compute/native_image_bindings.cpp). One root
