@@ -2,6 +2,7 @@
 #include "translated_pso_internal.h"
 #include "translated_root_signature_cache.h"
 #include "../scarlett_sync_diagnostics.h"
+#include "../../common/pc_compat_config.h"
 
 #include <algorithm>
 #include <array>
@@ -470,7 +471,7 @@ WorkerAllocation ComputeWorkerAllocation(
 bool BoostingEnabled() noexcept
 {
     static const bool enabled =
-        pso_internal::ReadDefaultEnabledEnvBool(L"PC_COMPAT_D3D12_PSO_WORKER_BOOST");
+        pc_compat::ReadEnvBoolFlag(L"PC_COMPAT_D3D12_PSO_WORKER_BOOST", true);
     return enabled;
 }
 

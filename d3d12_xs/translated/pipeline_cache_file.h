@@ -13,6 +13,8 @@ namespace pc_compat::translated_shader_cache {
 // runtime and standalone precompiler. Version 5 replaces volatile per-boot
 // DXGI adapter LUIDs with a deterministic 64-bit identity derived from stable
 // PCI hardware IDs + UMD driver version so caches survive Windows reboots.
+// A non-zero DXGI adapter flag is part of that identity (filename hash and
+// reserved[4]); zero flags keep the legacy identity unchanged.
 // Legacy v4 (and earlier) LUID-keyed blobs are rejected without fallback.
 inline constexpr uint32_t kPipelineCacheMagic = 0x4c504350u; // PCPL
 inline constexpr uint32_t kPipelineCacheVersion = 5u;
@@ -40,6 +42,10 @@ struct StablePipelineAdapterIdentity {
     // Content hash of the compatibility module binary (0 when unavailable).
     // Mixed into the adapter hash so different builds use distinct cache files.
     uint64_t moduleContentHash = 0u;
+    // DXGI_ADAPTER_DESC1.Flags (DXGI_ADAPTER_FLAG_*). Zero is the legacy
+    // PCPL v5 value for a hardware adapter whose flags were not recorded;
+    // a non-zero value is stored in reserved[4] and mixed into the hash.
+    uint32_t adapterFlags = 0u;
     bool hasHardwareIds = false;
 };
 
@@ -65,6 +71,14 @@ inline uint64_t PipelineCacheChecksum(const std::byte* data, size_t size) noexce
     hash = pc_compat::hash::Fnv1a64Update(hash, &identity.revision, sizeof(identity.revision));
     hash = pc_compat::hash::Fnv1a64Update(hash, &effectiveDriverVersion, sizeof(effectiveDriverVersion));
     hash = pc_compat::hash::Fnv1a64Update(hash, &identity.moduleContentHash, sizeof(identity.moduleContentHash));
+    // A non-zero adapter flag (for example SOFTWARE or REMOTE) must not
+    // share the legacy filename of a hardware adapter with the same PCI
+    // ids. Zero is not mixed in, so existing hardware caches stay valid;
+    // headers written before this field existed carry reserved[4] == 0
+    // and are rejected for non-zero flags by ValidateStablePipelineCache.
+    if (identity.adapterFlags != 0u) {
+        hash = pc_compat::hash::Fnv1a64Update(hash, &identity.adapterFlags, sizeof(identity.adapterFlags));
+    }
     return hash;
 }
 
@@ -88,7 +102,10 @@ inline uint64_t PipelineCacheChecksum(const std::byte* data, size_t size) noexce
     header.reserved[1] = identity.deviceId;
     header.reserved[2] = identity.subSysId;
     header.reserved[3] = identity.revision;
-    header.reserved[4] = 0u;
+    // Adapter flags occupy the previously unused slot; validation compares
+    // the whole reserved array, so a legacy header (zero) is rejected for
+    // any adapter that now reports non-zero flags.
+    header.reserved[4] = identity.adapterFlags;
     return header;
 }
 

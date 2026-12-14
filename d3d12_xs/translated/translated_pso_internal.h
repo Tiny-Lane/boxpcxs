@@ -41,7 +41,6 @@ struct ActiveCompileOutcome {
 extern thread_local ActiveCompileOutcome* g_activeCompileOutcome;
 
 [[nodiscard]] uint64_t ElapsedUs(Clock::time_point start) noexcept;
-[[nodiscard]] bool ReadDefaultEnabledEnvBool(const wchar_t* name) noexcept;
 [[nodiscard]] bool IsHostRamLimited() noexcept;
 [[nodiscard]] uint32_t ConfiguredHeldFrameLimitMs() noexcept;
 [[nodiscard]] uint64_t RemainingHeldFrameRoomUs() noexcept;

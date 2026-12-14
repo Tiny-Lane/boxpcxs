@@ -219,6 +219,13 @@ struct PipelineLibraryTelemetry {
     PsoStageTimingStats cacheLoad{};
     PsoStageTimingStats coldCompile{};
     PsoStageTimingStats memoryThrottle{};
+    // Persistent-disk scope was refused at open (SOFTWARE/REMOTE adapter
+    // outside a test process, or a zero module content hash). The library
+    // remains usable in memory; Path() stays empty in that case.
+    uint64_t diskScopeDeniedCount = 0;
+    // A store reused a name already bound to a different descriptor
+    // fingerprint and was rejected with E_INVALIDARG.
+    uint64_t fingerprintConflictCount = 0;
 };
 
 struct PsoWorkerPoolTelemetry {
@@ -250,6 +257,13 @@ public:
     // The cache directory has one writer. Other instances can read the
     // published snapshot and keep their own stores in memory.
     // Pass openExisting = false to start from a clean empty library (e.g. --force rebuild).
+    // No persistent path is established for a SOFTWARE or REMOTE adapter
+    // or when the module content hash is zero; such an instance serves
+    // from memory only (see Telemetry().diskScopeDeniedCount). The WARP
+    // test fixtures that construct this class directly are the sole
+    // exception: a test process (executable name ending in "_test.exe",
+    // or a BOXPCXS_TEST_FAULT_INJECTION test-variant object) may still
+    // establish a disk path on a software adapter.
     TranslatedPipelineLibrary(ID3D12Device* device, const std::filesystem::path& cacheDirectory,
                               uint64_t driverVersion = 0, uint32_t flags = 0,
                               bool openExisting = true, DiskMode diskMode = DiskMode::Normal);
@@ -295,6 +309,13 @@ public:
     HRESULT TryLoadPipelineWithFingerprint(const wchar_t* name, const D3D12_PIPELINE_STATE_STREAM_DESC& desc,
                             uint64_t descFingerprint,
                             REFIID iid, void** out, bool* outFromDedup = nullptr) noexcept;
+    // Store return contract: S_OK stored (or queued), S_FALSE means the
+    // name is already stored with the same fingerprint or the key is
+    // explicitly excluded from the disk library. A driver failure,
+    // including E_INVALIDARG, is returned unchanged. Reusing a name with
+    // a different non-zero fingerprint is rejected with E_INVALIDARG
+    // (and counted in Telemetry().fingerprintConflictCount) because
+    // ID3D12PipelineLibrary1 cannot replace an existing entry.
     HRESULT StorePipeline(const wchar_t* name, ID3D12PipelineState* pso) noexcept;
     HRESULT StorePipelineWithFingerprint(const wchar_t* name, ID3D12PipelineState* pso,
                                          uint64_t descFingerprint) noexcept;

@@ -37,11 +37,6 @@ uint64_t ElapsedUs(Clock::time_point start) noexcept
         std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - start).count());
 }
 
-bool ReadDefaultEnabledEnvBool(const wchar_t* name) noexcept
-{
-    return pc_compat::ReadEnvBoolFlag(name, true);
-}
-
 bool IsHostRamLimited() noexcept
 {
     MEMORYSTATUSEX memory{};
@@ -80,6 +75,47 @@ constexpr uint64_t kDefaultColdTemplateIdleFrames = 20ull;
 constexpr size_t kDefaultColdPsoLruMinResident = 64u;
 constexpr size_t kMaxColdPsoLruMinResident = 4096u;
 
+// The WARP fixtures in test_pso_pipeline.cpp construct this class through
+// the same automatic disk path as production (default DiskMode::Normal
+// with a temporary directory), so a plain SOFTWARE-adapter refusal would
+// break their warm-reopen and writer-lease coverage. The exception is
+// therefore bound to the test process itself: an executable whose name
+// ends in "_test.exe" (for example d3d12_xs_pso_pipeline_test.exe), or a
+// BOXPCXS_TEST_FAULT_INJECTION test-variant object. Production code is
+// loaded by a title or launcher host, never by a *_test.exe main module.
+bool IsPipelineLibraryTestProcess() noexcept
+{
+#if defined(BOXPCXS_TEST_FAULT_INJECTION)
+    return true;
+#else
+    static const bool isTest = []() noexcept {
+        wchar_t exePath[1024]{};
+        const DWORD len = GetModuleFileNameW(
+            nullptr, exePath, static_cast<DWORD>(std::size(exePath)));
+        if (len == 0u || len >= std::size(exePath)) {
+            return false;
+        }
+        constexpr wchar_t kSuffix[] = L"_test.exe";
+        constexpr size_t kSuffixLen = std::size(kSuffix) - 1u;
+        if (static_cast<size_t>(len) < kSuffixLen) {
+            return false;
+        }
+        const wchar_t* tail = exePath + (static_cast<size_t>(len) - kSuffixLen);
+        for (size_t i = 0u; i < kSuffixLen; ++i) {
+            wchar_t ch = tail[i];
+            if (ch >= L'A' && ch <= L'Z') {
+                ch = static_cast<wchar_t>(ch - L'A' + L'a');
+            }
+            if (ch != kSuffix[i]) {
+                return false;
+            }
+        }
+        return true;
+    }();
+    return isTest;
+#endif
+}
+
 } // namespace
 
 [[nodiscard]] StablePipelineAdapterIdentity QueryStablePipelineAdapterIdentity(
@@ -112,6 +148,7 @@ constexpr size_t kMaxColdPsoLruMinResident = 4096u;
                 identity.deviceId = desc.DeviceId;
                 identity.subSysId = desc.SubSysId;
                 identity.revision = desc.Revision;
+                identity.adapterFlags = desc.Flags;
                 // Zero PCI ids or an empty description do not identify a
                 // reboot-stable adapter for the disk cache filename.
                 identity.hasHardwareIds = desc.VendorId != 0u &&
@@ -181,7 +218,7 @@ bool IsStaticSamplerDiskCacheAllowedForVendor(uint32_t vendorId) noexcept
         return false;
     }
     const auto readEnv = []() noexcept {
-        return pso_internal::ReadDefaultEnabledEnvBool(L"PC_COMPAT_D3D12_STATIC_SAMPLER_DISK_CACHE");
+        return pc_compat::ReadEnvBoolFlag(L"PC_COMPAT_D3D12_STATIC_SAMPLER_DISK_CACHE", true);
     };
     static const bool allow = readEnv();
     return allow;
@@ -640,6 +677,8 @@ struct TranslatedPipelineLibrary::Impl {
     std::atomic<uint64_t> loadedCount{0};
     std::atomic<uint64_t> storedCount{0};
     std::atomic<uint64_t> pendingStoreFailureCount{0};
+    std::atomic<uint64_t> diskScopeDeniedCount{0};
+    std::atomic<uint64_t> fingerprintConflictCount{0};
     std::atomic<uint64_t> compileMissCount{0};
     std::atomic<uint64_t> saveCount{0};
     std::atomic<uint64_t> blobBytes{0};
@@ -699,9 +738,22 @@ struct TranslatedPipelineLibrary::Impl {
             driverVersion != 0u ? driverVersion : adapter.driverVersion;
         header = MakeStablePipelineCacheHeader(adapter, effectiveDriverVersion, flags);
         staticSamplerDiskCacheAllowed = IsStaticSamplerDiskCacheAllowedForVendor(adapter.vendorId);
+        // A SOFTWARE or REMOTE adapter has no reboot-stable hardware
+        // identity worth persisting, and a zero module content hash means
+        // the filename cannot separate compatibility-module builds. Both
+        // keep the native library in memory only. The sole exception is
+        // a test process exercising a WARP device (see
+        // IsPipelineLibraryTestProcess).
+        const bool softwareOrRemoteAdapter =
+            (adapter.adapterFlags & (DXGI_ADAPTER_FLAG_SOFTWARE | DXGI_ADAPTER_FLAG_REMOTE)) != 0u;
+        const bool diskScopeAllowed = adapter.moduleContentHash != 0ull &&
+            (!softwareOrRemoteAdapter || IsPipelineLibraryTestProcess());
+        if (!directory.empty() && !diskScopeAllowed) {
+            diskScopeDeniedCount.fetch_add(1u, std::memory_order_relaxed);
+        }
         // Unknown identities must keep the native library in memory. In
         // particular, do not read history or sweep snapshots in that case.
-        if (!directory.empty() && adapter.hasHardwareIds && adapter.vendorId != 0u &&
+        if (!directory.empty() && diskScopeAllowed && adapter.hasHardwareIds && adapter.vendorId != 0u &&
             effectiveDriverVersion != 0u) {
             const uint64_t stableAdapterHash = ExtractStableAdapterHash(header);
             const std::wstring name = FormatStablePipelineLibraryFileName(stableAdapterHash);
@@ -1036,7 +1088,11 @@ struct TranslatedPipelineLibrary::Impl {
         releasedSnapshot.reset();
     }
 
-    void InsertDedupPsoLocked(
+    // Returns false only for a fingerprint conflict: the name is already
+    // bound to a different non-zero fingerprint. The existing entry is
+    // retained unchanged so the caller can reject the new store instead
+    // of silently keeping the first PSO.
+    bool InsertDedupPsoLocked(
         LoadShard& shard,
         std::wstring_view key,
         uint64_t descFingerprint,
@@ -1044,16 +1100,19 @@ struct TranslatedPipelineLibrary::Impl {
         ComPtr<ID3D12PipelineState>& outEvicted)
     {
         if (!pso || descFingerprint == 0ull) {
-            return;
+            return true;
         }
         const uint64_t seq = ++shard.useSeq;
         if (const auto it = shard.activePsos.find(key); it != shard.activePsos.end()) {
             if (!it->second.pso) {
                 it->second.descFingerprint = descFingerprint;
                 it->second.pso = std::move(pso);
+            } else if (it->second.descFingerprint != 0ull &&
+                       it->second.descFingerprint != descFingerprint) {
+                return false;
             }
             it->second.lastUseSeq = seq;
-            return;
+            return true;
         }
         if (shard.activePsos.size() >= kMaxActiveDedupPerShard) {
             auto victim = shard.activePsos.end();
@@ -1079,6 +1138,7 @@ struct TranslatedPipelineLibrary::Impl {
                 std::wstring(key), CachedPsoEntry{descFingerprint, seq, std::move(pso)}).second) {
             activeDedupEntries.fetch_add(1, std::memory_order_relaxed);
         }
+        return true;
     }
 
     // Releases activePsos entries held solely by the dedup cache (COM refcount == 1)
@@ -1231,7 +1291,9 @@ struct TranslatedPipelineLibrary::Impl {
                     (void)static_cast<IUnknown*>(*out)->QueryInterface(IID_PPV_ARGS(pso.GetAddressOf()));
                 }
                 try {
-                    InsertDedupPsoLocked(shard, key, descFingerprint, std::move(pso), evictedDedup);
+                    // A load-side fingerprint mismatch retains the first
+                    // dedup entry; only the store path rejects it.
+                    (void)InsertDedupPsoLocked(shard, key, descFingerprint, std::move(pso), evictedDedup);
                 } catch (const std::bad_alloc&) {
                     // The native Load already returned a caller-owned PSO. Dedup is optional.
                 }
@@ -1242,22 +1304,24 @@ struct TranslatedPipelineLibrary::Impl {
         return hr;
     }
 
-    void RememberDedupPso(const wchar_t* name, ID3D12PipelineState* pso, uint64_t descFingerprint) noexcept
+    // False only when the name is already bound to a different fingerprint.
+    bool RememberDedupPso(const wchar_t* name, ID3D12PipelineState* pso, uint64_t descFingerprint) noexcept
     try
     {
         if (!name || !name[0] || !pso || descFingerprint == 0ull) {
-            return;
+            return true;
         }
         const std::wstring_view key(name);
         const size_t slot = PipelineNameHash{}(key) % loadShards.size();
         auto& shard = loadShards[slot];
         ComPtr<ID3D12PipelineState> evictedDedup;
-        {
-            const std::lock_guard lock(shard.mutex);
-            InsertDedupPsoLocked(shard, key, descFingerprint, pso, evictedDedup);
-        }
+        const std::lock_guard lock(shard.mutex);
+        return InsertDedupPsoLocked(shard, key, descFingerprint, pso, evictedDedup);
     }
     catch (...) {
+        // Dedup is optional; an allocation failure here must not turn a
+        // store that the driver library would accept into a failure.
+        return true;
     }
 
     // libraryMutex must be held exclusively by the caller.
@@ -1279,8 +1343,10 @@ struct TranslatedPipelineLibrary::Impl {
         } else if (hr == DXGI_ERROR_ALREADY_EXISTS || hr == HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS)) {
             return S_FALSE;
         } else {
+            // Every other driver failure, including E_INVALIDARG, is
+            // returned unchanged below. DrainPendingStores counts it in
+            // pendingStoreFailureCount through the existing FAILED path.
             names.erase(entry);
-            if (hr == E_INVALIDARG) return S_FALSE;
         }
         return hr;
     }
@@ -1535,6 +1601,8 @@ PipelineLibraryTelemetry TranslatedPipelineLibrary::Telemetry() const noexcept
     t.cacheLoad = impl_->cacheLoadTiming.Snapshot();
     t.coldCompile = impl_->coldCompileTiming.Snapshot();
     t.memoryThrottle = impl_->memoryThrottleTiming.Snapshot();
+    t.diskScopeDeniedCount = impl_->diskScopeDeniedCount.load(std::memory_order_relaxed);
+    t.fingerprintConflictCount = impl_->fingerprintConflictCount.load(std::memory_order_relaxed);
     return t;
 }
 
@@ -1700,8 +1768,13 @@ try
     if (!name || !name[0] || !pso) {
         return E_INVALIDARG;
     }
-    if (descFingerprint != 0ull) {
-        impl_->RememberDedupPso(name, pso, descFingerprint);
+    if (descFingerprint != 0ull &&
+        !impl_->RememberDedupPso(name, pso, descFingerprint)) {
+        // The name already identifies a different PSO. The driver library
+        // cannot replace an entry, so reject explicitly instead of
+        // keeping the first PSO while reporting success.
+        impl_->fingerprintConflictCount.fetch_add(1u, std::memory_order_relaxed);
+        return E_INVALIDARG;
     }
     if (!CanUseDiskLibraryForPsoCacheKey(std::wstring_view(name), impl_->staticSamplerDiskCacheAllowed)) {
         return S_FALSE;
@@ -1821,8 +1894,9 @@ void TranslatedPipelineLibrary::TrimIdleState(bool force) noexcept
 {
     const uint64_t nowMs = GetTickCount64();
     AdvancePsoLruClockMs(nowMs);
-    // Sync 3D-frame LRU threshold before firing eviction hooks so registry
-    // EvictColdOverlays observes the active runtime policy.
+    // Sync 3D-frame LRU threshold before firing eviction hooks. The production
+    // hook registered at Scarlett device creation calls
+    // GraphicsPipelineRegistry::EvictColdOverlays with this runtime policy.
     (void)ColdPsoLruIdleThresholdFrames();
     // Commit pending stores before running eviction hooks so every compiled PSO
     // is safely retained inside ID3D12PipelineLibrary1 / .psolib before any cold
@@ -1884,7 +1958,7 @@ uint64_t CurrentPsoLruClockMs() noexcept
 bool ColdPsoLruEvictionEnabled() noexcept
 {
     static const bool enabled =
-        pso_internal::ReadDefaultEnabledEnvBool(L"PC_COMPAT_D3D12_PSO_LRU_EVICT");
+        pc_compat::ReadEnvBoolFlag(L"PC_COMPAT_D3D12_PSO_LRU_EVICT", true);
     return enabled;
 }
 

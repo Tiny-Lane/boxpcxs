@@ -29,7 +29,10 @@ uint64_t QuerySelfModuleContentHash() noexcept
             !module) {
             return 0ull;
         }
-        wchar_t pathBuf[MAX_PATH]{};
+        // Wider than MAX_PATH so a module under a long build or install
+        // directory is not truncated to a zero hash; a path that still
+        // does not fit, or cannot be opened, remains an explicit zero.
+        wchar_t pathBuf[4096]{};
         const DWORD len = GetModuleFileNameW(module, pathBuf, static_cast<DWORD>(std::size(pathBuf)));
         if (len == 0u || len >= std::size(pathBuf)) {
             return 0ull;
