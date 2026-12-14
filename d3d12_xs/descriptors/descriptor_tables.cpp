@@ -7,6 +7,7 @@
 #include "../scarlett_srv_backing.h"
 #include "../srv_backing/srv_backing_layout.h"
 #include "../srv_backing/srv_backing_xcrdapi_notify.h"
+#include "../../common/phase_profile_clock.h"
 #include "../../common/telemetry_file.h"
 #include <algorithm>
 #include <array>
@@ -240,17 +241,6 @@ inline LONGLONG QpcTicksForTenthMs(LONGLONG tenthsMs) noexcept
         return freq.QuadPart;
     }();
     return (kFreq > 0LL) ? ((kFreq * tenthsMs) / 10000LL) : (tenthsMs * 1000LL);
-}
-
-inline bool IsUdPhaseProfileEnabled() noexcept
-{
-    static const bool s_enabled = []() noexcept -> bool {
-        char buf[16]{};
-        const DWORD len = ::GetEnvironmentVariableA(
-            "PC_COMPAT_D3D12_PHASE_PROFILE", buf, static_cast<DWORD>(sizeof(buf)));
-        return len > 0u && buf[0] != '0';
-    }();
-    return s_enabled;
 }
 
 struct UdPopProfCounters {
@@ -1213,7 +1203,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
     if (outHeapIndex) *outHeapIndex = 0u;
     if (outHeapType) *outHeapType = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
     if (outLease) outLease->Reset();
-    const bool udProfEnabled = IsUdPhaseProfileEnabled();
+    const bool udProfEnabled = PhaseProfileEnabled();
     const UINT64 udTotalStart = udProfEnabled ? static_cast<UINT64>(QpcNow()) : 0ull;
     UINT64 udPopTotalTicks = 0ull;
     struct UdSetupProfGuard {
@@ -1379,6 +1369,76 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
         if (outHeapIndex) *outHeapIndex = base;
         if (outHeapType) *outHeapType = matchedHeap->type_;
         if (outResolvedCount) *outResolvedCount = count;
+    };
+
+    // A typed buffer SRV in the primary bank also needs its RAW twin in the
+    // twin bank at visibleSlot+rawViewsBase when the heap layout provides
+    // one. The authoritative source is the mirror record for mirrored
+    // slots and the title NativeView otherwise; other kinds keep the twin
+    // published by their own materialization path.
+    const auto publishRawTwinSrvForVisibleSlot = [&](UINT visibleSlot, UINT srcSlot) noexcept {
+        if (!matchedHeap->HasRawTwins()) return;
+        const UINT rawBase = matchedHeap->RawViewsBase();
+        if (rawBase == 0u) return;
+        const UINT effectiveLimit = matchedHeap->TranslatedViewHeapLimit() != 0u
+            ? matchedHeap->TranslatedViewHeapLimit() : (rawBase - 1u);
+        if (visibleSlot >= effectiveLimit) return;
+        if (!matchedHeap->HasRawTwinSlot(visibleSlot)) return;
+        const D3D12_CPU_DESCRIPTOR_HANDLE dstRaw = matchedHeap->RawTwinVisibleCpuAt(visibleSlot);
+        if (dstRaw.ptr == 0u) return;
+        D3D12_SHADER_RESOURCE_VIEW_DESC desc{};
+        ComPtr<ID3D12Resource> resource;
+        bool found = false;
+        bool triedMirrorToken = false;
+        if (matchedHeap->mirrorXboxCpu_ &&
+            matchedHeap->cpuRanges_[0].increment >= sizeof(CpuMirrorToken)) {
+            CpuMirrorToken token{};
+            if (ReadCpuMirrorSlotToken(*matchedHeap, srcSlot, token) &&
+                token.magic == kCpuMirrorTokenMagic) {
+                triedMirrorToken = true;
+                auto resolved = token;
+                if (!IsPendingRawToken(token) ||
+                    ResolvePendingRawTokenForExternal(token, resolved)) {
+                    if (InspectCpuMirrorBufferSrvEx(resolved, desc, resource) ==
+                            BufferSrvInspectStatus::ResolvedBuffer &&
+                        resource && desc.ViewDimension == D3D12_SRV_DIMENSION_BUFFER) {
+                        found = true;
+                    }
+                }
+            }
+        }
+        if (!found && !triedMirrorToken && matchedHeap->viewStripes_) {
+            auto& stripe = matchedHeap->ViewStripe(srcSlot);
+            std::lock_guard stripeLock(stripe.mutex);
+            const auto it = stripe.views.find(srcSlot);
+            if (it != stripe.views.end() && it->second && !it->second->unordered &&
+                !it->second->cbvSnapshot && it->second->resource &&
+                it->second->srv.ViewDimension == D3D12_SRV_DIMENSION_BUFFER) {
+                desc = it->second->srv;
+                resource = it->second->resource;
+                found = true;
+            }
+        }
+        if (!found) return;
+        D3D12_SHADER_RESOURCE_VIEW_DESC rawDesc{};
+        UINT64 startBytes = 0ull, spanBytes = 0ull;
+        bool needsShadow = false;
+        if (!TryBuildRawTwinBufferSrvDesc(desc, rawDesc, startBytes, spanBytes, needsShadow)) {
+            CopyNullRawTwinToHandle(*matchedHeap, dstRaw);
+            return;
+        }
+        if (needsShadow) return;
+        if (desc.Format != DXGI_FORMAT_UNKNOWN && desc.Buffer.StructureByteStride == 0u &&
+            (desc.Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW) == 0u) {
+            const auto resDesc = resource->GetDesc();
+            if (resDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && startBytes < resDesc.Width) {
+                const UINT64 remaining = (resDesc.Width - startBytes) / 4ull;
+                if (remaining > rawDesc.Buffer.NumElements && remaining <= UINT64{UINT_MAX}) {
+                    rawDesc.Buffer.NumElements = static_cast<UINT>(remaining);
+                }
+            }
+        }
+        device_->CreateShaderResourceView(resource.Get(), &rawDesc, dstRaw);
     };
 
     // Host-restaged CBVs in a direct table must stay pinned through every submitted execution.
@@ -1783,6 +1843,14 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                 clampedCount, effectiveCount, outResolvedCount ? requiredSpan : clampedCount)) {
             return recordResolveFailure("lease_partial", E_OUTOFMEMORY);
         }
+        if (!lease->rawTwinPublished_) {
+            lease->rawTwinPublished_ = true;
+            const UINT dynBase = lease->BaseIndex();
+            for (UINT rel = 0u; rel < effectiveCount; ++rel) {
+                if (IsRelativeSlotHalfView(halfViewRelSlots, rel)) continue;
+                publishRawTwinSrvForVisibleSlot(dynBase + rel, index + rel);
+            }
+        }
         publishTable(lease->BaseIndex(), effectiveCount);
         *outLease = std::move(lease);
         cpuMirrorStats_.resolveDynLease.fetch_add(1ull, std::memory_order_relaxed);
@@ -2112,9 +2180,8 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
         std::array<uint32_t, 256u> chunkStrides;
         std::array<uint64_t, 256u> chunkViewAddrs;
         uint32_t* mapped = matchedHeap->liveStrideMapped_.load(std::memory_order_acquire);
-        uint64_t* const mappedVa = matchedHeap->liveViewAddressMapped_.load(std::memory_order_acquire);
-        const ScarlettResourceAddressRegistry* const vaReg =
-            mappedVa ? resourceRegistry_.get() : nullptr;
+        uint64_t* mappedVa = matchedHeap->liveViewAddressMapped_.load(std::memory_order_acquire);
+        const ScarlettResourceAddressRegistry* const vaReg = resourceRegistry_.get();
         const ScarlettResourceAddressRegistry* const ovLazyReg =
             vaReg ? vaReg : resourceRegistry_.get();
         OverflowDescriptorCache* ovCache = EnsureOverflowDescriptorCache();
@@ -2139,6 +2206,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                     curTokens = chunkTokens.data();
                 }
                 bool chunkHasNonZeroStride = false;
+                bool chunkHasViewAddress = false;
                 // Hold stripe locks across a batched CopyDescriptorsSimple run; flush before blocking.
                 std::array<std::unique_lock<std::recursive_mutex>, 16u> stagingLocks;
                 size_t stagingLockCount = 0u;
@@ -2315,7 +2383,8 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                 const UINT s = matchedHeap->GetSlotEncodedStride(srcSlot);
                                 const auto found = stripe.views.find(srcSlot);
                                 if (found != stripe.views.end() && found->second != nullptr) {
-                                    if (mappedVa) chunkViewAddrs[i] = ComputeNativeViewTitleVa(*found->second, vaReg);
+                                    chunkViewAddrs[i] = ComputeNativeViewTitleVa(*found->second, vaReg);
+                                    chunkHasViewAddress = true;
                                     lease->views_.push_back(found->second);
                                     lease->TrackUmaBacking(found->second->umaBacking);
                                     if (planCapture && found->second->umaBacking.begin != 0ull) {
@@ -2688,7 +2757,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                     if (isPendingRaw) {
                                         notePendingPublication(curTokens[i], relIdx, hitResRaw, hitPendingRecordId,
                                             hitPendingKindAndGen, hitPendingVaShard, hitPendingVaEpoch,
-                                            hitStride, mappedVa ? hitTitleVa : 0ull);
+                                            hitStride, hitTitleVa);
                                     }
                                     if (isUavKind(hitResolvedKind)) {
                                         lease->NotePublishedUav(relIdx, hitResRaw, hitCounterRaw, hitUavDesc, hitStride);
@@ -2715,7 +2784,8 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                     }
                                     chunkStrides[i] = hitStride;
                                     if (hitStride != 0u) chunkHasNonZeroStride = true;
-                                    if (mappedVa) chunkViewAddrs[i] = hitTitleVa;
+                                    chunkViewAddrs[i] = hitTitleVa;
+                                    chunkHasViewAddress = true;
                                     if (hitResolvedKind == kCpuMirrorKindSrv) ++chunkSrvHits;
                                     else if (hitResolvedKind == kCpuMirrorKindUav) ++chunkUavHits;
                                     else ++chunkLazyHits;
@@ -2801,7 +2871,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                 retainedRes, retainedCounter, encodedStride, &shadowEntry,
                                 (!uavToken && tokenKind != kCpuMirrorKindCbv) ? &publishedSrvDesc : nullptr,
                                 isHalfSlot, rawTwinHeap, dstRawVis, dstRawStagingScr,
-                                &extraRawShadowRes, &cbvSnapshot, mappedVa ? &chunkViewAddrs[i] : nullptr,
+                                &extraRawShadowRes, &cbvSnapshot, &chunkViewAddrs[i],
                                 &rawTwinShadowEntry, &ovMatMeta,
                                 uavToken ? &publishedUavDesc : nullptr, &publishedProjection,
                                 /*deferBufferUavMark=*/true);
@@ -2811,6 +2881,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                 (tokenKind == kCpuMirrorKindCbv ? popProf.syncCbvTicks : popProf.syncMatTicks) += dt;
                             }
                             if (matOk) {
+                                if (tokenKind != kCpuMirrorKindCbv) chunkHasViewAddress = true;
                                 lease->TrackUmaBacking(ovMatMeta.umaBacking);
                                 if (planCapture && ovMatMeta.umaBacking.begin != 0ull) {
                                     planCapture->captureValid = false;
@@ -2948,7 +3019,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                                     dstE.texEvictEpoch = snapTexEvictEpoch;
                                                     dstE.topEpoch = snapTopEpoch;
                                                     dstE.lazyAliasEpoch = snapLazyAliasEpoch;
-                                                    dstE.titleVa = mappedVa ? chunkViewAddrs[i] : 0ull;
+                                                    dstE.titleVa = chunkViewAddrs[i];
                                                     dstE.uavMarkBegin = ovMatMeta.uavMarkBegin;
                                                     dstE.uavMarkEnd = ovMatMeta.uavMarkEnd;
                                                     dstE.encodedStride = encodedStride;
@@ -2958,7 +3029,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                                     if (ovMatMeta.isLazyAliasCandidate) fl |= OverflowDescriptorCache::kFlagIsLazyAliasCand;
                                                     if (needRawTwin) fl |= OverflowDescriptorCache::kFlagHasRawTwin;
                                                     if (ovMatMeta.hasUavWrittenRange) fl |= OverflowDescriptorCache::kFlagHasUavWrittenRange;
-                                                    if (mappedVa) fl |= OverflowDescriptorCache::kFlagHasTitleVa;
+                                                    fl |= OverflowDescriptorCache::kFlagHasTitleVa;
                                                     dstE.flags = static_cast<uint8_t>(fl);
                                                     dstE.resolvedKind = ovMatMeta.resolvedKind ? ovMatMeta.resolvedKind : tokenKind;
                                                     dstE.retainedRes = retainedRes;
@@ -3061,7 +3132,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                     notePendingPublication(curTokens[i], relIdx, retainedPtr,
                                         ovMatMeta.pendingPublicationRecordId, ovMatMeta.pendingPublicationKindAndGen,
                                         ovMatMeta.pendingVaShard, ovMatMeta.pendingVaEpoch,
-                                        encodedStride, mappedVa ? chunkViewAddrs[i] : 0ull);
+                                        encodedStride, chunkViewAddrs[i]);
                                 }
                                 if (uavToken) {
                                     lease->NotePublishedUav(relIdx, retainedPtr, counterPtr, publishedUavDesc, encodedStride);
@@ -3204,7 +3275,8 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                         }
                         if (!snapshotReady) return recordResolveFailure("lease_pending_native", E_PENDING, leaseCount);
                         if (slotNativeView) {
-                            if (mappedVa) chunkViewAddrs[i] = ComputeNativeViewTitleVa(*slotNativeView, vaReg);
+                            chunkViewAddrs[i] = ComputeNativeViewTitleVa(*slotNativeView, vaReg);
+                            if (!slotNativeView->cbvSnapshot) chunkHasViewAddress = true;
                             auto publishedUavDesc = slotNativeView->uav;
                             auto publishedSrvDesc = slotNativeView->srv;
                             if (isHalfSlot) {
@@ -3261,6 +3333,13 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                         const UINT dstSlot = dynBase + chunkBase + i;
                         if (dstSlot < Heap::kLiveStrideTableDwords) mapped[dstSlot] = chunkStrides[i];
                     }
+                }
+                // chunkViewAddrs are already computed above; create the VA buffer
+                // here so the plan capture and lease writes below reuse them. If
+                // creation fails, mappedVa stays null and neither is marked published.
+                if (!mappedVa && chunkHasViewAddress) {
+                    matchedHeap->AcquireLiveViewAddressBuffer(device_.Get(), resourceRegistry_.get());
+                    mappedVa = matchedHeap->liveViewAddressMapped_.load(std::memory_order_acquire);
                 }
                 if (planCapture && planCapture->captureValid && chunkBase == 0u &&
                     chunkLen <= DescriptorBindingPlanCache::kMaxPlanSlots) {
@@ -4145,8 +4224,19 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                             nativeSpan != range.spanBytes) return false;
                     }
                     if (candidate.viewAddresses_) {
-                        const uint64_t titleVa = record->projection.token ? record->projection.titleVa :
+                        uint64_t titleVa = record->projection.token ? record->projection.titleVa :
                             record->cachedTitleVa.load(std::memory_order_acquire);
+                        if (!record->projection.token && titleVa == 0ull) {
+                            // cachedTitleVa 0 means uncached, not verified zero:
+                            // registryless publication computes the address without
+                            // storing it. Recompute that same value; record
+                            // liveness above and the VA shard guard already
+                            // reject own-record eviction and VA mutation.
+                            const bool unordered = record->kind == kCpuMirrorKindUav;
+                            titleVa = ComputeResourceViewTitleVa(record->resource.Get(), unordered,
+                                unordered || record->useDefaultDesc ? nullptr : &record->srv,
+                                unordered && !record->useDefaultDesc ? &record->uav : nullptr, registry);
+                        }
                         if ((titleVa == UINT64_MAX ? 0ull : titleVa) != published.titleVa) return false;
                     }
                     if (record->kind == kCpuMirrorKindUav) {
@@ -5118,14 +5208,19 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
             const UINT dynBase = halfLease->BaseIndex();
             bool anyNonZeroStride = false;
             std::vector<uint32_t> leaseStrides;
-            uint64_t* const halfMappedVa = matchedHeap->liveViewAddressMapped_.load(std::memory_order_acquire);
-            const ScarlettResourceAddressRegistry* const halfVaReg =
-                halfMappedVa ? resourceRegistry_.get() : nullptr;
+            uint64_t* halfMappedVa = matchedHeap->liveViewAddressMapped_.load(std::memory_order_acquire);
+            const ScarlettResourceAddressRegistry* const halfVaReg = resourceRegistry_.get();
             try {
                 leaseStrides.resize(clampedCount, 0u);
                 std::vector<std::shared_ptr<const NativeView>> slotViews(clampedCount);
                 if (!snapshotNativeLease(*halfLease.Get(), leaseStrides, slotViews)) {
                     return recordResolveFailure("half_view_pending_native", E_PENDING, clampedCount);
+                }
+                if (!halfMappedVa &&
+                    std::any_of(slotViews.begin(), slotViews.end(),
+                        [](const std::shared_ptr<const NativeView>& view) { return view != nullptr; })) {
+                    matchedHeap->AcquireLiveViewAddressBuffer(device_.Get(), resourceRegistry_.get());
+                    halfMappedVa = matchedHeap->liveViewAddressMapped_.load(std::memory_order_acquire);
                 }
                 // A half view can allocate a raw twin shadow. Its retained
                 // source view is now immutable, so no source stripe is needed.
@@ -5436,9 +5531,11 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
     }
     const UINT dynBase = lease->BaseIndex();
     std::vector<uint32_t> leaseStrides;
+    std::vector<std::shared_ptr<const NativeView>> slotViews;
     try {
         leaseStrides.resize(leaseCount);
-        if (!snapshotNativeLease(*lease.Get(), leaseStrides, {})) {
+        slotViews.resize(leaseCount);
+        if (!snapshotNativeLease(*lease.Get(), leaseStrides, slotViews)) {
             return recordResolveFailure("overflow_pending_native", E_PENDING, leaseCount);
         }
     } catch (const std::bad_alloc&) {
@@ -5454,14 +5551,30 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
         mapped = matchedHeap->liveStrideMapped_.load(std::memory_order_acquire);
         if (!mapped) return recordResolveFailure("overflow_stride_buffer_oom", E_OUTOFMEMORY);
     }
+    uint64_t* mappedVa = matchedHeap->liveViewAddressMapped_.load(std::memory_order_acquire);
+    if (!mappedVa &&
+        std::any_of(slotViews.begin(), slotViews.end(),
+            [](const std::shared_ptr<const NativeView>& view) { return view != nullptr; })) {
+        matchedHeap->AcquireLiveViewAddressBuffer(device_.Get(), resourceRegistry_.get());
+        mappedVa = matchedHeap->liveViewAddressMapped_.load(std::memory_order_acquire);
+    }
+    if (mappedVa) {
+        const ScarlettResourceAddressRegistry* const snapshotVaReg = resourceRegistry_.get();
+        for (UINT i = 0u; i < leaseCount; ++i) {
+            const UINT dstSlot = dynBase + i;
+            if (dstSlot < Heap::kLiveViewAddressEntries) {
+                mappedVa[dstSlot] = slotViews[i] ? ComputeNativeViewTitleVa(*slotViews[i], snapshotVaReg) : 0ull;
+            }
+        }
+    }
     if (mapped) {
         for (UINT i = 0u; i < leaseCount; ++i) {
             const UINT dstSlot = dynBase + i;
             if (dstSlot < Heap::kLiveStrideTableDwords) mapped[dstSlot] = leaseStrides[i];
         }
         lease->hasNonZeroStride_ = hasStride;
-        attachLeaseAuxBuffers(*lease.Get(), mapped, strideRes, nullptr);
     }
+    attachLeaseAuxBuffers(*lease.Get(), mapped, strideRes, mappedVa);
     const HRESULT pubHr = publishLease(lease);
     if (SUCCEEDED(pubHr) && nonMirrorFastReuseAllowed && leaseCount == clampedCount && *outLease &&
         matchedHeap->SnapshotTableMutationStamp(index, clampedCount) == nonMirrorMutBefore &&

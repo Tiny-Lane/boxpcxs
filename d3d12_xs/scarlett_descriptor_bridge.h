@@ -5,6 +5,7 @@
 
 #include "../common/inline_flat_map.h"
 #include "../common/pc_compat_hash.h"
+#include "../common/phase_profile_clock.h"
 #include "../common/srw_lock.h"
 #include "descriptors/descriptor_seh.h"
 #include "descriptors/stride_layout.h"
@@ -280,6 +281,11 @@ class ScarlettDescriptorBridge {
 
         ComPtr<ID3D12Resource> resource;
         DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+        // Logical (title) view/resource format before desktop surrogate
+        // reconciliation, e.g. R9G9B9E5_SHAREDEXP when format is its FP16 or
+        // R11G11B10_FLOAT surrogate. Falls back to format when no distinct
+        // logical format was recorded at the fill point.
+        DXGI_FORMAT logicalFormat = DXGI_FORMAT_UNKNOWN;
         UINT mip = 0;
         UINT plane = 0;
         D3D12_DSV_FLAGS depthFlags = D3D12_DSV_FLAG_NONE;
@@ -1481,6 +1487,7 @@ public:
         bool hasDeferredPlaceholder_ = false;
         bool hasLazySlot_ = false;
         bool hasPublishedUavBindings_ = false;
+        bool rawTwinPublished_ = false;
         bool frameRetentionEligible_ = false; // Initialized before active sharing publication.
         std::atomic<uint64_t> retainedFrame_{0ull};
     };
@@ -1532,8 +1539,10 @@ public:
         bool HasRawTwins() const noexcept { return rawViewsBase_ != 0u && visible_ != nullptr; }
         bool HasRawTwinSlot(UINT visibleSlot) const noexcept
         {
+            const UINT effectiveLimit = translatedViewHeapLimit_ != 0u
+                ? translatedViewHeapLimit_ : (rawViewsBase_ != 0u ? rawViewsBase_ - 1u : 0u);
             return rawViewsBase_ != 0u && visible_ != nullptr &&
-                visibleSlot < rawViewsBase_ &&
+                visibleSlot < effectiveLimit &&
                 UINT64{visibleSlot} + UINT64{rawViewsBase_} < UINT64{VisibleCount()};
         }
         D3D12_CPU_DESCRIPTOR_HANDLE RawTwinStagingCpuAt(UINT index) const noexcept
@@ -2338,7 +2347,8 @@ public:
         mutable std::mutex liveStrideMutex_;
         mutable ComPtr<ID3D12Resource> liveStrideBuffer_;
         mutable std::atomic<uint32_t*> liveStrideMapped_{nullptr};
-        static constexpr uint32_t kLiveViewAddressEntries = 1u << 21u;
+        static constexpr uint32_t kLiveViewAddressEntries = stride_layout::viewAddressEntries;
+        static constexpr uint32_t kLiveViewAddressDirectCountEntry = stride_layout::viewAddressDirectCountEntry;
         mutable std::mutex liveViewAddressMutex_;
         mutable ComPtr<ID3D12Resource> liveViewAddressBuffer_;
         mutable std::atomic<uint64_t*> liveViewAddressMapped_{nullptr};
@@ -3057,6 +3067,11 @@ public:
         ID3D12DescriptorHeap* stagingHeap = nullptr;
         D3D12_CPU_DESCRIPTOR_HANDLE nativeHandle{};
         DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+        // New exit alongside format: the logical format recorded in
+        // ClearMetadata::logicalFormat. Existing consumers may ignore it;
+        // consumers that must decide surrogate-range handling (for example a
+        // logical R9G9B9E5 clear) read this field instead of format.
+        DXGI_FORMAT logicalFormat = DXGI_FORMAT_UNKNOWN;
         UINT mipSlice = 0u;
         UINT planeSlice = 0u;
         D3D12_DSV_FLAGS dsvFlags = D3D12_DSV_FLAG_NONE;
@@ -3751,7 +3766,7 @@ private:
         std::atomic<UINT64> profUdSyncDirCalls{0ull};
         std::atomic<UINT64> profUdSyncCbvCalls{0ull};
         std::atomic<UINT64> profUdSyncMatCalls{0ull};
-        // Zero-overhead-when-off X-ray breakdown (only sampled when PC_COMPAT_D3D12_PHASE_PROFILE=1).
+        // Zero-overhead-when-off X-ray breakdown (only sampled when the phase profile is enabled).
         std::atomic<UINT64> xrayPopHitLockTicks{0ull};
         std::atomic<UINT64> xrayPopHitPostTicks{0ull};
         std::atomic<UINT64> xrayPopHitPostMarkTicks{0ull};
@@ -3841,13 +3856,7 @@ private:
 
     static bool PhaseProfileRuntimeEnabled() noexcept
     {
-        static const bool s_enabled = []() noexcept -> bool {
-            char buf[16]{};
-            const DWORD len = ::GetEnvironmentVariableA(
-                "PC_COMPAT_D3D12_PHASE_PROFILE", buf, static_cast<DWORD>(sizeof(buf)));
-            return len > 0u && buf[0] != '0';
-        }();
-        return s_enabled;
+        return PhaseProfileEnabled();
     }
 
     struct MirrorViewRecord {

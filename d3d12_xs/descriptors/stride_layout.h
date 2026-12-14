@@ -27,4 +27,14 @@ constexpr bool IsBuffer(uint32_t encoded) noexcept
 inline constexpr uint32_t slots = 1u << 21;
 inline constexpr uint32_t directCountOffset = slots * sizeof(uint32_t);
 inline constexpr uint32_t bytes = directCountOffset + sizeof(uint32_t);
+// t251 stores one uint64 per slot and the same direct prefix length in
+// the trailer qword immediately after the last entry. Entry indices stay
+// below viewAddressEntries, so no direct or leased slot write can
+// overwrite the trailer.
+inline constexpr uint32_t viewAddressEntries = slots;
+inline constexpr uint32_t viewAddressDirectCountEntry = viewAddressEntries;
+inline constexpr uint32_t viewAddressDirectCountOffset =
+    viewAddressEntries * sizeof(uint64_t);
+inline constexpr uint64_t viewAddressBytes =
+    uint64_t{viewAddressDirectCountOffset} + sizeof(uint64_t);
 } // namespace pc_compat::stride_layout

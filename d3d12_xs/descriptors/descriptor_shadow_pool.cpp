@@ -1204,17 +1204,19 @@ ID3D12Resource* ScarlettDescriptorBridge::Heap::AcquireLiveViewAddressBuffer(
     if (!device) return nullptr;
     const std::lock_guard<std::mutex> lock(liveViewAddressMutex_);
     if (liveViewAddressReady_.load(std::memory_order_acquire)) return liveViewAddressBuffer_.Get();
-    const UINT64 widthBytes = UINT64{kLiveViewAddressEntries} * sizeof(uint64_t);
+    const UINT64 widthBytes = stride_layout::viewAddressBytes;
     ComPtr<ID3D12Resource> buf;
     void* mapped = nullptr;
     if (!CreateMappedShaderTableBuffer(device, widthBytes, buf, mapped)) return nullptr;
     auto* const dst = static_cast<uint64_t*>(mapped);
     std::memset(dst, 0, static_cast<size_t>(widthBytes));
+    const UINT directCount = (std::min)(DirectVisibleCount(), kLiveViewAddressEntries);
+    // Same clamped prefix value published in the t255 trailer.
+    dst[kLiveViewAddressDirectCountEntry] = directCount;
     liveViewAddressBuffer_ = std::move(buf);
     // Publish mapped pointer before scanning stripes so concurrent commits write directly to dst.
     liveViewAddressMapped_.store(dst, std::memory_order_release);
     if (viewStripes_) {
-        const UINT directCount = (std::min)(DirectVisibleCount(), kLiveViewAddressEntries);
         for (UINT s = 0u; s < kNativeViewStripeCount; ++s) {
             auto& stripe = viewStripes_[s];
             std::lock_guard<std::recursive_mutex> viewLock(stripe.mutex);
@@ -1749,6 +1751,10 @@ HRESULT ScarlettDescriptorBridge::RecordLazyRenderTargetView(ScarlettResource* s
     if (hasRawDesc) metadata.lazyRtvDesc = rawCopy;
     metadata.lazyMaterialized = false;
     metadata.format = (effDesc && effDesc->Format != DXGI_FORMAT_UNKNOWN) ? effDesc->Format : plannedDesc.Format;
+    metadata.logicalFormat = (hasRawDesc && rawCopy.Format != DXGI_FORMAT_UNKNOWN)
+        ? rawCopy.Format
+        : (sr->ScarlettDesc().Format != DXGI_FORMAT_UNKNOWN
+               ? sr->ScarlettDesc().Format : metadata.format);
     if (effDesc) PopulateRtvClearSlice(metadata, *effDesc);
     else metadata.arraySize = UINT_MAX;
     const D3D12_RENDER_TARGET_VIEW_DESC nullRtv = MakeNullRtvDesc(effDesc);
@@ -1781,6 +1787,10 @@ HRESULT ScarlettDescriptorBridge::RecordLazyDepthStencilView(ScarlettResource* s
     if (hasRawDesc) metadata.lazyDsvDesc = rawCopy;
     metadata.lazyMaterialized = false;
     metadata.format = (effDesc && effDesc->Format != DXGI_FORMAT_UNKNOWN) ? effDesc->Format : plannedDesc.Format;
+    metadata.logicalFormat = (hasRawDesc && rawCopy.Format != DXGI_FORMAT_UNKNOWN)
+        ? rawCopy.Format
+        : (sr->ScarlettDesc().Format != DXGI_FORMAT_UNKNOWN
+               ? sr->ScarlettDesc().Format : metadata.format);
     if (effDesc) PopulateDsvClearSlice(metadata, *effDesc);
     else metadata.arraySize = UINT_MAX;
     const D3D12_DEPTH_STENCIL_VIEW_DESC nullDsv = MakeNullDsvDesc(effDesc);
@@ -1801,11 +1811,15 @@ HRESULT ScarlettDescriptorBridge::CreateRenderTargetView(ID3D12Resource* resourc
         Invalidate(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, dest.ptr, 1);
         return DXGI_ERROR_UNSUPPORTED;
     }
+    const DXGI_FORMAT logicalFormat = (desc && desc->Format != DXGI_FORMAT_UNKNOWN)
+        ? desc->Format : QueryScarlettOriginalResourceFormat(original);
     D3D12_RENDER_TARGET_VIEW_DESC reconciled{};
     desc = ReconcileDesktopRtvDesc(*device_.Get(), original, desc, reconciled);
     if (!resource && !desc) return E_INVALIDARG;
+    ClearMetadata metadata = BuildRtvClearMetadata(resource, desc);
+    if (logicalFormat != DXGI_FORMAT_UNKNOWN) metadata.logicalFormat = logicalFormat;
     return WriteClearView<&ID3D12Device::CreateRenderTargetView>(
-        D3D12_DESCRIPTOR_HEAP_TYPE_RTV, dest, BuildRtvClearMetadata(resource, desc), resource, desc);
+        D3D12_DESCRIPTOR_HEAP_TYPE_RTV, dest, std::move(metadata), resource, desc);
 }
 
 HRESULT ScarlettDescriptorBridge::CreateDepthStencilView(ID3D12Resource* resource, const D3D12_DEPTH_STENCIL_VIEW_DESC* desc,
@@ -1821,11 +1835,15 @@ HRESULT ScarlettDescriptorBridge::CreateDepthStencilView(ID3D12Resource* resourc
         Invalidate(D3D12_DESCRIPTOR_HEAP_TYPE_DSV, dest.ptr, 1);
         return DXGI_ERROR_UNSUPPORTED;
     }
+    const DXGI_FORMAT logicalFormat = (desc && desc->Format != DXGI_FORMAT_UNKNOWN)
+        ? desc->Format : QueryScarlettOriginalResourceFormat(original);
     D3D12_DEPTH_STENCIL_VIEW_DESC reconciled{};
     desc = ReconcileDesktopDsvDesc(*device_.Get(), original, desc, reconciled);
     if (!resource && !desc) return E_INVALIDARG;
+    ClearMetadata metadata = BuildDsvClearMetadata(resource, desc);
+    if (logicalFormat != DXGI_FORMAT_UNKNOWN) metadata.logicalFormat = logicalFormat;
     return WriteClearView<&ID3D12Device::CreateDepthStencilView>(
-        D3D12_DESCRIPTOR_HEAP_TYPE_DSV, dest, BuildDsvClearMetadata(resource, desc), resource, desc);
+        D3D12_DESCRIPTOR_HEAP_TYPE_DSV, dest, std::move(metadata), resource, desc);
 }
 
 HRESULT ScarlettDescriptorBridge::MaterializeHandle(D3D12_DESCRIPTOR_HEAP_TYPE type, SIZE_T scarlettHandle,
@@ -1919,6 +1937,8 @@ bool ScarlettDescriptorBridge::TryGetCachedClearMetadata(D3D12_DESCRIPTOR_HEAP_T
     out.stagingHeap = slot.heap->staging_.Get();
     out.nativeHandle = slot.heap->CpuAt(slot.index);
     out.format = entry.format;
+    out.logicalFormat = entry.logicalFormat != DXGI_FORMAT_UNKNOWN
+        ? entry.logicalFormat : entry.format;
     out.mipSlice = entry.mip;
     out.planeSlice = entry.plane;
     out.dsvFlags = entry.depthFlags;
@@ -2043,6 +2063,9 @@ auto ScarlettDescriptorBridge::BuildRtvClearMetadata(ID3D12Resource* resource,
                                desc->ViewDimension <= D3D12_RTV_DIMENSION_TEXTURE3D))) {
         metadata.resource = resource;
         metadata.format = (desc && desc->Format != DXGI_FORMAT_UNKNOWN) ? desc->Format : resource->GetDesc().Format;
+        // No distinct logical record reaches this helper; callers that hold
+        // the original title record overwrite logicalFormat after building.
+        metadata.logicalFormat = metadata.format;
         if (desc) PopulateRtvClearSlice(metadata, *desc);
         else metadata.arraySize = UINT_MAX;
         metadata.clearRestoreCommon = ProbeClearRestoreCommon(resource);
@@ -2058,6 +2081,9 @@ auto ScarlettDescriptorBridge::BuildDsvClearMetadata(ID3D12Resource* resource,
                                desc->ViewDimension <= D3D12_DSV_DIMENSION_TEXTURE2DMSARRAY))) {
         metadata.resource = resource;
         metadata.format = (desc && desc->Format != DXGI_FORMAT_UNKNOWN) ? desc->Format : resource->GetDesc().Format;
+        // No distinct logical record reaches this helper; callers that hold
+        // the original title record overwrite logicalFormat after building.
+        metadata.logicalFormat = metadata.format;
         if (desc) PopulateDsvClearSlice(metadata, *desc);
         else metadata.arraySize = UINT_MAX;
         metadata.clearRestoreCommon = ProbeClearRestoreCommon(resource);
@@ -2753,6 +2779,28 @@ HRESULT ScarlettDescriptorBridge::WriteTrackedViewImpl(const Span& span,
             device_->CreateShaderResourceView(resource, desc, native);
             if (heap.HasRawTwinStaging()) {
                 WriteRawTwinSrvToHandles(heap, resource, desc, heap.RawTwinStagingCpuAt(index), {}, nullptr, &rawTwinShadow);
+                if (!rawTwinShadow.shadowResource && resource && desc &&
+                    desc->ViewDimension == D3D12_SRV_DIMENSION_BUFFER &&
+                    desc->Format != DXGI_FORMAT_UNKNOWN && desc->Buffer.StructureByteStride == 0u &&
+                    (desc->Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW) == 0u) {
+                    D3D12_SHADER_RESOURCE_VIEW_DESC rawDesc{};
+                    UINT64 startBytes = 0ull, spanBytes = 0ull;
+                    bool needsShadow = false;
+                    if (TryBuildRawTwinBufferSrvDesc(*desc, rawDesc, startBytes, spanBytes, needsShadow) &&
+                        !needsShadow) {
+                        const auto resDesc = resource->GetDesc();
+                        if (resDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
+                            startBytes < resDesc.Width) {
+                            const UINT64 remaining = (resDesc.Width - startBytes) / 4ull;
+                            if (remaining > rawDesc.Buffer.NumElements &&
+                                remaining <= UINT64{UINT_MAX}) {
+                                rawDesc.Buffer.NumElements = static_cast<UINT>(remaining);
+                                device_->CreateShaderResourceView(
+                                    resource, &rawDesc, heap.RawTwinStagingCpuAt(index));
+                            }
+                        }
+                    }
+                }
             }
         }
         SetRawTwinShadowProjection(rawTwinShadow, unalignedShadowEntry, projection);
@@ -2924,7 +2972,36 @@ UINT ScarlettDescriptorBridge::FlushDirtySlotsInRange(Heap& heap, UINT index, UI
                 UavShadowEntry rawTwinShadow{};
                 if (view.cbvSnapshot) WriteRawTwinCbvToHandles(heap, &view.cbvSnapshot->desc, rawStg, rawVis);
                 else if (view.unordered) WriteRawTwinUavToHandles(heap, view.resource.Get(), &view.uav, rawStg, rawVis, nullptr, &rawTwinShadow);
-                else WriteRawTwinSrvToHandles(heap, view.resource.Get(), &view.srv, rawStg, rawVis, nullptr, &rawTwinShadow);
+                else {
+                    WriteRawTwinSrvToHandles(heap, view.resource.Get(), &view.srv, rawStg, rawVis, nullptr, &rawTwinShadow);
+                    if (!rawTwinShadow.shadowResource && view.resource &&
+                        view.srv.ViewDimension == D3D12_SRV_DIMENSION_BUFFER &&
+                        view.srv.Format != DXGI_FORMAT_UNKNOWN &&
+                        view.srv.Buffer.StructureByteStride == 0u &&
+                        (view.srv.Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW) == 0u) {
+                        D3D12_SHADER_RESOURCE_VIEW_DESC rawDesc{};
+                        UINT64 startBytes = 0ull, spanBytes = 0ull;
+                        bool needsShadow = false;
+                        if (TryBuildRawTwinBufferSrvDesc(view.srv, rawDesc, startBytes, spanBytes, needsShadow) &&
+                            !needsShadow) {
+                            const auto resDesc = view.resource->GetDesc();
+                            if (resDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
+                                startBytes < resDesc.Width) {
+                                const UINT64 remaining = (resDesc.Width - startBytes) / 4ull;
+                                if (remaining > rawDesc.Buffer.NumElements &&
+                                    remaining <= UINT64{UINT_MAX}) {
+                                    rawDesc.Buffer.NumElements = static_cast<UINT>(remaining);
+                                    if (rawStg.ptr != 0u) {
+                                        device_->CreateShaderResourceView(view.resource.Get(), &rawDesc, rawStg);
+                                    }
+                                    if (rawVis.ptr != 0u) {
+                                        device_->CreateShaderResourceView(view.resource.Get(), &rawDesc, rawVis);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 if (rawTwinShadow.shadowResource && !view.viewAddressSource) {
                     rawTwinShadow.projection = view.projection;
                 }
