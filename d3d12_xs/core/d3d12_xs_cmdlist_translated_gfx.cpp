@@ -262,7 +262,8 @@ try
         ID3D12Resource* const shadowRes = entry.shadowResource.Get();
         ID3D12Resource* const srcRes = entry.sourceNativeResource.Get();
         if (!shadowRes || !srcRes || shadowRes == srcRes) {
-            continue;
+            state.lastTableResolveHr = E_INVALIDARG;
+            return false;
         }
         bool dup = false;
         for (UINT k = 0u; k < state.uavShadowSyncCount; ++k) {
@@ -283,9 +284,15 @@ try
         if (isBufShadow) {
             const auto plan = binding_common::PlanBufferShadowCopy(entry, shadowDesc);
             bufferCopyBytes = plan.bytes;
-            if (bufferCopyBytes == 0ull ||
-                !RetainResource(state.list, srcRes) || !RetainResource(state.list, shadowRes)) {
-                continue;
+            // Never expose an uninitialized shadow after a missing or
+            // truncated copy, or record a copy without both lifetime pins.
+            if (!bufferCopyBytes || (entry.copyByteSize && bufferCopyBytes != entry.copyByteSize)) {
+                state.lastTableResolveHr = E_INVALIDARG;
+                return false;
+            }
+            if (!RetainResource(state.list, srcRes) || !RetainResource(state.list, shadowRes)) {
+                state.lastTableResolveHr = E_OUTOFMEMORY;
+                return false;
             }
             ComPtr<ID3D12Device> devHold;
             binding_detail::RefreshBufferShadowSource(
@@ -1439,7 +1446,7 @@ struct GfxResolveTableTlsScratch {
                kTableScanBatchSlots> scanPrefix;
     cmdlist_binding_detail::AliasTableAccess aliasAccess;
     std::vector<binding_detail::NativeUavBinding> nativeUavs;
-    std::vector<ComPtr<ID3D12Resource>> nativeBufferSrvs;
+    std::vector<binding_detail::NativeBufferSrvBinding> nativeBufferSrvs;
 };
 
 GfxResolveTableTlsScratch* GetGfxResolveTableTlsScratch() noexcept
@@ -2306,9 +2313,22 @@ try
     // Register only validated physical SRV slots after refresh and shadow
     // pre-sync. Sparse table holes do not describe shader accesses.
     for (const auto& srv : activeScratch->nativeBufferSrvs) {
-        if (!RetainResource(state.list, srv.Get()) ||
+        if (srv.shadow) {
+            // Pre-sync owns the shadow's transitions and retains both
+            // resources. Reject a changed or missing direct publication.
+            const auto synced = std::any_of(state.uavShadowSynced.begin(), state.uavShadowSynced.end(),
+                [&](const auto& item) {
+                    const auto& entry = item.entry;
+                    return entry.readOnly && !entry.rawTwin && entry.shadowResource.Get() == srv.shadow.Get() &&
+                        entry.sourceNativeResource.Get() == srv.resource.Get() && entry.srcByteOffset == srv.offset &&
+                        item.bufferCopyBytes == srv.bytes;
+                });
+            if (!synced) return false;
+            continue;
+        }
+        if (!RetainResource(state.list, srv.resource.Get()) ||
             !state.list.computeRecording.PrepareNativeGraphicsRead(
-                state.list.desktop.Get(), srv.Get(), D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE)) return false;
+                state.list.desktop.Get(), srv.resource.Get(), D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE)) return false;
     }
     if (nativeUavs && !activeScratch->aliasAccess.textures.empty()) {
         // Shadow pre-sync already put those physical destinations in UAV.
@@ -3073,6 +3093,19 @@ bool ResolveGraphicsTlas(
     return pc_compat::hwrt::ResolveTlasForShaderBind(dev, consoleTlasVa, list.computeRecording, out.gpuVa);
 }
 
+// Both fresh IA bindings and cached indices must successfully register
+// their UMA range. GPU-owned bytes and deferred uploads remain valid.
+static bool AcceptGraphicsInputRefresh(ScarlettCommandList& list, ID3D12Resource* resource,
+                                       const UmaBufferRefreshResult& refresh) noexcept
+{
+    if (refresh.status == UmaBufferRefreshStatus::Error ||
+        refresh.status == UmaBufferRefreshStatus::SkippedInvalid ||
+        refresh.status == UmaBufferRefreshStatus::SkippedReadbackHeap ||
+        refresh.status == UmaBufferRefreshStatus::Disabled) return false;
+    if (refresh.recordedGpuCopy) list.NotifyIndirectClampBarrierOrWrite(resource);
+    return true;
+}
+
 bool StageTranslatedIndexBuffer(
     ScarlettCommandList& list,
     D3D12_INDEX_BUFFER_VIEW& outIbView,
@@ -3083,13 +3116,9 @@ try
     if (outNativeIbResource) {
         *outNativeIbResource = nullptr;
     }
-    if (!list.vertexBufferStaging.hasPendingIb) {
-        if (list.lastNativeIbView.BufferLocation && list.lastNativeIbView.SizeInBytes) {
-            outIbView = list.lastNativeIbView;
-            return true;
-        }
-        return false;
-    }
+    // ClearState and IA unbind invalidate the binding even when the old
+    // native view remains cached for an earlier command in the same list.
+    if (!list.vertexBufferStaging.hasPendingIb) return false;
     const auto& titleIb = list.vertexBufferStaging.pendingTitleIbView;
     if (!titleIb.BufferLocation || !titleIb.SizeInBytes) {
         return false;
@@ -3111,12 +3140,10 @@ try
             list.lastStagedIbClampedBytes >= indexBytes &&
             list.lastNativeIbView.BufferLocation != 0ull) {
             ComPtr<ID3D12Device> devHold;
-            if (const auto refreshRes = RefreshRegisteredUmaBufferAtVa(
+            const auto refreshRes = RefreshRegisteredUmaBufferAtVa(
                 MakeTranslatedBufRefreshCtx(list, devHold, nullptr),
                 list.lastStagedIbResource, titleIb.BufferLocation, list.lastStagedIbClampedBytes);
-                refreshRes.recordedGpuCopy) {
-                list.NotifyIndirectClampBarrierOrWrite(list.lastStagedIbResource);
-            }
+            if (!AcceptGraphicsInputRefresh(list, list.lastStagedIbResource, refreshRes)) return false;
             outIbView = list.lastNativeIbView;
             if (outNativeIbResource) {
                 *outNativeIbResource = list.lastStagedIbResource;
@@ -3145,14 +3172,14 @@ try
                 const UINT clampedIbBytes = static_cast<UINT>(clampedIbBytes64);
                 const D3D12_GPU_VIRTUAL_ADDRESS baseGpu = entry.native->GetGPUVirtualAddress();
                 if (clampedIbBytes >= indexBytes && baseGpu && nativeOffset <= UINT64_MAX - baseGpu &&
-                    (baseGpu + nativeOffset) % indexBytes == 0u && RetainResource(list, entry.native.Get())) {
+                    (baseGpu + nativeOffset) % indexBytes == 0u) {
+                    if (!RetainResource(list, entry.native.Get())) return false;
                     ComPtr<ID3D12Device> devHold;
-                    if (const auto refreshRes = RefreshUnwrappedUmaBufferRange(
+                    const auto refreshRes = RefreshUnwrappedUmaBufferRange(
                         MakeTranslatedBufRefreshCtx(list, devHold, nullptr),
                         entry.native.Get(), entry.baseAddress, entry.backingBytes, entry.offset, clampedIbBytes,
-                        entry.token, entry.nativeBaseOffset, entry.isProjectedBuffer); refreshRes.recordedGpuCopy) {
-                        list.NotifyIndirectClampBarrierOrWrite(entry.native.Get());
-                    }
+                        entry.token, entry.nativeBaseOffset, entry.isProjectedBuffer);
+                    if (!AcceptGraphicsInputRefresh(list, entry.native.Get(), refreshRes)) return false;
                     outIbView.BufferLocation = baseGpu + nativeOffset;
                     outIbView.SizeInBytes = clampedIbBytes;
                     outIbView.Format = titleIb.Format;
@@ -3266,15 +3293,14 @@ try
                     const UINT clampedVbBytes = static_cast<UINT>(
                         (std::min)(static_cast<UINT64>(titleView.SizeInBytes), availBytes));
                     const D3D12_GPU_VIRTUAL_ADDRESS baseGpu = entry.native->GetGPUVirtualAddress();
-                    if (clampedVbBytes > 0u && baseGpu && nativeOffset <= UINT64_MAX - baseGpu &&
-                        RetainResource(list, entry.native.Get())) {
+                    if (clampedVbBytes > 0u && baseGpu && nativeOffset <= UINT64_MAX - baseGpu) {
+                        if (!RetainResource(list, entry.native.Get())) return false;
                         ComPtr<ID3D12Device> devHold;
-                        if (const auto refreshRes = RefreshUnwrappedUmaBufferRange(
+                        const auto refreshRes = RefreshUnwrappedUmaBufferRange(
                             MakeTranslatedBufRefreshCtx(list, devHold, nullptr),
                             entry.native.Get(), entry.baseAddress, entry.backingBytes, entry.offset, clampedVbBytes,
-                            entry.token, entry.nativeBaseOffset, entry.isProjectedBuffer); refreshRes.recordedGpuCopy) {
-                            list.NotifyIndirectClampBarrierOrWrite(entry.native.Get());
-                        }
+                            entry.token, entry.nativeBaseOffset, entry.isProjectedBuffer);
+                        if (!AcceptGraphicsInputRefresh(list, entry.native.Get(), refreshRes)) return false;
                         // Retained above. Delay transitions until after the
                         // indirect clamp, and repeat them for every chunk.
                         inputs.vertices[inputs.count++] = entry.native.Get();

@@ -24,12 +24,21 @@ struct NativeUavBinding {
     D3D12_UNORDERED_ACCESS_VIEW_DESC desc;
 };
 
+// A direct shadow is validated at its own slot. Keep both ends so the
+// draw can verify that the exact copy, not a sibling view, was prepared.
+struct NativeBufferSrvBinding {
+    ComPtr<ID3D12Resource> resource;
+    ComPtr<ID3D12Resource> shadow;
+    UINT64 offset = 0;
+    UINT64 bytes = 0;
+};
+
 bool MatchesNativeViews(
     std::span<const translated_shader_cache::NativeView> views, UINT slot, UINT count,
     const ScarlettDescriptorBridge& bridge, const ScarlettDescriptorBridge::DynamicTableLease* lease,
     UINT64 handle, ID3D12DescriptorHeap* visible, std::span<uint32_t> viewMask,
     std::vector<NativeUavBinding>* uavs = nullptr,
-    std::vector<ComPtr<ID3D12Resource>>* bufferSrvs = nullptr) noexcept;
+    std::vector<NativeBufferSrvBinding>* bufferSrvs = nullptr) noexcept;
 
 inline binding_common::BindingCacheVersion CaptureBindingCacheVersion(
     const ScarlettCommandList& list) noexcept

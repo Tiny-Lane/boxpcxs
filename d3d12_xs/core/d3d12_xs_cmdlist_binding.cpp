@@ -335,11 +335,12 @@ bool binding_detail::MatchesNativeViews(
     const ScarlettDescriptorBridge& bridge, const ScarlettDescriptorBridge::DynamicTableLease* lease,
     UINT64 handle, ID3D12DescriptorHeap* visible, std::span<uint32_t> viewMask,
     std::vector<NativeUavBinding>* uavs,
-    std::vector<ComPtr<ID3D12Resource>>* bufferSrvs) noexcept
+    std::vector<NativeBufferSrvBinding>* bufferSrvs) noexcept
 {
     using Kind = translated_shader_cache::NativeView::Kind;
     using Token = ScarlettDescriptorBridge::CpuMirrorToken;
     if (handle < 0x10000ull || UINT64{count}*sizeof(Token)>UINTPTR_MAX-handle) return false;
+    std::vector<ScarlettDescriptorBridge::UavShadowEntry> directShadows;
     bool matched=false;
     for (size_t viewIndex=0;viewIndex<views.size();++viewIndex) {
         const auto& view=views[viewIndex];
@@ -424,7 +425,8 @@ bool binding_detail::MatchesNativeViews(
                 // back a ByteAddressBuffer. Reject a structured fallback.
                 if (!view.stride || resolved.view.encodedStride!=view.stride ||
                     desc.Format!=DXGI_FORMAT_R32_TYPELESS || desc.Buffer.StructureByteStride ||
-                    desc.Buffer.Flags!=D3D12_BUFFER_SRV_FLAG_RAW || (desc.Buffer.FirstElement&3) ||
+                    desc.Buffer.Flags!=D3D12_BUFFER_SRV_FLAG_RAW ||
+                    ((desc.Buffer.FirstElement&3) && (lease || !bufferSrvs)) ||
                     !desc.Buffer.NumElements || (UINT64{desc.Buffer.NumElements}*4)%view.stride)
                     return false;
             }
@@ -444,7 +446,36 @@ bool binding_detail::MatchesNativeViews(
             }
             if (bufferSrvs) {
                 try {
-                    bufferSrvs->push_back(std::move(resource));
+                    NativeBufferSrvBinding binding{};
+                    binding.resource = std::move(resource);
+                    if (!lease) {
+                        // InspectCpuMirrorBufferSrvEx reports the *source*
+                        // of a read-only shadow. Resolve this ordinal alone:
+                        // another slot can read the same pool directly.
+                        // At most a primary and a RAW twin per slot. Reserve
+                        // here because collection returns partial results on OOM.
+                        directShadows.reserve(2u);
+                        bridge.CollectUavShadowsForGpuRange({address}, 1u, directShadows);
+                        for (const auto& shadow : directShadows) {
+                            // The primary typed descriptor is independent of
+                            // an optional RAW twin. Mixed pairs above already
+                            // require a directly representable RAW alias.
+                            if (shadow.rawTwin && !mixedPair) continue;
+                            if (shadow.rawTwin || binding.shadow || !shadow.readOnly ||
+                                !shadow.shadowResource || shadow.sourceNativeResource.Get() != binding.resource.Get() ||
+                                view.kind != Kind::Structured || mixedPair ||
+                                shadow.srcByteOffset % 4 || shadow.srcByteOffset / 4 != desc.Buffer.FirstElement ||
+                                shadow.copyByteSize != UINT64{desc.Buffer.NumElements} * 4) return false;
+                            binding.shadow = shadow.shadowResource;
+                            binding.offset = shadow.srcByteOffset;
+                            binding.bytes = shadow.copyByteSize;
+                        }
+                        // An unaligned logical RAW range is valid only when
+                        // the direct slot publishes a matching offset-zero copy.
+                        if (!binding.shadow && view.kind == Kind::Structured && !mixedPair &&
+                            (desc.Buffer.FirstElement & 3u)) return false;
+                    }
+                    bufferSrvs->push_back(std::move(binding));
                 } catch (...) {
                     return false;
                 }

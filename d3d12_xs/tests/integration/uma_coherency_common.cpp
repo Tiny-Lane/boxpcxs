@@ -642,6 +642,16 @@ bool CheckInputAssemblerProjections(ID3D12Device* device, ID3D12Resource* native
             *list, resolvedIndices, &nativeIndices) || nativeIndices != native ||
         resolvedIndices.BufferLocation != nativeVa + 4ull || resolvedIndices.SizeInBytes != indices.SizeInBytes) return false;
 
+    // A cache hit must return the same resource for IA barriers. After
+    // ClearState the cached view alone cannot establish a binding.
+    nativeIndices = nullptr;
+    if (!translated_gfx_detail::StageTranslatedIndexBuffer(*list, resolvedIndices, &nativeIndices) ||
+        nativeIndices != native || resolvedIndices.BufferLocation != nativeVa + 4ull) return false;
+    list->ClearStagedIbFastCache();
+    list->vertexBufferStaging.hasPendingIb = false;
+    if (translated_gfx_detail::StageTranslatedIndexBuffer(*list, resolvedIndices, &nativeIndices) ||
+        nativeIndices || resolvedIndices.BufferLocation) return false;
+
     const D3D12_VERTEX_BUFFER_VIEW vertices{titleVa + 4ull, kWindowBytes, sizeof(UINT32)};
     ScarlettCommandList::SetVertexBuffersX(list.get(), 0u, 1u, &vertices);
     pc_compat::translated_shader_cache::TranslatedGraphicsPlan plan{};
