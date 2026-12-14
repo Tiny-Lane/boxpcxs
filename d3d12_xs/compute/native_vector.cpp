@@ -246,6 +246,109 @@ std::string HalfOperand(Emitter& e, UINT source, UINT literal)
     return source>=240 && source<=248 ? "halfNearestEven("+word+")" : word;
 }
 
+// GFX10 scalar-width VALU instructions address one half of a VGPR.
+// Resolve SDWA and VOP3 to the same word selections before interpreting
+// sign bits. In particular SDWA can select an SGPR for either input.
+bool HalfAlu(Emitter& e, UINT op, UINT arg, UINT kind, UINT dst, UINT count, bool integer=false)
+{
+    const bool extended=(op>>26)==0x35, widen=kind==0x18b, narrow=kind==0x18a;
+    const bool sdwa=!extended && (arg&511)==249;
+    UINT src[]{arg&511,extended ? (arg>>9)&511 : 256+((op>>9)&255),(arg>>18)&511};
+    UINT high=0, absolute=0, negate=0, scale=0;
+    bool clamp=false, upper=false, keep=!widen;
+    if (sdwa) {
+        const UINT extra=e.Next(), select=(extra>>8)&7, unused=(extra>>11)&3;
+        // SEXT and the reserved bits are not float source modifiers.
+        if ((extra&0x48480000u) || (count==1 && (extra>>24)) ||
+            select<4 || select>6 || (unused && unused!=2) ||
+            (select==6 && unused) || (widen && select!=6)) return false;
+        upper=select==5;
+        keep=unused==2;
+        if (keep && !e.state.v[dst]) return false;
+        src[0]=(extra&255)+((extra&0x800000) ? 0 : 256);
+        if (extra>>31) src[1]-=256;
+        for (UINT i=0;i<count;++i) {
+            const UINT field=extra>>(16+8*i), word=field&7;
+            if (word<4 || word>6 || (narrow && word!=6) || src[i]==255) return false;
+            if (word==5) high|=1u<<i;
+            if (field&16) negate|=1u<<i;
+            if (field&32) absolute|=1u<<i;
+        }
+        scale=(extra>>14)&3;
+        clamp=(extra&0x2000)!=0;
+    } else if (extended) {
+        high=(op>>11)&7;
+        absolute=(op>>8)&7;
+        negate=arg>>29;
+        scale=(arg>>27)&3;
+        clamp=(op&0x8000)!=0;
+        upper=(op&0x4000)!=0;
+        if (((high|absolute|negate)>>count) || (count<3 && src[2]) || (count==1 && src[1]) ||
+            (widen && upper) || (narrow && high) || (integer && (absolute || negate || scale || clamp)))
+            return false;
+    }
+    if (keep && (e.state.pendingBuffer[dst] || e.state.HasSpill(dst))) return false;
+    bool uniform=!e.masked && (!keep || e.state.uniform[dst]);
+    std::optional<UINT> literal;
+    std::array<std::string,3> values;
+    for (UINT i=0;i<count;++i) {
+        const UINT reg=src[i], bit=1u<<i;
+        if (reg==255 && !literal) literal=e.Next();
+        if (reg>=256 && !e.state.uniform[reg-256]) uniform=false;
+        // Integer operations take raw f32 inline bits, unlike f16 ALU.
+        auto value=integer || narrow ? e.Read(reg,literal.value_or(0)) :
+                                      HalfOperand(e,reg,literal.value_or(0));
+        if (!narrow) value="("+value+((high&bit) ? ">>16)" : "&65535u)");
+        if (!integer) {
+            value=(narrow ? "asfloat(" : "f16tof32(")+value+")";
+            if (absolute&bit) value="abs("+value+")";
+            if (negate&bit) value="(-"+value+")";
+        }
+        values[i]=std::move(value);
+    }
+    const auto& x=values[0];
+    const auto& y=values[1];
+    std::string result;
+    switch (kind) {
+    case 0x18a: case 0x18b: result=x; break;
+    case 0x132: case 0x303: result=x+"+"+y; break;
+    case 0x133: case 0x304: result=x+"-"+y; break;
+    case 0x134: result=y+"-"+x; break;
+    case 0x135: case 0x305: result=x+"*"+y; break;
+    case 0x136:
+        if (sdwa) return false;
+        values[2]="f16tof32("+e.Read(256+dst,0)+(upper ? ">>16)" : "&65535u)");
+        [[fallthrough]];
+    case 0x34b: result="mad("+x+","+y+","+values[2]+")"; break;
+    case 0x139: case 0x309: result="max("+x+","+y+")"; break;
+    case 0x13a: case 0x30b: result="min("+x+","+y+")"; break;
+    case 0x1d4: result="rcp("+x+")"; break;
+    case 0x1d5: result="sqrt("+x+")"; break;
+    case 0x1d6: result="rsqrt("+x+")"; break;
+    case 0x1d7: result="log2("+x+")"; break;
+    case 0x1d8: result="exp2("+x+")"; break;
+    // Shift counts wrap modulo 16. Sign-extend the selected half only.
+    case 0x307: result=y+">>("+x+"&15u)"; break;
+    case 0x308: result="asuint((asint("+y+"<<16)>>16)>>("+x+"&15u))"; break;
+    case 0x314: result=y+"<<("+x+"&15u)"; break;
+    case 0x30a: case 0x30c:
+        result=std::string(kind==0x30a ? "asuint(max(" : "asuint(min(")+
+            "asint("+x+"<<16)>>16,asint("+y+"<<16)>>16))";
+        break;
+    default: return false;
+    }
+    if (integer) result="(("+result+")&65535u)";
+    else {
+        result=FloatOutput(std::move(result),scale,clamp);
+        if (!widen) result="halfNearestEven("+result+")";
+    }
+    if (upper) result="("+result+"<<16)";
+    if (keep) result+="|("+e.V(dst)+(upper ? "&65535u)" : "&0xffff0000u)");
+    e.Put(dst,result,!widen);
+    if (uniform) e.state.uniform.set(dst);
+    return e.valid;
+}
+
 bool PackedFloat(Emitter& e, UINT op)
 {
     const UINT kind=op>>16, dst=op&255;
@@ -511,6 +614,12 @@ bool Emitter::Vector(UINT op)
         body+="}\n";
         return valid;
     }
+    if (kind==0x18a || kind==0x18b || (kind>=0x1d4 && kind<=0x1d8))
+        return HalfAlu(*this,op,arg,kind,dst,1);
+    if ((kind>=0x132 && kind<=0x136) || kind==0x139 || kind==0x13a || kind==0x34b)
+        return HalfAlu(*this,op,arg,kind,dst,kind==0x34b ? 3 : 2);
+    if ((kind>=0x303 && kind<=0x305) || (kind>=0x307 && kind<=0x30c) || kind==0x314)
+        return HalfAlu(*this,op,arg,kind,dst,2,true);
     const UINT scale = extended ? (arg>>27)&3 : 0;
     if (extended && (op&0x7800)) return false;
     const bool single = unary || (kind>=0x180 && kind<0x200);
@@ -539,25 +648,6 @@ bool Emitter::Vector(UINT op)
             Bits(byte ? select*8 : (select-4)*16),true);
         return valid;
     }
-    if (unary && a==249 && kind==0x18b) {
-        // SDWA WORD_1 commonly expands the upper half of a packed pair.
-        const UINT extra=Next(), select=(extra>>16)&7;
-        if ((extra&~0x700ffu)!=0x600 || (select!=4 && select!=5)) return false;
-        Put(dst,"asuint(f16tof32("+SelectedWord(Read(256+(extra&255),0),select)+"))");
-        return valid;
-    }
-    if (unary && a==249 && kind==0x18a) {
-        // SDWA WORD_0/1 selects which half is written. PAD zeroes the
-        // other half. PRESERVE requires the previous register contents.
-        const UINT extra=Next(), select=(extra>>8)&7, unused=(extra>>11)&3;
-        if ((extra&~0x1fffu)!=0x60000 || (select!=4 && select!=5) ||
-            (unused!=0 && unused!=2) || (unused && (!state.v[dst] || state.pendingBuffer[dst]))) return false;
-        auto result="halfNearestEven("+Read(256+(extra&255),0)+")";
-        if (select==5) result="("+result+"<<16)";
-        if (unused) result+="|("+V(dst)+(select==5 ? "&65535u)" : "&0xffff0000u)");
-        Put(dst,result,true);
-        return valid;
-    }
     if (extended && single && (b || c || (absMask&6) || (neg&6))) return false;
     // SDWA performs the source selections independently before running
     // the ordinary integer ALU. The destination here must be a DWORD.
@@ -566,7 +656,7 @@ bool Emitter::Vector(UINT op)
     if (selected) {
         if (kind!=0x109 && kind!=0x10b && kind!=0x113 && kind!=0x114 &&
             kind!=0x116 && kind!=0x118 && kind!=0x11a && kind!=0x11b && kind!=0x11c &&
-            kind!=0x11d && kind!=0x125 && kind!=0x126 && kind!=0x127 && kind!=0x1b7) return false;
+            kind!=0x11d && kind!=0x11e && kind!=0x125 && kind!=0x126 && kind!=0x127 && kind!=0x1b7) return false;
         const UINT extra=Next();
         if ((extra&0x7070ff00u)!=0x600 || ((extra>>16)&7)==7 ||
             ((extra>>24)&7)==7 || (single && (extra>>24))) return false;
@@ -748,7 +838,7 @@ bool Emitter::Vector(UINT op)
         (single || uniform(source1)) &&
         (kind!=0x140 && kind!=0x141 && (kind<0x144 || kind>0x147) &&
          kind!=0x14b && kind!=0x151 && kind!=0x154 && kind!=0x157 || uniform(c)) &&
-        (kind!=0x11f && kind!=0x12b || state.uniform[dst]);
+        (kind!=0x106 && kind!=0x11f && kind!=0x12b || state.uniform[dst]);
     if (kind==0x181) {
         if (clamp || scale || absMask || neg) return false;
         // A zero-filled word may be the other arm of a packed store.
@@ -919,12 +1009,13 @@ bool Emitter::Vector(UINT op)
         Put(dst,"asuint(asint("+second+")>>("+first+"&31u))",true);
         return valid;
     case 0x113: case 0x114: case 0x116: case 0x11a: case 0x11b: case 0x11c:
-    case 0x11d: case 0x125: case 0x126: case 0x127: case 0x169: {
+    case 0x11d: case 0x11e: case 0x125: case 0x126: case 0x127: case 0x169: {
         if (absMask || neg || clamp || scale || (extended && c)) return false;
         if (kind==0x113 || kind==0x114)
             expr=(kind==0x113 ? "min(" : "max(")+first+","+second+")";
         else if (kind==0x116 || kind==0x11a)
             expr=second+(kind==0x116 ? ">>(" : "<<(")+first+"&31u)";
+        else if (kind==0x11e) expr="~("+first+"^"+second+")";
         else if (kind==0x126) expr=first+"-"+second;
         else expr=second+(kind==0x11b ? "&" : kind==0x11c ? "|" : kind==0x11d ? "^" :
                           kind==0x125 ? "+" : kind==0x169 ? "*" : "-")+first;
@@ -940,11 +1031,19 @@ bool Emitter::Vector(UINT op)
         if (uniformInputs) state.uniform.set(dst);
         return valid;
     }
-    case 0x11f:
-    case 0x12b:
-        if (!state.v[dst]) return false;
-        expr="mad("+x+","+y+",asfloat("+V(dst)+"))";
+    case 0x106: case 0x11f: case 0x12b: {
+        if (extended && (c || ((neg|absMask)&4))) return false;
+        // The implicit accumulator obeys the same EXEC and waitcnt
+        // dependencies as an explicit source. Only FMAC may fuse.
+        const auto acc="asfloat("+Read(256+dst,0)+")";
+        if (kind==0x12b) expr="mad("+x+","+y+","+acc+")";
+        else {
+            const auto product="product"+to_string(temp++);
+            body+="precise float "+product+"="+(kind==0x106 ? "legacyMul("+x+","+y+")" : x+"*"+y)+";\n";
+            expr=product+"+"+acc;
+        }
         break;
+    }
     case 0x120: case 0x121: case 0x12c: case 0x12d: {
         // MK puts the literal in the product. AK uses it as the addend.
         // MAD retains the intermediate rounding, FMA rounds only once.
@@ -991,17 +1090,6 @@ bool Emitter::Vector(UINT op)
     case 0x157: expr="median3("+x+","+y+",asfloat("+value(c,4)+"))"; break;
     case 0x185: expr="float(asint("+first+"))"; break;
     case 0x186: expr="float("+first+")"; break;
-    case 0x18a: {
-        // A half conversion preserves the upper word of the old VGPR,
-        // including when the input and result occupy the same register.
-        if (state.pendingBuffer[dst] || state.HasSpill(dst) || clamp || scale) return false;
-        Put(dst,"("+V(dst)+"&0xffff0000u)|halfNearestEven("+first+")",true);
-        return valid;
-    }
-    case 0x18b:
-        if (absMask || neg || (a>=240 && a<=248)) return false;
-        expr="f16tof32("+first+"&65535u)";
-        break;
     case 0x191: case 0x192: case 0x193: case 0x194:
         expr="float(("+first+">>"+Bits((kind-0x191)*8)+")&255u)";
         break;

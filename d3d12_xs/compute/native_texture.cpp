@@ -265,7 +265,8 @@ bool Emitter::SampleImage(UINT op, UINT arg, const ImageShape& shape)
         if (gather || !HeapImage(base)) return false;
     } else if (!Descriptor(base,8,shape.srv,index)) return false;
     const bool rootSampler=state.s[ss]>=RootSampler;
-    const bool heapSampler=rootSampler || (state.s[ss]>=HeapSampler && state.s[ss]<RootWord);
+    const bool joinedSampler=state.s[ss]==JoinedSampler;
+    const bool heapSampler=rootSampler || joinedSampler || (state.s[ss]>=HeapSampler && state.s[ss]<RootWord);
     if (heapSampler && (explicitGather || (state.s[ss]-HeapSampler)%4)) return false;
     // All four words must name the same live slot or prove an inline
     // state on every path. Mixed or partly overwritten tuples are invalid.
@@ -285,25 +286,42 @@ bool Emitter::SampleImage(UINT op, UINT arg, const ImageShape& shape)
     UINT slot=0;
     std::string samplerIndex;
     if (heapSampler) {
-        RequireIdentity(ss,4);
-        UINT root=UINT_MAX,word=0;
-        if (rootSampler) {
-            const auto key=UINT(state.s[ss]-RootSampler)/4;
-            root=key/32;
-            word=key%32;
-            samplerIndex="root"+to_string(root)+"_"+to_string(word);
+        // Close validates every possible sampler against this instruction,
+        // even when the current dispatch only executes one of the edges.
+        const auto requireSlot=[&](UINT candidate, UINT root=UINT_MAX, UINT word=0) {
+            auto& slots=out.directSamplerSlots;
+            const auto it=std::find_if(slots.begin(),slots.end(),[&](const auto& use){
+                return use.slot==candidate && use.root==root && use.dword==word;
+            });
+            if (it==slots.end()) slots.push_back({candidate,compare,gather,root,word});
+            else {
+                if (it->comparison!=compare) return false;
+                it->gather|=gather;
+            }
+            return true;
+        };
+        if (joinedSampler) {
+            // Joined tags alone cannot prove the same alternatives at a
+            // backedge. Require all four words to be reloaded in the loop.
+            for (const auto& loop:loops)
+                for (UINT i=ss;i<ss+4;++i) if (state.descriptorDefined[i]<=loop.header) return false;
+            const auto candidates=state.SamplerChoices(ss);
+            if (candidates.none()) return false;
+            for (UINT i=0;i<candidates.size();++i)
+                if (candidates[i] && !requireSlot(i)) return false;
+            samplerIndex="NonUniformResourceIndex("+S(ss)+")";
         } else {
-            slot=UINT(state.s[ss]-HeapSampler)/4;
-            samplerIndex=Bits(slot);
-        }
-        auto& slots=out.directSamplerSlots;
-        const auto it=std::find_if(slots.begin(),slots.end(),[&](const auto& use){
-            return use.slot==slot && use.root==root && use.dword==word;
-        });
-        if (it==slots.end()) slots.push_back({slot,compare,gather,root,word});
-        else {
-            if (it->comparison!=compare) return false;
-            it->gather|=gather;
+            RequireIdentity(ss,4);
+            if (rootSampler) {
+                const auto key=UINT(state.s[ss]-RootSampler)/4;
+                const UINT root=key/32, word=key%32;
+                if (!requireSlot(0,root,word)) return false;
+                samplerIndex="root"+to_string(root)+"_"+to_string(word);
+            } else {
+                slot=UINT(state.s[ss]-HeapSampler)/4;
+                if (!requireSlot(slot)) return false;
+                samplerIndex=Bits(slot);
+            }
         }
     } else if (out.samplerBindings.empty() ||
                !SelectSampler(out,{state.literals[ss],state.literals[ss+1],

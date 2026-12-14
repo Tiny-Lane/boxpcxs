@@ -63,7 +63,7 @@ struct NativeComputeOutput {
     std::shared_ptr<const translated_shader_cache::TranslatedComputePlan> plan;
 };
 
-HRESULT TranslateNativeCompute(ID3D12Device* device, const ParsedDxbcChunks& chunks,
+HRESULT TranslateNativeCompute(ID3D12Device* device, std::span<const uint8_t> container,
     std::span<const uint8_t> root, ComputeShaderInspection& inspection, NativeComputeOutput& out);
 struct NativeTableRange {
     D3D12_DESCRIPTOR_RANGE_TYPE type;

@@ -8,20 +8,25 @@ namespace pc_compat::test_fixtures {
 // The registered root has s3/space4 (clamp), then s3/space3 (border).
 // PSV lists them in the opposite order. Neither the FSSM ordinals nor
 // the address of the scalar tuple identify a host sampler register.
-enum class SamplerLoop { None, Wave32, Wave64, Changed };
+enum class SamplerLoop { None, Wave32, Wave64, Changed, Aliased };
 inline std::vector<uint8_t> MultiSamplerShader(uint32_t secondSpace=4, uint32_t lastAddress=0x92,
                                                uint32_t secondOrdinal=1, SamplerLoop loop=SamplerLoop::None)
 {
+    const bool aliases=loop==SamplerLoop::Aliased;
     std::vector<uint32_t> words{
         0xbe850380,0xf40c0202,0xfa000000,0xf40c0402,0xfa000020,
         0xb0000092,0xbe8103ff,0x100000,0xbe8203ff,0x04000000,0xbe830380,
         0x7e040d00,0x7e060d01,0x060404f0,0x060606f0,
         0x0e0404ff,0x3e800000,0x0e0606ff,0x3e800000,0xbf8cc07f,
         0xf09c0108,0x00020402,                 // clamp R
-        0xb00001b6,0xf09c0208,0x00020502,      // replace s0, border G
+        aliases ? 0xb0000092u : 0xb00001b6u,0xf09c0208,0x00020502,
         0xb0000000u|lastAddress,                // restore clamp
     };
-    if (loop!=SamplerLoop::None) {
+    if (aliases) {
+        // Match SampleLaneShader's readback after three channel samples.
+        words.insert(words.end(),{0xf09c0c08,0x00020602,0xbf8c3f70,
+            0xd8d4041f,0x04000004,0xd7600018,0x00017f05,0x7e0a0218,0xbf8cc07f});
+    } else if (loop!=SamplerLoop::None) {
         // The low wave sees y=1 on the first visit. The high wave waits
         // for y=4. Store the iteration count in A and keep sampled B.
         words.insert(words.end(),{0xbe990380,0xf09c0c08,0x00020602,0xbf8c3f70,
@@ -50,19 +55,53 @@ inline std::vector<uint8_t> MultiSamplerShader(uint32_t secondSpace=4, uint32_t 
     r[30]=0x80a;
     r[31]=r[32]=8;
     r[33]=1;
+    const UINT firstOrdinal=aliases ? 1u : 5u, secondReg=aliases ? 4u : 3u;
     const uint32_t tables[]{
-        3,0,1,7,4, 3,8,1,6,4, 4,0,0,3,5<<8, 4,0,0,3,secondOrdinal<<8,
-        0x300,0,7,4,0x408, 0x303,8,6,4,0x408, 0x401,0,3,0,(5<<16)|4,
-        0x401,0,3,0,(secondOrdinal<<16)|4
+        3,0,1,7,4, 3,8,1,6,4, 4,0,0,3,firstOrdinal<<8, 4,0,0,secondReg,secondOrdinal<<8,
+        0x300,0,7,4,0x408, 0x303,8,6,4,0x408, 0x401,0,3,0,(firstOrdinal<<16)|4,
+        0x401,0,secondReg,0,(secondOrdinal<<16)|4
     };
     static_assert(sizeof(tables)==code-layout);
     std::memcpy(p+layout/4,tables,sizeof(tables));
     std::memcpy(p+code/4,words.data(),length);
     const uint32_t reflection[]{
         0x30565350,160,52,0,0,0,0,0,UINT32_MAX,5,0,0,8,8,1,0,
-        4,24, 1,3,3,3,14,0, 1,secondSpace,3,3,14,0, 3,3,7,7,2,0, 6,3,6,6,2,0
+        4,24, 1,aliases ? 1u : 3u,3,3,14,0, 1,secondSpace,secondReg,secondReg,14,0,
+        3,3,7,7,2,0, 6,3,6,6,2,0
     };
     return AttachComputePsv(PackNativeShader(raw,5),reflection);
+}
+
+template<class Create, class Readback, class Pso>
+bool CheckNativeCompactSamplers(const Create& create, const Readback& readback, const Pso& pso)
+{
+    // Two separate names (s4, s3 in space 1) in reverse reflection order
+    // share a point-clamp state. The remapped creation root has neither.
+    const auto base=MultiSamplerShader(1,0x92,0,SamplerLoop::Aliased);
+    if (base.empty() || create(base)!=DXGI_ERROR_UNSUPPORTED || pso) return false;
+    const auto shader=[&](UINT change=0, uint8_t delta=0) {
+        const uint8_t sampler[]{
+            0xdc,0xe2,1,0,0,0,0,2,0,0,0,0,
+            0,0,0x33,0x13,1,24,24,32,0x44,
+            0,0,0x33,0x13,1,24,24,32,0x43,0,0
+        };
+        const UINT end=static_cast<UINT>(base.size())+4;
+        UINT psv=0;
+        std::memcpy(&psv,base.data()+36,4);
+        const UINT header[]{0x43425844,0,0,0,0,1,end+40,3,44,psv+4,end};
+        const UINT chunk[]{0x56495250,sizeof(sampler)};
+        std::vector<uint8_t> bytes(end+40);
+        std::memcpy(bytes.data(),header,sizeof(header));
+        std::memcpy(bytes.data()+44,base.data()+40,base.size()-40);
+        std::memcpy(bytes.data()+end,chunk,sizeof(chunk));
+        std::memcpy(bytes.data()+end+8,sampler,sizeof(sampler));
+        bytes[end+8+change]^=delta;
+        return bytes;
+    };
+    // Alter the ordinal's key, space, state, sampler count or padding.
+    for (UINT byte:{20u,29u,14u,7u,31u})
+        if (create(shader(byte,byte==29 ? 64 : 1))!=DXGI_ERROR_UNSUPPORTED || pso) return false;
+    return SUCCEEDED(create(shader())) && pso && readback();
 }
 
 template<class Create, class Readback, class Pso>

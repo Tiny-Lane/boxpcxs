@@ -409,10 +409,9 @@ HRESULT TryCreateNativeComputeX(
     std::shared_ptr<translated_shader_cache::TranslatedPipelineLibrary> library;
     if (native) {
         try {
-            const auto chunks = compute_detail::ParseDxbcContainer({
-                static_cast<const uint8_t*>(desc.CS.pShaderBytecode), desc.CS.BytecodeLength});
             const auto status = compute_detail::TranslateNativeCompute(
-                self->desktop.Get(), chunks, root, outTr.inspection, translated);
+                self->desktop.Get(), {static_cast<const uint8_t*>(desc.CS.pShaderBytecode),
+                                      desc.CS.BytecodeLength}, root, outTr.inspection, translated);
             if (FAILED(status)) {
                 if (rejection) *rejection = translated.rejection;
                 return status;

@@ -10,6 +10,105 @@ using View = translated_shader_cache::NativeView;
 using Kind = View::Kind;
 using Words = std::array<UINT, 5>;
 
+// The compact console root ends in nine-byte static sampler records.
+// Fields are the D3D12 filter, three address nibbles, comparison,
+// anisotropy/border, three biased LOD values and a space/register key.
+// Bias and maximum LOD use eighths with a bias of 24. Only the zero
+// minimum form has a verified mapping to the four inline SQ words.
+static bool ReadCompactSampler(const uint8_t* p, translated_shader_cache::StaticSamplerSpec& spec)
+{
+    spec.filter=p[0]|(UINT(p[1])<<8);
+    if ((spec.filter&~0x1d5u) || ((spec.filter&0x40) && (spec.filter&0x55)!=0x55)) return false;
+    spec.address[0]=p[2]&15;
+    spec.address[1]=p[2]>>4;
+    spec.address[2]=p[3]&15;
+    for (UINT address:spec.address)
+        if (address<D3D12_TEXTURE_ADDRESS_MODE_WRAP || address>D3D12_TEXTURE_ADDRESS_MODE_MIRROR_ONCE)
+            return false;
+    spec.comparison=p[3]>>4;
+    spec.maxAnisotropy=p[4]&31;
+    spec.border=p[4]>>5;
+    if (!spec.comparison || spec.comparison>8 || !std::has_single_bit(spec.maxAnisotropy) ||
+        spec.maxAnisotropy>16 || spec.border>2 || p[6]!=24 || p[7]<24) return false;
+    spec.mipLodBias=(p[5]-24)/8.f;
+    spec.minLod=0.f;
+    spec.maxLod=(p[7]-24)/8.f;
+    return spec.mipLodBias<=D3D12_MIP_LOD_BIAS_MAX;
+}
+
+// Graphics must prove every static sampler. Compute already has exact
+// root matches unless a verified physical remap lost the public names.
+// For that case only recover aliases from a complete PRIV table.
+bool ResolveCompactSamplers(Bytes container, UINT params, Bytes declarations,
+                            std::span<const UINT> slots, std::span<NativeStaticSampler> bindings,
+                            native_shader::Stage stage)
+{
+    const bool compute=stage==native_shader::Stage::Compute;
+    Bytes priv;
+    if (slots.size()!=bindings.size() || bindings.empty() ||
+        (compute && (!params || bindings.size()<2 || !bindings.front().inlineState)) ||
+        !translated_shader_cache::detail::FindDxbcChunk(container,"PRIV",priv,true) ||
+        priv.size()<12 || priv.size()%4 || priv[0]!=0xdc || priv[1]!=0xe2 ||
+        priv[2]!=params || priv[3]>(compute ? 0 : D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT) ||
+        !priv[7]) return false;
+    const UINT count=priv[7];
+    std::array<UINT,256> regs{};
+    std::bitset<256> seen;
+    UINT heaps=0;
+    for (size_t at=0;at<declarations.size();at+=20) {
+        Words words{};
+        if (!ReadPod(declarations,at,words)) return false;
+        if (words[0]==5) heaps|=D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED;
+        if (words[0]==6) heaps|=D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED;
+        if (words[0]!=4) continue;
+        const UINT slot=words[4]>>8;
+        if (slot>=count || seen[slot] || words[1] || words[2] || (words[4]&255) || words[3]>=64)
+            return false;
+        regs[slot]=words[3];
+        seen.set(slot);
+    }
+    if (seen.count()!=count || (heaps>>8)!=priv[4]) return false;
+
+    // The variable-length parameter section is followed by the table
+    // and zero to three alignment bytes. Require a unique complete fit,
+    // including every unused register and every reflected sampler space.
+    const size_t bytes=9ull*count;
+    size_t first=0;
+    for (size_t pad=0;pad<4 && priv.size()>=12+bytes+pad;++pad) {
+        if (pad && priv[priv.size()-pad]) break;
+        const size_t start=priv.size()-pad-bytes;
+        std::bitset<256> keys;
+        for (UINT i=0;i<count;++i) {
+            const auto* rec=priv.data()+start+i*9;
+            translated_shader_cache::StaticSamplerSpec spec{};
+            if ((rec[8]&63u)!=regs[i] || keys[rec[8]] || !ReadCompactSampler(rec,spec)) break;
+            keys.set(rec[8]);
+        }
+        if (keys.count()!=count) continue;
+        if (first) return false;
+        first=start;
+    }
+    if (!first) return false;
+    seen.reset();
+    bool aliases=false;
+    for (size_t i=0;i<bindings.size();++i) {
+        if (slots[i]>=count || seen[slots[i]] || bindings[i].inlineState!=compute) return false;
+        seen.set(slots[i]);
+        const auto* rec=priv.data()+first+slots[i]*9;
+        if ((rec[8]&63u)!=bindings[i].reg || (UINT(rec[8])>>6)!=bindings[i].space) return false;
+        if (compute) for (UINT previous:slots.first(i))
+            if (!std::memcmp(priv.data()+first+previous*9,rec,8)) aliases=true;
+    }
+    if (compute && !aliases) return false;
+    // Reuse exact descriptor matching in SelectSampler. Each physical
+    // state still needs a real MIMG consumer, including comparison mode.
+    for (size_t i=0;i<bindings.size();++i) {
+        ReadCompactSampler(priv.data()+first+slots[i]*9,bindings[i].spec);
+        bindings[i].inlineState=false;
+    }
+    return true;
+}
+
 // Build an independent physical contract before considering a different
 // logical root. A partial declaration still supports the ordinary matching
 // path, but cannot establish a remap for an unseen register or sampler.
@@ -75,7 +174,7 @@ static NativeRootLayout CompleteRootLayout(const native_shader::Program& program
 // The shader's user SGPR can move before s_load. Cross-check the physical
 // address, declaration and reflection independently of the registered root.
 bool ReadImageBindings(const native_shader::Program& program, Bytes psv, Bytes root,
-                       ImageProgram& out)
+                       ImageProgram& out, Bytes container)
 {
     const auto p = program.payload;
     const auto r = program.record;
@@ -104,6 +203,7 @@ bool ReadImageBindings(const native_shader::Program& program, Bytes psv, Bytes r
         (layout < used+count*20ull && used < layout+ranges*20ull)) return false;
     namespace cache = translated_shader_cache;
     std::array<NativeTableRange,ImageProgram::maxViews> required{};
+    std::array<UINT,ImageProgram::maxViews> samplerOrdinals{};
     std::bitset<256> samplerSlots;
     UINT numRequired=0;
     std::bitset<ImageProgram::maxViews> matched;
@@ -160,6 +260,7 @@ bool ReadImageBindings(const native_shader::Program& program, Bytes psv, Bytes r
                 for (const auto& binding:out.samplerBindings)
                     if (binding.reg==lo && binding.space==space) return false;
                 samplerSlots.set(slot);
+                samplerOrdinals[out.samplerBindings.size()]=slot;
                 out.samplerBindings.push_back({lo,space});
             } else {
                 const UINT width=b[4]&255;
@@ -273,7 +374,11 @@ bool ReadImageBindings(const native_shader::Program& program, Bytes psv, Bytes r
         }
         if (declared.count()!=span.descriptors) return false;
     }
-    return (out.flags & (kShaderTableAccessTextureUav|kShaderTableAccessBufferUav)) &&
-           HasComputeTableRanges(root,{required.data(),numRequired},out.samplerBindings,full);
+    if (!(out.flags & (kShaderTableAccessTextureUav|kShaderTableAccessBufferUav)) ||
+        !HasComputeTableRanges(root,{required.data(),numRequired},out.samplerBindings,full)) return false;
+    ResolveCompactSamplers(container,full.count,p.subspan(layout,ranges*20ull),
+                           {samplerOrdinals.data(),out.samplerBindings.size()},out.samplerBindings,
+                           native_shader::Stage::Compute);
+    return true;
 }
 } // namespace pc_compat::compute_detail

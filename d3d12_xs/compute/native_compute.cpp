@@ -8,10 +8,11 @@ namespace pc_compat::compute_detail {
 using native_shader::Bytes;
 using native_shader::HostCode;
 
-HRESULT TranslateNativeCompute(ID3D12Device* device, const ParsedDxbcChunks& chunks, Bytes root,
+HRESULT TranslateNativeCompute(ID3D12Device* device, Bytes container, Bytes root,
     ComputeShaderInspection& inspection, NativeComputeOutput& out)
 {
     namespace cache = translated_shader_cache;
+    const auto chunks=ParseDxbcContainer(container);
     const Bytes part = chunks.dxilChunk;
     out.rejection={"root"};
     if (root.empty()) return DXGI_ERROR_UNSUPPORTED;
@@ -20,7 +21,7 @@ HRESULT TranslateNativeCompute(ID3D12Device* device, const ParsedDxbcChunks& chu
     const auto unpacked = native_shader::Unpack(part, native_shader::Stage::Compute, program);
     if (FAILED(unpacked)) return unpacked;
     ImageProgram image{};
-    if (!LowerImageProgram(program, chunks.psv0Chunk, root, image)) {
+    if (!LowerImageProgram(program, chunks.psv0Chunk, root, image, container)) {
         out.rejection=image.rejection;
         return DXGI_ERROR_UNSUPPORTED;
     }

@@ -90,6 +90,20 @@ bool Emitter::ScalarBinary(UINT op)
     }
     if (dst>=106 && dst!=124) return false;
     const UINT literal = a==255 || b==255 ? Next() : 0;
+    if (kind==16 && dst<106 && (RootWordAt(a,1) || RootWordAt(b,1))) {
+        const UINT high=RootWordAt(a,1) ? a : b, stride=high==a ? b : a;
+        UINT bits=0;
+        if (state.pendingScalar[dst] || (stride<106 && state.pendingScalar[stride]) ||
+            !state.Constant(stride,literal,bits) || bits!=(1u<<16)) return false;
+        RequireIdentity(high,1);
+        if (stride<106) RequireIdentity(stride,1);
+        state.s[dst]=state.s[high]+1; // Tagged address high word with stride one.
+        state.descriptorDefined[dst]=pc;
+        state.scc=state.uniformScc=true;
+        state.knownScc=1;
+        body+="scc=true;\n";
+        return valid;
+    }
     // Only admit descriptor data when the other operand proves which
     // bits influence both the result and SCC. Variable shifts require
     // the full word, as do consumers such as addition and comparison.
@@ -345,8 +359,34 @@ bool Emitter::Instruction(UINT op)
         state.s[dst]=Data;
         return true;
     }
+    if ((op&0xff80ff00)==0xbe800700) {
+        // S_NOT_B32 reads the old word even if it aliases the destination.
+        const UINT dst=(op>>16)&127, src=op&255;
+        if (dst>=106 || state.pendingScalar[dst]) return false;
+        const UINT literal=src==255 ? Next() : 0;
+        const auto operand=Read(src,literal);
+        UINT bits=0;
+        const bool known=state.Constant(src,literal,bits);
+        body+=S(dst)+"=~("+operand+");scc="+S(dst)+"!=0u;\n";
+        if (known) state.SetConstant(dst,~bits);
+        else state.s[dst]=Data;
+        state.scc=state.uniformScc=true;
+        state.knownScc=known ? int(bits!=UINT_MAX) : -1;
+        return valid;
+    }
     if ((op&0xff80ff00)==0xbe800400) {
         const UINT dst = (op>>16)&127, src = op&255;
+        if (RootWordAt(src,0)) {
+            if ((dst&1) || dst>=106 || state.pendingScalar[dst] || state.pendingScalar[dst+1] ||
+                !(RootWordAt(src+1,1) || RootWordAt(src+1,2)) ||
+                state.s[src]/8!=state.s[src+1]/8) return false;
+            RequireIdentity(src,2);
+            const auto hi=state.s[src+1];
+            state.s[dst]=state.s[src];
+            state.s[dst+1]=hi;
+            state.descriptorDefined[dst]=state.descriptorDefined[dst+1]=pc;
+            return true;
+        }
         // SGPR mask pairs and VCC can move without changing EXEC.
         if ((dst&1) || (dst>106 && dst!=126)) return false;
         if (waveSize==32) {
@@ -380,6 +420,16 @@ bool Emitter::Instruction(UINT op)
         // bit index to five bits and preserves the prior SCC.
         const UINT dst=(op>>16)&127, src=op&255;
         if (dst>=106) return false;
+        if ((op&0x400) && RootWordAt(dst,1)) {
+            UINT index=0;
+            if ((src<106 && state.pendingScalar[src]) ||
+                !state.Constant(src,src==255 ? Next() : 0,index) || (index&31)!=16) return false;
+            RequireIdentity(dst,1);
+            if (src<106) RequireIdentity(src,1);
+            ++state.s[dst];
+            state.descriptorDefined[dst]=pc;
+            return valid;
+        }
         const auto before=Read(dst,0), bit=Read(src,src==255 ? Next() : 0);
         body+=S(dst)+"="+before+((op&0x400) ? "|" : "&~")+"(1u<<("+bit+"&31u));\n";
         state.s[dst]=Data;
@@ -468,7 +518,13 @@ bool Emitter::Instruction(UINT op)
     if ((op&0xff80ff00)==0xbe800b00) {
         const UINT dst=(op>>16)&127, src=op&255;
         UINT word=0, reversed=0;
-        if (dst>=106 || !state.Constant(src,src==255 ? Next() : 0,word)) return false;
+        if (dst>=106 || state.pendingScalar[dst] || (src<106 && state.pendingScalar[src])) return false;
+        const UINT literal=src==255 ? Next() : 0;
+        if (!state.Constant(src,literal,word)) {
+            body+=S(dst)+"=reversebits("+Read(src,literal)+");\n";
+            state.s[dst]=Data;
+            return valid;
+        }
         for (UINT bit=0;bit<32;++bit) reversed|=((word>>bit)&1u)<<(31-bit);
         state.SetConstant(dst,reversed);
         body+=S(dst)+"="+Bits(reversed)+";\n";
@@ -519,7 +575,12 @@ bool Emitter::Instruction(UINT op)
             return valid;
         }
         if (dst>=106) return false;
-        if (src<106 && state.s[src]<=ResourceHeap) state.s[dst]=state.s[src];
+        if (RootWordAt(src,0) || RootWordAt(src,1) || RootWordAt(src,2)) {
+            if (state.pendingScalar[dst]) return false;
+            RequireIdentity(src,1);
+            state.s[dst]=state.s[src];
+            state.descriptorDefined[dst]=pc;
+        } else if (src<106 && state.s[src]<=ResourceHeap) state.s[dst]=state.s[src];
         else {
             UINT bits = src==255 ? Next() : 0;
             const auto word = Read(src,bits);

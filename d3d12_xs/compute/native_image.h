@@ -51,9 +51,14 @@ struct ImageProgram {
     std::vector<translated_shader_cache::NativeSamplerUse> directSamplerSlots;
 };
 
+// FSSM ordinals select the compact records. PSV supplies the distinct
+// logical keys and each consuming MIMG must still match a decoded state.
+bool ResolveCompactSamplers(native_shader::Bytes container, UINT params, native_shader::Bytes declarations,
+                            std::span<const UINT> slots, std::span<NativeStaticSampler> bindings,
+                            native_shader::Stage stage);
 bool ReadImageBindings(const native_shader::Program& program, native_shader::Bytes psv,
-                       native_shader::Bytes root, ImageProgram& out);
+                       native_shader::Bytes root, ImageProgram& out, native_shader::Bytes container={});
 bool LowerImageProgram(const native_shader::Program& program, native_shader::Bytes psv,
-                       native_shader::Bytes root, ImageProgram& out);
+                       native_shader::Bytes root, ImageProgram& out, native_shader::Bytes container={});
 
 } // namespace pc_compat::compute_detail

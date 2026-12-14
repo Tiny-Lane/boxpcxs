@@ -2,6 +2,52 @@
 
 namespace pc_compat::compute_detail::rdna {
 
+// Direct graphics and compute accesses share the same descriptor metadata.
+void AppendHeapHelpers(const ImageProgram& out, std::string& source, UINT space)
+{
+    const auto Bits=Emitter::Bits;
+    const bool heapRead=out.directBufferRead || out.directTextureRead;
+    if (heapRead) source+="ByteAddressBuffer heapStrides:register(t255,space"+to_string(space)+");\n"
+        "uint directCount(){return heapStrides.Load("+Bits(stride_layout::directCountOffset)+");}\n";
+    if (out.directBufferRead) source+=
+        "bool isRawBuffer(uint o){if((o&31u)||(o>>5)>=directCount())return false;"
+        "uint stride=heapStrides.Load((o>>5)*4u);"
+        "return stride==1u||(stride>=4u&&stride<=2048u&&(stride&3u)==0u);}\n";
+    if (out.directTypedRead) {
+        // Do not create a handle for another view class, even transiently.
+        // Preserve the actual SRV component mapping and reinterpret each
+        // returned channel as bits. DXIL supplies format conversion.
+        source+="uint4 readTyped(uint o,uint element){"
+            "if((o&31u)||(o>>5)>=directCount())return 0u;"
+            "uint slot=o>>5,tag=heapStrides.Load(slot*4u);"
+            "if(!(tag&"+Bits(stride_layout::typedSrv)+"))return 0u;uint n;";
+        for (const auto& [numeric,type] : {std::pair{0u,"float"}, {2u,"uint"}, {3u,"int"}})
+            source+="[branch]if((tag>>30)=="+Bits(numeric)+"){Buffer<"+type+
+                "4> t=ResourceDescriptorHeap[NonUniformResourceIndex(slot)];"
+                "t.GetDimensions(n);if(element<n)return asuint(t[element]);}";
+        source+="return 0u;}\n";
+    }
+    if (out.directTextureRead) {
+        // SMEM does not encode a dimension. An explicit GET_RESINFO
+        // must instead agree with the current SRV's published class.
+        source+="uint textureTag(uint o){if((o&31u)||(o>>5)>=directCount())return 0u;"
+            "return heapStrides.Load((o>>5)*4u);}\n"
+            "uint4 measureImage(uint o,uint lod,uint expected){uint tag=textureTag(o);"
+            "if(expected!=0u&&tag!=expected)return 0u;";
+        for (const auto& shape:imageShapes) {
+            // Cube faces are selected by a direction, not an array index.
+            // As in DXIL GetDimensions, missing axes contribute one.
+            source+="[branch]if(tag=="+Bits(shape.heapTag)+"){"+shape.texture+
+                "<float4> t=ResourceDescriptorHeap[NonUniformResourceIndex(o>>5)];"
+                "uint w,h=1u,d=1u,n;t.GetDimensions(lod,w";
+            if (shape.coords>=2) source+=",h";
+            if (shape.coords==3 && shape.srv!=Kind::TextureCube) source+=",d";
+            source+=",n);return uint4(w,h,d,n);}";
+        }
+        source+="return 0u;}\n";
+    }
+}
+
 // The live descriptor selects a typed or raw buffer at dispatch time.
 static std::string BufferStoreHelper(const View& view, size_t index, const std::string& handle)
 {
@@ -132,9 +178,17 @@ bool Emitter::Run(UINT config, UINT wave)
             return false;
         }
     }
-    out.rejection={"finalize"};
-    if (!ended || (program.resources && !hasStore) || accessed.count()!=out.views.size() ||
-        sampled!=!out.samplerBindings.empty() ||
+    // A complete instruction stream can still disagree with reflection.
+    // Keep these failures distinct from exhausted group memory and from
+    // a later failure to declare an otherwise valid host view.
+    out.rejection={"missing-end"};
+    if (!ended) return false;
+    out.rejection={"missing-store"};
+    if (program.resources && !hasStore) return false;
+    out.rejection={"view-coverage"};
+    if (accessed.count()!=out.views.size()) return false;
+    out.rejection={"sampler-coverage"};
+    if (sampled!=!out.samplerBindings.empty() ||
         std::any_of(out.samplerBindings.begin(),out.samplerBindings.end(),
                     [](const auto& binding){return !binding.referenced;})) return false;
     // A reflected program requests [WaveSize(32)]. With two physical
@@ -147,6 +201,7 @@ bool Emitter::Run(UINT config, UINT wave)
     const UINT hostWaves=(threads+31)/32;
     const UINT voteWords=groupVote ? (pinned ? hostWaves : waves) : 0;
     const UINT ballotWords=ballots ? (pinned ? hostWaves : 2*waves) : 0;
+    out.rejection={"group-memory"};
     if (localWords+snapshots*threads+voteWords+ballotWords+(exchange ? threads : 0)+
         (firstActive ? waves+threads : 0)+UINT(groupLoop)>8192) return false;
     if (groupVote && pinned) {
@@ -193,6 +248,7 @@ bool Emitter::Run(UINT config, UINT wave)
         "x=firstWords[k];GroupMemoryBarrierWithGroupSync();return x;}\n";
     if (localWords) out.source+="groupshared uint lds["+to_string(localWords)+"];\n";
     if (readsCode) {
+        out.rejection={"code-table"};
         // Only materialize the trailing table. Emitting the instruction
         // stream as a per-thread array would multiply its size by group size.
         const size_t first=schedule.tableStart;
@@ -233,45 +289,8 @@ bool Emitter::Run(UINT config, UINT wave)
     }
     out.source += native_shader::registerHelpers;
     const bool heapRead=out.directBufferRead || out.directTextureRead;
-    if (heapRead) out.source+="ByteAddressBuffer heapStrides:register(t255,space1);\n"
-        "uint directCount(){return heapStrides.Load("+Bits(stride_layout::directCountOffset)+");}\n";
-    if (out.directBufferRead) out.source+=
-        "bool isRawBuffer(uint o){if((o&31u)||(o>>5)>=directCount())return false;"
-        "uint stride=heapStrides.Load((o>>5)*4u);"
-        "return stride==1u||(stride>=4u&&stride<=2048u&&(stride&3u)==0u);}\n";
-    if (out.directTypedRead) {
-        // Do not create a handle for another view class, even transiently.
-        // Preserve the actual SRV component mapping and reinterpret each
-        // returned channel as bits. DXIL supplies format conversion.
-        out.source+="uint4 readTyped(uint o,uint element){"
-            "if((o&31u)||(o>>5)>=directCount())return 0u;"
-            "uint slot=o>>5,tag=heapStrides.Load(slot*4u);"
-            "if(!(tag&"+Bits(stride_layout::typedSrv)+"))return 0u;uint n;";
-        for (const auto& [numeric,type] : {std::pair{0u,"float"}, {2u,"uint"}, {3u,"int"}})
-            out.source+="[branch]if((tag>>30)=="+Bits(numeric)+"){Buffer<"+type+
-                "4> t=ResourceDescriptorHeap[NonUniformResourceIndex(slot)];"
-                "t.GetDimensions(n);if(element<n)return asuint(t[element]);}";
-        out.source+="return 0u;}\n";
-    }
-    if (out.directTextureRead) {
-        // SMEM does not encode a dimension. An explicit GET_RESINFO
-        // must instead agree with the current SRV's published class.
-        out.source+="uint textureTag(uint o){if((o&31u)||(o>>5)>=directCount())return 0u;"
-            "return heapStrides.Load((o>>5)*4u);}\n"
-            "uint4 measureImage(uint o,uint lod,uint expected){uint tag=textureTag(o);"
-            "if(expected!=0u&&tag!=expected)return 0u;";
-        for (const auto& shape:imageShapes) {
-            // Cube faces are selected by a direction, not an array index.
-            // As in DXIL GetDimensions, missing axes contribute one.
-            out.source+="[branch]if(tag=="+Bits(shape.heapTag)+"){"+shape.texture+
-                "<float4> t=ResourceDescriptorHeap[NonUniformResourceIndex(o>>5)];"
-                "uint w,h=1u,d=1u,n;t.GetDimensions(lod,w";
-            if (shape.coords>=2) out.source+=",h";
-            if (shape.coords==3 && shape.srv!=Kind::TextureCube) out.source+=",d";
-            out.source+=",n);return uint4(w,h,d,n);}";
-        }
-        out.source+="return 0u;}\n";
-    }
+    AppendHeapHelpers(out,out.source,1);
+    out.rejection={"view-declaration"};
     std::string declarations;
     for (size_t i=0; !direct && i<out.views.size(); ++i) {
         const auto& view=out.views[i];
@@ -334,7 +353,7 @@ namespace pc_compat::compute_detail {
 
 using native_shader::Bytes;
 
-bool LowerImageProgram(const native_shader::Program& program, Bytes psv, Bytes root, ImageProgram& out)
+bool LowerImageProgram(const native_shader::Program& program, Bytes psv, Bytes root, ImageProgram& out, Bytes container)
 {
     out.rejection={"group"};
     UINT config=0, flags=0;
@@ -343,7 +362,7 @@ bool LowerImageProgram(const native_shader::Program& program, Bytes psv, Bytes r
     const auto [x,y,z]=out.group;
     if (!x || !y || !z || x>1024 || y>1024 || z>64 || x*y*z>1024) return false;
     out.rejection={"bindings"};
-    if (!ReadImageBindings(program,psv,root,out)) return false;
+    if (!ReadImageBindings(program,psv,root,out,container)) return false;
     out.rejection={"user-data"};
     rdna::Emitter emitter{program,out};
     return emitter.Run(config,(flags&32) ? 32 : 64);

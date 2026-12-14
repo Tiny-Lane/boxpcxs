@@ -23,9 +23,14 @@ using Kind = View::Kind;
 // these distinct and intersect definite assignments at each join.
 enum Value : int {
     Unknown = -1, Data = -2, LoopInput = -3, Zero = -4, Predicate = -5, Immediate = -6,
-    ResourceHeap = -7, SamplerHeap = -8, Table = -64, HeapBuffer = ImageProgram::maxViews*8, HeapTexture = HeapBuffer+108,
+    ResourceHeap = -7, SamplerHeap = -8, PixelParameter = -9,
+    // The NGG payload pointer has distinct packed, aligned and byte
+    // address forms. None of them can be read as a scalar number.
+    PayloadPackedHi = -10, PayloadEncodedLo = -11, PayloadEncodedHi = -12,
+    PayloadLow = -13, PayloadHigh = -14, Table = -64,
+    HeapBuffer = ImageProgram::maxViews*8, HeapTexture = HeapBuffer+108,
     HeapTextureTail = HeapTexture+108, CodeLow=HeapTextureTail+108, CodeHigh, JoinedImage,
-    HeapSampler=JoinedImage+8,
+    JoinedSampler=JoinedImage+8, HeapSampler=JoinedSampler+4,
     // These identities describe values, never guest addresses. The low
     // five bits of the index identify the word within its root block.
     RootWord=HeapSampler+4*D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE,
@@ -41,12 +46,18 @@ struct State {
     // A branch can choose between several complete table images in
     // the same SGPR tuple. Track only actual joins, indexed by SGPR.
     std::map<UINT,ViewSet> images;
+    // Fixed sampler-heap offsets can differ after a scalar branch.
+    // Store candidate sets only for a proven join, keyed by the first SGPR.
+    using SamplerSet=std::bitset<D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE>;
+    std::map<UINT,SamplerSet> samplers;
     // WRITELANE can spill immutable table descriptor words. They have
     // no host integer value. Share the sparse map across CFG edges
     // until a lane is changed, keyed by VGPR and guest lane number.
     using Spills=std::map<UINT,int>;
     std::shared_ptr<Spills> spills;
     std::bitset<256> v, conditional, uniform, packed, zero;
+    // A proven payload address in a VGPR is not ordinary numeric data.
+    std::bitset<256> payloadLow, payloadHigh;
     // One-based age among ordered VM loads. A wait for N outstanding
     // loads retires only results older than the N youngest instructions.
     std::array<uint8_t,256> pendingBuffer{};
@@ -130,6 +141,21 @@ struct State {
         return one;
     }
 
+    SamplerSet SamplerChoices(UINT first) const
+    {
+        if (first>102 || (first&3)) return {};
+        const auto tag=s[first];
+        if (tag!=JoinedSampler && (tag<HeapSampler || tag>=RootWord || (tag-HeapSampler)%4)) return {};
+        for (UINT i=1;i<4;++i) if (s[first+i]!=tag+int(i)) return {};
+        if (tag==JoinedSampler) {
+            const auto it=samplers.find(first);
+            return it!=samplers.end() ? it->second : SamplerSet{};
+        }
+        SamplerSet one;
+        one.set((tag-HeapSampler)/4);
+        return one;
+    }
+
     void Merge(const State& other)
     {
         // Keep a conditional numeric word only when its defining path
@@ -152,6 +178,21 @@ struct State {
         if (vccVote!=other.vccVote) vccVote=0;
         nonemptyExec &= other.nonemptyExec;
         for (size_t i=0; i<s.size(); ++i) {
+            // Both edges must supply a whole sampler load. Preserve pending
+            // flags until a common wait or matching waits on both paths.
+            if (!(i&3) && (s[i]==JoinedSampler || s[i]!=other.s[i]) &&
+                s[i]>=JoinedSampler && other.s[i]>=JoinedSampler) {
+                const auto a=SamplerChoices(UINT(i)), b=other.SamplerChoices(UINT(i));
+                if (a.any() && b.any()) {
+                    samplers[UINT(i)]=a|b;
+                    for (int k=0;k<4;++k) {
+                        s[i+k]=JoinedSampler+k;
+                        descriptorDefined[i+k]=(std::min)(descriptorDefined[i+k],other.descriptorDefined[i+k]);
+                    }
+                    i+=3;
+                    continue;
+                }
+            }
             // Every incoming edge must define all eight words. A
             // clobbered half or an absent definition loses identity.
             if (!(i&3) && (s[i]==JoinedImage || s[i]!=other.s[i]) && s[i]>=0 && other.s[i]>=0) {
@@ -179,6 +220,8 @@ struct State {
         uniform &= other.uniform;
         packed &= other.packed;
         zero &= other.zero;
+        payloadLow &= other.payloadLow;
+        payloadHigh &= other.payloadHigh;
         if (spills!=other.spills) {
             // Different identities, or a word absent from one arm,
             // cannot be restored as either data or a descriptor.
@@ -206,6 +249,8 @@ struct State {
 
 // One instance owns one lowering. Code is never shared across concurrent
 // compilations. All instruction families update this same validation state.
+void AppendHeapHelpers(const ImageProgram& out, std::string& source, UINT space);
+
 struct Emitter {
     const native_shader::Program& program;
     ImageProgram& out;
@@ -219,6 +264,7 @@ struct Emitter {
     size_t pc = 0;
     bool valid = true, reachable = true, guarded = false, hasStore = false, reduces = false;
     bool masked = false;
+    bool graphicsStage = false;
     bool pixelShader = false;
     bool selectWrites = false;
     UINT temp = 0;
@@ -304,6 +350,8 @@ struct Emitter {
     void DefineVector(UINT dst, bool packed, bool laneWrite=false)
     {
         if (codeFacts) codeFacts->v[dst]={};
+        state.payloadLow.reset(dst);
+        state.payloadHigh.reset(dst);
         if (!laneWrite) state.OverwriteSpills(dst,masked);
         state.v.set(dst,!state.HasSpill(dst));
         state.conditional.reset(dst);
@@ -328,6 +376,13 @@ struct Emitter {
         }
     }
 
+    // Preserve VA provenance without exposing host address bits as SGPR data.
+    bool RootWordAt(UINT reg, UINT part) const
+    {
+        if (reg>=106 || state.pendingScalar[reg]) return false;
+        const UINT tag=static_cast<UINT>(state.s[reg]);
+        return tag%8==part && tag/8<out.views.size() && out.views[tag/8].kind==Kind::RootSrv;
+    }
     bool Descriptor(UINT first, UINT count, Kind expected, UINT& index);
     bool UseView(UINT index, Kind expected);
     static int HeapWord(UINT first, UINT component, bool texture);

@@ -5,8 +5,65 @@
 namespace pc_compat::test_fixtures {
 
 template<class Reject, class CheckPair>
+bool CheckNativeHalfAlu(const Reject& reject, const CheckPair& checkPair, UINT canary)
+{
+    // SDWA reads s23.hi (-2), VOP3 reads v2.lo (+1) and negates it.
+    // A wait after the conversion cannot satisfy its scalar dependency.
+    const auto widen=[](UINT select, UINT setup=0xbe9703ff, UINT data=0xc0004000) {
+        return TwoTableProgram({
+            0xf4200506,0xfa000000,0xbf8cc07f,0x7e0402ff,0x42003c00,setup,data,
+            0x7e0016f9,select,0xd58b0001,0x20000102,0xbf8cc07f,
+            0x4a000014,0xe0740000,0x80040000
+        });
+    };
+    if (!checkPair(widen(0x00850617),canary+0xc0000000u,0xbf800000u) ||
+        !checkPair(widen(0x00a52617),canary+0x3f800000u,0xbf800000u) ||
+        !reject(widen(0x00850617,0xf42005c6,0xfa000000)) ||
+        !reject(widen(0x0085060c)) || !reject(widen(0x008d0617))) return false;
+
+    // 19 wraps to a halfword shift of 3. The second operation reads the
+    // preserved sign of v0.hi, replacing only the upper word of v1.
+    const auto shift=[](UINT op, UINT arg) {
+        return TwoTableProgram({
+            0xf4200506,0xfa000000,0xbf8cc07f,0x7e0002ff,0x8001fff8,0x7e0202ff,0x1337beef,
+            op,arg,0xd7085001,0x00020083,0x4a000014,0xe0740000,0x80040000
+        });
+    };
+    if (!checkPair(shift(0xd7070000,0x00020093),canary+0x80011fffu,0xf000beefu) ||
+        !checkPair(shift(0xd7140000,0x00020093),canary+0x8001ffc0u,0xf000beefu) ||
+        !reject(shift(0xd7070100,0x00020093)) || !reject(shift(0xd7070000,0x00060093))) return false;
+
+    // PAD clears the high half after 1+2. The second SDWA input is an
+    // SGPR. RCP and FMA then preserve the high half of a different VGPR.
+    const auto arithmetic=[](UINT add) {
+        return TwoTableProgram({
+            0xf4200506,0xfa000000,0xbf8cc07f,0x7e0402ff,0x40003c00,0xbe9703ff,0x3c00,
+            0x7e0002ff,0xff000000,0x640004f9,add,0x7e0202ff,0xabcdffff,0x6a022ef9,0x86051402,
+            0x7e02a901,0xd74b0001,257u|(244u<<9)|(256u<<18),
+            0x4a000014,0xe0740000,0x80040000
+        });
+    };
+    if (!checkPair(arithmetic(0x05060602),canary+0x4200u,0xabcd4400u) ||
+        !reject(arithmetic(0x03060602)) || !reject(arithmetic(0x05060702))) return false;
+
+    // Only the nonempty EXEC path initializes v4. MAC reads it after
+    // the join and rounds (1+2^-23)*(1-2^-23) to one before adding -1.
+    // FMAC consumes a separate accumulator. XNOR compares their raw bits.
+    const auto mac=[](UINT op) {
+        return TwoTableProgram({
+            0xf4200506,0xfa000000,0xbf8cc07f,0x7e0402ff,0x3f7ffffe,
+            0x7da40080,0xbf880001,0x7e0802f3,op,0x3f800001,
+            0x7e0202f2,0x7e0602f4,0x560206f4,0x3c000304,0x4a000014,0xe0740000,0x80040000
+        },9,32,0,0,0,1,6,true);
+    };
+    return checkPair(mac(0x3e0804ff),canary+~0x40a00000u,0x40a00000u) &&
+           reject(mac(0x3e0a04ff)); // v5 was never initialized.
+}
+
+template<class Reject, class CheckPair>
 bool CheckNativeAluWidths(const Reject& reject, const CheckPair& checkPair, UINT canary)
 {
+    if (!CheckNativeHalfAlu(reject,checkPair,canary)) return false;
     // MIN/MAX consume an aliased operand and publish a strict comparison.
     // Both source widths and CMPK signedness matter when the high bit is set.
     const auto scalar=[](UINT kind, UINT other, UINT compare) {

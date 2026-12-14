@@ -663,7 +663,7 @@ struct NativeView {
     enum class Kind : uint8_t {
         None, Constants, Structured, Texture2D, Line, Surface, Volume, BufferUav, UintUav,
         DwordSrv, // Reflected buffer, specialized to RAW or UINT on first use.
-        UintSrv, Texture3D, Texture2DArray, SurfaceArray, Texture1D, TextureCube
+        UintSrv, Texture3D, Texture2DArray, SurfaceArray, Texture1D, TextureCube, RootSrv
     };
     Kind kind = Kind::None;
     uint8_t table = 0;
@@ -703,9 +703,17 @@ struct NativeConstantBlock {
     UINT slot, count, reg, space;
 };
 
+inline constexpr UINT kNativeRootBoundSpace=2147483646u;
+struct NativeRootSrv {
+    UINT slot, reg, space, bytes;
+    bool variableAddress;
+    UINT boundParameter=UINT_MAX;
+};
+
 // Physical requirements retained for command recording on the original root.
 struct NativeGraphicsLayout {
     std::vector<NativeView> views;
+    std::vector<NativeRootSrv> rootSrvs;
     std::vector<NativeConstantBlock> constants;
     std::vector<NativeSamplerUse> samplers;
 };

@@ -6126,6 +6126,7 @@ bool RunWideTableGpuReadback(TestRunState& s)
                    createStore(SampleLaneShader(0x92,0x04000000,0xc0000000))==DXGI_ERROR_UNSUPPORTED && !pso &&
                    SUCCEEDED(createStore(SampleLaneShader())) && pso && checkSampleLane(),
                    "dense root remap, complete sampler ordinals and validated inline state")) return false;
+        if (!check(CheckNativeCompactSamplers(createStore,checkSampleLane,pso),"remapped static sampler aliases")) return false;
         root=savedRoot;
         pso=savedPso;
     }
@@ -6183,6 +6184,10 @@ bool RunWideTableGpuReadback(TestRunState& s)
             pixels->Unmap(0,nullptr);
             if (!check(ok,"sampler heap slot rewrite and independent inline sampler")) return false;
         }
+        if (!check(CheckJoinedSamplers(createStore,sampleReadback,recordSample,pixels.Get(),mapped,canaries.data(),
+            [&](UINT slot,const D3D12_SAMPLER_DESC& value){
+                createSampler(titleDeviceVoid,&value,{base+UINT64(slot)*getIncrement(titleDeviceVoid,type)});
+            },live),"branch-selected sampler heap, both paths and slot validation")) return false;
         // Wrapped UV (1.375, 0.625) selects the 2x2 footprint starting
         // at (1,2). The inline alpha sample still clamps to (3,2).
         if (!check(SUCCEEDED(createStore(HeapSamplerShader(32,0xbf800000,0xf11c0108))) &&

@@ -9,6 +9,67 @@
 
 namespace pc_compat::test_fixtures {
 
+enum class SamplerJoin { CommonWait, PerEdgeWait, Missing, NoWait, Clobbered };
+
+// The inline clamp sampler reads alpha at (3,2). That value selects
+// between two SMEM loads into s24:s27. The common RGB sample must use
+// whichever slot the executed edge chose, even after the heap is edited.
+inline std::vector<uint8_t> JoinedSamplerShader(UINT reference, SamplerJoin mode)
+{
+    constexpr UINT wait=0xbf8cc07f, nop=0xbf800000;
+    const bool common=mode==SamplerJoin::CommonWait;
+    const bool missing=mode==SamplerJoin::Missing;
+    const uint32_t words[]{
+        0xbe850380,0xf40c0202,0xfa000000,0xf40c0402,0xfa000020,
+        0xb0000092,0xbe8103ff,0x100000,0xbe8203ff,0x04000000,0xbe830380,
+        0xbe870380,0x7e1002ff,0x3fb00000,0x7e1202ff,0x3f200000,0x7e140280,
+        wait,0xf09c0808,0x00020708,0xbf8c3f70,0x7e3c0507,
+        0xbf06ff1e,reference,0xbf850005,
+        0xf4080603,0xfa000020,common || mode==SamplerJoin::NoWait ? nop : wait,
+        mode==SamplerJoin::Clobbered ? 0xbe9b0380u : nop,0xbf820003,
+        missing ? nop : 0xf4080603u,missing ? nop : 0xfa000030u,common ? nop : wait,
+        common ? wait : nop,0xf0900708,0x00c20408,0xbf8c3f70,
+        0xf0201f08,0x00040400,0xbf810000
+    };
+    return TwoViewShader(words,4,true,true,false,2,0,true,6,11);
+}
+
+template<class Create, class Readback, class Record, class Write>
+bool CheckJoinedSamplers(const Create& create, const Readback& readback, const Record& record,
+                         ID3D12Resource* pixels, void*& mapped, const uint32_t* canaries,
+                         const Write& write, D3D12_SAMPLER_DESC sampler)
+{
+    const UINT alpha=canaries[143];
+    for (auto mode:{SamplerJoin::Missing,SamplerJoin::NoWait,SamplerJoin::Clobbered})
+        if (create(JoinedSamplerShader(alpha,mode))!=DXGI_ERROR_UNSUPPORTED) return false;
+    // The first dispatch takes the wrap path. The alternative must still
+    // be initialized and type-compatible before command recording succeeds.
+    if (FAILED(create(JoinedSamplerShader(alpha^1u,SamplerJoin::CommonWait))) ||
+        record()!=E_NOTIMPL) return false;
+    sampler.AddressU=D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+    sampler.Filter=D3D12_FILTER_COMPARISON_MIN_MAG_MIP_POINT;
+    write(3,sampler);
+    if (record()!=E_NOTIMPL) return false;
+    sampler.Filter=D3D12_FILTER_MIN_MAG_MIP_POINT;
+    write(3,sampler);
+    const auto verify=[&](UINT x) {
+        if (!readback(1)) return false;
+        const auto* src=canaries+128+4*x;
+        const UINT expected[]{src[0],src[1],src[2],alpha};
+        bool exact=true;
+        for (UINT y=0;y<8;++y) for (UINT col=0;col<8;++col)
+            if (std::memcmp(static_cast<const UINT*>(mapped)+64*y+4*col,expected,sizeof(expected)))
+                exact=false;
+        pixels->Unmap(0,nullptr);
+        return exact;
+    };
+    if (!verify(1) || FAILED(create(JoinedSamplerShader(alpha,SamplerJoin::PerEdgeWait))) ||
+        !verify(3)) return false;
+    sampler.AddressU=D3D12_TEXTURE_ADDRESS_MODE_WRAP;
+    write(3,sampler);
+    return verify(1);
+}
+
 // The descriptors occupy ordinals 0 and 2. The single group is 4x4x4,
 // so the source and destination both need three address registers.
 inline std::vector<uint8_t> VolumeLoadShader(UINT shape=4, UINT load=0xf0001f10,

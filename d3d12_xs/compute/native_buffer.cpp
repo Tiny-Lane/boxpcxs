@@ -8,7 +8,14 @@ bool Emitter::Descriptor(UINT first, UINT count, Kind expected, UINT& index)
     for (UINT i=0;i<count;++i) if (state.pendingScalar[first+i]) return false;
     index = static_cast<UINT>(state.s[first])/8;
     if (index>=out.views.size()) return false;
-    for (UINT i=1; i<count; ++i)
+    if (expected==Kind::RootSrv) {
+        // GFX10 RAW SRV: same VA pair, byte stride, unbounded NUM_RECORDS
+        // and RAW format/control bits. Never infer a VA from numeric data.
+        UINT records=0, control=0;
+        if (count!=4 || state.s[first+1]!=state.s[first]+2 ||
+            !state.Constant(first+2,0,records) || records!=UINT_MAX ||
+            !state.Constant(first+3,0,control) || control!=0x11014facu) return false;
+    } else for (UINT i=1; i<count; ++i)
         if (state.s[first+i] != state.s[first]+static_cast<int>(i)) return false;
     if (!UseView(index,expected)) return false;
     RequireIdentity(first,count);
@@ -51,7 +58,8 @@ bool Emitter::ScalarLoad(UINT op)
     UINT addend = 0;
     if (scalar<106 && state.pendingScalar[scalar]) return false;
     const bool fixed = scalar==125 || (scalar<106 && state.Constant(scalar,0,addend));
-    const bool dynamic = scalar<106 && (state.s[scalar]==Data || state.s[scalar]==LoopInput);
+    const bool dynamic = scalar<106 && (state.s[scalar]==Data || state.s[scalar]==LoopInput ||
+        (graphicsStage && state.s[scalar]>=RootWord && state.s[scalar]<RootSamplerOffset));
     if (fixed) offset+=addend;
     if (offset%4) return false;
     if (kind==0 && state.s[base]==CodeLow && state.s[base+1]==CodeHigh) {
@@ -80,6 +88,9 @@ bool Emitter::ScalarLoad(UINT op)
             RequireIdentity(base,2);
             const int first=indexed ? RootSampler+4*(state.s[scalar]-RootSamplerOffset) :
                                       HeapSampler+int(offset/4);
+            // Keep the executed edge's slot for a later sampler join.
+            // Descriptor tags prevent this selector from becoming scalar data.
+            if (!indexed) body+=S(dst)+"="+Bits(offset/16)+";\n";
             for (UINT i=0;i<4;++i) {
                 state.s[dst+i]=first+int(i);
                 state.descriptorDefined[dst+i]=pc;
@@ -122,7 +133,7 @@ bool Emitter::ScalarLoad(UINT op)
         if (it==out.views.end() || dst+width>106) return false;
         const UINT index=static_cast<UINT>(it-out.views.begin());
         const auto type = out.views[index].kind;
-        if (type==Kind::None) return false;
+        if (type==Kind::None || type==Kind::RootSrv) return false;
         const bool buffer=type==Kind::Constants || type==Kind::Structured ||
                           type==Kind::BufferUav || type==Kind::UintUav ||
                           type==Kind::DwordSrv || type==Kind::UintSrv;
@@ -162,7 +173,8 @@ bool Emitter::ScalarLoad(UINT op)
         body+="}}\n";
         return valid;
     }
-    const bool structured = Descriptor(base,4,Kind::Structured,index);
+    const bool root=Descriptor(base,4,Kind::RootSrv,index);
+    const bool structured = root || Descriptor(base,4,Kind::Structured,index);
     if (!structured && !Descriptor(base,4,Kind::Constants,index)) return false;
     if (fixed && offset>(structured ? UINT_MAX : 65536u)-width*4) return false;
     auto& end = out.views[index].bytes;
@@ -174,12 +186,19 @@ bool Emitter::ScalarLoad(UINT op)
         // Capture before writing any destination, including a SOFFSET
         // which aliases the low word of this load. SMEM ignores bits 0:1.
         address="base"+to_string(temp++);
+        if (root) out.views[index].variableAddress=true;
         body+="uint "+address+"=("+S(scalar)+"+"+Bits(offset)+")&~3u;\n";
     }
     const auto resource="r"+to_string(index);
     for (UINT i=0; i<width; ++i) {
         state.s[dst+i] = Data;
         const auto byte = fixed ? Bits(offset+i*4) : "("+address+"+"+Bits(i*4)+")";
+        if (!fixed && root) {
+            const auto n="rootBytes"+to_string(out.views[index].table), size=Bits(4+i*4);
+            body+="[branch]if("+n+">="+size+"&&"+address+"<="+n+"-"+size+")"+
+                  S(dst+i)+"="+resource+".Load("+byte+");else "+S(dst+i)+"=0u;\n";
+            continue;
+        }
         body += S(dst+i)+"=";
         if (!fixed) body += address+"<="+Bits((structured ? UINT_MAX-3 : 65532)-i*4)+"?";
         if (structured) body += resource+".Load("+byte+")";
@@ -335,10 +354,14 @@ bool Emitter::Buffer(UINT op)
         if (base<106 && state.s[base]==HeapWord(base,0,false)) {
             if (d16 || !read || !DirectDescriptor(base)) return false;
             out.directTypedRead=true;
+            // A scalar-selected SRV and uniform typed index return identical
+            // bits on each live lane. Snapshot before VDATA overwrites VADDR.
+            const bool uniform=graphicsStage && !masked && (!indexEnabled || state.uniform[addr]);
             const auto element=indexEnabled ? Read(256+addr,0) : "0u";
             const auto value="formatted"+to_string(temp++);
             body+="uint4 "+value+"=readTyped(heapOffset["+to_string(base/4)+"],"+element+");\n";
             PublishLoad(data,channels,value+(channels==1 ? ".x" : ""));
+            if (uniform) for (UINT i=0;i<channels;++i) state.uniform.set(data+i);
             return valid;
         }
         if (!(read && Descriptor(base,4,Kind::UintSrv,index)) &&
@@ -351,8 +374,12 @@ bool Emitter::Buffer(UINT op)
             // The reflection has no numeric class. Use an explicitly
             // float-compatible view of the right arity, checked at Close.
             // Never reinterpret a RAW or UINT alias as a float descriptor.
-            if (view.bytes || (view.floatChannels && view.floatChannels!=channels)) return false;
-            view.floatChannels=static_cast<uint8_t>(channels);
+            // Graphics SRVs are declared after every use. A shorter
+            // FORMAT load reads the leading components of that same
+            // descriptor, even when a wider use appears later.
+            const bool prefix=graphicsStage && view.kind==Kind::UintSrv;
+            if (view.bytes || (!prefix && view.floatChannels && view.floatChannels!=channels)) return false;
+            view.floatChannels=(std::max)(view.floatChannels,static_cast<uint8_t>(channels));
             view.alternateUav=false;
             const auto suffix=channels==1 ? std::string{} : to_string(channels);
             const auto value="typed"+id;
@@ -367,7 +394,9 @@ bool Emitter::Buffer(UINT op)
                 hasStore=true;
                 return valid;
             }
-            body+="uint"+suffix+" "+value+"=0u;"+guard+value+"=asuint("+r+"["+element+"]);\n";
+            body+="uint"+suffix+" "+value+"=0u;"+guard+value+"=asuint("+r+"["+element+"]";
+            if (prefix && channels<4) body.append(".xyzw",channels+1);
+            body+=");\n";
             if (d16) {
                 const auto packed="halfBits"+id;
                 const auto type=regs==1 ? std::string("uint") : "uint"+to_string(regs);
@@ -475,7 +504,7 @@ bool Emitter::Buffer(UINT op)
         hasStore=true;
         return valid;
     }
-    if (!(load && Descriptor(base,4,Kind::Structured,index)) &&
+    if (!(load && (Descriptor(base,4,Kind::Structured,index) || Descriptor(base,4,Kind::RootSrv,index))) &&
         !Descriptor(base,4,Kind::BufferUav,index)) return false;
     auto& view=out.views[index];
     const bool structured=view.stride!=1;
@@ -494,7 +523,10 @@ bool Emitter::Buffer(UINT op)
         std::string off=offsetEnabled ? Read(256+addr+UINT(indexEnabled),0) : "0u";
         const auto bias=noScalar ? "0u" : Read(scalar,0);
         const auto n="bytes"+id, at="addr"+id, ok="inside"+id;
-        body+="uint "+n+";"+resource+".GetDimensions("+n+");\n";
+        // D3D12 root descriptors carry no length. The command list supplies
+        // the proven readable prefix of this exact VA, including any offset.
+        if (view.kind==Kind::RootSrv) body+="uint "+n+"=rootBytes"+to_string(view.table)+";\n";
+        else body+="uint "+n+";"+resource+".GetDimensions("+n+");\n";
         const auto element=indexEnabled ? Read(256+addr,0) : "0u";
         if (structured) {
             condition+=element+"<"+n+"/"+Bits(view.stride)+"&&"+off+"<="+Bits(view.stride-end);
