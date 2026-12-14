@@ -2448,6 +2448,194 @@ BOOL WINAPI XMemCompatUpdateGpuPageMappingsV2(
     constexpr ULONG_PTR kMaxCoalescedRunPages =
         static_cast<ULONG_PTR>(kMaxCoalescedViewBytes / kPage64KiB);
 
+    // Stage every report until the batch outcome is known. A split failure
+    // revokes a whole coalesced view before rebuilding its neighbors, so a
+    // range first reported mapped in this batch can still be lost by a later
+    // interval; emitting reports immediately would leave contradictory
+    // map+unmap notifications for that range. On success the staged ranges
+    // are emitted in their original order; on failure they are reconciled
+    // with the actually lost ranges computed from the final mapping state.
+    // Segmentation contract: one staged entry per mapping/unmap run (and per
+    // already-identically-mapped page), exactly as reports were emitted
+    // before staging existed. Adjacent same-flag runs are never coalesced
+    // across run boundaries, so consumers observing runs (e.g. a repeated
+    // CONSTANT page mapped in two runs) see the same segmentation.
+    struct StagedRange {
+        uintptr_t begin = 0;
+        uintptr_t end = 0;
+        bool isMap = false;
+    };
+    size_t overlappingViewCount = 0u;
+    for (const auto& [intervalStart, interval] : batchIntervals) {
+        const uintptr_t intervalEnd = interval.endVa;
+        auto viewIt = state.activeMappings.upper_bound(intervalStart);
+        if (viewIt != state.activeMappings.begin()) {
+            --viewIt;
+        }
+        while (viewIt != state.activeMappings.end() && viewIt->first < intervalEnd) {
+            if (viewIt->first + viewIt->second.viewSize > intervalStart) {
+                ++overlappingViewCount;
+            }
+            ++viewIt;
+        }
+    }
+    std::vector<StagedRange> stagedRanges;
+    std::vector<LostRange> lostRanges;
+    std::vector<LostRange> snapshotRanges;
+    std::vector<LostRange> candidateRanges;
+    std::vector<LostRange> finalRanges;
+    stagedRanges.reserve(batchIntervals.size() * 2u + 16u);
+    lostRanges.reserve(overlappingViewCount + batchIntervals.size() * 2u + 4u);
+    snapshotRanges.reserve(overlappingViewCount + batchIntervals.size() * 2u + 4u);
+    candidateRanges.reserve(overlappingViewCount * 2u + batchIntervals.size() * 2u + 4u);
+    finalRanges.reserve(overlappingViewCount * 2u + batchIntervals.size() * 2u + 4u);
+    bool reportsEmitted = false;
+
+    const auto stageRange = [&](uintptr_t begin, uintptr_t end, bool isMap) {
+        if (!ReportRange || begin >= end) {
+            return;
+        }
+        // Deliberately no coalescing with the previous staged range: each
+        // flush (map run, unmap run, identical page) is its own report.
+        stagedRanges.push_back(StagedRange{begin, end, isMap});
+    };
+
+    // dst := src minus every active mapping overlapping [extentBegin, extentEnd).
+    // src and dst must be distinct vectors; both hold ascending disjoint pieces.
+    const auto subtractActiveMappings = [&](const std::vector<LostRange>& src,
+                                            uintptr_t extentBegin,
+                                            uintptr_t extentEnd,
+                                            std::vector<LostRange>& dst) {
+        dst.clear();
+        if (src.empty()) {
+            return;
+        }
+        auto viewIt = state.activeMappings.upper_bound(extentBegin);
+        if (viewIt != state.activeMappings.begin()) {
+            --viewIt;
+        }
+        while (viewIt != state.activeMappings.end() && viewIt->first < extentEnd &&
+               viewIt->first + viewIt->second.viewSize <= extentBegin) {
+            ++viewIt;
+        }
+        for (const LostRange& piece : src) {
+            uintptr_t cur = piece.begin;
+            while (viewIt != state.activeMappings.end() && viewIt->first < piece.end) {
+                const uintptr_t viewBegin = viewIt->first;
+                const uintptr_t viewEnd = viewBegin + viewIt->second.viewSize;
+                if (viewEnd <= cur) {
+                    ++viewIt;
+                    continue;
+                }
+                if (viewBegin > cur) {
+                    dst.push_back(LostRange{cur, (std::min)(viewBegin, piece.end)});
+                }
+                cur = (std::max)(cur, viewEnd);
+                if (viewEnd <= piece.end) {
+                    ++viewIt;
+                }
+                if (cur >= piece.end) {
+                    break;
+                }
+            }
+            if (cur < piece.end) {
+                dst.push_back(LostRange{cur, piece.end});
+            }
+        }
+    };
+
+    // dst := src with [begin, end) inserted, overlapping/adjacent pieces coalesced.
+    const auto mergeIntervalInto = [&](const std::vector<LostRange>& src,
+                                       uintptr_t begin,
+                                       uintptr_t end,
+                                       std::vector<LostRange>& dst) {
+        dst.clear();
+        uintptr_t curBegin = 0;
+        uintptr_t curEnd = 0;
+        bool active = false;
+        bool inserted = false;
+        const auto feed = [&](uintptr_t pieceBegin, uintptr_t pieceEnd) {
+            if (!active) {
+                curBegin = pieceBegin;
+                curEnd = pieceEnd;
+                active = true;
+            } else if (pieceBegin <= curEnd) {
+                if (pieceEnd > curEnd) {
+                    curEnd = pieceEnd;
+                }
+            } else {
+                dst.push_back(LostRange{curBegin, curEnd});
+                curBegin = pieceBegin;
+                curEnd = pieceEnd;
+            }
+        };
+        for (const LostRange& piece : src) {
+            if (!inserted && begin < piece.begin) {
+                feed(begin, end);
+                inserted = true;
+            }
+            feed(piece.begin, piece.end);
+        }
+        if (!inserted) {
+            feed(begin, end);
+        }
+        if (active) {
+            dst.push_back(LostRange{curBegin, curEnd});
+        }
+    };
+
+    const auto emitStaged = [&]() {
+        if (!ReportRange || reportsEmitted) {
+            reportsEmitted = true;
+            return;
+        }
+        reportsEmitted = true;
+        for (const StagedRange& range : stagedRanges) {
+            ReportRange(ReportContext, range.begin, range.end, range.isMap);
+        }
+    };
+
+    // Emit staged ranges with overrides applied last: staged portions
+    // covered by an override are suppressed in the first pass and emitted
+    // once as unmapped in the second pass, which reports every override
+    // range in full. Both lists are ascending and disjoint.
+    // Failure-path segmentation: the first pass walks the unmerged staged
+    // runs and only splits a run where an override boundary cuts it; it
+    // never merges adjacent same-flag staged runs. The second pass reports
+    // the final lost set (already-active mappings subtracted, so rebuilt
+    // or never-revoked pages are excluded) as merged half-open intervals,
+    // because that set is a coverage result, not a sequence of original
+    // runs; reporting it after the surviving staged pieces supersedes any
+    // earlier map report for a range that was ultimately lost.
+    const auto emitFinalFailure = [&](const std::vector<LostRange>& overrides) {
+        if (!ReportRange || reportsEmitted) {
+            reportsEmitted = true;
+            return;
+        }
+        reportsEmitted = true;
+        size_t overrideIdx = 0u;
+        for (const StagedRange& range : stagedRanges) {
+            uintptr_t cur = range.begin;
+            while (overrideIdx < overrides.size() && overrides[overrideIdx].end <= cur) {
+                ++overrideIdx;
+            }
+            for (size_t j = overrideIdx; j < overrides.size() &&
+                 overrides[j].begin < range.end && cur < range.end; ++j) {
+                if (overrides[j].begin > cur) {
+                    ReportRange(ReportContext, cur,
+                                (std::min)(overrides[j].begin, range.end), range.isMap);
+                }
+                cur = (std::max)(cur, overrides[j].end);
+            }
+            if (cur < range.end) {
+                ReportRange(ReportContext, cur, range.end, range.isMap);
+            }
+        }
+        for (const LostRange& overrideRange : overrides) {
+            ReportRange(ReportContext, overrideRange.begin, overrideRange.end, false);
+        }
+    };
+
     const auto flushPendingMap = [&]() -> bool {
         if (pendingMap.runPages == 0u) {
             return true;
@@ -2462,16 +2650,46 @@ BOOL WINAPI XMemCompatUpdateGpuPageMappingsV2(
             firstRes.originalFlags,
             firstRes.allocationCaller,
         };
+        const uintptr_t runBegin = pendingMap.startVa;
+        const uintptr_t runEnd = runBegin + pendingMap.runPages * kPage64KiB;
+        // Snapshot the views overlapping the run so a failed internal split
+        // can be reconciled against the final mapping state below.
+        snapshotRanges.clear();
+        {
+            auto viewIt = state.activeMappings.upper_bound(runBegin);
+            if (viewIt != state.activeMappings.begin()) {
+                --viewIt;
+            }
+            while (viewIt != state.activeMappings.end() && viewIt->first < runEnd) {
+                if (viewIt->first + viewIt->second.viewSize > runBegin) {
+                    snapshotRanges.push_back(LostRange{viewIt->first,
+                                                       viewIt->first + viewIt->second.viewSize});
+                }
+                ++viewIt;
+            }
+        }
         MapFailure failure{};
         const bool mapped = MapContiguousRunLocked(
             state, pendingMap.startVa, firstPage, pendingMap.runPages, nullptr, failure,
             /*commitOnMap=*/true, pendingMap.ownerRegion);
         const DWORD mapError = mapped ? ERROR_SUCCESS : (failure.error ? failure.error : GetLastError());
-        // A failed replacement may have unmapped the old view. Report even
+        // A failed replacement may have unmapped the old view. Stage even
         // that attempted range, conservatively as an unmap on failure.
-        if (ReportRange) ReportRange(ReportContext, pendingMap.startVa,
-            pendingMap.startVa + pendingMap.runPages * kPage64KiB, mapped);
+        stageRange(runBegin, runEnd, mapped);
         if (!mapped) {
+            // Internal split rebuilds that failed lose neighbor pages outside
+            // the attempted run; they are exactly the snapshot views that no
+            // longer have an active mapping. The attempted run itself stays
+            // in the override set, matching the conservative report above.
+            const uintptr_t hullBegin = snapshotRanges.empty()
+                ? runBegin
+                : (std::min)(snapshotRanges.front().begin, runBegin);
+            const uintptr_t hullEnd = snapshotRanges.empty()
+                ? runEnd
+                : (std::max)(snapshotRanges.back().end, runEnd);
+            subtractActiveMappings(snapshotRanges, hullBegin, hullEnd, candidateRanges);
+            mergeIntervalInto(candidateRanges, runBegin, runEnd, finalRanges);
+            emitFinalFailure(finalRanges);
             const DWORD err = mapError ? mapError : ERROR_GEN_FAILURE;
             if (OutMappedPages) {
                 *OutMappedPages = mappedPages;
@@ -2504,8 +2722,7 @@ BOOL WINAPI XMemCompatUpdateGpuPageMappingsV2(
         if (pendingUnmap.bytes == 0u) {
             return true;
         }
-        if (ReportRange) ReportRange(ReportContext, pendingUnmap.startVa,
-            pendingUnmap.startVa + pendingUnmap.bytes, false);
+        stageRange(pendingUnmap.startVa, pendingUnmap.startVa + pendingUnmap.bytes, false);
         if (!HasOverlappingActiveMappingLocked(
                 state, pendingUnmap.startVa, pendingUnmap.startVa + pendingUnmap.bytes)) {
             unmappedPages += pendingUnmap.pages;
@@ -2513,6 +2730,7 @@ BOOL WINAPI XMemCompatUpdateGpuPageMappingsV2(
             pendingUnmap = {};
             return true;
         }
+        lostRanges.clear();
         MapFailure failure{};
         if (!UnmapRangeLocked(
                 state,
@@ -2520,8 +2738,30 @@ BOOL WINAPI XMemCompatUpdateGpuPageMappingsV2(
                 pendingUnmap.startVa + pendingUnmap.bytes,
                 failure,
                 /*coalesceFreed=*/true,
-                /*allowDefer=*/true)) {
+                /*allowDefer=*/true,
+                &lostRanges)) {
             const DWORD err = failure.error ? failure.error : GetLastError();
+            // A failed split may have revoked a whole coalesced view and
+            // rebuilt only part of it. The truly lost set is the requested
+            // range plus every range UnmapRangeLocked reports lost, minus
+            // whatever is still actively mapped in the final state; rebuilt
+            // neighbors and views that were never revoked are excluded.
+            const uintptr_t reqBegin = pendingUnmap.startVa;
+            const uintptr_t reqEnd = reqBegin + pendingUnmap.bytes;
+            mergeIntervalInto(lostRanges, reqBegin, reqEnd, candidateRanges);
+            subtractActiveMappings(candidateRanges, candidateRanges.front().begin,
+                                   candidateRanges.back().end, finalRanges);
+            // Replace this flush's staged request with the final lost set:
+            // portions of the request that are still mapped (the view was
+            // never revoked) must not be reported unmapped, and lost
+            // portions are emitted from finalRanges instead of twice. Staged
+            // entries are per-run and unmerged, so this request is exactly
+            // the last entry; earlier adjacent runs keep their own entries.
+            if (!stagedRanges.empty() && !stagedRanges.back().isMap &&
+                stagedRanges.back().begin == reqBegin && stagedRanges.back().end == reqEnd) {
+                stagedRanges.pop_back();
+            }
+            emitFinalFailure(finalRanges);
             if (OutMappedPages) {
                 *OutMappedPages = mappedPages;
             }
@@ -2585,7 +2825,7 @@ BOOL WINAPI XMemCompatUpdateGpuPageMappingsV2(
 
                 if (IsPageAlreadyIdenticallyMappedLocked(
                         state, dstVa, page, expectedOwnerBase, cachedExistingMap)) {
-                    if (ReportRange) ReportRange(ReportContext, dstVa, dstVa + kPage64KiB, true);
+                    stageRange(dstVa, dstVa + kPage64KiB, true);
                     ++mappedPages;
                     ++skippedPages;
                     dstVa += kPage64KiB;
@@ -2633,6 +2873,9 @@ BOOL WINAPI XMemCompatUpdateGpuPageMappingsV2(
         return FALSE;
     }
 
+    // Success: emit the staged ranges in their original order, still under
+    // the mapping lock and before the public generation is published.
+    emitStaged();
     batchGenGuard.Finish();
     FinalizeEmptyDeferredRegionsUnlocking(state, guard);
 

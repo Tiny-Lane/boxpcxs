@@ -779,7 +779,8 @@ bool UnmapRangeLocked(
     uintptr_t rangeEnd,
     MapFailure& failure,
     bool coalesceFreed,
-    bool allowDefer) noexcept {
+    bool allowDefer,
+    std::vector<LostRange>* outLostRanges) noexcept {
     if (rangeStart >= rangeEnd) {
         return true;
     }
@@ -811,6 +812,9 @@ bool UnmapRangeLocked(
             if (!UnmapFullViewByIterLocked(state, it, coalesceFreed, allowDefer)) {
                 failure = {"UnmapViewOfFile", GetLastError()};
                 return false;
+            }
+            if (outLostRanges) {
+                outLostRanges->push_back(LostRange{mapStart, mapEnd});
             }
             return true;
         }
@@ -850,6 +854,9 @@ bool UnmapRangeLocked(
             if (!UnmapFullViewByIterLocked(state, mapIt, coalesceFreed, allowDefer)) {
                 failure = {"UnmapViewOfFile", GetLastError()};
                 return false;
+            }
+            if (outLostRanges) {
+                outLostRanges->push_back(LostRange{mapStart, mapEnd});
             }
             continue;
         }
@@ -905,6 +912,12 @@ bool UnmapRangeLocked(
                                  remapFailure.operation, remapFailure.error, reinterpret_cast<void*>(mapStart),
                                  static_cast<unsigned long long>(prefixPages),
                                  static_cast<unsigned long long>(prefixFirst.sectionOffset));
+                // The whole view was already revoked above and the suffix is
+                // not rebuilt after a prefix failure, so every page of the
+                // original view is lost, including the requested cut.
+                if (outLostRanges) {
+                    outLostRanges->push_back(LostRange{mapStart, mapEnd});
+                }
                 failure = {"remap-split-prefix", remapFailure.error};
                 return false;
             }
@@ -930,9 +943,19 @@ bool UnmapRangeLocked(
                                  remapFailure.operation, remapFailure.error, reinterpret_cast<void*>(cutEnd),
                                  static_cast<unsigned long long>(suffixPages),
                                  static_cast<unsigned long long>(suffixFirst.sectionOffset));
+                // The prefix (if any) was rebuilt above and survives; the
+                // requested cut and the unrebuilt suffix are lost.
+                if (outLostRanges) {
+                    outLostRanges->push_back(LostRange{cutStart, mapEnd});
+                }
                 failure = {"remap-split-suffix", remapFailure.error};
                 return false;
             }
+        }
+
+        // Both neighbors (if any) were rebuilt above; only the cut is lost.
+        if (outLostRanges) {
+            outLostRanges->push_back(LostRange{cutStart, cutEnd});
         }
 
         if (coalesceFreed && mapping.ownerRegionBase != 0 &&

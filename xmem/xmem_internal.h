@@ -880,6 +880,14 @@ struct MapFailure {
     DWORD error = ERROR_SUCCESS;
 };
 
+// One half-open VA interval that was actively mapped on entry to
+// UnmapRangeLocked and is no longer mapped on exit. Only populated when the
+// caller supplies an output vector; ranges are appended in ascending order.
+struct LostRange {
+    uintptr_t begin = 0;
+    uintptr_t end = 0;
+};
+
 struct MemoryStatusSnapshot {
     BOOL perfKnown = FALSE;
     UINT64 commitTotalBytes = 0;
@@ -1229,7 +1237,8 @@ bool UnmapRangeLocked(
     uintptr_t rangeEnd,
     MapFailure& failure,
     bool coalesceFreed = true,
-    bool allowDefer = false) noexcept;
+    bool allowDefer = false,
+    std::vector<LostRange>* outLostRanges = nullptr) noexcept;
 bool CanCoalesceResolvedIntoRun(
     const ResolvedPhysPage& runStart,
     const ResolvedPhysPage& candidate,
