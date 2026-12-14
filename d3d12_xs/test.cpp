@@ -1533,8 +1533,8 @@ bool TestScarlettPipelineStream(void* device, const FARPROC* vtable, ID3DBlob* r
             }
             pipeline.Reset();
         }
-        {
-            const auto gapVs = NativeGraphicsFlowGapShader(GraphicsFlowGapCase::VccLoopVarying);
+        for (auto mode : {GraphicsFlowGapCase::VccLoopVarying, GraphicsFlowGapCase::VccLoopClobbered}) {
+            const auto gapVs = NativeGraphicsFlowGapShader(mode);
             put(0x18, D3D12_SHADER_BYTECODE{gapVs.data(), gapVs.size()});
             if (create(device, &stream, IID_PPV_ARGS(&pipeline)) != DXGI_ERROR_UNSUPPORTED || pipeline)
                 return false;

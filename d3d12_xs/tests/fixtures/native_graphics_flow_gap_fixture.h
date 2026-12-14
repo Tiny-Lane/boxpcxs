@@ -8,7 +8,7 @@ namespace pc_compat::test_fixtures {
 
 // A uniform counter must run three iterations or the final triangle shifts.
 // A vertex-dependent compare cannot represent the whole guest wave vote.
-enum class GraphicsFlowGapCase { VccLoopNz, VccLoopZ, VccLoopNested, VccLoopVarying };
+enum class GraphicsFlowGapCase { VccLoopNz, VccLoopZ, VccLoopNested, VccLoopVarying, VccLoopClobbered };
 
 inline std::vector<uint8_t> NativeGraphicsFlowGapShader(GraphicsFlowGapCase mode)
 {
@@ -33,7 +33,8 @@ inline std::vector<uint8_t> NativeGraphicsFlowGapShader(GraphicsFlowGapCase mode
     constexpr auto sadd = [](unsigned dst, unsigned src1, unsigned src0) {
         return 0x80000000u | (2u << 23) | (dst << 16) | (src1 << 8) | src0;
     };
-    const bool nested = mode == GraphicsFlowGapCase::VccLoopNested;
+    const bool clobber = mode == GraphicsFlowGapCase::VccLoopClobbered;
+    const bool nested = mode == GraphicsFlowGapCase::VccLoopNested || clobber;
     const bool varying = mode == GraphicsFlowGapCase::VccLoopVarying;
     const unsigned compareKind = mode == GraphicsFlowGapCase::VccLoopZ ? 0xc2u : 0xc5u;
     const Word compare = vcmp(compareKind, varying ? 1 : 12, 128);
@@ -59,6 +60,23 @@ inline std::vector<uint8_t> NativeGraphicsFlowGapShader(GraphicsFlowGapCase mode
     if (nested) {
         const size_t join = vs.size();
         vs[sccBranch] |= static_cast<Word>(static_cast<int>(join) - static_cast<int>(sccBranch) - 1);
+        // Each scalar path narrows EXEC. Both EXECZ edges and the
+        // first arm's branch share the same parent restore. Executing
+        // the wrong sibling would shift every emitted vertex.
+        vs.insert(vs.end(), {
+            0xbf068080u, 0xbf840005u,
+            0xbe94047eu, vcmp(0xd2, 13, 269), 0xbf880006u, mov(15, 129), 0xbf820004u,
+            0xbe94047eu, vcmp(0xd2, 13, 269), 0xbf880001u, mov(13, 128), 0xbefe0414u
+        });
+        // v15 is uniform only inside the outer EXEC. A nested subset
+        // writes zero to a scratch VGPR, or to v15 in the rejected case.
+        // The parent vote must skip the write which shifts the triangle.
+        vs.insert(vs.end(), {
+            0xbe94047eu, vcmp(0xd2, 13, 269), 0xbf880009u,
+            mov(15, 129), 0xbe96047eu, vcmp(0xd2, 1, 128), 0xbf880001u,
+            mov(clobber ? 15 : 16, 128), 0xbefe0416u,
+            vcmp(0xc2, 15, 129), 0xbf870001u, mov(13, 128), 0xbefe0414u
+        });
     }
     vs.push_back(vop2(4, 13, 14, 256 + 13));          // v13 -= 3.0f.
     vs.push_back(vop2(3, 8, 13, 256 + 8));            // position.x += v13.

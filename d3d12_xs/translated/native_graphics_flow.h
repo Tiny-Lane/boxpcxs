@@ -53,6 +53,9 @@ struct GraphicsWaveFlow {
         std::unique_ptr<Forward> forward;
         bool inverse=false;
         std::bitset<256> uniformAtSplit{};
+        // Both edges independently narrowed EXEC and must reach the
+        // same restore with the identical parent mask.
+        bool sharedRestore=false;
     };
     Scope exec{Kind::All};
     Masks masks{};
@@ -306,7 +309,12 @@ struct GraphicsWaveFlow {
             conditional.Remember(1,arm.incoming,e.state);
             localUniform=(localUniform|e.state.uniform) &
                          (arm.uniformAtSplit|arm.incoming.uniform);
-        } else localUniform.reset();
+        } else {
+            // Predication partitions the parent lanes. Even a uniform
+            // child write can disagree with retained lanes, so recover
+            // only parent facts whose VGPR was untouched in every arm.
+            localUniform=arm.uniformAtSplit;
+        }
         e.state.Merge(arm.incoming);
         e.state.conditional.reset();
         for (size_t i=0;i<masks.size();++i)
@@ -342,7 +350,10 @@ struct GraphicsWaveFlow {
                     alternate->inverse=true;
                     arms.push_back(std::move(*alternate));
                     alternate.reset();
-                } else arms.push_back({limit,Branch::Predicated,e.state,masks,*narrowing});
+                } else {
+                    arms.push_back({limit,Branch::Predicated,e.state,masks,*narrowing});
+                    arms.back().uniformAtSplit=localUniform;
+                }
                 narrowing.reset();
                 e.body+="if(active){\n";
             }
@@ -363,6 +374,11 @@ struct GraphicsWaveFlow {
                          !(next>>26==0x36 && !vertex && exec.kind==Kind::First))) return false;
             }
         }
+        // A child EXECZ may span a scalar sibling only when its last
+        // reachable instruction closes the scalar edge in Jump. Never
+        // accept an apparent branch hidden inside an operand or literal.
+        for (const auto& arm:arms)
+            if (arm.sharedRestore && arm.branch==Branch::Scalar && e.pc>=arm.end) return false;
         while (!arms.empty() && e.pc>=arms.back().end) {
             auto& arm=arms.back();
             if (e.pc!=arm.end) return false; // target in an extension word
@@ -444,6 +460,11 @@ struct GraphicsWaveFlow {
                     definitions.push_back({domain.lane,domain.count,e.state.v & ~arm.incoming.v,
                                            e.state.v & e.state.zero});
                 if (restore) restore=Scope{Kind::All};
+            } else if (arm.sharedRestore) {
+                // The second arm must have closed its own EXECZ at this
+                // exact target. Join intersects both saved-mask identities
+                // before Instruction decodes the shared MOV to EXEC.
+                if (arm.branch!=Branch::Else || !restore || *restore!=arm.parent) return false;
             } else if (restore) return false;
             if (arm.branch==Branch::Null) nullMask=UINT_MAX;
             Join(arm,e);
@@ -518,6 +539,22 @@ struct GraphicsWaveFlow {
                              (loops.empty() || arms.size()>loops.back().depth);
         if (kind==0xbf82) {
             if (inForward) return ForwardJump(e,target,nullptr);
+            if (arms.size()>=2 && arms.back().branch==Branch::Subset) {
+                const auto& outer=arms[arms.size()-2];
+                if (outer.sharedRestore && outer.branch==Branch::Scalar && e.pc==outer.end) {
+                    // Both taken EXECZ and the unconditional edge exit
+                    // to the shared restore. Close the active lane guard,
+                    // then lower the sibling from the scalar split. Do
+                    // not execute an early MOV or publish child SGPRs.
+                    const auto& child=arms.back();
+                    if (child.end!=target || outer.parent!=child.parent) return false;
+                    Join(child,e);
+                    exec=outer.parent;
+                    e.masked=!Full();
+                    arms.pop_back();
+                    e.body+="}\n";
+                }
+            }
             // A fallthrough edge can have alignment NOPs before the
             // target. Preserve the current facts and let Begin close the
             // join at the destination. Never cross an earlier edge.
@@ -566,8 +603,14 @@ struct GraphicsWaveFlow {
             arms.back().opening=e.body.size();
             arms.back().uniformAtSplit=localUniform;
             e.body+=kind==0xbf84 ? "if(scc){\n" : "if(!scc){\n";
-        } else if (crosses) return false;
-        else if (kind==0xbf88) {
+        } else if (kind==0xbf88) {
+            if (crosses) {
+                auto& outer=arms.back();
+                if (!narrowing || alternate || outer.branch!=Branch::Scalar || outer.forward ||
+                    outer.sharedRestore || outer.parent!=*narrowing ||
+                    (arms.size()>1 && target>arms[arms.size()-2].end)) return false;
+                outer.sharedRestore=true;
+            }
             if (narrowing) {
                 if (exec.kind!=Kind::Subset) return false;
                 if (alternate) {
@@ -575,7 +618,10 @@ struct GraphicsWaveFlow {
                     alternate->end=target;
                     arms.push_back(std::move(*alternate));
                     alternate.reset();
-                } else arms.push_back({target,Branch::Subset,e.state,masks,*narrowing});
+                } else {
+                    arms.push_back({target,Branch::Subset,e.state,masks,*narrowing});
+                    arms.back().uniformAtSplit=localUniform;
+                }
                 narrowing.reset();
             } else {
                 if (!arms.empty() || Full() || exec.kind==Kind::Unknown) return false;
@@ -592,6 +638,7 @@ struct GraphicsWaveFlow {
                 e.body+="bool meshGuard"+std::to_string(exec.definition)+"=active;\n";
             e.body+="if(active){\n";
         } else if (kind==0xbf87) {
+            if (crosses) return false;
             // EXEC is a singleton. VCC = EXEC & ~invalid, so the active
             // lane itself determines the whole-wave nonzero bit.
             if (arms.size()!=1 || arms.back().branch!=Branch::Exec ||
@@ -670,6 +717,12 @@ struct GraphicsWaveFlow {
         if (!scalar) {
             for (UINT i=first;i<first+width && i<256;++i) {
                 localUniform.reset(i);
+                // Preserve scalar-branch snapshots for their ordinary
+                // meet. A masked write invalidates all enclosing lane
+                // partitions, including a later complement of this arm.
+                for (auto& arm:arms)
+                    if (arm.branch==Branch::Subset || arm.branch==Branch::Complement ||
+                        arm.branch==Branch::Predicated) arm.uniformAtSplit.reset(i);
                 // A later masked write can preserve availability but
                 // never preserves the old constant on every lane.
                 for (auto& def:definitions) def.zeros.reset(i);
