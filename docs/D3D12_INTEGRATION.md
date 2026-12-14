@@ -806,9 +806,15 @@ the entry and back edge must agree on every assumption used by the body.
 Translation repeats the loop analysis when merging edges loses a definition
 or a uniform value. Each uniform break contributes its own register and
 wait state to the destination before subsequent loop writes. Only the
-stable iteration supplies exits. A wave-wide test needs a
-uniform predicate or a proven single participant. Complementary EXEC arms
-share the scalar memory scoreboard. A read-only descriptor loop can use
+stable iteration supplies exits. A wave-wide test normally needs a
+uniform predicate or a proven single participant. For a Wave64 mesh vote
+confined to the current EXEC, the group can combine both halves in LDS
+and resume the exact nested guards. The branch reads the combined result
+while later vector instructions retain the original per-lane VCC.
+Inside a loop this vote may run at the converged preheader only when
+the entry EXEC is unchanged and no path writes either source word.
+Complementary EXEC arms share the scalar memory scoreboard.
+A read-only descriptor loop can use
 the per-lane heap index when equality on one unchanged VGPR partitions
 the active lanes and the latch removes precisely the selected lanes.
 The load's actual VM write set must preserve that key. Private scalar
@@ -819,8 +825,8 @@ lane, each guest wave publishes one DWORD per instruction site before a
 group barrier. These words and mesh allocation scratch share the 28 KiB
 budget with guest LDS and mesh DS_SWIZZLE exchanges. Nested EXEC guards
 record each thread's depth before a rendezvous and resume the same
-guards afterwards. Scalar branches cannot use this exchange. Independent
-swizzles share a group snapshot indexed by the guest thread number.
+guards afterwards. Independent swizzles share a group snapshot indexed
+by the guest thread number.
 Inactive sources contribute zero. The exchange requires converged
 barriers and consumers must observe the guest LGKM wait.
 Mesh exports snapshot
@@ -940,10 +946,21 @@ When two branches share a terminal MOV EXEC, each branch must prove its
 own save and restore. Scheduling instructions that preserve EXEC and
 VGPRs retain a selected lane's uniform values. Waits still retire normally.
 Pixel loops with a shrinking EXEC preserve the last VGPR values of
-exiting lanes. The induction step must progress to a proven exit before
-wraparound. Fixed descriptor reloads must pass binding and wait checks
+exiting lanes. A nested equality exit can advance one VGPR by one
+modulo 2^32 if the other operand is invariant. Ordered exits must
+prove progress before wraparound. Fixed descriptor reloads must pass binding and wait checks
 on each trip. Loop-local scalars cannot escape. Selected fixed-trip SCC
 loops use the same bounded expansion as compute programs.
+Within a selected Wave32 pixel region, [lane analysis](../d3d12_xs/translated/native_graphics_reduction.h)
+tracks the input set of each DPP and PERMLANEX16 result. READLANE can
+consume a complete unsigned minimum, maximum or bitwise OR with the
+correct identity and a matching EXEC restore. Intermediate VGPRs cannot
+escape. READFIRSTLANE selects the lowest participating lane in each
+32-lane partition. Quad operations carry helper contributions into and
+out of the host wave reduction during whole-quad execution.
+Uniform VGPRs remain usable across independent scalar loads and ALU
+writes inside a selected branch. The proof expires at an alternate
+arm or join. It cannot justify a varying Wave64 vote on a Wave32 host.
 VS and MS keep scalar edges into shared tails separate from EXECZ
 bypasses until the join. Complementary partitions preserve parent
 uniformity only for unmodified words fully defined on both paths.

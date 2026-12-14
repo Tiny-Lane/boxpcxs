@@ -13,7 +13,7 @@ struct GraphicsWaveFlow {
     const bool vertex;
     using Emitter=compute_detail::rdna::Emitter;
     using State=compute_detail::rdna::State;
-    enum class Kind { Unknown, All, Uniform, First, Prefix, ValidFirst, Subset, ActiveMask, LocalFlag };
+    enum class Kind { Unknown, All, Uniform, First, Prefix, ValidFirst, Subset, ActiveMask, LocalFlag, Confined };
     struct Scope {
         Kind kind=Kind::Unknown;
         UINT lane=UINT_MAX, count=UINT_MAX, filter=UINT_MAX;
@@ -94,6 +94,10 @@ struct GraphicsWaveFlow {
             return true;
         }
     };
+    // Mesh rendezvous can suspend and later reopen guarded basic blocks.
+    // Their outgoing PCs therefore live at function scope, by guard depth.
+    size_t meshNextWords=0;
+    bool meshVote=false;
     struct SharedTail {
         Edge active;
         size_t restore;
@@ -114,6 +118,7 @@ struct GraphicsWaveFlow {
         bool writesM0=false;
         size_t opening=0;
         std::unique_ptr<Forward> forward;
+        bool suspended=false;
         bool inverse=false;
         std::bitset<256> uniformAtSplit{};
         // A masked register ALU can replace the value on selected
@@ -211,6 +216,15 @@ struct GraphicsWaveFlow {
         std::bitset<256> vectorWrites{};
         bool closing=false, drained=false, writesM0=false, priorStore=false;
     };
+    struct LoopVote {
+        size_t header;
+        UINT source;
+        bool invert;
+        bool operator==(const LoopVote&) const = default;
+    };
+    // A single meshAny can serve repeated uses of one invariant mask.
+    // Its preheader survives a fixed-point replay of the loop body.
+    std::optional<LoopVote> hoistedVote;
     struct Loop {
         size_t header, edge, depth, body;
         Scope domain;
@@ -220,6 +234,8 @@ struct GraphicsWaveFlow {
         SamplerWords copies;
         std::optional<ContinueBlock> advance;
         std::unique_ptr<Forward> exits;
+        std::bitset<106> scalarWrites{};
+        std::optional<LoopVote> candidate;
     };
     std::map<size_t,size_t> latches;
     std::map<size_t,ContinueBlock> entries;
@@ -262,7 +278,7 @@ struct GraphicsWaveFlow {
         UINT key=UINT_MAX, scalar=UINT_MAX, descriptor=UINT_MAX;
         UINT samplerKey=UINT_MAX, samplerScalar=UINT_MAX, sampler=UINT_MAX;
         Words inputs{}, writes{};
-        bool selected=false, keyOverwritten=false, read=false, drained=false;
+        bool selected=false, keyOverwritten=false, read=false, drained=false, singleClass=false;
         std::optional<SamplerMatch> match;
 
         // Splitting an existing sampler class by resource key is
@@ -470,6 +486,11 @@ struct GraphicsWaveFlow {
         auto& loop=loops.back();
         const auto& state=e.state;
         const auto back=loop.advance ? loop.advance->start : loop.header;
+        // A later write, even another predicate with the same type,
+        // changes the value consumed on the following iteration.
+        if (hoistedVote && hoistedVote->header==loop.header &&
+            (loop.scalarWrites[hoistedVote->source] || loop.scalarWrites[hoistedVote->source+1]))
+            return false;
         if (loop.edge+1!=e.pc || back+65536u-(op&65535u)!=e.pc ||
             arms.size()!=loop.depth || exec!=loop.domain || narrowing || restore || alternate ||
             // A parked word may cross a loop only if every slot
@@ -643,6 +664,34 @@ struct GraphicsWaveFlow {
     // common block's temporaries until the final EXEC restore.
     bool MergeSharedTail(Emitter& e,size_t outer)
     {
+        // A uniform branch inside the second child may bypass the tail.
+        // Its fallthrough reaches the same block as the first child.
+        // Carry the taken edge across the join with its original state,
+        // as a per-lane CFG edge, without predicating on a later VCC.
+        if (arms.size()==outer+3) {
+            const auto& split=arms[outer];
+            const auto& child=arms[outer+1];
+            const auto& vote=arms.back();
+            if (!split.tail->route.empty() || vote.branch!=Branch::Scalar ||
+                vote.forward || vote.sharedRestore || vote.parent!=exec ||
+                vote.end<=e.pc || vote.end>=child.end || !loops.empty()) return false;
+            const auto bypass="tailBypass"+std::to_string(e.temp++);
+            e.body.insert(split.opening,"bool "+bypass+"=false;\n");
+            e.body+="}else{"+bypass+"=true;}\n";
+            auto edge=std::move(arms.back());
+            arms.pop_back();
+            if (!MergeSharedTail(e,outer)) return false;
+            // Only the two paths reaching the common code meet above.
+            // Pending loads, EXEC copies and definitions on the bypass
+            // must meet them at the branch's actual destination.
+            edge.opening=e.body.size();
+            edge.parent=exec;
+            edge.entryWord.fill(0);
+            edge.restores.clear();
+            arms.push_back(std::move(edge));
+            e.body+="if(!"+bypass+"){\n";
+            return true;
+        }
         if (arms.size()!=outer+2 || restore || narrowing || alternate) return false;
         auto& split=arms[outer];
         auto& child=arms.back();
@@ -874,6 +923,27 @@ struct GraphicsWaveFlow {
         return true;
     }
 
+    std::string MeshNext(size_t index)
+    {
+        meshNextWords=(std::max)(meshNextWords,index+1);
+        return "meshNext["+std::to_string(index)+"]";
+    }
+
+    // Called immediately after closing each scalar guard. Its enclosing
+    // guard is still live, so both taken and bypass lanes can save the
+    // pending block PC before the local goes out of scope.
+    void SuspendForward(Emitter& e,size_t index)
+    {
+        auto& arm=arms[index];
+        if (arm.branch!=Branch::Scalar || arm.suspended || !index) return;
+        arm.suspended=true;
+        if (arm.forward) {
+            const auto global=MeshNext(index);
+            e.body+=global+"="+arm.forward->name+";\n";
+            arm.forward->name=global;
+        }
+    }
+
     // A forward edge can cross the join of a previous scalar branch.
     // Promote just that region to guarded basic blocks. Each destination
     // owns its incoming register facts, including outstanding memory waits.
@@ -886,8 +956,8 @@ struct GraphicsWaveFlow {
         if (!arm.forward) {
             arm.forward=std::make_unique<Forward>();
             auto& flow=*arm.forward;
-            flow.name="nextBlock"+std::to_string(e.temp++);
-            e.body.insert(arm.opening,"uint "+flow.name+"="+std::to_string(arm.end)+"u;\n");
+            flow.name=arm.suspended ? MeshNext(arms.size()-1) : "nextBlock"+std::to_string(e.temp++);
+            e.body.insert(arm.opening,(arm.suspended ? "" : "uint ")+flow.name+"="+std::to_string(arm.end)+"u;\n");
             flow.pending.emplace(arm.end,Edge{std::move(arm.incoming),arm.masks,arm.uniformAtSplit,
                                               std::move(arm.copies)});
         }
@@ -933,6 +1003,7 @@ struct GraphicsWaveFlow {
     bool Jump(Emitter& e, UINT op)
     {
         SplitParkedPairs();
+        if (!loops.empty()) loops.back().candidate.reset();
         const UINT kind=op>>16, delta=op&65535;
         const auto vote=conditional.vote;
         conditional={};
@@ -1022,6 +1093,16 @@ struct GraphicsWaveFlow {
         }
         if (!delta || arms.size()>=16) return false;
         const bool crosses=!arms.empty() && target>arms.back().end;
+        if (meshVote) {
+            // Only the branch consumes this reduction. Keep VCC itself
+            // lane-local, and do not infer per-lane facts from WaveAny.
+            meshVote=false;
+            if (vertex || (kind!=0xbf86 && kind!=0xbf87) || !e.IsPredicate(106)) return false;
+            if (inForward || crosses) return ForwardJump(e,target,kind==0xbf86 ? "!meshAny" : "meshAny");
+            OpenScalarArm(e,target);
+            e.body+=kind==0xbf86 ? "if(meshAny){\n" : "if(!meshAny){\n";
+            return true;
+        }
         if ((kind==0xbf86 || kind==0xbf87) && UniformVote(e)) {
             // A uniform VCC under full EXEC, or a scalar condition ANDed
             // with this exact EXEC, gives the whole-wave vote to every
@@ -1151,6 +1232,11 @@ struct GraphicsWaveFlow {
     void Invalidate(UINT first, UINT width, bool scalar)
     {
         if (scalar) {
+            if (!loops.empty()) {
+                auto& outer=loops.front();
+                for (UINT i=first;i<106 && i<first+width;++i) outer.scalarWrites.set(i);
+                if (first<108 && first+width>106) outer.candidate.reset();
+            }
             for (auto& loop:loops) if (loop.advance) {
                 if (first==124) loop.advance->writesM0=true;
                 for (UINT i=first;i<108 && i<first+width;++i) loop.advance->writes.set(i);
@@ -1446,6 +1532,53 @@ struct GraphicsWaveFlow {
         return e.valid;
     }
 
+    // A scalar key can select the entire incoming EXEC. Track exact
+    // copies of that mask, so a closing XOR proves a single trip. The
+    // regular SALU and VGPR decoders still execute each operation and
+    // validate every possible source of an M0-relative read.
+    bool SingleClassInstruction(Emitter& e,UINT op)
+    {
+        auto& group=*partition;
+        const UINT dst=(op>>16)&127,a=op&255,b=(op>>8)&255;
+        const auto sameExec=[&](UINT reg) {
+            return reg==126 || (reg<106 && e.IsPredicate(reg) && masks[reg]==exec &&
+                !e.state.pendingScalar[reg] && !e.state.pendingScalar[reg+1]);
+        };
+        if (op>>16==0xbf00 || op>>16==0xbf06) {
+            if (!e.Instruction(op) || !e.valid || !e.state.uniformScc) return false;
+            // Integer equality is reflexive for every DWORD. Only
+            // infer it after the common decoder validated the source.
+            if (a==b) e.state.knownScc=1;
+            return true;
+        }
+        const bool select=op>>23==0x10b, save=(op&0xff80ff00u)==0xbe802400u;
+        if (select || save || (op&0xff80ff00u)==0xbe800400u) {
+            if (dst>=106 || (dst&1) || e.state.pendingScalar[dst] || e.state.pendingScalar[dst+1])
+                return false;
+            if (select && (!e.state.uniformScc || e.state.knownScc<0)) return false;
+            if (!sameExec(select && !e.state.knownScc ? b : a) || !e.Instruction(op) || !e.valid)
+                return false;
+            Invalidate(dst,2,true);
+            masks[dst]=exec;
+            group.selected|=save;
+            return true;
+        }
+        if (op>>8==0xbefc03) {
+            Invalidate(124,1,true);
+            return e.Instruction(op) && e.valid;
+        }
+        if ((op&0xfe01ff00u)==0x7e008700u) {
+            const UINT reg=(op>>17)&255;
+            if (!group.selected || e.state.PendingVector(reg) || !e.Vector(op) || !e.valid) return false;
+            Invalidate(reg,1,false);
+            return true;
+        }
+        if (op>>16!=0x89fe || !group.selected || !sameExec(a) || !sameExec(b) ||
+            !e.Instruction(op) || !e.valid) return false;
+        group.drained=true;
+        return true;
+    }
+
     bool PartitionInstruction(Emitter& e,UINT op,const std::bitset<256>* quadOperands=nullptr)
     {
         auto& group=*partition;
@@ -1478,6 +1611,9 @@ struct GraphicsWaveFlow {
         if (head==0xbf80 || op==0x7e000000 || (op>>8)==0xbefd03) return e.Instruction(op);
         if (group.drained) return false;
         if (head==0xbf8c) return !group.read && e.Instruction(op);
+        if (vertex && !group.match && group.key==UINT_MAX && (head==0xbf00 || head==0xbf06))
+            group.singleClass=true;
+        if (group.singleClass) return SingleClassInstruction(e,op);
         if (!e.pixelShader && !group.match && group.key==UINT_MAX &&
             (op&0xfe01ff00)==0x7e000500 && copied.words.contains(op&255))
             group.match.emplace();
@@ -1955,6 +2091,10 @@ struct GraphicsWaveFlow {
                 const bool exclude=tag==0x115 && a==126 && same(y);
                 if (select || intersect || exclude)
                     result={Kind::ActiveMask,UINT_MAX,UINT_MAX,UINT_MAX,exec.definition};
+                // EXEC & ~P is confined too. P & ~EXEC is not.
+                else if (!vertex && dst==106 && ((tag==0x10f && (a==126 || b==126)) ||
+                         (tag==0x115 && a==126)))
+                    result={Kind::Confined,UINT_MAX,UINT_MAX,UINT_MAX,exec.definition};
                 // Combining uniform values from different ancestor
                 // masks preserves agreement on the current lanes only.
                 // Bits outside EXEC may remain set, so require an actual
@@ -1970,6 +2110,17 @@ struct GraphicsWaveFlow {
                 result={Kind::ValidFirst,exec.lane,UINT_MAX,b};
             if (!e.Instruction(op)) return false;
             masks[dst]=result;
+            // The intersection remains an ordinary in-loop VCC write.
+            // Record its original SGPR only within this basic block.
+            if (result.kind==Kind::Confined && loops.size()==1) {
+                auto& loop=loops.front();
+                const UINT src=a==126 ? b : a;
+                if (src<106 && e.IsPredicate(src) && loop.domain==exec && loop.depth==arms.size() &&
+                    loop.incoming.s[src]==compute_detail::rdna::Predicate &&
+                    loop.incoming.s[src+1]==compute_detail::rdna::Predicate &&
+                    !loop.incoming.pendingScalar[src] && !loop.incoming.pendingScalar[src+1])
+                    loop.candidate=LoopVote{loop.header,src,tag==0x115};
+            }
             // Intersecting VCC with EXEC preserves its value on active
             // lanes. EXEC & ~VCC inverts the two implications there.
             if (dst==106 && a==126 && b==106 && (tag==0x10f || tag==0x115)) {

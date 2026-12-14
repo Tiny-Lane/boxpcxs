@@ -97,7 +97,9 @@ struct MeshExports {
     // close. Every path assigns the depth, including an empty outer wave.
     // The innermost mask remains in active throughout the rendezvous.
     bool nestedExchange=false;
-    void SuspendExchange(Emitter& e,size_t depth)
+    size_t meshNextWords=0;
+    bool usesVote=false;
+    template<class Park> void SuspendExchange(Emitter& e,size_t depth,Park park)
     {
         if (depth<=1) {
             if (depth) e.body+="}\n";
@@ -105,8 +107,15 @@ struct MeshExports {
         }
         nestedExchange=true;
         e.body+="meshDepth="+std::to_string(depth)+"u;\n";
-        while (depth)
+        while (depth) {
             e.body+="}else{meshDepth="+std::to_string(--depth)+"u;}\n";
+            park(depth);
+        }
+    }
+
+    void SuspendExchange(Emitter& e,size_t depth)
+    {
+        SuspendExchange(e,depth,[](size_t){});
     }
 
     static void ResumeExchange(Emitter& e,size_t depth)
@@ -123,6 +132,62 @@ struct MeshExports {
         slot="firstWords["+e.Bits(firstLaneWords)+"+lane/"+e.Bits(e.waveSize)+"]";
         firstLaneWords+=(lanes+e.waveSize-1)/e.waveSize;
         return localWords+firstLaneWords+exchangeWords<=28672/4;
+    }
+
+    // An EXEC intersection proved that no lane outside this domain can
+    // contribute to VCC. A varying predicate still needs the guest wave's
+    // OR, including bits in another host wave. Suspend every open guard
+    // so even waves that skipped the entire block reach both barriers.
+    template<class Flow> bool Vote(Emitter& e,Flow& flow,UINT op)
+    {
+        const auto depth=flow.arms.size();
+        if (!e.masked || !flow.Selected() || !e.IsPredicate(106) ||
+            flow.masks[106].definition!=flow.exec.definition || e.waveSize!=64 ||
+            primitiveEnd || flow.deferredBarrier || flow.narrowing || flow.restore ||
+            flow.alternate || flow.partition) return false;
+        for (const auto& save:flow.parked) if (save.depth) return false;
+        for (const auto& arm:flow.arms)
+            if (arm.sharedRestore || (arm.branch!=Flow::Branch::Exec &&
+                arm.branch!=Flow::Branch::Subset && arm.branch!=Flow::Branch::Scalar)) return false;
+        // Guest waves need not take the same number of trips. Move
+        // only the group reduction to a converged preheader, and only
+        // for an invariant SGPR intersected with this exact entry EXEC.
+        // Latch checks writes on every path, including after the vote.
+        std::string predicate="mask[106]";
+        if (!flow.loops.empty()) {
+            const auto& loop=flow.loops.front();
+            if (flow.loops.size()!=1 || loop.advance || loop.exits || !loop.candidate ||
+                loop.depth!=depth || loop.domain!=flow.exec || e.pc+1+(op&65535)>loop.edge)
+                return false;
+            const auto& vote=*loop.candidate;
+            if (flow.hoistedVote && flow.hoistedVote->header==loop.header) {
+                if (*flow.hoistedVote!=vote) return false;
+                flow.meshVote=true;
+                return true;
+            }
+            predicate=(vote.invert ? "!" : "")+e.Mask(vote.source);
+            flow.hoistedVote=vote;
+        }
+        const auto start=e.body.size();
+        std::string slot;
+        if (!ReserveWaveWord(e,slot)) return false;
+        SuspendExchange(e,depth,[&](size_t index){flow.SuspendForward(e,index);});
+        e.body+="if((lane&63u)==0u)"+slot+"=0u;\nGroupMemoryBarrierWithGroupSync();\n";
+        if (depth>1) e.body+="if(meshDepth=="+std::to_string(depth)+"u)";
+        e.body+="if(active)if("+predicate+")InterlockedOr("+slot+",1u);\n"
+                "GroupMemoryBarrierWithGroupSync();\nmeshAny="+slot+"!=0u;\n";
+        // The innermost guard may be a scalar edge. EXEC alone would
+        // erroneously resume lanes that bypassed that edge.
+        if (depth==1) ResumeExchange(e,depth);
+        else for (size_t i=1;i<=depth;++i)
+            e.body+="if(meshDepth>="+std::to_string(i)+"u){\n";
+        if (!flow.loops.empty()) {
+            auto& loop=flow.loops.front();
+            std::rotate(e.body.begin()+loop.body,e.body.begin()+start,e.body.end());
+            loop.body+=e.body.size()-start;
+        }
+        usesVote=flow.meshVote=true;
+        return true;
     }
 
     // DS_SWIZZLE reads the VGPR of another guest invocation, not LDS.
@@ -253,6 +318,9 @@ struct MeshExports {
         using compute_detail::ReadPod;
         UINT op=0,arg=0;
         if (!ReadPod(e.code,e.pc*4,op)) return false;
+        if ((op&0xfffe8000u)==0xbf860000u && flow.masks[106].kind==Flow::Kind::Confined &&
+            !Vote(e,flow,op)) return false;
+        meshNextWords=flow.meshNextWords;
         if (image.next) {
             // Reaching the next instruction means Image validated the
             // descriptor, address and format. PublishLoad gives age 1
@@ -861,6 +929,8 @@ struct MeshExports {
         e.body.insert(0,std::string("Vertex meshVertex;uint meshTriangle;")+
             (broadcast ? "\n" : "uint meshRequest;\n"));
         if (nestedExchange) e.body.insert(0,"uint meshDepth;\n");
+        if (usesVote) e.body.insert(0,"bool meshAny;\n");
+        if (meshNextWords) e.body.insert(0,"uint meshNext["+std::to_string(meshNextWords)+"];\n");
         if (checkExports)
             e.body.insert(0,"bool meshPosReady=false,meshPrimReady=false,meshAttrMissing=false;\n");
         if (broadcast) e.body+="GroupMemoryBarrierWithGroupSync();\n";

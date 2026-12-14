@@ -10,7 +10,7 @@ enum class PackedCase { Gradient, Clipped, WidthMismatch, ReadPadding, BadClipMa
                         Complement, MissingComplement, EscapedScalar, DirectArm, BadRestore,
                         LocalMask, CrossedJoin, InnerRestore, ProducerClip, ProducerClipNegative,
                         NestedKill, NestedBypass, BadNestedRestore, BadNestedExit,
-                        DelayedVote, DelayedInverseVote, ReplacedVote,
+                        DelayedVote, DelayedInverseVote, ReplacedVote, SavedVote, SavedVoteOverwrite, SavedVoteBypass,
                         ConditionalKill, LostCoverage, LiveParent, StaleParent,
                         SharedTail, SharedForward, SharedUndefined, SharedLiteral,
                         RestoreFirst, RestoreSecond, RestoreMissing,
@@ -37,9 +37,13 @@ enum class PackedCase { Gradient, Clipped, WidthMismatch, ReadPadding, BadClipMa
                         RotatedLoop, RotatedLiteral, LoopHeader, LoopSwizzle, LoopMissingWait, LoopWrongSave, LoopSecondEntry,
                         SharedElseFirst, SharedElseSecond, SharedElseMissing,
                         PixelSpill, PixelSpillMissing, PixelSpillClobbered, ModeAgree, ModeDisagree,
-                        RetiredCoverage, RetiredRestore, RetiredNullMask, LiveLoop, LiveLoopSplit,
+                        RetiredCoverage, RetiredRestore, RetiredNullMask, ReacquireCoverage, ReacquireMove,
+                        ReacquirePartial, ReacquireWrong, LiveLoop, LiveLoopSplit,
                         LiveLoopLocal, LiveLoopWrongSave, LiveHalf, LiveHalfVarying, LiveHalfKeep,
+                        InlineNarrow, InlineNarrowArm, InlineNarrowWrongSave, InlineNarrowMissing,
                         DrainLoop, DrainWrongMask, DrainEscape, DrainStalled, RepeatStalled,
+                        NestedDrain, NestedDrainBypass, NestedDrainClobber, NestedDrainParent, NestedDrainEscape,
+                        CountedDrain, CountedFirstExit, CountedStalled, CountedBound, CountedEscape,
                         ExitFirst, ExitSecond, ExitLatch, ExitUndefined, ExitLiteral,
                         TailEnter, TailSkip, TailSibling, TailUndefined,
                         TailWaitFirst, TailWaitSecond, TailWaitMissing, TailWaitBypass,
@@ -194,17 +198,19 @@ inline std::vector<uint8_t> PackedVaryingShader(bool vertex,PackedCase mode)
     const bool simple=mode==PackedCase::ConditionalKill || mode==PackedCase::LostCoverage || quad;
     const bool nested=simple || mode==PackedCase::NestedKill || mode==PackedCase::NestedBypass ||
                       mode==PackedCase::BadNestedRestore || mode==PackedCase::BadNestedExit;
+    const bool savedVote=mode>=PackedCase::SavedVote && mode<=PackedCase::SavedVoteBypass;
     const bool vote=mode==PackedCase::DelayedVote || mode==PackedCase::DelayedInverseVote ||
-                    mode==PackedCase::ReplacedVote;
+                    mode==PackedCase::ReplacedVote || savedVote;
     const bool parent=mode==PackedCase::LiveParent || mode==PackedCase::StaleParent;
     const bool deep=mode==PackedCase::DeepSelection || mode==PackedCase::DeepMissing ||
                     mode==PackedCase::DeepStale;
     const bool retired=mode==PackedCase::RetiredCoverage || mode==PackedCase::RetiredRestore ||
                        mode==PackedCase::RetiredNullMask;
+    const bool reacquire=mode>=PackedCase::ReacquireCoverage && mode<=PackedCase::ReacquireWrong;
     const bool liveLoop=mode>=PackedCase::LiveLoop && mode<=PackedCase::LiveLoopWrongSave;
     const bool liveHalf=mode>=PackedCase::LiveHalf && mode<=PackedCase::LiveHalfKeep;
     const bool live=mode==PackedCase::LiveMode || coverage || nested || vote || parent || deep ||
-                    retired || liveLoop || liveHalf;
+                    retired || reacquire || liveLoop || liveHalf;
     const bool diamond=mode>=PackedCase::DiamondFirst && mode<=PackedCase::DiamondColor;
     if (!vertex && diamond) {
         // Kill red > .25, then select the surviving columns. The empty
@@ -378,7 +384,15 @@ inline std::vector<uint8_t> PackedVaryingShader(bool vertex,PackedCase mode)
             ps.insert(ps.end()-3,{0x7c2208ff,0x3e800000,0xbf880001,0x7e080280,0xbefe040e});
         }
     }
-    if (!vertex && vote) {
+    if (!vertex && savedVote) {
+        // Only the reaching, EXEC-qualified predicate can supply a
+        // delayed VCC vote. OR and a scalar bypass both lose that proof.
+        ps.insert(ps.end()-3,{0xbf068080,0x8580807e});
+        if (mode==PackedCase::SavedVoteBypass) ps.insert(ps.end()-3,{0xbf068080,0xbf850001});
+        ps.insert(ps.end()-3,{0x8780007e,0xbf8c3f70,
+                              mode==PackedCase::SavedVoteOverwrite ? 0x88800000u : 0x7e180304u,
+                              0xbeea0400,0xbf870001,0x7e080280});
+    } else if (!vertex && vote) {
         // Both EXEC & EXEC and EXEC & ~0 vote true on a live wave.
         // A wait and an independent vector MOV preserve that proof.
         // A fresh OR into VCC does not inherit it.
@@ -557,7 +571,8 @@ inline std::vector<uint8_t> PackedVaryingShader(bool vertex,PackedCase mode)
                               mode==PackedCase::ScalarPairOdd ? 0xbf138003u : 0xbf138002u,
                               0xbf850001,0x7e080280,0xbf120402,0xbf850001,0x7e0a0280});
     }
-    if (!vertex && mode>=PackedCase::DrainLoop && mode<=PackedCase::RepeatStalled) {
+    if (!vertex && mode>=PackedCase::DrainLoop && mode<=PackedCase::NestedDrainEscape) {
+        const auto start=ps.size()-3;
         // One set of columns exits on entry and keeps red. The rest
         // write zero on trip one and restore red on trip two. The last
         // trip's scalar counter cannot escape as a per-lane value.
@@ -571,12 +586,55 @@ inline std::vector<uint8_t> PackedVaryingShader(bool vertex,PackedCase mode)
                               mode==PackedCase::DrainWrongMask ? 0x8a8c7e0cu : 0x8a8a7e0au,
                               0xbf85ffee,0xbefe040c,
                               mode==PackedCase::DrainEscape ? 0x7e080214u : 0x7e08030cu});
+        if (mode>=PackedCase::NestedDrain) {
+            // Both copies of the selected EXEC must survive a child
+            // selection. Its own EXEC cannot substitute for either copy.
+            ps.insert(ps.begin()+start+2,{0x7c0208ff,0x3e800000,0xbe80246a,0xbf880001,
+                                         mode==PackedCase::NestedDrainClobber ? 0xbe8c047eu : 0x7e080304u,
+                                         0xbefe0400});
+            if (mode==PackedCase::NestedDrainParent) ps[ps.size()-5]=0xbefe0410;
+            const auto delta=static_cast<UINT>(ps.size()-3-start);
+            ps.insert(ps.begin()+start,{0xbe90047e,0x7c2208ff,
+                                        mode==PackedCase::NestedDrainBypass ? 0x40000000u : 0x3e000000u,
+                                        0xbf880000u|delta});
+            ps.insert(ps.end()-3,0xbefe0410u);
+            if (mode==PackedCase::NestedDrainEscape) ps.insert(ps.end()-3,0x7e08030cu);
+        }
         // A second loop adds 0.5 to alpha twice within one EXECZ
         // selection. A constant false compare would never exit.
         ps.insert(ps.end()-3,{0xbe90047e,0x7c2208ff,0xbf800000,0xbf880007,
                               0xbe940380,0x7e1a0280,0x81148114,0x061a1af0,
                               mode==PackedCase::RepeatStalled ? 0xbf068180u : 0xbf068214u,
                               0xbf84fffc,0x7e0e030d,0xbefe0410});
+    }
+    if (!vertex && mode>=PackedCase::CountedDrain && mode<=PackedCase::CountedEscape) {
+        // Only red > .25 enters the inner region. Its counter either
+        // exits immediately or adds .25 to alpha four times. The outer
+        // bypass cannot consume a VGPR defined by that counter.
+        const bool early=mode==PackedCase::CountedFirstExit;
+        ps.insert(ps.end()-3,{0xbe8a047e,0x7c2208ff,0xbf800000,0xbf880016,
+                              0xbe8c047e,0x7c2208ff,0x3e800000,0xbf880011,
+                              early ? 0x7e180284u : 0x7e180280u,0x7e1a0284,
+                              early ? 0x7e0e02f2u : 0x7e0e0280u,0xbe8e047e,0xbe90047e,
+                              0x7da41b0c,0x8a8e7e0e,0xbf840009,0x87fe0e10,
+                              mode==PackedCase::CountedStalled ? 0x4a181880u : 0x4a181881u,
+                              mode==PackedCase::CountedBound ? 0x061a1affu : 0x060e0effu,0x3e800000,
+                              0xbe90047e,0x7da41b0c,0xbf800000,0x8a8e7e0e,
+                              0xbf85fff7,0xbefe040c,0xbefe040a});
+        if (mode==PackedCase::CountedEscape) ps.insert(ps.end()-3,0x7e08030cu);
+    }
+    if (!vertex && mode>=PackedCase::InlineNarrow && mode<=PackedCase::InlineNarrowMissing) {
+        // Set alpha to zero for red > .25, then repair it under a
+        // second CMPX. A child save cannot restore the parent, and v12
+        // was never initialized for pixels outside the first selection.
+        if (mode==PackedCase::InlineNarrowArm) ps.insert(ps.end()-3,{0xbf068080,0xbf850009});
+        ps.insert(ps.end()-3,{0xbe8a047e,0x7c2208ff,0x3e800000,0x7e0e0280,
+                              0xbe8c047e,0x7c2208ff,0xbf800000,0x080e0ef2,
+                              mode==PackedCase::InlineNarrowWrongSave ? 0xbefe040cu : 0xbefe040au});
+        if (mode==PackedCase::InlineNarrowMissing) {
+            ps.insert(ps.end()-4,0x7e180304u);
+            ps.insert(ps.end()-3,0x7e08030cu);
+        }
     }
     if (!vertex && liveHalf) {
         // A scalar half of 1.0 widens to every surviving lane's alpha.
@@ -603,6 +661,19 @@ inline std::vector<uint8_t> PackedVaryingShader(bool vertex,PackedCase mode)
                               mode==PackedCase::LiveLoopSplit ? 0x7da41880u : 0x061818f2u,
                               0xbf068014,0xbf84fffc,0x7d8418ff,0x40400000,
                               0xd5010007,128u|(242u<<9)|(106u<<18)});
+    }
+    if (!vertex && reacquire) {
+        // Replace s[10:11] with a predicate and then save the exact
+        // survivor EXEC back into the same pair. The child changes alpha
+        // only on the selected columns. Its own save cannot supply the
+        // full parent, nor can an unrelated pre-kill mask.
+        ps.insert(ps.end()-3,{0x7c0208ff,0x3e000000,0x878a6a7e});
+        if (mode==PackedCase::ReacquireMove)
+            ps.insert(ps.end()-3,{0xbe8a047e,0x7c2208ff,0x3e000000});
+        else ps.insert(ps.end()-3,0xbe8a240au);
+        ps.insert(ps.end()-3,{0xbf880003,0x7e0e0280,
+                              mode==PackedCase::ReacquirePartial ? 0xbe8a047eu : 0xbf800000u,
+                              0x080e0ef2,mode==PackedCase::ReacquireWrong ? 0xbefe040cu : 0xbefe040au});
     }
     if (!vertex && retired) {
         // EXEC already owns coverage. Reuse s11 for alpha on this edge
@@ -852,6 +923,7 @@ inline bool CheckPackedVaryings(void* device,auto create,ID3D12RootSignature* ro
                    Case::LocalMask,Case::CrossedJoin,Case::InnerRestore,Case::ProducerClip,Case::ProducerClipNegative,
                    Case::NestedKill,Case::NestedBypass,Case::BadNestedRestore,Case::BadNestedExit,
                    Case::DelayedVote,Case::DelayedInverseVote,Case::ReplacedVote,
+                   Case::SavedVote,Case::SavedVoteOverwrite,Case::SavedVoteBypass,
                    Case::ConditionalKill,Case::LostCoverage,Case::LiveParent,Case::StaleParent,
                    Case::SharedTail,Case::SharedForward,Case::SharedUndefined,Case::SharedLiteral,
                    Case::RestoreFirst,Case::RestoreSecond,Case::RestoreMissing,
@@ -881,11 +953,16 @@ inline bool CheckPackedVaryings(void* device,auto create,ID3D12RootSignature* ro
                    Case::LoopMissingWait,Case::LoopWrongSave,Case::LoopSecondEntry,
                    Case::SharedElseFirst,Case::SharedElseSecond,
                    Case::SharedElseMissing,Case::RetiredCoverage,Case::RetiredRestore,Case::RetiredNullMask,
+                   Case::ReacquireCoverage,Case::ReacquireMove,Case::ReacquirePartial,Case::ReacquireWrong,
                    Case::LiveLoop,Case::LiveLoopSplit,Case::LiveLoopLocal,Case::LiveLoopWrongSave,
                    Case::LiveHalf,Case::LiveHalfVarying,Case::LiveHalfKeep,
+                   Case::InlineNarrow,Case::InlineNarrowArm,Case::InlineNarrowWrongSave,Case::InlineNarrowMissing,
                    Case::ExitFirst,Case::ExitSecond,
                    Case::ExitLatch,Case::ExitUndefined,Case::ExitLiteral,
                    Case::DrainLoop,Case::DrainWrongMask,Case::DrainEscape,Case::DrainStalled,Case::RepeatStalled,
+                   Case::NestedDrain,Case::NestedDrainBypass,Case::NestedDrainClobber,
+                   Case::NestedDrainParent,Case::NestedDrainEscape,
+                   Case::CountedDrain,Case::CountedFirstExit,Case::CountedStalled,Case::CountedBound,Case::CountedEscape,
                    Case::TailEnter,Case::TailSkip,Case::TailSibling,Case::TailUndefined,
                    Case::TailWaitFirst,Case::TailWaitSecond,Case::TailWaitMissing,Case::TailWaitBypass,
                    Case::InverseVoteTaken,Case::InverseVoteFallthrough,Case::InverseVoteLocal}) {
@@ -900,13 +977,17 @@ inline bool CheckPackedVaryings(void* device,auto create,ID3D12RootSignature* ro
         const bool kill=mode==Case::LiveMode || mode==Case::LiveParent || mode==Case::NestedKill ||
                         mode==Case::DiamondFirst || mode==Case::DiamondSecond || mode==Case::DeepSelection ||
                         mode==Case::ConditionalKill || mode==Case::QuadVote ||
-                        mode==Case::DelayedVote || mode==Case::DelayedInverseVote ||
+                        mode==Case::DelayedVote || mode==Case::DelayedInverseVote || mode==Case::SavedVote ||
+                        mode==Case::ReacquireCoverage || mode==Case::ReacquireMove ||
                         mode==Case::RetiredCoverage || mode==Case::LiveLoop || mode==Case::LiveLoopLocal ||
                         mode==Case::LiveHalf;
         const bool valid=mode==Case::Gradient || mode==Case::PixelSpill || mode==Case::ModeAgree ||
                          mode==Case::ExitFirst || mode==Case::ExitSecond || mode==Case::ExitLatch ||
                          mode==Case::InverseVoteTaken || mode==Case::InverseVoteFallthrough ||
                          mode==Case::TailWaitFirst || mode==Case::TailWaitSecond ||
+                         mode==Case::InlineNarrow || mode==Case::InlineNarrowArm ||
+                         mode==Case::NestedDrain || mode==Case::NestedDrainBypass ||
+                         mode==Case::CountedDrain || mode==Case::CountedFirstExit ||
                          mode==Case::DrainLoop || mode==Case::TailEnter ||
                          mode==Case::TailSkip || mode==Case::TailSibling ||
                          mode==Case::Clipped || mode==Case::InlineVote || kill ||

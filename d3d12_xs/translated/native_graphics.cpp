@@ -5,6 +5,7 @@
 #include "native_graphics_payload.h"
 #include "native_graphics_flow.h"
 #include "native_graphics_wave.h"
+#include "native_graphics_reduction.h"
 
 #include <algorithm>
 #include <array>
@@ -163,6 +164,8 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps,
     if (ps && op==0xbf820000) return true;
     // Scheduling hints preserve both pending wait ages and EXEC.
     if (ps && compute_detail::FallthroughSopp(op)) return e.Instruction(op);
+    if (ps && (op&0xff80ffffu)==0xbe803dc1u)
+        return LowerPixelReduction(e,*ps,(op>>16)&127,partial);
     // A child EXECZ target still belongs to its enclosing selection.
     // Its ANDN2 selects sibling lanes and must never discard coverage.
     // CMPX narrows EXEC but cannot suppress a scalar immediate move.
@@ -205,12 +208,10 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps,
         const UINT tag=op>>25;
         const UINT kind=family==0x35 ? (op>>16)&1023 : tag==63 ? 384+((op>>9)&255) :
                         tag==62 ? (op>>17)&255 : 256+tag;
-        const bool selected=ps && e.masked && ps->scope==PixelExecution::Scope::Selected &&
-                            ps->join && !ps->flow.Selected();
+        const bool selected=ps && e.masked && ps->scope==PixelExecution::Scope::Selected && ps->join;
         if (kind==0x182) {
-            // READFIRSTLANE on a proven uniform VGPR is independent of
-            // guest wave width and rasterization. Never substitute the
-            // first host lane for a varying input or the mesh launch ABI.
+            // Uniform values need no lane exchange. Varying inputs
+            // require a vote in the selected guest wave.
             UINT source=op;
             if (family==0x35 && !ReadPod(e.code,e.pc*4,source)) return false;
             source&=511;
@@ -219,7 +220,9 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps,
                 e.state.PendingVector(source-256) || dest>=106 || e.state.pendingScalar[dest]) return false;
             const bool parent=e.state.uniform[source-256];
             if (selected) {
-                if ((!parent && !ps->selectedUniform[source-256]) || !ps->TemporaryWord(e,dest)) return false;
+                if (!parent && !ps->selectedUniform[source-256])
+                    return PixelFirstLane(e,*ps,op,source,dest);
+                if (!ps->TemporaryWord(e,dest)) return false;
                 // Only this consumer may use the narrower proof. Let the
                 // shared decoder check the opcode, modifiers and operands,
                 // then restore the parent fact before any subsequent read.
@@ -532,6 +535,7 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps,
             if (ps->scope==PixelExecution::Scope::Selected && scalarConstant) {
                 if (!ps->TemporaryWord(e,dst) || !e.Instruction(op)) return false;
                 if (!ps->join) ps->temporaryScalars.reset(dst);
+                else ps->uniformEnd=e.pc;
                 return true;
             }
             // NULL has no destination that can escape an EXECZ bypass.
@@ -968,6 +972,10 @@ bool Lower(Program& program, Stage stage, Bytes container, Bytes psv, std::strin
         const UINT uniformWrite=pixel ? execution.UniformWrite(e,op,uniformWidth) : UINT_MAX;
         if (!link.AllowsRounding(op) ||
             !RegisterInstruction(e,op,pixel ? &execution : nullptr,partial)) return false;
+        // A decoded SMEM operation updates only the scalar scoreboard.
+        // A VGPR already holding a uniform value keeps it across the load.
+        if (pixel && (op>>26)==0x3d && execution.selectedUniform.any())
+            execution.uniformEnd=e.pc;
         if (pixel && e.hasStore) outputs.writesUav=true;
         if (uniformWrite!=UINT_MAX)
             for (UINT i=0;i<uniformWidth;++i) e.state.uniform.set(uniformWrite+i);
