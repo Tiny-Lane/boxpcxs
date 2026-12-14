@@ -1,5 +1,6 @@
 #include "../scarlett_descriptor_bridge.h"
 #include "../scarlett_resource_registry.h"
+#include "../uma_upload/uma_upload_layout.h"
 #include "../uma_upload/uma_upload_memory.h"
 #include "../view_reconcile/packed_hdr_backing.h"
 
@@ -91,6 +92,30 @@ bool TryBuildNeutralLazyTexSrvDesc(
     }
 }
 
+// A 3D exact-base redirect reinterprets the source payload through the
+// target's logical layout. Without tracked GPU writes proving the target
+// native already holds texels written under its own layout, the layouts
+// must be explicitly equal. D3D12_TEXTURE_LAYOUT_UNKNOWN on either side is
+// treated as different: ResolveScarlettSwizzleMode only infers a mode for
+// UNKNOWN descriptors (a policy for new UAV writes, a 4KB_S fallback for
+// read-only volumes), so inferred equality is not proof the payloads share
+// an address equation. Non-3D dimensions are unaffected.
+bool Is3dLayoutRedirectAdmissible(const D3D12_RESOURCE_DESC& srcDesc,
+                                   const D3D12_RESOURCE_DESC& dstDesc,
+                                   bool dstGpuWritten) noexcept
+{
+    if (srcDesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE3D) return true;
+    if (dstGpuWritten) return true;
+    if (dstDesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE3D) return false;
+    if (srcDesc.Layout == D3D12_TEXTURE_LAYOUT_UNKNOWN ||
+        dstDesc.Layout == D3D12_TEXTURE_LAYOUT_UNKNOWN) {
+        return false;
+    }
+    const XG_SWIZZLE_MODE srcMode = ResolveScarlettSwizzleMode(srcDesc);
+    return srcMode != XG_SWIZZLE_MODE_INVALID &&
+        srcMode == ResolveScarlettSwizzleMode(dstDesc);
+}
+
 } // namespace
 
 bool ScarlettDescriptorBridge::IsPlacedGpuAliasSrvCandidate(const ScarlettResource& resource) noexcept
@@ -162,6 +187,19 @@ bool ScarlettDescriptorBridge::ResolvePlacedGpuAliasTargetForSrv(
         (selfNative && target.native.Get() == selfNative) ||
         target.desc.SampleDesc.Count > 1u || IsDepthStencilDxgiFormat(target.desc.Format)) {
         return false;
+    }
+    if (sDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D) {
+        ID3D12Resource* targetNativeForProof = target.native.Get();
+        if (!targetNativeForProof && target.proxy) {
+            if (auto* const targetProxy = ScarlettResource::TryFromResource(target.proxy.Get())) {
+                targetNativeForProof = targetProxy->NativeResourceIfMaterialized();
+            }
+        }
+        const bool targetGpuWritten = targetNativeForProof &&
+            GpuWrittenResourceTracker::Instance().IsRangeWritten(targetNativeForProof, 0ull, UINT64_MAX);
+        if (!Is3dLayoutRedirectAdmissible(sDesc, target.scarlettDesc, targetGpuWritten)) {
+            return false;
+        }
     }
     const DXGI_FORMAT gpuTitleFmt = srv_backing::TranslateScarlettSrvFormat(target.scarlettDesc.Format);
     const bool castable = (target.native && IsResourcePackedHdrCastable(target.native.Get())) ||

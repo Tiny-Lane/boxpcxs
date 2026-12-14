@@ -881,7 +881,7 @@ bool OptSpecialUdHelper::ResolveRootAddress(
         return false;
     }
     const auto staged = h->self->computeRecording.GetStagedRootDescriptor(rootSlot);
-    if (!staged.bound) {
+    if (!staged.bound || staged.titleVa == 0ull) {
         return false;
     }
     outTitleVa = staged.titleVa;

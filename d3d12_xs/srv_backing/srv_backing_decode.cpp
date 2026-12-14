@@ -5120,6 +5120,44 @@ HRESULT ScarlettSrvBackingResolver::DecodeBufferSrv(
     return E_FAIL;
 }
 
+// Tracked GPU writes only. Title RT/UAV flags declare writability; they do
+// not prove the target native already holds texels written under its own
+// layout, so they are not a layout-equivalence proof.
+inline bool HasTrackedGpuWriteProof(ID3D12Resource* native, ID3D12Resource* proxy) noexcept
+{
+    ID3D12Resource* proofNative = native;
+    if (!proofNative && proxy) {
+        if (auto* const proofProxy = ScarlettResource::TryFromResource(proxy)) {
+            proofNative = proofProxy->NativeResourceIfMaterialized();
+        }
+    }
+    return proofNative &&
+        GpuWrittenResourceTracker::Instance().IsRangeWritten(proofNative, 0ull, UINT64_MAX);
+}
+
+// A 3D exact-base redirect reinterprets the guest payload through the
+// target's logical layout. Without tracked GPU writes, the layouts must be
+// explicitly equal. D3D12_TEXTURE_LAYOUT_UNKNOWN on either side is treated
+// as different: ResolveScarlettSwizzleMode only infers a mode for UNKNOWN
+// descriptors (a policy for new UAV writes, a 4KB_S fallback for read-only
+// volumes), so inferred equality is not proof of a shared address equation.
+// Non-3D dimensions are unaffected.
+inline bool Is3dLayoutRedirectAdmissible(const D3D12_RESOURCE_DESC& srcDesc,
+                                         const D3D12_RESOURCE_DESC& dstDesc,
+                                         bool dstGpuWritten) noexcept
+{
+    if (srcDesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE3D) return true;
+    if (dstGpuWritten) return true;
+    if (dstDesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE3D) return false;
+    if (srcDesc.Layout == D3D12_TEXTURE_LAYOUT_UNKNOWN ||
+        dstDesc.Layout == D3D12_TEXTURE_LAYOUT_UNKNOWN) {
+        return false;
+    }
+    const XG_SWIZZLE_MODE srcMode = ResolveScarlettSwizzleMode(srcDesc);
+    return srcMode != XG_SWIZZLE_MODE_INVALID &&
+        srcMode == ResolveScarlettSwizzleMode(dstDesc);
+}
+
 HRESULT ScarlettSrvBackingResolver::DecodeTextureSrv(
     const std::byte* resBuf, SIZE_T resRead, const std::byte* viewBuf,
     DXGI_FORMAT rawViewFmt, D3D12_SRV_DIMENSION reqViewDim, UINT mapping,
@@ -5155,6 +5193,24 @@ HRESULT ScarlettSrvBackingResolver::DecodeTextureSrv(
     const UINT reqResHeight = (resRead >= 0x1C) ? srv_backing::ReadU32(resBuf, 0x18) : 0u;
     const UINT reqResDepthOrArray = (resRead >= 0x1E) ? static_cast<UINT>(srv_backing::ReadU16(resBuf, 0x1C)) : 1u;
     const UINT16 reqResMips = (resRead >= 0x20) ? srv_backing::ReadU16(resBuf, 0x1E) : 0u;
+    // Guest resource descriptor fields for logical-layout comparison. A
+    // short resBuf leaves Layout UNKNOWN, which the 3D redirect gate treats
+    // as different rather than assuming an inferred mode.
+    D3D12_RESOURCE_DESC guestResDesc{};
+    guestResDesc.Dimension = expectedDim;
+    guestResDesc.Width = reqResWidth;
+    guestResDesc.Height = reqResHeight;
+    guestResDesc.DepthOrArraySize = static_cast<UINT16>(reqResDepthOrArray);
+    guestResDesc.MipLevels = reqResMips;
+    guestResDesc.Format = (resRead >= 0x24)
+        ? static_cast<DXGI_FORMAT>(srv_backing::ReadU32(resBuf, 0x20)) : DXGI_FORMAT_UNKNOWN;
+    guestResDesc.SampleDesc.Count = (resRead >= 0x28) ? srv_backing::ReadU32(resBuf, 0x24) : 1u;
+    guestResDesc.Layout = (resRead >= 0x30)
+        ? static_cast<D3D12_TEXTURE_LAYOUT>(srv_backing::ReadU32(resBuf, 0x2C))
+        : D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    guestResDesc.Flags = (resRead >= 0x34)
+        ? static_cast<D3D12_RESOURCE_FLAGS>(srv_backing::ReadU32(resBuf, 0x30))
+        : D3D12_RESOURCE_FLAG_NONE;
     float reqMinLodClamp = 0.0f;
     switch (reqViewDim) {
     case D3D12_SRV_DIMENSION_TEXTURE1D:
@@ -5316,7 +5372,12 @@ HRESULT ScarlettSrvBackingResolver::DecodeTextureSrv(
                         /*isGpuWrittenTarget=*/true));
                 const bool unavailableTitleAlias = hdrMode == PackedHdrSrvMode::Unsupported &&
                     gpuTitleFmt == DXGI_FORMAT_R9G9B9E5_SHAREDEXP;
-                if (directlyCompatible || validAliasTwin || unavailableTitleAlias) {
+                const bool gpuTargetLayoutAdmissible =
+                    expectedDim != D3D12_RESOURCE_DIMENSION_TEXTURE3D ||
+                    Is3dLayoutRedirectAdmissible(guestResDesc, gpuTarget.scarlettDesc,
+                        HasTrackedGpuWriteProof(gpuTarget.native.Get(), gpuTarget.proxy.Get()));
+                if ((directlyCompatible || validAliasTwin || unavailableTitleAlias) &&
+                    gpuTargetLayoutAdmissible) {
                     resolved = std::move(gpuTarget);
                     texResolvedHit = true;
                 }
@@ -5351,6 +5412,33 @@ HRESULT ScarlettSrvBackingResolver::DecodeTextureSrv(
                     (resolved.native != nullptr &&
                      GpuWrittenResourceTracker::Instance().IsRangeWritten(
                          resolved.native.Get(), 0ull, UINT64_MAX));
+                // A resolved entry whose title descriptor is identical to the
+                // guest descriptor is the source itself, not a redirect to a
+                // co-located target, so the layout gate does not apply. A
+                // co-located UAV target differs in Flags (and usually Layout
+                // resolution), so it still goes through the gate.
+                const bool resolvedIsGuestSelf =
+                    resolved.scarlettDesc.Dimension == guestResDesc.Dimension &&
+                    resolved.scarlettDesc.Width == guestResDesc.Width &&
+                    resolved.scarlettDesc.Height == guestResDesc.Height &&
+                    resolved.scarlettDesc.DepthOrArraySize == guestResDesc.DepthOrArraySize &&
+                    resolved.scarlettDesc.MipLevels == guestResDesc.MipLevels &&
+                    resolved.scarlettDesc.Format == guestResDesc.Format &&
+                    resolved.scarlettDesc.SampleDesc.Count == guestResDesc.SampleDesc.Count &&
+                    resolved.scarlettDesc.Layout == guestResDesc.Layout &&
+                    resolved.scarlettDesc.Flags == guestResDesc.Flags;
+                const bool layout3dRejected =
+                    !resolvedIsGuestSelf &&
+                    expectedDim == D3D12_RESOURCE_DIMENSION_TEXTURE3D &&
+                    !Is3dLayoutRedirectAdmissible(guestResDesc, resolved.scarlettDesc,
+                        HasTrackedGpuWriteProof(resolved.native.Get(), resolved.proxy.Get()));
+                if (layout3dRejected) {
+                    // The register-resolved target may not reinterpret the
+                    // guest payload. Clear the active-target UMA skip set
+                    // above so the independent upload below runs instead of
+                    // the placeholder path.
+                    skipUmaMaterializeForActiveRtDsUav = false;
+                }
                 const DXGI_FORMAT originalFmt =
                     srv_backing::TranslateScarlettSrvFormat(resolved.scarlettDesc.Format);
                 const bool resolvedCastable =
@@ -5393,7 +5481,8 @@ HRESULT ScarlettSrvBackingResolver::DecodeTextureSrv(
                     srv_backing::NeedsCrossFormatGpuAliasTwin(
                         resolved.desc.Format, desiredFmt, resolved.scarlettDesc.Format,
                         resolved.desc.SampleDesc.Count, isGpuWrittenTarget);
-                if (device_ &&
+                if (!layout3dRejected &&
+                    device_ &&
                     isGpuWrittenTarget &&
                     (canCopyPackedHdr || canCopyOtherAlias) &&
                     SupportsTextureSrv(expectedDim, desiredFmt)) {
@@ -5444,9 +5533,10 @@ HRESULT ScarlettSrvBackingResolver::DecodeTextureSrv(
                     }
                 }
                 // Keep packed HDR's requested view type if a bit-copy or color stand-in is unavailable.
-                if (hdrMode == PackedHdrSrvMode::Default ||
+                if (!layout3dRejected &&
+                    (hdrMode == PackedHdrSrvMode::Default ||
                     (((hdrMode == PackedHdrSrvMode::DirectCast && !packedAliasLayoutMismatch) ||
-                      hdrMode == PackedHdrSrvMode::ColorStandIn) && matchesGeometry)) {
+                      hdrMode == PackedHdrSrvMode::ColorStandIn) && matchesGeometry))) {
                     const bool isStandIn = hdrMode == PackedHdrSrvMode::ColorStandIn;
                     const bool isDirectCast = hdrMode == PackedHdrSrvMode::DirectCast;
                     const DXGI_FORMAT finalFmt = isStandIn
@@ -5482,7 +5572,8 @@ HRESULT ScarlettSrvBackingResolver::DecodeTextureSrv(
                         return S_OK;
                     }
                 }
-                if (isGpuWrittenTarget && hdrMode != PackedHdrSrvMode::Default) {
+                if (!layout3dRejected &&
+                    isGpuWrittenTarget && hdrMode != PackedHdrSrvMode::Default) {
                     skipUmaMaterializeForActiveRtDsUav = true;
                 }
             }

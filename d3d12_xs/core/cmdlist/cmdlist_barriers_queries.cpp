@@ -2635,6 +2635,20 @@ void STDMETHODCALLTYPE ScarlettCommandList::ClearRenderTargetX(ScarlettCommandLi
             if (!pc_compat::scarlett_attachment_detail::IsCompatibleRtvClearFormat(rtDesc.Format, view.format)) {
                 return DXGI_ERROR_UNSUPPORTED;
             }
+            // Logical RGB9E5 clears stored in a desktop surrogate must be
+            // clamped to the surrogate range before ClearRenderTargetView;
+            // the shared clamp also defines non-finite RGB handling (NaN and
+            // negative values become 0, positive overflow saturates at the
+            // per-channel maximum). Native FP16 logical clears and all other
+            // formats pass through unchanged, as does the fourth channel.
+            if (view.logicalFormat == DXGI_FORMAT_R9G9B9E5_SHAREDEXP &&
+                (view.format == DXGI_FORMAT_R16G16B16A16_FLOAT ||
+                 view.format == DXGI_FORMAT_R11G11B10_FLOAT)) {
+                for (UINT channel = 0u; channel < 3u; ++channel) {
+                    values[channel] = pc_compat::scarlett_resource_detail::ClampRgb9e5SurrogateClearChannel(
+                        values[channel], view.format, channel);
+                }
+            }
             hr = RetainClearResourceFast(self->clearResources, side, view.resource.Get());
             if (FAILED(hr)) {
                 return hr;

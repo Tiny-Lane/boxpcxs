@@ -411,6 +411,7 @@ HRESULT ScarlettDescriptorBridge::EnsureClearViewMaterialized(D3D12_DESCRIPTOR_H
     D3D12_RENDER_TARGET_VIEW_DESC lazyRtvDesc{};
     D3D12_DEPTH_STENCIL_VIEW_DESC lazyDsvDesc{};
     bool hasLazyDesc = false;
+    DXGI_FORMAT recordedLogicalFormat = DXGI_FORMAT_UNKNOWN;
 
     {
         std::shared_lock lock(mutex_);
@@ -444,6 +445,15 @@ HRESULT ScarlettDescriptorBridge::EnsureClearViewMaterialized(D3D12_DESCRIPTOR_H
             outView.heap = slot.heap->staging_;
             outView.handle = slot.heap->CpuAt(slot.index);
             outView.format = entry.format;
+            outView.logicalFormat = entry.logicalFormat;
+            if (outView.logicalFormat == DXGI_FORMAT_UNKNOWN) {
+                if (auto* proxy = ScarlettResource::TryFromResource(entry.resource.Get())) {
+                    outView.logicalFormat = proxy->ScarlettDesc().Format;
+                }
+            }
+            if (outView.logicalFormat == DXGI_FORMAT_UNKNOWN) {
+                outView.logicalFormat = entry.format;
+            }
             outView.mipSlice = entry.mip;
             outView.planeSlice = entry.plane;
             outView.dsvFlags = entry.depthFlags;
@@ -455,6 +465,7 @@ HRESULT ScarlettDescriptorBridge::EnsureClearViewMaterialized(D3D12_DESCRIPTOR_H
         lazyRtvDesc = entry.lazyRtvDesc;
         lazyDsvDesc = entry.lazyDsvDesc;
         hasLazyDesc = entry.hasLazyDesc;
+        recordedLogicalFormat = entry.logicalFormat;
     }
 
     if (!lazyHandle) {
@@ -495,6 +506,15 @@ HRESULT ScarlettDescriptorBridge::EnsureClearViewMaterialized(D3D12_DESCRIPTOR_H
             *device_.Get(), sr.Get(), hasLazyDesc ? &lazyDsvDesc : nullptr, reconciledDsv);
         materializedMeta = BuildDsvClearMetadata(native, effDsvDesc);
     }
+    // Build* records only the desktop surrogate format as logicalFormat.
+    // Preserve the lazy title record across the whole-record replacement
+    // below, falling back to the Scarlett resource format and finally to
+    // the native surrogate format.
+    materializedMeta.logicalFormat = recordedLogicalFormat != DXGI_FORMAT_UNKNOWN
+        ? recordedLogicalFormat
+        : (sr->ScarlettDesc().Format != DXGI_FORMAT_UNKNOWN
+               ? sr->ScarlettDesc().Format
+               : materializedMeta.format);
 
     std::shared_lock lock(mutex_);
     const Span slot = FindCpu(type, destination, 1);
@@ -546,6 +566,11 @@ HRESULT ScarlettDescriptorBridge::EnsureClearViewMaterialized(D3D12_DESCRIPTOR_H
     outView.heap = slot.heap->staging_;
     outView.handle = slot.heap->CpuAt(slot.index);
     outView.format = entry.format;
+    outView.logicalFormat = entry.logicalFormat != DXGI_FORMAT_UNKNOWN
+        ? entry.logicalFormat
+        : (sr->ScarlettDesc().Format != DXGI_FORMAT_UNKNOWN
+               ? sr->ScarlettDesc().Format
+               : entry.format);
     outView.mipSlice = entry.mip;
     outView.planeSlice = entry.plane;
     outView.dsvFlags = entry.depthFlags;

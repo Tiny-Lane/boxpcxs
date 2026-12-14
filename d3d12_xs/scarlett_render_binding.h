@@ -23,6 +23,11 @@ struct ScarlettClearView {
     Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> heap;
     D3D12_CPU_DESCRIPTOR_HANDLE handle{};
     DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+    // Logical (title) format before desktop surrogate reconciliation, e.g.
+    // R9G9B9E5_SHAREDEXP when format is its FP16 or R11G11B10_FLOAT
+    // surrogate. Falls back to format when no distinct logical format was
+    // recorded for the view.
+    DXGI_FORMAT logicalFormat = DXGI_FORMAT_UNKNOWN;
     UINT mipSlice = 0;
     UINT planeSlice = 0;
     D3D12_DSV_FLAGS dsvFlags = D3D12_DSV_FLAG_NONE;

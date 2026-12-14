@@ -397,6 +397,22 @@ inline constexpr DXGI_FORMAT DefaultTypedClearFormat(
     return DefaultTypedFormatForTypeless(resourceFormat);
 }
 
+// Single clamp used by allocation-time and fallback clear resolution for a
+// logical R9G9B9E5_SHAREDEXP clear stored in a desktop surrogate. The FP16
+// surrogate (effective format R16G16B16A16_FLOAT) represents 65408 exactly;
+// only precision is lost. The R11G11B10_FLOAT surrogate saturates in hardware
+// above its per-channel maxima, so values must be clamped before the clear.
+inline constexpr float ClampRgb9e5SurrogateClearChannel(
+    float value, DXGI_FORMAT effectiveFormat, UINT channel) noexcept
+{
+    constexpr float kRgb9e5Max = float(0x1FFu << 7u); // 65408
+    constexpr float kR11G11B10Max[3] = {65024.0f, 65024.0f, 64512.0f};
+    const float maximum = effectiveFormat == DXGI_FORMAT_R11G11B10_FLOAT
+        ? kR11G11B10Max[channel < 3u ? channel : 2u]
+        : kRgb9e5Max;
+    return value > 0.0f ? (value < maximum ? value : maximum) : 0.0f;
+}
+
 } // namespace scarlett_resource_detail
 
 // Resolves a valid Desktop D3D12 optimized clear value for RTV/DSV textures
@@ -456,12 +472,32 @@ inline const D3D12_CLEAR_VALUE* ResolveScarlettOptimizedClearValue(
             outClear.DepthStencil.Stencil = 0u;
         }
     } else {
+        // Logical RGB9E5 stored in an FP16/R11G11B10 surrogate: clamp exactly
+        // as SanitizeScarlettClearValue does at allocation time. Keyed on the
+        // snapshot format (not preferredViewFormat) so a native FP16 clear is
+        // never clamped as if it were logical RGB9E5.
+        const bool rgb9e5Surrogate = hasSnapshot &&
+            snapshot.Format == DXGI_FORMAT_R9G9B9E5_SHAREDEXP &&
+            (chosenFormat == DXGI_FORMAT_R11G11B10_FLOAT ||
+             chosenFormat == DXGI_FORMAT_R16G16B16A16_FLOAT);
         if (hasSnapshot &&
             std::isfinite(snapshot.Color[0]) && std::isfinite(snapshot.Color[1]) &&
             std::isfinite(snapshot.Color[2]) && std::isfinite(snapshot.Color[3])) {
             for (int i = 0; i < 4; ++i) {
                 outClear.Color[i] = snapshot.Color[i];
             }
+            if (rgb9e5Surrogate) {
+                for (UINT channel = 0u; channel < 3u; ++channel) {
+                    outClear.Color[channel] = ClampRgb9e5SurrogateClearChannel(
+                        outClear.Color[channel], chosenFormat, channel);
+                }
+            }
+        } else if (rgb9e5Surrogate) {
+            for (UINT channel = 0u; channel < 3u; ++channel) {
+                outClear.Color[channel] = ClampRgb9e5SurrogateClearChannel(
+                    snapshot.Color[channel], chosenFormat, channel);
+            }
+            outClear.Color[3] = std::isfinite(snapshot.Color[3]) ? snapshot.Color[3] : 0.0f;
         } else {
             outClear.Color[0] = 0.0f;
             outClear.Color[1] = 0.0f;

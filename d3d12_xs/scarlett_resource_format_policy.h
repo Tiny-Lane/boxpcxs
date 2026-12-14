@@ -814,14 +814,12 @@ inline const D3D12_CLEAR_VALUE* SanitizeScarlettClearValue(
     outClear.Format = effectiveClearFormat;
     if (!hasDs && snapshot.Format == DXGI_FORMAT_R9G9B9E5_SHAREDEXP && translated != effectiveClearFormat) {
         // RGB9E5 has an unsigned shared exponent and no non-finite colors.
-        // Its desktop R11G11B10 fallback has a smaller finite range per channel.
-        constexpr float rgb9e5Max = float(0x1FFu << 7u);
-        constexpr std::array r11Max{65024.0f, 65024.0f, 64512.0f};
-        for (size_t channel = 0u; channel < r11Max.size(); ++channel) {
-            const float value = snapshot.Color[channel];
-            const float maximum = effectiveClearFormat == DXGI_FORMAT_R11G11B10_FLOAT
-                ? r11Max[channel] : rgb9e5Max;
-            outClear.Color[channel] = value > 0.0f ? (std::min)(value, maximum) : 0.0f;
+        // Its desktop surrogate has a smaller finite range per channel; the
+        // clamp table lives in scarlett_resource_detail and is shared with
+        // ResolveScarlettOptimizedClearValue.
+        for (UINT channel = 0u; channel < 3u; ++channel) {
+            outClear.Color[channel] = scarlett_resource_detail::ClampRgb9e5SurrogateClearChannel(
+                snapshot.Color[channel], effectiveClearFormat, channel);
         }
     }
     return &outClear;

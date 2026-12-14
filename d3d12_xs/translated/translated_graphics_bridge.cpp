@@ -470,11 +470,16 @@ bool Prepare(const TranslatedDrawContext& ctx, bool mesh, DrawBindings& bindings
         {
             outTitleVa = 0ull;
             const auto* h = static_cast<const GfxSpecialUdHelper*>(raw);
-            if (!h || !h->ctx || rootSlot >= h->ctx->rootDescriptors.size() ||
-                !h->ctx->rootDescriptors[rootSlot].bound) {
+            if (!h || !h->ctx || rootSlot >= h->ctx->rootDescriptors.size()) {
                 return false;
             }
-            outTitleVa = h->ctx->rootDescriptors[rootSlot].titleVa;
+            const auto& staged = h->ctx->rootDescriptors[rootSlot];
+            // Required root address: a bound slot with a zero VA is unbacked,
+            // matching the direct root path below, not a resolved null root.
+            if (!staged.bound || staged.titleVa == 0ull) {
+                return false;
+            }
+            outTitleVa = staged.titleVa;
             return true;
         }
     };

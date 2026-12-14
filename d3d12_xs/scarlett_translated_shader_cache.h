@@ -1522,6 +1522,13 @@ catch (...) {
 
 // Packs b0/space0 user-data dwords for a translated stage from staged title root constants
 // and descriptor-table heap slot offsets (slotIndex * 32 for CBV/SRV/UAV, * 16 for Sampler).
+// Resolver contracts for FillTranslatedUserDataDwords:
+// - resolveViewAddress is nullable: false or a zero result packs 0 for an
+//   optional/null table view, which generated null guards handle.
+// - resolveViewBias is optional: nullptr packs the 0 placeholder overwritten
+//   after packing by the bounded-root bind; a set resolver must succeed.
+// - resolveRootAddress is required: false or a zero result fails packing via
+//   outFailReason instead of packing a zero address.
 struct SpecialUserDataContext {
     using ResolveViewAddressFn = bool (*)(
         void* context, uint8_t tableSlot, uint32_t dwordOffset, uint64_t& outTitleVa) noexcept;
@@ -1654,10 +1661,20 @@ inline bool FillTranslatedUserDataDwords(
             }
             case kUserViewBias: {
                 uint32_t biasBytes = 0u;
-                if (specialCtx && specialCtx->resolveViewBias &&
-                    specialCtx->resolveViewBias(specialCtx->context, u.slot, biasBytes)) {
+                if (specialCtx && specialCtx->resolveViewBias) {
+                    if (!specialCtx->resolveViewBias(specialCtx->context, u.slot, biasBytes)) {
+                        if (outFailedTitleSlot) {
+                            *outFailedTitleSlot = u.slot;
+                        }
+                        if (outFailReason) {
+                            *outFailReason = "translated-unresolved-view-bias";
+                        }
+                        return false;
+                    }
                     outDwords[u.index] = biasBytes;
                 } else {
+                    // No resolver: pack the aligned placeholder. The bounded-root
+                    // bind overwrites it after packing and rejects unbound roots.
                     outDwords[u.index] = 0u;
                 }
                 break;
@@ -1668,7 +1685,11 @@ inline bool FillTranslatedUserDataDwords(
                 if (hasCachedRootVa && cachedRootSlot == u.slot) {
                     titleVa = cachedRootVa;
                 } else {
-                    if (!specialCtx || !specialCtx->resolveRootAddress) {
+                    // Required address: a failed resolve or a zero result is a
+                    // missing/unbacked binding, never a packable null address.
+                    if (!specialCtx || !specialCtx->resolveRootAddress ||
+                        !specialCtx->resolveRootAddress(specialCtx->context, u.slot, titleVa) ||
+                        titleVa == 0ull) {
                         if (outFailedTitleSlot) {
                             *outFailedTitleSlot = u.slot;
                         }
@@ -1676,9 +1697,6 @@ inline bool FillTranslatedUserDataDwords(
                             *outFailReason = "translated-unresolved-root-address";
                         }
                         return false;
-                    }
-                    if (!specialCtx->resolveRootAddress(specialCtx->context, u.slot, titleVa)) {
-                        titleVa = 0ull;
                     }
                     hasCachedRootVa = true;
                     cachedRootSlot = u.slot;

@@ -3,6 +3,7 @@
 #include "../../memory/scarlett_writable_buffer_tiles.h"
 #include "../../memory/scarlett_writable_buffer_use.h"
 #include "../../scarlett_gpu_written_tracker.h"
+#include "../../uma_upload/uma_upload_layout.h"
 
 #include <windows.h>
 
@@ -83,6 +84,30 @@ constexpr bool IsTextureDimension(D3D12_RESOURCE_DIMENSION dim) noexcept
 {
     return dim != D3D12_RESOURCE_DIMENSION_UNKNOWN &&
            dim != D3D12_RESOURCE_DIMENSION_BUFFER;
+}
+
+// A 3D exact-base redirect reinterprets the source payload through the
+// target's logical layout. Without tracked GPU writes proving the target
+// native already holds texels written under its own layout, the layouts
+// must be explicitly equal. D3D12_TEXTURE_LAYOUT_UNKNOWN on either side is
+// treated as different: ResolveScarlettSwizzleMode only infers a mode for
+// UNKNOWN descriptors (a policy for new UAV writes, a 4KB_S fallback for
+// read-only volumes), so inferred equality is not proof of a shared address
+// equation. Non-3D dimensions are unaffected.
+bool Is3dLayoutRedirectAdmissible(const D3D12_RESOURCE_DESC& srcDesc,
+                                  const D3D12_RESOURCE_DESC& dstDesc,
+                                  bool dstGpuWritten) noexcept
+{
+    if (srcDesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE3D) return true;
+    if (dstGpuWritten) return true;
+    if (dstDesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE3D) return false;
+    if (srcDesc.Layout == D3D12_TEXTURE_LAYOUT_UNKNOWN ||
+        dstDesc.Layout == D3D12_TEXTURE_LAYOUT_UNKNOWN) {
+        return false;
+    }
+    const XG_SWIZZLE_MODE srcMode = ResolveScarlettSwizzleMode(srcDesc);
+    return srcMode != XG_SWIZZLE_MODE_INVALID &&
+        srcMode == ResolveScarlettSwizzleMode(dstDesc);
 }
 
 template <typename SlotT>
@@ -2083,6 +2108,42 @@ bool ScarlettResourceAddressRegistry::ResolveExactBaseGpuTarget(
         D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
         D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
     auto& gpuTracker = GpuWrittenResourceTracker::Instance();
+    // This entry point receives no source descriptor. For 3D, recover the
+    // source logical layout from the excluded source registration when the
+    // caller identifies it; otherwise the source layout is unavailable and
+    // the candidate gate below treats it as UNKNOWN (different), admitting
+    // only tracked GPU-written candidates.
+    D3D12_RESOURCE_DESC source3dDesc{};
+    bool hasSource3dDesc = false;
+    if (dim == D3D12_RESOURCE_DIMENSION_TEXTURE3D) {
+        for (size_t i = 0u; i < exactBucket.count; ++i) {
+            const SpanItem& item = exactBucket.items[i];
+            if (!item.entry || item.Dimension() != dim) {
+                continue;
+            }
+            const Entry& e = *item.entry;
+            if (((excludeProxy != nullptr && e.proxy == excludeProxy) ||
+                 (excludeNative != nullptr && e.native == excludeNative)) &&
+                e.scarlettDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D) {
+                source3dDesc = e.scarlettDesc;
+                hasSource3dDesc = true;
+                break;
+            }
+        }
+        if (!hasSource3dDesc && excludeNative != nullptr) {
+            const auto nit = entriesByNative_.find(const_cast<ID3D12Resource*>(excludeNative));
+            if (nit != entriesByNative_.end()) {
+                for (const Entry* cand : nit->second.entries) {
+                    if (cand != nullptr &&
+                        cand->scarlettDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D) {
+                        source3dDesc = cand->scarlettDesc;
+                        hasSource3dDesc = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
     // Rank candidates: (isTitleRtUav, exactMips, tokenAndDim) so explicit RT/UAV
     // exact-mip matches stay highest priority while Flags=0 GPU-copied sources and
     // larger-mip textures (e.g. 11-mip BC3 copied -> 9-mip BC7 view) are found too.
@@ -2126,9 +2187,17 @@ bool ScarlettResourceAddressRegistry::ResolveExactBaseGpuTarget(
                 *outHasCoLocatedTexture = true;
             }
             const bool isRtUav = (e.scarlettDesc.Flags & kGpuColorWriteFlags) != 0;
-            const bool isGpuCopied = !isRtUav && e.native != nullptr &&
+            const bool trackedGpuWritten =
+                (!isRtUav || dim == D3D12_RESOURCE_DIMENSION_TEXTURE3D) &&
+                e.native != nullptr &&
                 gpuTracker.IsRangeWritten(e.native, 0ull, UINT64_MAX);
+            const bool isGpuCopied = !isRtUav && trackedGpuWritten;
             if (!isRtUav && !isGpuCopied) {
+                continue;
+            }
+            if (dim == D3D12_RESOURCE_DIMENSION_TEXTURE3D && !trackedGpuWritten &&
+                (!hasSource3dDesc ||
+                 !Is3dLayoutRedirectAdmissible(source3dDesc, e.scarlettDesc, false))) {
                 continue;
             }
             const RankedCandidate cand{
