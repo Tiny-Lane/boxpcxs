@@ -99,14 +99,13 @@ bool Emitter::Run(UINT config, UINT wave)
     if (!schedule.Arrange(code,waveLds)) return false;
     // The compiler can compute a bounded lane offset before GETPC.
     // Allocate the proof state only for programs with a counted trailer.
-    if (schedule.tableStart) codeFacts=std::make_unique<CodeFacts>();
+    if (schedule.tableStart) state.codeFacts=std::make_shared<CodeFacts>();
     out.rejection={"control-flow"};
     while (pc<code.size()/4) {
         const auto start = pc;
         if (!targets.empty() && targets.begin()->first<pc) return false;
         const auto next = targets.find(pc);
         if (next!=targets.end()) {
-            ResetVectorFacts();
             // One edge can keep a mask in SGPRs while the fall-through
             // path spills it and restores both halves with READLANE.
             // Reconstruct the predicate inside the fall-through guard,
@@ -274,6 +273,9 @@ bool Emitter::Run(UINT config, UINT wave)
     if (snapshots) out.source += "groupshared uint lanes["+to_string(snapshots)+"]["+
                                  to_string(threads)+"];\n";
     const bool direct=out.directRegister!=UINT_MAX;
+    if (out.registerFaults)
+        out.source+="RWByteAddressBuffer registerFaults:register(u"+
+            to_string(translated_shader_cache::kRegisterFaultUav)+",space1);\n";
     if (direct) {
         out.source+="RWByteAddressBuffer r0:register(u"+to_string(out.directRegister)+");\n";
     } else if (!out.inputs.empty()) {

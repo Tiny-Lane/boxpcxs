@@ -1513,7 +1513,7 @@ bool TestScarlettPipelineStream(void* device, const FARPROC* vtable, ID3DBlob* r
         for (auto mode:{MeshCase::Static,MeshCase::Dynamic,MeshCase::Duplicate,MeshCase::NoM0,
                        MeshCase::NoIndices,MeshCase::NoPosition,MeshCase::NullOnly,MeshCase::Unbounded,
                        MeshCase::GuardedCounts,MeshCase::LooseCounts,MeshCase::VaryingCounts,
-                       MeshCase::PositionOnlyPS}) {
+                       MeshCase::WaveTailCounts,MeshCase::WaveTailMismatch,MeshCase::PositionOnlyPS}) {
             const bool gradient=mode==MeshCase::PositionOnlyPS;
             const D3D12_SHADER_BYTECODE selected=gradient ?
                 D3D12_SHADER_BYTECODE{positionPS.data(),positionPS.size()} : ps;
@@ -1527,7 +1527,7 @@ bool TestScarlettPipelineStream(void* device, const FARPROC* vtable, ID3DBlob* r
             const D3D12_PIPELINE_STATE_STREAM_DESC meshStream{packed.size(),packed.data()};
             const auto status=create(device,&meshStream,IID_PPV_ARGS(&pipeline));
             const bool valid=mode==MeshCase::Static || mode==MeshCase::Dynamic ||
-                             mode==MeshCase::GuardedCounts || gradient;
+                             mode==MeshCase::GuardedCounts || mode==MeshCase::WaveTailCounts || gradient;
             if (valid ? (FAILED(status) || !pipeline || !CheckNativeColor(pipeline.Get(),root.Get(),
                            gradient ? 0u : 0xff00ff00u,NativeLinkCase::Single,device,true)) :
                         (status!=DXGI_ERROR_UNSUPPORTED || pipeline)) {
@@ -5681,7 +5681,9 @@ bool RunWideTableGpuReadback(TestRunState& s)
         if (!check(event != nullptr, "create fence event")) {
             return false;
         }
-        const bool signaled = check(SUCCEEDED(signal(queue.Get(), fence.Get(), fenceValue)),
+        const HRESULT signalHr=signal(queue.Get(), fence.Get(), fenceValue);
+        if (FAILED(signalHr)) std::fprintf(stderr,"wide-table signal failed 0x%08lx\n",signalHr);
+        const bool signaled = check(SUCCEEDED(signalHr),
                                      "signal wide-table fence") &&
             check(SUCCEEDED(fence->SetEventOnCompletion(fenceValue, event)),
                   "register wide-table fence event") &&
@@ -6432,6 +6434,33 @@ bool RunWideTableGpuReadback(TestRunState& s)
                    "RAW byte count and incompatible structured binding")) return false;
         createSRV(titleDeviceVoid,pool.Get(),&inputDesc,slotHandle(kRewriteSlot));
     }
+    if (!check(checkPair(CheckedRelativeLoop(),canaries[0],canaries[0]+62u),
+               "runtime M0 loop selects the last initialized VGPR")) return false;
+    {
+        // Isolate the deliberately failed publication from subsequent
+        // work. A signal queued before retirement must never land.
+        ComPtr<ID3D12CommandQueue> faultQueue;
+        ComPtr<ID3D12Fence> blocked;
+        if (!check(SUCCEEDED(titleDevice->CreateCommandQueue(&queueDesc,IID_PPV_ARGS(&faultQueue))) &&
+                   SUCCEEDED(desktop->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&blocked))) &&
+                   SUCCEEDED(recordMulti(5,false)),"record undefined in-range M0 read")) return false;
+        ID3D12CommandList* work[]{list.Get()};
+        faultQueue->ExecuteCommandLists(1,work);
+        const auto deadline=GetTickCount64()+3000;
+        HRESULT hr=S_OK;
+        while (SUCCEEDED(hr) && GetTickCount64()<deadline && !blocked->GetCompletedValue()) {
+            Sleep(1);
+            hr=signal(faultQueue.Get(),blocked.Get(),1);
+        }
+        if (hr!=DXGI_ERROR_UNSUPPORTED) std::fprintf(stderr,"M0 fault publication hr=%08lx\n",hr);
+        if (!check(hr==DXGI_ERROR_UNSUPPORTED && !blocked->GetCompletedValue() &&
+                   SUCCEEDED(readback->Map(0,nullptr,&mapped)),"propagate undefined VGPR fault")) return false;
+        const auto* words=static_cast<const UINT*>(mapped);
+        const bool untouched=words[0]==canaries[0] && words[1]==canaries[0]+62u;
+        readback->Unmap(0,nullptr);
+        if (!check(untouched,"faulted wave did not reach its store")) return false;
+        std::puts("PASS: dynamic M0, last defined source and GPU fault before an undefined tail read");
+    }
     if (!check(CheckNativeIntegerOps(rejectNative,checkPair,canaries[0]),
                "GFX10 wide predicates, SDWA, alignment, integer bounds and whole quad")) return false;
     if (!CheckNativePermutations(rejectNative,checkPair,check,canaries[0])) return false;
@@ -6599,6 +6628,18 @@ bool RunWideTableGpuReadback(TestRunState& s)
                checkTable(JoinedVectorTable()) && checkTable(SelectedVectorTable()) &&
                checkTable(LoopVectorTable()),
                "global code table address joins, loop-carried bases and pre-GETPC SDWA")) return false;
+    if (!check(createStore(JoinedVectorAddress(0xbf850006,16))==DXGI_ERROR_UNSUPPORTED && !pso &&
+               createStore(JoinedVectorAddress(0xbf850006,8,0x01a81681))==DXGI_ERROR_UNSUPPORTED && !pso &&
+               checkPair(JoinedVectorAddress(),0x12345678u,0x89abcdefu) &&
+               checkPair(JoinedVectorAddress(0xbf840006),0x31578423u,0xfcba8213u),
+               "merged vector table addresses validate both offsets and high words")) return false;
+    if (!check(rejectNative(FloatVectorTable(1,0x41800000)) &&
+               rejectNative(FloatVectorTable(1,0x7fc00000)) &&
+               rejectNative(FloatVectorTable(1,0x41000000,0x87fe7e04)) &&
+               rejectNative(FloatVectorTable(1,0x41000000,0x8afe7e04,0x03c02d02)) &&
+               checkPair(FloatVectorTable(1),0x22u,0x44u) &&
+               checkPair(FloatVectorTable(3),0x33u,0x55u),
+               "bounded affine code indices, EXEC complement and three-word readback")) return false;
     std::puts("PASS: split loop entries and bounded global loads retain the original PC-relative constant table");
     if (!check(createStore(WriteInactiveLane(0x00018018))==DXGI_ERROR_UNSUPPORTED && !pso &&
                checkPair(WriteInactiveLane(),canaries[0],63) &&

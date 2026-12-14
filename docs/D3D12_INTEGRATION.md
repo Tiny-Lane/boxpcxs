@@ -339,6 +339,10 @@ Row and bank masks preserve suppressed destinations. Out-of-row shifts
 respect BOUND_CTRL. WQM expands a predicate to aligned groups of four.
 The two halves of a guest wave still exchange through group memory.
 Guest wave32 stores EXEC, VCC, SAVEEXEC and compare results in a single DWORD.
+In a complete compute wave, SALU can also write a numeric byte offset to
+VCC_LO. Signed addition sets SCC on overflow and bitwise OR sets it on
+a nonzero result. SMEM reconstructs that word by ballot before marking
+the destination pending. A partial wave cannot supply the missing bits.
 Odd SGPRs can hold predicates without overwriting adjacent scalar data.
 The scalar evaluator retains constant arithmetic shifts through bounded
 reduction loops. V_BFREV reverses all bits, FFBH counts from the high
@@ -471,9 +475,24 @@ back-edges expand across resolved forward joins, at most 64 repeats per
 static edge, with limits on expanded words and emitted source size.
 Dynamic M0 addressing checks the VGPR range declared in RECORD_REGS.
 An out-of-range relative source selects v0 and an out-of-range destination
-suppresses the write (RDNA 2 ISA §6.2.6). Every selectable in-range source
-and any required v0 must be defined and ready. A write preserves
-unselected registers and inactive lanes. Scalar countdown, sentinel,
+suppresses the write (RDNA 2 ISA §6.2.6). In-range reads require defined,
+ready sources. For a dynamic loop reading an initialized prefix followed
+by a never-written tail, the shader votes on the actual M0 and EXEC.
+An active tail access parks the guest wave before the read and records
+the first scheduled PC and VGPR in a private root UAV at `u255, space1`.
+Parked waves still participate in group barriers. Interior holes, pending
+loads and later writes to the guarded tail remain translation errors.
+
+The queue snapshots and clears the private UAV outside guest predication.
+The completion callback checks the snapshot before publishing guest
+memory or signaling success. A fault fails publication with
+`DXGI_ERROR_UNSUPPORTED`. This cannot roll back earlier GPU writes.
+Replay of a closed list waits for its staging slices. Successful Reset
+starts a fresh recording with new slices, while the completion callback
+retains the old ones. The GPU test selects the last initialized source,
+then faults on the next index on a separate queue and checks both original
+output words. A relative write preserves unselected registers and inactive
+lanes. Scalar countdown, sentinel,
 VCC and saved-EXEC loops run in lockstep
 across the group. Each wave that finishes parks at its exit until every
 wave has finished. The translator checks the FSSM local-memory request
@@ -500,9 +519,14 @@ targets, nontermination and incompatible views are negative cases.
 For GLOBAL loads from a counted code table, the low and high SGPRs
 carry the exact original PC-relative base across a branch only if both
 incoming paths agree. A loop must preserve the base on its back edge.
-Vector offsets and carry proofs expire at control transfers and EXEC
-changes. The final address proof includes the displacement, alignment
-and every loaded DWORD within the declared table.
+At a join, vector offsets combine only for compatible bases and carry
+proofs require agreement on both paths. Loop headers and changes in
+participating lanes invalidate stale offsets. An ordered comparison of
+a scaled float can bound a later affine conversion of the same input
+inside the selected EXEC arm. The [interval check](../d3d12_xs/compute/native_code_range.h)
+expands both endpoints for rounding and flush-to-zero. The final address
+proof includes the displacement, alignment and every loaded DWORD within
+the declared table. Masked lanes cannot issue table reads.
 
 The [native program reader](../d3d12_xs/translated/native_program.cpp)
 checks the compressed length, stage directory, executable bounds and
@@ -553,7 +577,11 @@ the entry and back edge must agree on every assumption used by the body.
 Translation repeats the loop analysis when merging edges loses a definition
 or a uniform value. A wave-wide test needs a
 uniform predicate or a proven single participant. Complementary EXEC arms
-share the scalar memory scoreboard. At a converged mesh read of the first
+share the scalar memory scoreboard. A read-only descriptor loop can use
+the per-lane heap index when equality on one unchanged VGPR partitions
+the active lanes and the latch removes precisely the selected lanes.
+The load's actual VM write set must preserve that key. Private scalar
+definitions expire at loop exit. At a converged mesh read of the first
 lane, each guest wave publishes one DWORD per instruction site before a
 group barrier. These words and mesh allocation scratch share the 28 KiB
 budget with guest LDS. Mesh exports snapshot
@@ -562,7 +590,10 @@ proves allocation limits and write coverage before emitting a single
 converged `SetMeshOutputCounts`. [Count checks](../d3d12_xs/translated/native_mesh_counts.h)
 prove positive bounded vertex and primitive counts on the surviving path.
 A bound on the allocating lane alone cannot prove that every producing
-wave supplies the required exports. An empty mesh requires evidence of both
+wave supplies the required exports. A periodic input can prove that all
+waves broadcast the same first lane value without making every lane
+uniform. The two-wave test references vertex 64 and rejects a missing
+producer in the second wave. An empty mesh requires evidence of both
 the disabled position and the culled primitive. Unbounded counts, missing
 exports and ambiguous merges fail translation.
 
@@ -600,7 +631,11 @@ prove that all active lanes agree. Forward branches intersect incoming
 definitions. Nested loop headers retain only uniform values that stay
 uniform on the back edge. A changed assumption requires another lowering
 pass. An EXECZ arm can load an image under its lane mask, but a descriptor
-defined only inside the arm cannot be used after the join. Complementary
+defined only inside the arm cannot be used after the join. Guarded
+scalar loads and comparisons track the selected arm and its waits.
+A VCC test can cross independent instructions while its predicate stays
+valid. Killing pixels invalidates saved temporary parent masks so that
+a later restore cannot revive discarded pixels. Complementary
 EXEC paths intersect definitions and packed-value metadata. A coverage-only
 pixel shader uses the guest kill predicate and a null export without
 inventing a color output.

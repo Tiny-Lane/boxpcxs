@@ -12,6 +12,7 @@
 #include "translated_gfx/direct_bindless_shadow_sync.h"
 #include "translated_gfx/translated_gfx_internal.h"
 #include "../translated/compute_resource_access.h"
+#include "../translated/translated_runtime_helpers.h"
 #include "uma/uma_buffer_refresh.h"
 #include "../memory/scarlett_mapped_identity.h"
 #include "../memory/scarlett_texture_readback.h"
@@ -591,6 +592,39 @@ static bool MatchesNativeArguments(
         if (!found) return reject("range-missing",view.table,view.ordinal,expected);
     }
     return true;
+}
+
+// The runtime bound can be produced on this very queue. Never inspect a
+// CPU mirror while recording. A private, zero-initialized committed UAV
+// accumulates the first failure until the unconditional queue after-list.
+static UINT64 RegisterFaultAddress(ScarlettCommandList& list, ID3D12Device* device,
+                                   UINT64 shader) noexcept
+try {
+    auto* side=cmdlist_core_detail::GetOrCreateSideState(&list);
+    if (!side || !device) return 0;
+    for (const auto& rb:side->placedBufferReadbacks)
+        if (rb.IsRegisterFault() && rb.registerFaultShader==shader)
+            return rb.source->GetGPUVirtualAddress();
+    // Reuse the pooled readback and zero upload slices. This is not a
+    // predicated guest copy; its reset must run even if no waves launched.
+    const auto slots=cmdlist_core_detail::PreparePredicatedBufferCopyResult(list);
+    PlacedBufferReadback rb{};
+    if (!slots || FAILED(translated_detail::CreateDefaultBuffer(device,sizeof(UINT),true,rb.source)))
+        return 0;
+    const UINT64 address=rb.source->GetGPUVirtualAddress();
+    if (!address) return 0;
+    rb.readback=slots->readback;
+    rb.hostFootprint.Offset=slots->readbackOffset;
+    rb.hostFootprint.Footprint={DXGI_FORMAT_UNKNOWN,4,1,1,4};
+    rb.rowBytes=sizeof(UINT);
+    rb.deferAfterCopyToSubmit=true;
+    rb.scratch=slots->constants;
+    rb.registerFaultResetOffset=slots->constantsOffset;
+    rb.registerFaultShader=shader;
+    side->placedBufferReadbacks.push_back(std::move(rb));
+    return address;
+} catch (...) {
+    return 0;
 }
 
 bool TryRecordTranslatedComputeOptimized(
@@ -2262,6 +2296,15 @@ bool TryRecordTranslatedComputeOptimized(
         }
     }
 
+    UINT64 registerFaultVa=0;
+    if (plan.registerFaultParam!=UINT_MAX) {
+        registerFaultVa=RegisterFaultAddress(*self,resolveCtx.desktopDevice,
+            gpu_pass_profiler::ShaPrefix64(plan.sourceSha256.data()));
+        if (!registerFaultVa) {
+            self->RollbackDynamicTableLeases(leasesBefore);
+            return rejectDispatch("translated-register-fault-buffer-unavailable");
+        }
+    }
     ID3D12PipelineState* const retainPsoPtr = activePso->pipeline.Get();
     ID3D12RootSignature* const retainRootPtr = activePso->translatedRoot.Get();
     if ((retainPsoPtr != state.retainedPso && !self->computeRecording.RetainExternalObject(retainPsoPtr)) ||
@@ -2500,6 +2543,8 @@ bool TryRecordTranslatedComputeOptimized(
                                    D3D12_GPU_VIRTUAL_ADDRESS gpuVa) noexcept {
         BindOptComputeRootVa(desktop, state, paramIdx, ptype, gpuVa);
     };
+    if (plan.registerFaultParam!=UINT_MAX)
+        bindRootVaIfChanged(plan.registerFaultParam,D3D12_ROOT_PARAMETER_TYPE_UAV,registerFaultVa);
     if (plan.strides.slotStridesParamIndex != UINT_MAX) {
         bindRootVaIfChanged(plan.strides.slotStridesParamIndex, D3D12_ROOT_PARAMETER_TYPE_SRV, strideVa);
     }

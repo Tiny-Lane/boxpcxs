@@ -2750,7 +2750,10 @@ HRESULT QueueWritebackTimeline::ReadbackOrderGuard::Prepare(
     std::span<const pc_compat::ReadbackPublicationRange> nativeCopyOutputs,
     std::span<const pc_compat::DeferredCompletionWrite> scalarWrites)
 {
-    const bool publishesCpu = !readbacks.empty() || !scalarWrites.empty();
+    // Internal fault snapshots retire on the same publication fence but
+    // have no guest VA or PFN to order against CPU memory accesses.
+    const bool publishesCpu = !scalarWrites.empty() || std::any_of(readbacks.begin(),readbacks.end(),
+        [](const auto& rb){return !rb.IsRegisterFault();});
     if (!device || (publishesCpu && !point.fence)) return E_INVALIDARG;
     PendingReadbacks next{};
     if (publishesCpu) next.point = point;
@@ -2758,6 +2761,12 @@ HRESULT QueueWritebackTimeline::ReadbackOrderGuard::Prepare(
     next.nativeFence = nativeQueueFence;
     HRESULT hr = S_OK;
     for (const auto& rb : readbacks) {
+        if (rb.IsRegisterFault()) {
+            if (!point.fence || !rb.deferAfterCopyToSubmit || !rb.source || !rb.readback ||
+                !rb.scratch || rb.titleBacking || rb.destination || rb.rowBytes!=sizeof(UINT))
+                return E_INVALIDARG;
+            continue;
+        }
         const size_t beforeCount = next.ranges.size();
         rb.AppendPublicationRanges(next.ranges);
         const ID3D12Resource* const srcNative = rb.source.Get();

@@ -153,12 +153,19 @@ bool Emitter::ScalarLoad(UINT op)
     if (kind<8 || kind>12) return false;
     const UINT width = 1u<<(kind-8);
     if (dst+width>106) return false;
+    // An incomplete final wave cannot reconstruct absent high bits. Take
+    // the ballot before marking any overlapping destination pending.
+    const bool vccOffset=scalar==106 && !graphicsStage && waveSize==32 &&
+                         threads && !(threads%32) && IsPredicate(106);
+    if (!fixed && !dynamic && !vccOffset) return false;
+    const auto scalarAddress=fixed ? std::string{} : vccOffset ? ScalarWord(106) : Read(scalar,0);
+    if (!valid) return false;
     if (state.s[base]==HeapWord(base,0,false)) {
-        if (!DirectDescriptor(base) || (!fixed && !dynamic)) return false;
+        if (!DirectDescriptor(base)) return false;
         // Like LARP smem(), a heap-selected SRV has a byte address, even
         // when the live resource has a structure stride. The descriptor
         // and SOFFSET may both alias the destination. Capture them first.
-        const auto address=fixed ? Bits(offset) : "(("+Read(scalar,0)+"+"+Bits(offset)+")&~3u)";
+        const auto address=fixed ? Bits(offset) : "(("+scalarAddress+"+"+Bits(offset)+")&~3u)";
         body+="{uint o=heapOffset["+to_string(base/4)+"],a="+address+",slot=o>>5;\n";
         for (UINT i=0;i<width;++i) {
             body+=S(dst+i)+"=0u;";
@@ -182,12 +189,11 @@ bool Emitter::ScalarLoad(UINT op)
     std::string address;
     if (fixed) end = (std::max)(end, offset+width*4);
     else {
-        if (!dynamic) return false;
         // Capture before writing any destination, including a SOFFSET
         // which aliases the low word of this load. SMEM ignores bits 0:1.
         address="base"+to_string(temp++);
         if (root) out.views[index].variableAddress=true;
-        body+="uint "+address+"=("+S(scalar)+"+"+Bits(offset)+")&~3u;\n";
+        body+="uint "+address+"=("+scalarAddress+"+"+Bits(offset)+")&~3u;\n";
     }
     const auto resource="r"+to_string(index);
     for (UINT i=0; i<width; ++i) {
@@ -213,6 +219,7 @@ bool Emitter::ScalarLoad(UINT op)
 // guest VA loads, the end marker or alignment padding as table data.
 bool Emitter::GlobalCodeLoad(UINT op)
 {
+    const auto& codeFacts=state.codeFacts;
     const UINT arg=Next(),addr=arg&255,dst=arg>>24;
     constexpr UINT widths[]{1,2,4,3};
     const UINT width=widths[(op>>18)&3];
@@ -236,6 +243,9 @@ bool Emitter::GlobalCodeLoad(UINT op)
     readsCode=true;
     const auto name="codeLoad"+to_string(temp++);
     const auto type=width==1 ? std::string("uint") : "uint"+to_string(width);
+    // The proof applies to active lanes. Inactive address VGPRs may
+    // retain arbitrary older values, so guard the table access itself.
+    if (masked) body+="if(active){\n";
     body+="uint "+name+"Index=("+low+"-"+Bits(UINT(first*4)-UINT(displacement))+")>>2;"+
         type+" "+name+"="+type+"(";
     for (UINT i=0;i<width;++i) {
@@ -244,6 +254,7 @@ bool Emitter::GlobalCodeLoad(UINT op)
     }
     body+=");\n";
     PublishLoad(dst,width,name);
+    if (masked) body+="}\n";
     return true;
 }
 

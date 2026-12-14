@@ -194,9 +194,37 @@ bool CheckNativeAluWidths(const Reject& reject, const CheckPair& checkPair, UINT
     }),canary+0x41200000u,0x41300000u);
 }
 
+// The root's low bits control a scheduled loop. Count four reaches v5
+// (the SRV word), count five reads never-written v6. All stores follow
+// the loop, so a fault must leave both previous output words intact.
+inline std::vector<uint8_t> CheckedRelativeLoop(UINT source=0x7e0a0214)
+{
+    return TwoTableProgram({
+        0xf4200506,0xfa000000,0xbf8cc07f,0x87168706,0xbe950380,
+        0x7e0202a5,0x7e040285,0x7e060287,0x7e08028d,source,
+        0xbefc0315,0x7e008702,0x4a020300,0x81158115,
+        0xbf091615,0xbf850001,0xbf82fff9,
+        0xe0740000,0x80040000
+    });
+}
+
 template<class Reject, class CheckPair>
 bool CheckNativeWaveOps(const Reject& reject, const CheckPair& checkPair, UINT canary)
 {
+    // Compute the offset while every ballot bit exists. The load must
+    // preserve ADD's overflow or OR's nonzero SCC until CSELECT.
+    const auto vccAddress=[](UINT op,UINT literal,UINT lanes=32u) {
+        return TwoTableProgram({
+            op,literal,0xf4200506,0xd4000000,0xbf8cc07f,0x85168081,
+            0x7da40080,0x7e000214,0x7e020216,0xe0740000,0x80040000
+        },9,lanes,0,0,0,1,6,true);
+    };
+    if (!checkPair(vccAddress(0x816aff06,0xfffffff0u),canary+1,0) ||
+        !checkPair(vccAddress(0x886aff84,8),canary+3,1) ||
+        !checkPair(vccAddress(0x816aff06,0x7fffffffu),0,1) ||
+        !reject(vccAddress(0x816aff06,0xfffffff0u,31)) ||
+        !reject(vccAddress(0x8115ff06,0xfffffff0u))) return false;
+
     // One full wave and a tail wave share an EXECNZ loop. Guest lanes
     // 0 and 64 count two visits and one visit respectively. Adding the
     // saved EXEC population also checks the missing high half of the tail.

@@ -619,6 +619,56 @@ inline std::vector<uint8_t> JoinedVectorTable(UINT alternateOffset=0)
     });
 }
 
+// Both arms form independent vector addresses before a common load. A
+// wider offset or nonzero high word on even one arm must fail the join.
+inline std::vector<uint8_t> JoinedVectorAddress(UINT branch=0xbf850006, UINT offset=8,
+                                                UINT high=0x01a81680)
+{
+    return TwoTableProgram({
+        // Compare the reflected SRV's first canary with the root DWORD.
+        0xf4200606,0xfa000000,0xbf8cc07f,
+        0xbe8a1f00,0x800aff0a,4u*(36u-12u),0x820b800b,
+        0xbf060618,branch,
+        0x7e040280,0xd70f6a02,0x00001502,0xd5286a03,0x01a81680,0xbf820005,
+        0x7e040280u|offset,0xd70f6a02,0x00001502,0xd5286a03,high,
+        0xdc348000,0x027d0002,0xbf8c3f70,0xe0740000,0x80040200,
+        0xbf810000,0xbf810000,4,0x12345678,0x89abcdef,0x31578423,0xfcba8213
+    });
+}
+
+// Split 2*x into (0,4) and [4,upper). A three-word read at
+// trunc(x*0.5+0.5) overwrites both x and 2*x in the selected lanes.
+// The complement must still see its original inputs. Return X and Z.
+inline std::vector<uint8_t> FloatVectorTable(UINT input, UINT upper=0x41000000,
+                                             UINT restore=0x8afe7e04, UINT fma=0x03c02d01)
+{
+    std::vector<uint32_t> words{
+        0xf4200606,0xfa000000,0xbf8cc07f,0x7e020218,0x36020281,
+        0x4a020280u|input,0x7e020d01,0x0e0402f4,0x7c220480,
+        0x7c020480,0xd4040000,0x000204ff,0x40800000,
+        0x8780006a,0xbe842400,0xbf880012
+    };
+    const auto read=[&](UINT afterGetPc) {
+        words.insert(words.end(),{
+            0xbe9603f0,0xd54b0003,fma,0x7e061103,0x3008069f,0xd6ff0003,0x00020682,
+            0xbe8a1f00,0x800aff0a,4u*(74u-afterGetPc),0x820b800b,
+            0xd70f6a03,0x00001503,0x5008080b,0xdc3c8000,0x017d0003,
+            0xbf8c3f70,0x7e040303
+        });
+    };
+    read(32);
+    words.insert(words.end(),{
+        restore,0x7c0604f6,0xd4040000,0x000204ff,upper,
+        0x8780006a,0xbe802400,0xbf880012
+    });
+    read(58);
+    words.insert(words.end(),{
+        0xbefe0404,0xe0740000,0x80040100,0xbf810000,0xbf810000,
+        6,0x11,0x22,0x33,0x44,0x55,0x66
+    });
+    return TwoTableProgram(words);
+}
+
 // The SDWA byte selection drops bit 8 before scaling, and occurs before
 // GETPC. Selecting a half instead makes this table too small.
 inline std::vector<uint8_t> SelectedVectorTable(UINT select=0x00860619)

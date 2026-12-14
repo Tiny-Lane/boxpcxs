@@ -234,7 +234,7 @@ struct MeshExports {
                 if (d>=106) return false;
                 const bool launch=a==5 && !e.state.v[5];
                 if (!launch) uniform=false;
-                group.Scalar(d,!launch && group.vector[a]);
+                group.Scalar(d,!launch && group.Varying(256+a,whole));
                 scalar(d,(vg[a].tag==Selected || vg[a].tag==Positive ||
                           vg[a].tag==RejectFlag) ? vg[a] : Fact{});
                 // READFIRSTLANE is an identity if every lane of its
@@ -271,7 +271,7 @@ struct MeshExports {
                 // A VOP3 READFIRSTLANE writes an SGPR, not VDST.
                 if (d>=106) return false;
                 uniform=false;
-                group.Scalar(d,group.Varying(arg&511));
+                group.Scalar(d,group.Varying(arg&511,whole));
                 scalar(d);
             } else {
                 const UINT kind=ext ? (op>>16)&1023 : 256+(op>>25);
@@ -292,6 +292,13 @@ struct MeshExports {
                     result.tag=e.waveSize==32 ? Local : Low;
                 if (op>>16==0xd766 && x==193 && y>=256 && vg[y-256].tag==Low)
                     result.tag=Local;
+                // Lane zero in each guest wave has all local lane bits
+                // clear, even in a partial last wave. Never apply this
+                // to a branch's first active lane or to a host wave.
+                if (whole && (result.tag==Local ||
+                    (op>>25==0x1b && vg[(op>>9)&255].tag==Lane &&
+                     InlineBits(op&511,bits) && bits<e.waveSize)))
+                    group.sameFirst.set(d);
                 if ((op&0xffffff00)==0xd7460000 && x<106 && sg[x].tag==Wave &&
                     y==(e.waveSize==64 ? 134u : 133u) && z>=256 && vg[z-256].tag==Local)
                     result.tag=Lane;

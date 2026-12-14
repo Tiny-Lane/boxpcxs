@@ -115,6 +115,8 @@ struct PixelExports {
 bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps)
 {
     const UINT family=op>>26;
+    // A relative zero S_BRANCH falls through, preserving VCC and EXEC.
+    if (ps && op==0xbf820000) return true;
     if (ps && ps->survivors!=UINT_MAX && !ps->Live() && !ps->join) {
         const bool wide=e.waveSize==64;
         if ((op>>16)==0xbf80) return true;
@@ -186,7 +188,8 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps)
                    !e.state.pendingScalar[(op>>16)&127] && e.Instruction(op);
         if ((op>>30)==2 && (scalar&1)==UINT(wide) &&
             (kind==11 || kind==15 || kind==17 || kind==19 || kind==21) &&
-            ((op>>16)&127)<=106 && !(e.masked && kind==21)) {
+            ((op>>16)&127)<=106 && (!(e.masked && kind==21) ||
+            (ps->Live() && ((op>>16)&127)==106 && (op&255)==126))) {
             const UINT dst=(op>>16)&127,a=op&255,b=(op>>8)&255;
             if (wide || dst==106 || a==126 || b==126 || e.IsPredicate(a) || e.IsPredicate(b)) {
                 if (e.masked && !ps->Live()) {
@@ -202,7 +205,7 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps)
         if ((op&0xff80ff00)==(wide ? 0xbe802400u : 0xbe803c00u))
             return ps->Select(e,op,true);
         if ((op>>16)>=0xbf00 && (op>>16)<=0xbf0b)
-            return (!e.masked || ps->Live()) && ps->flow.loops.empty() && e.Instruction(op);
+            return ps->CompareScalar(e,op);
         if ((op>>8)==(wide ? 0xbeea04u : 0xbeea03u)) {
             ps->saved[106]=PixelExecution::Scope::Unknown;
             return ps->flow.MoveVcc(e,op&255);
@@ -226,12 +229,8 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps)
             // EXECZ skips scalar MOVs too. Numeric literals may feed
             // this arm, but cannot establish an identity past the join.
             UINT bits=0;
-            if (ps->join && dst<106 && !e.state.pendingScalar[dst] &&
-                ps->saved[wide ? dst&~1u : dst]==PixelExecution::Scope::Unknown &&
-                (src==255 || InlineBits(src,bits))) {
-                ps->temporaryScalars.set(dst);
-                return e.Instruction(op);
-            }
+            if (ps->join && dst<106 && (src==255 || InlineBits(src,bits)))
+                return ps->TemporaryWord(e,dst) && e.Instruction(op);
             // A scalar write to NULL only consumes its source (and literal).
             if (dst==125) return (!e.masked || ps->Live()) && e.Instruction(op);
         }
@@ -241,7 +240,7 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps)
         if ((op>>16)==0xd8d4) return ps->flow.loops.empty() && ps->Swizzle(e,op);
         if ((op>>16)==0xbf88) return (allowScopeChange || ps->localSave!=UINT_MAX) && ps->BranchEmpty(e,op);
         if ((op>>8)==(wide ? 0x8afe7eu : 0x8a7e7eu)) return ps->Complement(e,op);
-        if ((op>>23)==(wide ? 0x115u : 0x114u)) return allowScopeChange && ps->Exclude(e,op);
+        if ((op>>23)==(wide ? 0x115u : 0x114u)) return ps->Exclude(e,op);
         if ((op&0xff80ff00)==(wide ? 0xbe800400u : 0xbe800300u) &&
             ((op&255)==126 || ((op>>16)&127)==126)) return ps->Move(e,op);
         if (op==(wide ? 0xbefe0a7eu : 0xbefe097eu)) return allowScopeChange && ps->Expand(e);

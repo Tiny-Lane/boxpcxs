@@ -61,7 +61,13 @@ std::string Emitter::PredicateSource(UINT src)
 bool Emitter::ScalarBinary(UINT op)
 {
     const UINT kind=(op>>23)&127, dst=(op>>16)&127, a=op&255, b=(op>>8)&255;
-    const bool mask32=waveSize==32 && (kind==10 || kind==14 || kind==16 || kind==18 || kind==20) &&
+    // SALU can repurpose VCC_LO as a byte offset. Arithmetic and literal
+    // bitwise operations need the full DWORD, including the signed overflow
+    // test, before we distribute its bits across a complete guest wave.
+    const bool numericVcc=dst==106 && !graphicsStage && waveSize==32 && threads && !(threads%32) &&
+        (kind==2 || kind==3 || ((a==255 || b==255) &&
+            (kind==14 || kind==16 || kind==18 || kind==20)));
+    const bool mask32=!numericVcc && waveSize==32 && (kind==10 || kind==14 || kind==16 || kind==18 || kind==20) &&
         (dst==126 || dst==106 || a==126 || b==126 || IsPredicate(a) || IsPredicate(b));
     if (mask32 || kind==11 || kind==15 || kind==17 || kind==19 || kind==21) {
         if ((dst>106 && dst!=126) || (!mask32 && ((dst&1) || waveSize!=64))) return false;
@@ -77,8 +83,23 @@ bool Emitter::ScalarBinary(UINT op)
             result=left+(op64==15 ? "&&" : op64==17 ? "||" : op64==19 ? "!=" : "&&!")+right;
         }
         const auto target=dst==126 ? std::string("active") : Mask(dst);
-        if (dst==126) WriteExec();
-        else DefineMaskOperation(dst,kind,a,b);
+        if (dst==126) {
+            // ANDN2(saved EXEC, EXEC) selects exactly the lanes omitted
+            // by AND_SAVEEXEC if nothing else has changed EXEC since.
+            CodeIndexRange::Scale restore;
+            if ((kind|1u)==21 && b==126 && IsPredicate(a) && state.codeFacts &&
+                state.codeFacts->range.savedExec==a)
+                restore=state.codeFacts->range.inactive;
+            WriteExec();
+            if (state.codeFacts) state.codeFacts->range.SetScale(restore);
+        } else {
+            CodeIndexRange::Bounds bounds;
+            if ((kind|1u)==15 && state.codeFacts && IsPredicate(a) && IsPredicate(b))
+                bounds=state.codeFacts->range.Intersect(a,b);
+            DefineMaskOperation(dst,kind,a,b);
+            if (state.codeFacts && bounds!=CodeIndexRange::Bounds{})
+                state.codeFacts->range.predicates[dst]=bounds;
+        }
         body += target+"="+result+";\n";
         if (kind!=10 && kind!=11) {
             body += "scc="+target+";\n";
@@ -88,7 +109,7 @@ bool Emitter::ScalarBinary(UINT op)
         }
         return valid;
     }
-    if (dst>=106 && dst!=124) return false;
+    if (dst>=106 && dst!=124 && !numericVcc) return false;
     const UINT literal = a==255 || b==255 ? Next() : 0;
     if (kind==16 && dst<106 && (RootWordAt(a,1) || RootWordAt(b,1))) {
         const UINT high=RootWordAt(a,1) ? a : b, stride=high==a ? b : a;
@@ -225,7 +246,7 @@ bool Emitter::ScalarBinary(UINT op)
         kind!=30 && kind!=32) return false;
     state.knownScc=-1;
     UINT x=0,y=0;
-    if (kind==2 && state.Constant(a,literal,x) && state.Constant(b,literal,y)) {
+    if (!numericVcc && kind==2 && state.Constant(a,literal,x) && state.Constant(b,literal,y)) {
         const UINT result=x+y;
         state.scc=state.uniformScc=true;
         state.knownScc=int(((x^result)&(y^result))>>31);
@@ -241,7 +262,8 @@ bool Emitter::ScalarBinary(UINT op)
         }
         return valid;
     }
-    const auto target=dst==124 ? std::string("m0") : S(dst);
+    const auto target=numericVcc ? "vccWord"+to_string(temp++) : dst==124 ? std::string("m0") : S(dst);
+    if (numericVcc) body+="uint "+target+";\n";
     if (kind==2 || kind==3) {
         // Overflow is evaluated before an aliased input is overwritten.
         const std::string sum="sum"+to_string(temp++);
@@ -254,7 +276,10 @@ bool Emitter::ScalarBinary(UINT op)
                 kind==20 ? "&~"+right : (kind==30 ? "<<(" : ">>(")+right+"&31u)")+";";
         body += "scc="+target+"!=0;\n";
     }
-    if (dst==124) {
+    if (numericVcc) {
+        DefinePredicate(dst);
+        body+=Mask(dst)+"=(("+target+">>(lane&31u))&1u)!=0u;\n";
+    } else if (dst==124) {
         state.hasM0=true;
         state.m0.reset();
     } else if (kind==30 && a<106 && state.s[a]>=RootWord && state.s[a]<RootSamplerOffset &&
@@ -482,8 +507,19 @@ bool Emitter::Instruction(UINT op)
         }
         body+="bool "+next+"="+result+";"+Mask(dst)+"="+(fn>=10 ? next : "active")+
               ";active="+next+";scc=active;\n";
+        // SRC0 may alias the saved mask. Preserve its interval before
+        // DefinePredicate invalidates the old destination.
+        CodeIndexRange::Bounds bounds;
+        if (fn==0 && state.codeFacts && IsPredicate(op&255))
+            bounds=state.codeFacts->range.Predicate(op&255);
         DefinePredicate(dst);
-        WriteExec();
+        WriteExec(fn==0);
+        if (fn==0 && state.codeFacts) {
+            auto& range=state.codeFacts->range;
+            range.inactive=range.scale;
+            range.savedExec=dst;
+            range.selected=bounds;
+        }
         state.scc=true;
         state.uniformScc=false;
         state.knownScc=-1;

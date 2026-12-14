@@ -163,9 +163,9 @@ bool Emitter::OpenLoop(size_t target)
 
 bool Emitter::Branch(UINT op)
 {
-    ResetVectorFacts();
     const UINT kind = (op>>16)&127;
     if (op&0x8000) {
+        ResetVectorFacts();
         // Expand loops with a constant SCC and resolved joins. Each
         // pass re-evaluates the induction SGPR and any M0-relative reads.
         // All runtime backedges point at a scheduler-generated latch.

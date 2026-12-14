@@ -2,6 +2,7 @@
 
 #include "native_image.h"
 #include "native_schedule.h"
+#include "native_code_range.h"
 #include "../translated/compute_shader_compiler.h"
 #include "../descriptors/stride_layout.h"
 
@@ -37,6 +38,26 @@ enum Value : int {
     RootSamplerOffset=RootWord+1024, RootSampler=RootSamplerOffset+1024
 };
 using ViewSet = std::bitset<ImageProgram::maxViews>;
+
+// Keep the offset bits separate from the PC base. At a CFG join a lane
+// can come from either incoming edge, but both must name the same table.
+struct CodeFacts {
+    struct VectorWord { UINT bits=UINT_MAX, base=UINT_MAX; };
+    std::array<VectorWord,256> v{};
+    std::bitset<108> noCarry;
+    CodeIndexRange range;
+
+    void Merge(const CodeFacts& other)
+    {
+        for (size_t i=0;i<v.size();++i) {
+            if (v[i].base!=other.v[i].base) v[i]={};
+            else v[i].bits|=other.v[i].bits;
+        }
+        noCarry&=other.noCarry;
+        range.Merge(other.range);
+    }
+};
+
 struct State {
     std::array<int, 108> s;
     // CodeLow/CodeHigh use this same slot for an exact code-relative
@@ -57,6 +78,14 @@ struct State {
     // until a lane is changed, keyed by VGPR and guest lane number.
     using Spills=std::map<UINT,int>;
     std::shared_ptr<Spills> spills;
+    // Only counted-table programs allocate this state. A branch retains
+    // its snapshot until the next vector or predicate write.
+    std::shared_ptr<CodeFacts> codeFacts;
+    CodeFacts& EditCodeFacts()
+    {
+        if (codeFacts.use_count()>1) codeFacts=std::make_shared<CodeFacts>(*codeFacts);
+        return *codeFacts;
+    }
     std::bitset<256> v, conditional, uniform, packed, zero;
     // A proven payload address in a VGPR is not ordinary numeric data.
     std::bitset<256> payloadLow, payloadHigh;
@@ -160,6 +189,10 @@ struct State {
 
     void Merge(const State& other)
     {
+        if (codeFacts!=other.codeFacts) {
+            if (!other.codeFacts) codeFacts.reset();
+            else if (codeFacts) EditCodeFacts().Merge(*other.codeFacts);
+        }
         // Keep a conditional numeric word only when its defining path
         // is proven. Never promote descriptors, pending reads or masks.
         const auto word=[](int x) { return x==Data || x==LoopInput || x==Zero || x==Immediate; };
@@ -277,18 +310,13 @@ struct Emitter {
     UINT waveSize = 0, threads = 0, snapshots = 0;
     UINT localWords = 0;
     std::array<UINT,256> snapshot{};
-    // A global address can refer to the program's own counted data.
-    // Only the per-lane offset and carry proofs require a single block
-    // and unchanged EXEC. The scalar PC base lives in the CFG state.
-    struct CodeFacts {
-        struct VectorWord { UINT bits=UINT_MAX, base=UINT_MAX; };
-        std::array<VectorWord,256> v{};
-        std::bitset<108> noCarry;
-    };
-    std::unique_ptr<CodeFacts> codeFacts;
     void ResetVectorFacts()
     {
-        if (codeFacts) *codeFacts=CodeFacts{};
+        // A wider EXEC could expose an inactive lane's old contents.
+        // Discard the current edge's facts without altering a sibling.
+        if (!state.codeFacts) return;
+        if (state.codeFacts.use_count()>1) state.codeFacts=std::make_shared<CodeFacts>();
+        else *state.codeFacts=CodeFacts{};
     }
     UINT CodeWord(UINT reg)
     {
@@ -300,7 +328,7 @@ struct Emitter {
     UINT PossibleBits(UINT reg, UINT literal) const
     {
         if (reg>=256) {
-            const auto& word=codeFacts->v[reg-256];
+            const auto& word=state.codeFacts->v[reg-256];
             return word.base==UINT_MAX ? word.bits : UINT_MAX;
         }
         UINT value=0;
@@ -319,6 +347,9 @@ struct Emitter {
         std::array<UINT,108> literals;
         std::bitset<108> required;
         std::shared_ptr<State::Spills> spills;
+        // A later iteration may initialize a missing source. Only guard
+        // holes which remain unwritten on every path through the loop.
+        std::bitset<256> unavailable;
     };
     std::vector<Loop> loops;
     bool runtimeLoop = false, firstActive = false;
@@ -366,7 +397,13 @@ struct Emitter {
     }
     void DefineVector(UINT dst, bool packed, bool laneWrite=false)
     {
-        if (codeFacts) codeFacts->v[dst]={};
+        if (out.registerFaults)
+            for (const auto& loop:loops) if (loop.unavailable[dst]) valid=false;
+        if (state.codeFacts) {
+            auto& facts=state.EditCodeFacts();
+            facts.v[dst]={};
+            facts.range.WriteVector(dst,laneWrite);
+        }
         state.payloadLow.reset(dst);
         state.payloadHigh.reset(dst);
         if (!laneWrite) state.OverwriteSpills(dst,masked);
@@ -442,15 +479,23 @@ struct Emitter {
     }
     void DefinePredicate(UINT reg)
     {
-        if (codeFacts) codeFacts->noCarry.reset(reg);
+        if (state.codeFacts) {
+            auto& facts=state.EditCodeFacts();
+            facts.noCarry.reset(reg);
+            facts.range.WritePredicate(reg);
+        }
         state.wholeMask[reg]=0;
         if (reg==106) state.vccVote=0;
         state.s[reg]=Predicate;
         if (waveSize==64) state.s[reg+1]=Predicate;
     }
-    void WriteExec()
+    void WriteExec(bool subset=false)
     {
-        ResetVectorFacts();
+        // CMPX and AND_SAVEEXEC only remove active lanes. The surviving
+        // lanes still satisfy their old bounds. Any additional EXEC
+        // change prevents reconstructing a previously saved complement.
+        if (!subset) ResetVectorFacts();
+        else if (state.codeFacts) state.EditCodeFacts().range.savedExec=UINT_MAX;
         masked=true;
         state.nonemptyExec=false;
     }

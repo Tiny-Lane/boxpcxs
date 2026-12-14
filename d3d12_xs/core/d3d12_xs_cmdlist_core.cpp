@@ -2009,6 +2009,13 @@ HRESULT ResetCommandListWithInitialState(
         return hr;
     }
     self->recordingPrefixes.clear();
+    // The replay fence protects this recording's staging slices. The
+    // completion callback retains them and a fresh recording allocates
+    // its own slices. A failed publication deliberately never signals
+    // its fence and must not block a new recording on a different queue.
+    // Native submission fences and cross-queue VA/PFN ordering are separate.
+    self->translatedReadbackFence.Reset();
+    self->translatedReadbackValue=0;
     const uint32_t dirty = side ? side->dirtyFlags : 0u;
     if (side) {
         // Sampling and recycling are owned by the query lease and may happen

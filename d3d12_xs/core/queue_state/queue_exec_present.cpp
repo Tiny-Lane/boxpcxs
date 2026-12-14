@@ -328,7 +328,8 @@ try
         if (!rb.deferAfterCopyToSubmit) {
             continue;
         }
-        if (!rb.source || !rb.readback || rb.rowBytes == 0u) {
+        if (!rb.source || !rb.readback || rb.rowBytes == 0u ||
+            (rb.IsRegisterFault() && (!rb.scratch || rb.rowBytes!=sizeof(UINT)))) {
             return E_INVALIDARG;
         }
         ++deferredCount;
@@ -411,6 +412,13 @@ try
     }
     if (!postBarriers.empty()) {
         out.list->ResourceBarrier(static_cast<UINT>(postBarriers.size()), postBarriers.data());
+    }
+    // COPY_DEST promotes from COMMON and decays at the submit boundary.
+    // Reset after the snapshot, outside any guest predication.
+    for (const auto& rb:readbacks) {
+        if (rb.IsRegisterFault())
+            out.list->CopyBufferRegion(rb.source.Get(),0,rb.scratch.Get(),
+                                      rb.registerFaultResetOffset,sizeof(UINT));
     }
     const HRESULT closeHr = out.list->Close();
     if (FAILED(closeHr)) {
@@ -3905,7 +3913,7 @@ static void ExecuteCommandListsImmediateImpl(ScarlettCommandQueue* self, UINT co
                         readbackTargetSnapshots.reserve(readbacksToPublish.size());
                         for (const auto& rb : readbacksToPublish) {
                             pc_compat::ReadbackPublicationTargetSnapshot snap{};
-                            if (!rb.rawArenaLease) {
+                            if (!rb.rawArenaLease && !rb.IsRegisterFault()) {
                                 snap.titleBuffer = rb.titleBuffer.Get();
                                 snap.expectedNative = rb.destination.Get();
                                 snap.expectedToken = rb.selectiveRegistrationToken;
@@ -3945,6 +3953,26 @@ static void ExecuteCommandListsImmediateImpl(ScarlettCommandQueue* self, UINT co
                                     }
                                 }
                                 if (FAILED(status)) return status;
+                                // A failed wave never publishes an invented register
+                                // value. Report the failure before publishing guest RAM.
+                                for (const auto& rb:readbacks) {
+                                    if (!rb.IsRegisterFault()) continue;
+                                    const auto offset=SIZE_T(rb.hostFootprint.Offset);
+                                    const D3D12_RANGE range{offset,offset+sizeof(UINT)};
+                                    void* mapped=nullptr;
+                                    const auto hr=rb.readback->Map(0,&range,&mapped);
+                                    if (FAILED(hr)) return hr;
+                                    UINT fault=0;
+                                    if (mapped) std::memcpy(&fault,static_cast<const std::byte*>(mapped)+offset,sizeof(fault));
+                                    constexpr D3D12_RANGE noWrites{};
+                                    rb.readback->Unmap(0,&noWrites);
+                                    if (!mapped) return E_UNEXPECTED;
+                                    if (fault) {
+                                        pc_compat::Trace("[pc_compat] undefined VGPR shader=%016llx scheduled_pc=%u v%u",
+                                            rb.registerFaultShader,(fault>>8)-1u,fault&255u);
+                                        return DXGI_ERROR_UNSUPPORTED;
+                                    }
+                                }
                                 const auto qpcNow = []() noexcept -> UINT64 {
                                     LARGE_INTEGER li{};
                                     ::QueryPerformanceCounter(&li);
@@ -4061,6 +4089,7 @@ static void ExecuteCommandListsImmediateImpl(ScarlettCommandQueue* self, UINT co
                                 const bool useBatchSlabMap = (readbacks.size() >= 2u);
                                 for (size_t i = 0; i < readbacks.size(); ++i) {
                                     const auto& readback = readbacks[i];
+                                    if (readback.IsRegisterFault()) continue;
                                     if (!readback.rawArenaLease && i < readbackSnapshots.size()) {
                                         // C06: Verify generation, binding token, target VA/PFN mapping,
                                         // OS page protection, and alive proxy state BEFORE writeback so

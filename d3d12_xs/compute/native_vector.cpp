@@ -417,6 +417,9 @@ bool PackedFloat(Emitter& e, UINT op)
 
 bool Emitter::Vector(UINT op)
 {
+    // DefineVector and DefinePredicate detach a shared predecessor before
+    // publishing a result. Follow the current state's pointer after Put.
+    const auto& codeFacts=state.codeFacts;
     if (op>>26==0x33) return PackedFloat(*this,op);
     const bool extended = (op>>26)==0x35;
     const UINT tag = op>>25;
@@ -572,8 +575,18 @@ bool Emitter::Vector(UINT op)
         body+="{uint n="+Read(a,literal)+"&63u,k=n&31u,r=(32u-k)&31u,"
               "lo="+words.lo+",hi="+words.hi+";";
         if (kind==0x2ff) {
+            UINT shift=0;
+            UINT64 bits=UINT64_MAX;
+            if (codeFacts && b>=256 && b<511 && state.Constant(a,literal,shift)) {
+                const UINT64 pair=PossibleBits(b,literal)|(UINT64{PossibleBits(b+1,literal)}<<32);
+                bits=pair<<(shift&63);
+            }
             Put(dst,"n>=32u?0u:lo<<k",true);
             Put(dst+1,"n>=32u?lo<<k:(hi<<k)|(k?lo>>r:0u)",true);
+            if (codeFacts) {
+                codeFacts->v[dst].bits=static_cast<UINT>(bits);
+                codeFacts->v[dst+1].bits=static_cast<UINT>(bits>>32);
+            }
         } else {
             const bool sign=kind==0x301;
             const std::string high=sign ? "asuint(asint(hi)>>k)" : "hi>>k";
@@ -717,6 +730,37 @@ bool Emitter::Vector(UINT op)
                 auto left=self(self,lo,mid),right=self(self,mid,hi);
                 return "(m0<"+Bits(mid)+"?"+left+":"+right+")";
             };
+            // A runtime loop can use a descriptor-sourced bound. Check
+            // only a never-written tail; holes, spills and pending loads
+            // inside the selection still go through Read and fail closed.
+            UINT end=regs;
+            while (end>base && !state.v[end-1] && !state.conditional[end-1] &&
+                   !state.pendingBuffer[end-1] && !state.HasSpill(end-1)) --end;
+            if (end!=regs) {
+                if (end==base || write || loops.empty() || !program.resources ||
+                    out.directRegister!=UINT_MAX || !guarded || pc>0xffffffu) return false;
+                out.registerFaults=true;
+                for (auto& loop:loops)
+                    for (UINT i=end;i<regs;++i) loop.unavailable.set(i);
+                // Vote outside jump guards so parked waves participate in
+                // all barriers. An empty EXEC never reads the source. A
+                // fault parks the entire guest wave, including both halves.
+                EndBlock();
+                reduces=true;
+                const auto bad="bad"+to_string(temp++);
+                const auto hole="(m0>="+Bits(end-base)+"&&m0<"+Bits(regs-base)+")";
+                body+="bool "+bad+"=anyLane(select(jump<="+Bits(UINT(pc-1))+
+                      ",active&&"+hole+",false),lane);\n";
+                BeginBlock(pc-1);
+                body+="if("+bad+"){uint old;registerFaults.InterlockedCompareExchange(0u,0u,"+
+                      Bits(UINT(pc)<<8)+"|(m0+"+Bits(base)+"),old);jump=~0u;}else if(!"+hole+"){\n";
+                input="(m0<"+Bits(end-base)+"?"+select(select,0,end-base)+":"+Read(256,0)+")";
+                if (!valid || state.pendingBuffer[dst]) return false;
+                Put(dst,input,packed && state.packed[0]);
+                body+="}\n";
+                EndBlock();
+                return valid;
+            }
             input="(m0<"+Bits(regs-base)+"?"+select(select,0,regs-base)+":"+Read(256,0)+")";
             packed&=state.packed[0];
         }
@@ -737,6 +781,7 @@ bool Emitter::Vector(UINT op)
         const auto savedWord="relative"+to_string(temp++);
         body+="uint "+savedWord+"="+input+";\n";
         for (UINT i=dst;i<regs;++i) {
+            for (const auto& loop:loops) if (loop.unavailable[i]) return false;
             if (state.pendingBuffer[i] || state.HasSpill(i)) return false;
             snapshot[i]=0;
             state.uniform.reset(i);
@@ -806,8 +851,18 @@ bool Emitter::Vector(UINT op)
             else expr=x+tests[rel]+y;
         }
         if (invert) expr="!("+expr+")";
-        if (update) WriteExec();
-        else DefinePredicate(target);
+        if (update) WriteExec(true);
+        else {
+            DefinePredicate(target);
+            if (codeFacts && !integer && !class32 && !invert && !absMask && !neg) {
+                auto& range=codeFacts->range;
+                const bool constantLeft=rhs>=256 && rhs-256==range.scale.product;
+                UINT limit=0;
+                if ((constantLeft || (a>=256 && a-256==range.scale.product)) &&
+                    state.Constant(constantLeft ? a : rhs,literal,limit))
+                    range.Compare(target,rel,constantLeft,limit);
+            }
+        }
         body+=(update ? std::string("active") : Mask(target))+"=active&&("+expr+");\n";
         return valid;
     }
@@ -1023,10 +1078,17 @@ bool Emitter::Vector(UINT op)
             Put(dst,index+"<0?~0u:31u-uint("+index+")",true);
         }
         return valid;
-    case 0x118:
+    case 0x118: {
         if (absMask || neg || clamp || scale || (extended && c)) return false;
+        UINT shift=0,bits=UINT_MAX;
+        if (codeFacts && state.Constant(source0,literal,shift)) {
+            const auto mask=SelectedBits(PossibleBits(source1,literal),select1);
+            bits=static_cast<UINT>(static_cast<int32_t>(mask)>>(SelectedBits(shift,select0)&31));
+        }
         Put(dst,"asuint(asint("+second+")>>("+first+"&31u))",true);
+        if (codeFacts) codeFacts->v[dst].bits=bits;
         return valid;
+    }
     case 0x113: case 0x114: case 0x116: case 0x11a: case 0x11b: case 0x11c:
     case 0x11d: case 0x11e: case 0x125: case 0x126: case 0x127: case 0x169: {
         if (absMask || neg || clamp || scale || (extended && c)) return false;
@@ -1116,11 +1178,15 @@ bool Emitter::Vector(UINT op)
     case 0x191: case 0x192: case 0x193: case 0x194:
         expr="float(("+first+">>"+Bits((kind-0x191)*8)+")&255u)";
         break;
-    case 0x187: case 0x188:
+    case 0x187: case 0x188: {
         if (clamp || scale) return false;
+        const UINT bits=codeFacts && !absMask && !neg && a>=256 &&
+            a-256==codeFacts->range.result ? codeFacts->range.mask : UINT_MAX;
         Put(dst,kind==0x187 ? "uint("+x+")" : "asuint(int("+x+"))",true);
+        if (codeFacts) codeFacts->v[dst].bits=bits;
         if (uniformInputs) state.uniform.set(dst);
         return valid;
+    }
     case 0x1a0: expr="frac("+x+")"; break;
     case 0x1a1: expr="trunc("+x+")"; break;
     case 0x1a2: expr="ceil("+x+")"; break;
@@ -1136,7 +1202,34 @@ bool Emitter::Vector(UINT op)
     case 0x1b6: expr="cos(6.283185307179586f*"+x+")"; break;
     default: return false;
     }
+    CodeIndexRange::Scale product;
+    UINT conversion=UINT_MAX;
+    if (codeFacts && !absMask && !neg && !scale && !clamp &&
+        (kind==0x107 || kind==0x108 || kind==0x14b)) {
+        const UINT input=source0>=256 ? source0 : source1;
+        UINT multiplier=0,bias=0;
+        if (input>=256 && state.Constant(input==source0 ? source1 : source0,literal,multiplier)) {
+            const float factor=std::bit_cast<float>(multiplier);
+            if (kind==0x14b) {
+                if (codeFacts->range.scale.input==input-256 && state.Constant(c,literal,bias))
+                    conversion=codeFacts->range.ConvertedMask(multiplier,bias);
+            } else if (input-256!=dst && factor>0 && std::isnormal(factor)) {
+                product={input-256,dst,factor};
+            }
+        }
+    }
+    if (conversion!=UINT_MAX) {
+        // Preserve the checked affine operation against reassociation.
+        const auto result="tableValue"+to_string(temp++);
+        body+="precise float "+result+"="+expr+";\n";
+        expr=result;
+    }
     Put(dst,FloatOutput(std::move(expr),scale,clamp));
+    if (product.factor>0) codeFacts->range.SetScale(product);
+    if (conversion!=UINT_MAX) {
+        codeFacts->range.result=dst;
+        codeFacts->range.mask=conversion;
+    }
     if (uniformInputs) state.uniform.set(dst);
     return valid;
 }

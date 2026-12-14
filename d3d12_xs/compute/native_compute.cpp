@@ -67,7 +67,8 @@ HRESULT TranslateNativeCompute(ID3D12Device* device, Bytes container, Bytes root
         const cache::StageSynthesisInput stages[]{{&stage, D3D12_SHADER_VISIBILITY_ALL}};
         const auto rootHr = cache::SynthesizeTranslatedRootSignatureWithStrides(
             device, stages, false, plan->rootDescriptors, out.root.GetAddressOf(), &plan->strides,
-            &plan->memory, nullptr, nullptr, nullptr, &out.rootBytes);
+            &plan->memory, nullptr, nullptr, nullptr, &out.rootBytes,
+            image.registerFaults ? &plan->registerFaultParam : nullptr);
         if (FAILED(rootHr)) return rootHr;
         plan->cs = cache::MakeTranslatedStagePlan(stage, 0);
         if (!plan->cs.psv0.parsed || plan->cs.psv0.threadGroupDimensions != image.group)

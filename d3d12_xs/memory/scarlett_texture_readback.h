@@ -86,6 +86,11 @@ struct PlacedBufferReadback {
     UINT64 selectiveRegistrationToken = 0ull;
     UINT64 selectiveNativeOffset = 0ull;
     std::shared_ptr<const PredicatedBufferCopyResult> predicatedCopy;
+    // Private shader fault records have no guest destination. The after-list
+    // copies the first failing PC/VGPR, then clears the UAV for list replay.
+    UINT64 registerFaultResetOffset = UINT64_MAX;
+    UINT64 registerFaultShader = 0;
+    bool IsRegisterFault() const noexcept { return registerFaultResetOffset!=UINT64_MAX; }
 
     [[nodiscard]] UINT64 SelectiveNativeOffset() const noexcept
     {

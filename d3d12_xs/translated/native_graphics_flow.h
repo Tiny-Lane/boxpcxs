@@ -87,9 +87,11 @@ struct GraphicsWaveFlow {
             fact.flags=zero.zero & zero.v & other.v & ~other.zero;
             if (fact.flags.none()) return;
             using namespace compute_detail::rdna;
+            // The bypass can still hold an old predicate or descriptor.
+            // Its type is immaterial when a nonzero flag proves the other
+            // edge ran. Only that edge's actual numeric writes qualify.
             for (UINT i=0;i<106;++i)
-                if (zero.s[i]==Unknown && (other.s[i]==Data || other.s[i]==Immediate || other.s[i]==Zero))
-                    fact.words.set(i);
+                if (other.s[i]==Data || other.s[i]==Immediate || other.s[i]==Zero) fact.words.set(i);
         }
 
         void Compare(const State& state,UINT kind,UINT a,UINT b)
@@ -115,6 +117,18 @@ struct GraphicsWaveFlow {
     std::map<size_t,size_t> latches;
     std::vector<Loop> loops;
     UINT retries=0;
+    // A descriptor waterfall partitions the live lanes by equal keys.
+    // Once equality, read-only effects and exact removal of the selected
+    // lanes are proven, each lane can use its own key directly. The heap
+    // access itself uses the ordinary NonUniformResourceIndex lowering.
+    struct Partition {
+        size_t edge;
+        UINT key=UINT_MAX, scalar=UINT_MAX, descriptor=UINT_MAX;
+        Words inputs{}, writes{};
+        bool selected=false, read=false, drained=false;
+    };
+    std::map<size_t,size_t> partitions;
+    std::optional<Partition> partition;
 
     // Detect natural SCC loops at instruction boundaries. An inline
     // literal or NSA extension can have the bit pattern of a back edge.
@@ -129,6 +143,9 @@ struct GraphicsWaveFlow {
             if ((words[i]&0xfffe8000u)==0xbf848000u) {
                 const size_t back=65536u-(words[i]&65535u);
                 if (back>i+1 || !latches.emplace(i+1-back,i).second) return false;
+            } else if ((words[i]&0xffff8000u)==0xbf898000u) {
+                const size_t back=65536u-(words[i]&65535u);
+                if (back>i+1 || !partitions.emplace(i+1-back,i).second) return false;
             }
             i+=length;
         }
@@ -137,8 +154,16 @@ struct GraphicsWaveFlow {
 
     bool EnterLoop(Emitter& e)
     {
-        if (e.pc==0 && latches.empty() && !LocateLoops(e.code)) return false;
+        if (e.pc==0 && latches.empty() && partitions.empty() && !LocateLoops(e.code)) return false;
         if (!loops.empty() && e.pc>loops.back().edge) return false;
+        if (const auto it=partitions.find(e.pc);it!=partitions.end()) {
+            if (partition || (!Full() && !Selected()) || e.waveSize!=64 ||
+                (!arms.empty() && it->second>=arms.back().end) ||
+                narrowing || restore || alternate || deferredBarrier || NullPath() ||
+                (!loops.empty() && it->second>=loops.back().edge)) return false;
+            conditional={};
+            partition=Partition{it->second};
+        }
         const auto it=latches.find(e.pc);
         if (it==latches.end()) return true;
         if (loops.size()>=8 || (!Full() && !Selected()) ||
@@ -155,7 +180,9 @@ struct GraphicsWaveFlow {
         state.wholeMask.fill(0);
         state.conditional.reset();
         conditional={};
-        e.codeFacts.reset();
+        // A fresh iteration cannot rely on a preheader VGPR offset.
+        // Reset only this edge, retaining facts owned by its siblings.
+        e.ResetVectorFacts();
         loops.push_back({e.pc,it->second,arms.size(),e.body.size(),exec,state,masks,localUniform});
         e.body+="[loop]do{\n";
         return true;
@@ -184,7 +211,8 @@ struct GraphicsWaveFlow {
         for (size_t i=0;i<predicates.size();++i)
             if (predicates[i]!=masks[i]) predicates[i]={};
         const auto uniform=loop.uniform&localUniform;
-        if (joined.s!=before.s || joined.images!=before.images || joined.samplers!=before.samplers ||
+        if (joined.s!=before.s || joined.literals!=before.literals ||
+            joined.images!=before.images || joined.samplers!=before.samplers ||
             joined.v!=before.v || joined.uniform!=before.uniform || joined.packed!=before.packed ||
             joined.zero!=before.zero || joined.payloadLow!=before.payloadLow ||
             joined.payloadHigh!=before.payloadHigh || joined.hasM0!=before.hasM0 ||
@@ -219,7 +247,7 @@ struct GraphicsWaveFlow {
     UINT Filter() const { return exec.filter; }
     UINT NullMask() const { return nullMask; }
     bool NullPath() const { return nullMask!=UINT_MAX; }
-    bool Open() const { return !arms.empty() || !loops.empty() || deferredBarrier || narrowing || restore || alternate; }
+    bool Open() const { return !arms.empty() || !loops.empty() || partition || deferredBarrier || narrowing || restore || alternate; }
 
     // A per-lane branch cannot make an SGPR written by one subset
     // available to its siblings. The original EXEC save must survive.
@@ -630,35 +658,10 @@ struct GraphicsWaveFlow {
             if (!compute_detail::ReadPod(e.code,e.pc*4,arg)) return false;
             Invalidate(arg>>24,widths[(op>>18)&3],false);
         }
-        else if (family==0x38 || family==0x3a || family==0x3c) {
+        else if (family==0x3c) {
             UINT arg=0;
             if (!compute_detail::ReadPod(e.code,e.pc*4,arg)) return false;
-            const UINT data=(arg>>8)&255, addr=arg&255, base=((arg>>16)&31)*4;
-            const UINT kind=(op>>18)&255;
-            // An immutable SRV selected through scalar descriptor words
-            // gives every active lane the same bits at a uniform address.
-            // Capture the proof before VDATA can overwrite either VADDR.
-            // Buffer still validates the entire descriptor, layout and
-            // address and publishes a pending VM load until the wait.
-            UINT same=0;
-            if (Selected() && family==0x38 && base<106 &&
-                (kind<4 || (kind>=12 && kind<=15))) {
-                using ViewKind=compute_detail::rdna::Kind;
-                const auto view=static_cast<UINT>(e.state.s[base])/8;
-                const auto type=view<e.out.views.size() ? e.out.views[view].kind : ViewKind::None;
-                const bool indexed=(op&0x2000)!=0, offset=(op&0x1000)!=0;
-                if ((type==ViewKind::UintSrv || type==ViewKind::DwordSrv ||
-                     type==ViewKind::Structured || type==ViewKind::Constants ||
-                     type==ViewKind::RootSrv || e.state.s[base]==Emitter::HeapWord(base,0,false)) &&
-                    (!indexed || UniformWord(e,256+addr)) &&
-                    (!offset || (addr+UINT(indexed)<256 && UniformWord(e,256+addr+UINT(indexed))))) {
-                    constexpr UINT widths[]{1,2,4,3};
-                    same=kind<4 ? kind+1 : widths[kind&3];
-                }
-            }
-            Invalidate(data,4,false);
-            if (data+same>256) return false;
-            for (UINT i=0;i<same;++i) localUniform.set(data+i);
+            Invalidate((arg>>8)&255,4,false);
         } else if (op>>30==2) {
             if (tag!=0x17e && tag!=0x17f && !(tag>=0x163 && tag<=0x16e) && tag!=0x175) {
                 const bool pair=tag==0x10b || tag==0x10f || tag==0x111 || tag==0x113 ||
@@ -692,6 +695,150 @@ struct GraphicsWaveFlow {
             }
         }
         return true;
+    }
+
+    bool BufferInstruction(Emitter& e,UINT op)
+    {
+        // Compute address uniformity before a load overwrites its own
+        // index. Buffer validates every descriptor word, offset and
+        // format, then publishes the result with its original VM age.
+        UINT arg=0;
+        if (!compute_detail::ReadPod(e.code,e.pc*4,arg) || (!Full() && arms.empty())) return false;
+        const UINT data=(arg>>8)&255, addr=arg&255, base=((arg>>16)&31)*4;
+        const bool typed=op>>26==0x3a;
+        const UINT kind=typed ? (op>>16)&7 : (op>>18)&255;
+        const bool indexed=(op&0x2000)!=0, offset=(op&0x1000)!=0;
+        const bool same=(!indexed || UniformWord(e,256+addr)) &&
+            (!offset || (addr+UINT(indexed)<256 && UniformWord(e,256+addr+UINT(indexed))));
+        if (!e.Instruction(op) || !e.valid) return false;
+        const bool format=(kind&127)<4, raw=!typed && kind>=12 && kind<=15;
+        constexpr UINT widths[]{1,2,4,3};
+        const UINT count=raw ? widths[kind&3] : format ? (kind&128 ? ((kind&3)+2)/2 : (kind&3)+1) : 4;
+        Invalidate(data,count,false);
+        if (!same || (!format && !raw) || base>=106) return true;
+        // A mutable UAV cannot supply a wave-uniformity proof even when
+        // every invocation used the same address. Restrict this to the
+        // immutable view selected by the actual validated operation.
+        using ViewKind=compute_detail::rdna::Kind;
+        const auto view=static_cast<UINT>(e.state.s[base])/8;
+        const auto type=view<e.out.views.size() ? e.out.views[view].kind : ViewKind::None;
+        if (type!=ViewKind::UintSrv && type!=ViewKind::Structured && type!=ViewKind::Constants &&
+            type!=ViewKind::RootSrv && e.state.s[base]!=Emitter::HeapWord(base,0,false)) return true;
+        if (data+count>256) return false;
+        for (UINT i=data;i<data+count;++i) {
+            if (Full() && !e.masked) e.state.uniform.set(i);
+            else if (Selected()) localUniform.set(i);
+        }
+        return true;
+    }
+
+    bool PartitionInstruction(Emitter& e,UINT op)
+    {
+        auto& group=*partition;
+        const UINT head=op>>16, family=op>>26;
+        if (e.pc>group.edge) {
+            if (e.pc!=group.edge+1 || head!=0xbf89 || !group.drained ||
+                (group.inputs&group.writes).any()) return false;
+            // All equivalence classes have executed. No invocation may
+            // observe the last class's private SGPRs. The guest latch
+            // now sees empty EXEC and SCC=0 from the actual WREXEC.
+            for (UINT i=0;i<106;++i) if (group.writes[i]) {
+                if (e.state.pendingScalar[i]) return false;
+                e.state.s[i]=compute_detail::rdna::Unknown;
+                e.state.wholeMask[i]=e.state.wordWhen[i]=0;
+                masks[i]={};
+            }
+            e.state.uniformScc=true;
+            e.state.knownScc=0;
+            partition.reset();
+            restore=exec;
+            return true;
+        }
+        if (head==0xbf80 || op==0x7e000000) return e.Instruction(op);
+        if (group.drained) return false;
+        if (head==0xbf8c) return !group.read && e.Instruction(op);
+        if ((op&0xfe01ff00)==0x7e000500) {
+            const UINT dst=(op>>17)&255, key=op&255;
+            if (group.key!=UINT_MAX || dst>=106 || e.state.pendingScalar[dst]) return false;
+            // Every member has exactly the representative's bits. The
+            // comparison below must select on this same unmodified VGPR.
+            const auto word=e.Read(256+key,0);
+            if (!e.valid) return false;
+            group.key=key;
+            group.scalar=dst;
+            group.writes.set(dst);
+            Invalidate(dst,1,true);
+            e.state.s[dst]=compute_detail::rdna::Data;
+            e.body+=e.S(dst)+"="+word+";\n";
+            return true;
+        }
+        if (op>>25==62 && ((op>>17)&255)==0xd2) {
+            if (group.selected || group.key!=((op>>9)&255) || group.scalar!=(op&511) ||
+                !e.Vector(op)) return false;
+            group.selected=true;
+            return e.valid;
+        }
+        if (family==0x3d) {
+            const UINT kind=(op>>18)&255, dst=(op>>6)&127, base=(op&63)*2;
+            UINT arg=0;
+            if (!group.selected || group.read || (kind!=2 && kind!=3) || base>=106 ||
+                e.state.pendingScalar[base] || e.state.pendingScalar[base+1] ||
+                !compute_detail::ReadPod(e.code,e.pc*4,arg)) return false;
+            const UINT width=1u<<kind, scalar=arg>>25;
+            if (dst+width>106) return false;
+            group.inputs.set(base).set(base+1);
+            if (scalar==group.scalar) {
+                if (e.state.s[base]!=compute_detail::rdna::ResourceHeap ||
+                    group.descriptor!=UINT_MAX) return false;
+                group.descriptor=dst;
+            } else if (scalar!=125) return false;
+            for (UINT i=dst;i<dst+width;++i) {
+                // SMEM snapshots its own offset at issue. Only the
+                // descriptor consuming the key may overwrite that SGPR.
+                if (e.state.pendingScalar[i] || (group.writes[i] &&
+                    (i!=group.scalar || scalar!=group.scalar))) return false;
+                group.writes.set(i);
+            }
+            Invalidate(dst,width,true);
+            return e.Instruction(op) && e.valid;
+        }
+        if (family==0x3c || family==0x38 || family==0x3a) {
+            UINT arg=0;
+            if (!group.selected || group.read || !compute_detail::ReadPod(e.code,e.pc*4,arg))
+                return false;
+            const bool image=family==0x3c;
+            const UINT base=((arg>>16)&31)*4, dst=(arg>>8)&255;
+            if (base!=group.descriptor || base>=106 ||
+                e.state.s[base]!=Emitter::HeapWord(base,0,image)) return false;
+            if (!image) {
+                const UINT kind=family==0x38 ? (op>>18)&255 : (op>>16)&7;
+                if ((kind>=4 && (kind<12 || kind>15)) || (arg>>24!=128 && arg>>24!=125)) return false;
+            }
+            if (!e.Instruction(op) || !e.valid) return false;
+            // PublishLoad ages earlier results and marks exactly the new
+            // DWORDs as age 1. Use its validated DMASK, D16 packing,
+            // gather taps and extra results instead of assuming XYZW.
+            // A later guest trip must still be able to read its key.
+            const auto& pending=e.state.pendingBuffer;
+            if (pending[dst]!=1 || pending[group.key]==1) return false;
+            UINT count=1;
+            while (dst+count<pending.size() && pending[dst+count]==1) ++count;
+            Invalidate(dst,count,false);
+            group.read=true;
+            return true;
+        }
+        if ((op&0xff80ff00)==0xbe803a00) {
+            const UINT dst=(op>>16)&127;
+            // REMAINING = REMAINING & ~EXEC. Requiring the loop-carried
+            // mask to start as this exact EXEC rules out dropped lanes.
+            if (!group.read || dst>=106 || dst!=(op&255) || !e.IsPredicate(dst) ||
+                masks[dst]!=exec || !e.Instruction(op)) return false;
+            Invalidate(dst,2,true);
+            masks[dst]={};
+            group.drained=true;
+            return e.valid;
+        }
+        return false;
     }
 
     bool UniformAlu(const Emitter& e, UINT op) const
@@ -733,6 +880,7 @@ struct GraphicsWaveFlow {
         const UINT head=op>>16, tag=op>>23, family=op>>26;
         const UINT dst=head&127, a=op&255, b=(op>>8)&255;
         handled=true;
+        if (partition) return PartitionInstruction(e,op);
         if (narrowing && head!=0xbf88) return false;
         if (alternate && !narrowing) {
             conditional={};
@@ -780,6 +928,7 @@ struct GraphicsWaveFlow {
         // wave widths and can supply the latch without a lane ballot.
         if ((head>=0xbf00 && head<=0xbf0b) || (tag>=0x163 && tag<=0x16e))
             return (Full() || !arms.empty()) && e.Instruction(op) && !e.reduces;
+        if (family==0x38 || family==0x3a) return BufferInstruction(e,op);
         if (e.waveSize!=64) { handled=false; return true; }
         // Scalar and descriptor writes made by a subset are local to
         // this guard. Join kills them before other lanes can read them.
@@ -866,7 +1015,7 @@ struct GraphicsWaveFlow {
             }
             return true;
         }
-        if (vertex && tag==0x17d && (b==0x0f || b==0x13 || b==0x15 || b==0x17)) {
+        if (tag==0x17d && (b==0x0f || b==0x13 || b==0x15 || b==0x17)) {
             if (dst>=106 || e.state.pendingScalar[dst] || (a&~1u)==126 ||
                 e.IsPredicate(a&~1u)) return false;
             return e.Instruction(op) && !e.ballots;

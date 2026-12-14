@@ -35,6 +35,7 @@ struct ImageProgram {
     UINT flags = 0;
     bool directBufferRead = false, directTextureRead = false;
     bool directTypedRead = false;
+    bool registerFaults = false;
     UINT directRegister = UINT_MAX;
     std::vector<translated_shader_cache::NativeView> views;
     std::vector<translated_shader_cache::UserDataEntry> inputs;

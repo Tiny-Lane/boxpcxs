@@ -11,7 +11,8 @@ namespace pc_compat::test_fixtures {
 // Four group lanes, three vertices, one triangle. The spare lane must
 // never index either output. A count past the record's limit is malformed.
 enum class MeshCase { Static, Dynamic, Duplicate, NoM0, NoIndices, NoPosition, NullOnly, Unbounded,
-                      PositionOnlyPS, GuardedCounts, LooseCounts, VaryingCounts };
+                      PositionOnlyPS, GuardedCounts, LooseCounts, VaryingCounts, WaveTailCounts,
+                      WaveTailMismatch };
 inline std::vector<uint8_t> NativeMeshShader(bool overflow=false, MeshCase mode=MeshCase::Static)
 {
     constexpr UINT record=112, code=record+84+0x45c;
@@ -41,18 +42,28 @@ inline std::vector<uint8_t> NativeMeshShader(bool overflow=false, MeshCase mode=
         ops.insert(ops.end()-3,{0x7e000501,0x7e020500,0x06161600,0x06161601});
         ops.insert(ops.end()-1,{0xf800020f,0x0b0a0001});
     }
+    const bool tail=mode==MeshCase::WaveTailCounts || mode==MeshCase::WaveTailMismatch;
     const bool guarded=mode==MeshCase::GuardedCounts || mode==MeshCase::LooseCounts ||
-                       mode==MeshCase::VaryingCounts;
+                       mode==MeshCase::VaryingCounts || tail;
     if (guarded) {
         // Two guest waves. Read the group base into s0, form the group
         // lane in v12, and broadcast the candidate counts into s16/17.
         // Changing the input to v12 makes lane 64 disagree with lane 0.
+        // For the tail case each wave's first invocation computes
+        // (lane & 63)+65 and (lane & 63)+1. Referencing vertex 64
+        // exercises the second wave. Retaining the wave bit instead
+        // changes its counts to 129/65, leaving that vertex unwritten.
+        const UINT vertexLimit=tail ? 65u : mode==MeshCase::LooseCounts ? 4u : 3u;
+        const UINT source=mode==MeshCase::WaveTailMismatch ? 0x7e0c030cu :
+                          tail ? 0x360c18bfu : 0x7e0c0200u;
         std::vector<UINT> program{
             0xbefe04c1,0x7e000505,0x9381ff03,0x00040018,
             0xd7650000,0x000100c1,0xd7660000,0x000200c1,0xd746000c,0x04010c01,
-            0x7e0c0200,mode==MeshCase::VaryingCounts ? 0x4a0e1883u : 0x4a0e0c83u,
+            0xb00b0000u|vertexLimit,source,
+            tail ? 0x4a0e0c0bu : mode==MeshCase::VaryingCounts ? 0x4a0e1883u : 0x4a0e0c83u,
             0x4a100c81,0x7e200507,0x7e220508,
-            0x7e0802ff,(1u<<10)|(2u<<20),0xbe92047e,0x7da20f0c
+            0x7e0802ff,(1u<<10)|(2u<<20)|(tail ? 64u : 0u),0xbe92047e,
+            tail ? 0x7da81810u : 0x7da20f0cu
         };
         // Only the vertex prefix produces the position. Reuse the
         // existing full-screen triangle instructions and recompute the
@@ -62,10 +73,10 @@ inline std::vector<uint8_t> NativeMeshShader(bool overflow=false, MeshCase mode=
         program.insert(program.end(),first,last);
         program.insert(program.end(),{
             0xbefe0412,
-            // Reject v==0 || v>3 || p==0 || p>1. A bound of 4 must
+            // Reject v==0 || v>s11 || p==0 || p>1. A bound of 4 must
             // fail statically even though dispatch group zero produces 3.
             0xbf068010,0x8582807e,
-            mode==MeshCase::LooseCounts ? 0xbf088410u : 0xbf088310u,
+            0xbf080b10,
             0x8584807e,0x88820402,0xbf068011,0x8584807e,0x88820402,
             0xbf088111,0x8584807e,0x88820402,
             // Materialize the predicate as a bit and re-select 1/1 on
@@ -94,7 +105,7 @@ inline std::vector<uint8_t> NativeMeshShader(bool overflow=false, MeshCase mode=
     auto* r=p+record/4;
     r[0]=code; r[2]=length; r[20]=12;
     auto* io=r+21;
-    io[0x448/4]=(guarded ? 128u : 4u)|(3u<<16);
+    io[0x448/4]=(guarded ? 128u : 4u)|((tail ? 65u : 3u)<<16);
     io[0x44c/4]=1u|(2u<<24);
     if (mode==MeshCase::PositionOnlyPS) {
         io[0x188/4]=1;
@@ -109,10 +120,11 @@ enum class NativeLinkCase {
     DuplicateRow, DuplicateAttribute, MaskedChannel, MismatchedPair, ReplacedBarycentric,
     PixelPosition, InvalidFlatSource, OverlappingPatch, SparseTargets, Quad, MissingQuadWait,
     Discard32, Discard64, InvalidEmptyPath, IndexedCbv, MissingCbvWait,
-    RootSampler, MisalignedSampler, IndexedStructured, VaryingFirstLane, InvalidStride,
+    RootSampler, MisalignedSampler, IndexedStructured, VaryingFirstLane, VaryingBufferIndex, InvalidStride,
     PixelCounter, WrongCounterRoot, QuadCounter, ImageCounter, ImageMax64, MissingAtomic64Flag, MissingAtomic64Sfi,
     TypedHeap, HeapMissingFlag, HeapMissingFeature, HeapMetadataConflict,
     HeapPendingDescriptor, HeapPendingBias, HeapVaryingBias, HeapVaryingBackEdge, HeapIncompleteJoin,
+    HeapWrongPartitionKey,
     Loop32, Loop64, VaryingLatch, BadBackEdge, MaskedImage, PendingImage,
     RootSrvStatic, RootSrvOffen, RootSrvWrongSpace, RootSrvWrongRegister, RootSrvBadStride,
     RootSrvMissingScalarWait, RootSrvMissingVectorWait,
@@ -141,8 +153,10 @@ inline bool UsesVertexRootSrv(NativeLinkCase link)
 inline bool UsesVertexBufferTable(NativeLinkCase link)
 {
     return link==NativeLinkCase::IndexedStructured || link==NativeLinkCase::VaryingFirstLane ||
-           link==NativeLinkCase::InvalidStride;
+           link==NativeLinkCase::VaryingBufferIndex || link==NativeLinkCase::InvalidStride;
 }
+
+inline constexpr UINT vertexTypedSlots[]{3,13};
 
 inline bool UsesVertexTypedHeap(NativeLinkCase link)
 {
@@ -150,7 +164,8 @@ inline bool UsesVertexTypedHeap(NativeLinkCase link)
     return link==Case::TypedHeap || link==Case::HeapMissingFlag || link==Case::HeapMissingFeature ||
            link==Case::HeapMetadataConflict || link==Case::HeapPendingDescriptor ||
            link==Case::HeapPendingBias || link==Case::HeapVaryingBias ||
-           link==Case::HeapVaryingBackEdge || link==Case::HeapIncompleteJoin;
+           link==Case::HeapVaryingBackEdge || link==Case::HeapIncompleteJoin ||
+           link==Case::HeapWrongPartitionKey;
 }
 
 inline bool UsesPixelSampler(NativeLinkCase link)
@@ -220,11 +235,17 @@ inline std::vector<uint8_t> NativeGraphicsShader(bool vertex, bool green, bool c
                 0xe0002000,0x80000606,
                 link==Case::HeapPendingBias ? 0xbf8c3f71u : 0xbf8c3f70u};
         } else {
+            // The fixed SRV supplies bias=2 via SMEM and element 3=1
+            // via VMEM. VDATA aliases VADDR. Only a uniform original
+            // index permits the subsequent READFIRSTLANE.
             vs={0xbe890380,0xf4080004,0xfa000000,0xbf8cc07f,
-                0xf4200100,0xfa000000,0xbf8cc07f,mov(6,4)};
+                0xf4200100,0xfa000000,0xbf8cc07f,mov(6,link==Case::VaryingBufferIndex ? 256u : 131u),
+                0xe0302000,0x80000606,0xbf8c3f70};
         }
         vs.push_back(link==Case::VaryingFirstLane ? 0x7e0a0500u : 0x7e0a0506u);
-        if (link==Case::TypedHeap || link==Case::HeapVaryingBackEdge || link==Case::HeapIncompleteJoin) {
+        if (structured) vs.insert(vs.end(),{0x81050405,0x8105c105}); // bias + element[3] - 1
+        const bool partition=link==Case::TypedHeap || link==Case::HeapWrongPartitionKey;
+        if (partition || link==Case::HeapVaryingBackEdge || link==Case::HeapIncompleteJoin) {
             // The two live slots drive two and five trips respectively.
             // s4 counts the trips, while s7 reads the previous v6 on every
             // trip. Using vertex ID as the increment instead of one breaks
@@ -239,8 +260,21 @@ inline std::vector<uint8_t> NativeGraphicsShader(bool vertex, bool green, bool c
                 0xbe8c0380,0xbf820003,link==Case::HeapIncompleteJoin ? 0x8f0d8107u : 0x8f0c8107u,
                 0xbf820001,0x810c8107,0xbe85030c});
         }
-        // Fetch the packed position at the reconstructed bias + vertex ID.
-        vs.insert(vs.end(),{0x4a0c0005,typedHeap ? 0xe0002000u : 0xe0302000u,0x80000606,0xbf8c3f70,
+        if (partition) {
+            // Keep the draw-selected bias in s5 for the red channel. Fetch
+            // packed XY using two different slots *within* each draw.
+            // Vertex 1 needs slot 13[6], vertices 0 and 2 use slot 3[2,4].
+            // Broadcasting either slot to all lanes degenerates the triangle.
+            // v7 is adjacent to the single returned DWORD in v6.
+            vs.insert(vs.end(),{0xbe870380,0x7d840081, // s7=0, VCC=(id==1)
+                mov(7,255),(vertexTypedSlots[1]-1)*32,0x020e0eff,(vertexTypedSlots[0]-1)*32,
+                mov(6,133),0x020c0c82,0x4a0c0d00, // v6=(id==1 ? 5 : 2)+id
+                0xbe8c047e,0xbe8e047e, // initial and remaining EXEC
+                0x7e080507,link==Case::HeapWrongPartitionKey ? 0x7da40004u : 0x7da40e04u,
+                0xf4080003,0x08000020,0xbf8cc07f, // s[0:3]=heap[s4+32]
+                0xe0002000,0x80000606,0xbe8e3a0e,0xbf89fff7,0xbefe040c});
+        } else vs.insert(vs.end(),{0x4a0c0005,typedHeap ? 0xe0002000u : 0xe0302000u,0x80000606});
+        vs.insert(vs.end(),{0xbf8c3f70,
             0x7e020cf9,0x00044606,0x7e000cf9,0x00054606,
             0xd54b0008,fma(1,244,243),0xd54b0009,fma(0,245,242),
             mov(10,128),mov(11,242),0xf80008cf,0x0b0a0908,0xbf810000});
@@ -648,7 +682,6 @@ inline bool RecordGuestTriangle(ID3D12Device* guest, ID3D12Device* desktop, ID3D
     ComPtr<ID3D12Resource> arguments;
     const bool rootSrv=shortRoot!=nullptr;
     const bool buffer=!rootSrv && input && input->GetDesc().Dimension==D3D12_RESOURCE_DIMENSION_BUFFER;
-    constexpr UINT typedSlots[]{3,13};
     if (typedHeap && !buffer) return false;
     if (buffer || counter) {
         if (!makeHeap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,1024,views)) return false;
@@ -659,7 +692,7 @@ inline bool RecordGuestTriangle(ID3D12Device* guest, ID3D12Device* desktop, ID3D
             srv.ViewDimension=D3D12_SRV_DIMENSION_BUFFER;
             srv.Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
             srv.Buffer.NumElements=8;
-            for (UINT slot:typedSlots) {
+            for (UINT slot:vertexTypedSlots) {
                 guest->CreateShaderResourceView(input,&srv,{cpu(views.Get())+slot*step});
                 srv.Buffer.FirstElement+=srv.Buffer.NumElements;
             }
@@ -764,7 +797,7 @@ inline bool RecordGuestTriangle(ID3D12Device* guest, ID3D12Device* desktop, ID3D
             for (UINT i=0;i<(attempt==2 ? 2u : 1u);++i) {
                 const D3D12_RECT half{LONG(i*4),0,LONG(i*4+4),8};
                 list->RSSetScissorRects(1,&half);
-                if (attempt!=1) std::bit_cast<Word>(slots[0x130/8])(list.Get(),0,(typedSlots[i]-1)*32,0);
+                if (attempt!=1) std::bit_cast<Word>(slots[0x130/8])(list.Get(),0,(vertexTypedSlots[i]-1)*32,0);
                 list->DrawInstanced(3,1,i*3,0);
             }
         } else if (!input || buffer || rootSrv || counter) {
@@ -1134,10 +1167,10 @@ inline bool CheckNativeVaryings(void* device, auto create, ID3D12RootSignature* 
                       Case::MissingCbvWait, Case::RootSampler, Case::MisalignedSampler,
                       Case::Loop32, Case::Loop64, Case::VaryingLatch, Case::BadBackEdge,
                       Case::MaskedImage, Case::PendingImage,
-                      Case::IndexedStructured, Case::VaryingFirstLane, Case::InvalidStride,
+                      Case::IndexedStructured, Case::VaryingFirstLane, Case::VaryingBufferIndex, Case::InvalidStride,
                       Case::TypedHeap, Case::HeapMissingFlag, Case::HeapMissingFeature, Case::HeapMetadataConflict,
                       Case::HeapPendingDescriptor, Case::HeapPendingBias, Case::HeapVaryingBias,
-                      Case::HeapVaryingBackEdge, Case::HeapIncompleteJoin,
+                      Case::HeapVaryingBackEdge, Case::HeapIncompleteJoin, Case::HeapWrongPartitionKey,
                       Case::RootSrvStatic, Case::RootSrvOffen, Case::RootSrvWrongSpace,
                       Case::RootSrvWrongRegister, Case::RootSrvBadStride, Case::RootSrvMissingScalarWait,
                       Case::RootSrvMissingVectorWait, Case::MovedParameter, Case::ClobberedParameter,
@@ -1205,7 +1238,7 @@ inline bool CheckNativeVaryings(void* device, auto create, ID3D12RootSignature* 
         }
     }
     std::puts("PASS: vertex root SRV fixed SMEM and bounded OFFEN, short VA, missing binding, register, space, stride and wait rejection");
-    std::puts("PASS: dynamic typed heap VS, two slots and first vertices, SCC loops with 2 and 5 trips, crossing branches, 64 gradient pixels, root flag, SFI0, metadata, wait, incomplete join and varying back edge rejection");
+    std::puts("PASS: dynamic typed heap VS, two slots per draw, EXEC partitions, SCC loops with 2 and 5 trips, crossing branches, 64 gradient pixels, root flag, SFI0, metadata, wait, incomplete join, wrong key and varying back edge rejection");
     std::puts("PASS: sparse VS/PS rows, indexed CBV and structured SRV, uniform READFIRSTLANE, SDWA scaling, P0 and center interpolation, position, quad, wave32/64 loops, masked image, discard and MRT readback");
     return true;
 }

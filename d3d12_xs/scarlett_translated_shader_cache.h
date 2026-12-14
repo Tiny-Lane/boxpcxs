@@ -88,6 +88,9 @@ inline constexpr uint8_t kSlotViewAddressesRegister = 251u;
 inline constexpr uint8_t kSlotDynamicTlasRegister = 217u;
 inline constexpr uint8_t kSlotMemoryRegister = 254u;
 inline constexpr uint8_t kSlotFaultsRegister = 253u;
+// Separate from the optional slot-memory fault ABI. u255 and t255
+// are distinct D3D12 namespaces in the synthesized compute signature.
+inline constexpr uint8_t kRegisterFaultUav = 255u;
 
 [[nodiscard]] inline constexpr bool IsHwRtTlasRootSlot(uint8_t slot) noexcept
 {
@@ -725,6 +728,7 @@ struct NativeGraphicsLayout {
 };
 
 struct TranslatedComputePlan {
+    uint32_t registerFaultParam = UINT_MAX;
     std::vector<NativeView> nativeViews;
     // Compact list of sampler descriptors read from the bound heap.
     // These have separate lifetime and addressing from static samplers.
@@ -1254,7 +1258,8 @@ inline HRESULT SynthesizeTranslatedRootSignatureWithStrides(
     std::array<uint8_t, 32>* outHostIdentity = nullptr,
     bool* outAllStaticSamplersPrimed = nullptr,
     uint64_t* outStaticSamplerOrderDigest = nullptr,
-    std::shared_ptr<const std::vector<uint8_t>>* outRootBytes = nullptr) noexcept
+    std::shared_ptr<const std::vector<uint8_t>>* outRootBytes = nullptr,
+    uint32_t* registerFaultParam = nullptr) noexcept
 try
 {
     outRootDescriptors.clear();
@@ -1449,6 +1454,15 @@ try
         *memory = detectedMemory;
     }
 
+    if (registerFaultParam) {
+        if (graphicsPipeline) return DXGI_ERROR_UNSUPPORTED;
+        D3D12_ROOT_PARAMETER1 rp{};
+        rp.ParameterType=D3D12_ROOT_PARAMETER_TYPE_UAV;
+        rp.Descriptor={kRegisterFaultUav,kRootDescriptorSpace,D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE};
+        rp.ShaderVisibility=D3D12_SHADER_VISIBILITY_ALL;
+        *registerFaultParam=static_cast<UINT>(params.size());
+        params.push_back(rp);
+    }
     const bool anisoPointMip = DeviceSupportsAnisoPointMipCached(device);
     std::vector<D3D12_STATIC_SAMPLER_DESC> samplers;
     for (const auto& s : stages) {

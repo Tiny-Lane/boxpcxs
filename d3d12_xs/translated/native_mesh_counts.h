@@ -39,11 +39,15 @@ struct MeshCountLimits {
 struct MeshGroupValues {
     std::bitset<128> scalar;
     std::bitset<256> vector;
+    // A lane-dependent value can still agree at the first lane of
+    // every logical wave. Only converged READFIRSTLANE consumes this
+    // narrower proof. It cannot establish a per-lane prefix bound.
+    std::bitset<256> sameFirst;
     bool divergent=false, scc=false, whole=false;
 
-    bool Varying(UINT src) const
+    bool Varying(UINT src,bool first=false) const
     {
-        if (src>=256) return vector[src-256];
+        if (src>=256) return vector[src-256] && !(first && sameFirst[src-256]);
         if (src==126) return divergent;
         return src<128 && scalar[src];
     }
@@ -54,8 +58,10 @@ struct MeshGroupValues {
     }
     void Vector(UINT dst, bool varies, UINT width=1)
     {
-        for (UINT i=dst;i<256 && i<dst+width;++i)
+        for (UINT i=dst;i<256 && i<dst+width;++i) {
+            sameFirst.reset(i);
             vector.set(i,divergent || varies || (!whole && vector[i]));
+        }
     }
 
     void ScalarOp(UINT op, bool waveInput)
@@ -101,18 +107,26 @@ struct MeshGroupValues {
         const bool ext=op>>26==0x35;
         const UINT tag=op>>25,kind=ext ? (op>>16)&1023 : tag==63 ? 384+((op>>9)&255) : 256+tag;
         const UINT a=ext ? arg&511 : op&511,b=ext ? (arg>>9)&511 : 256+((op>>9)&255);
-        bool varies=true;
-        if (op>>26==0x33 || (!ext && (a==233 || a==234 || a==249 || a==250))) {
-            // Packed, SDWA and exchange instructions have other selectors.
-        } else if (kind==0x181 || (kind>=0x185 && kind<=0x188) ||
-                   (kind>=0x191 && kind<=0x194) || kind==0x1ab) varies=Varying(a);
-        else if (kind==0x101) varies=Varying(a) || Varying(b) || Varying(ext ? (arg>>18)&511 : 106);
-        else if ((kind>=0x103 && kind<=0x105) || (kind>=0x107 && kind<=0x11e) ||
-                 (kind>=0x125 && kind<=0x127) || kind==0x169 || kind==0x16a)
-            varies=Varying(a) || Varying(b);
-        else if (kind==0x148 || kind==0x346 || kind==0x347 || kind==0x36d || kind==0x371)
-            varies=Varying(a) || Varying(b) || Varying((arg>>18)&511);
-        Vector(dst,varies);
+        // Evaluate both sets of input facts before writing an aliased
+        // destination. These operations are pure functions of their
+        // word operands and have no dependence on an implicit lane.
+        const auto varies=[&](bool first) {
+            if (op>>26==0x33 || (!ext && (a==233 || a==234 || a==249 || a==250)))
+                return true;
+            if (kind==0x181 || (kind>=0x185 && kind<=0x188) ||
+                (kind>=0x191 && kind<=0x194) || kind==0x1ab) return Varying(a,first);
+            if (kind==0x101) return Varying(a,first) || Varying(b,first) ||
+                                      Varying(ext ? (arg>>18)&511 : 106,first);
+            if ((kind>=0x103 && kind<=0x105) || (kind>=0x107 && kind<=0x11e) ||
+                (kind>=0x125 && kind<=0x127) || kind==0x169 || kind==0x16a)
+                return Varying(a,first) || Varying(b,first);
+            if (kind==0x148 || kind==0x346 || kind==0x347 || kind==0x36d || kind==0x371)
+                return Varying(a,first) || Varying(b,first) || Varying((arg>>18)&511,first);
+            return true;
+        };
+        const bool all=varies(false),equal=whole && all && !varies(true);
+        Vector(dst,all);
+        sameFirst.set(dst,equal);
     }
 };
 
