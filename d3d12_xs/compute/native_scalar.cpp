@@ -450,15 +450,13 @@ bool Emitter::Instruction(UINT op)
     if (op==0xbf8a0000) {
         if (!localWords) {
             if (graphicsStage || !program.resources || out.directRegister!=UINT_MAX) return false;
-            // A forward edge directly to END has no remaining accesses
-            // or barriers. Park those waves at the host rendezvous. A
-            // bypass to any live instruction can change barrier order.
+            // Only waves jumping directly to END may miss a rendezvous.
+            // A loop guard also parks waves finished on a previous pass.
+            // The common latch proves that every such exit is terminal.
             if (guarded) {
-                if (earlyExit || !loops.empty() || targets.empty()) return false;
-                for (const auto& edge:targets) {
-                    UINT target=0;
-                    if (!ReadPod(code,edge.first*4,target) || target!=0xbf810000) return false;
-                }
+                if (loops.size()>1 || !OnlyTerminalTargets()) return false;
+                if (!loops.empty()) loops.back().terminalBarrier=true;
+                else if (targets.empty()) return false;
             }
         }
         // All waves, including those parked after an LDS branch, rendezvous.

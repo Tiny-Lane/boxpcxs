@@ -7153,6 +7153,15 @@ bool RunWideTableGpuReadback(TestRunState& s)
                checkPair(NativeBufferVcc(true),canaries[0],20) &&
                checkPair(NativeBufferVcc(false),canaries[0],canaries[1]),
                "VCC buffer result, inactive lanes, LGKM dependency and incomplete wave")) return false;
+    const UINT unsignedIndex=(std::min)(canaries[0],2u);
+    const UINT signedIndex=(canaries[0]>>31) ? 0 : unsignedIndex;
+    if (!check(rejectNative(ChainedCodeTable(0)) && rejectNative(ChainedCodeTable(7)) &&
+               rejectNative(ChainedCodeTable(2,193)) && rejectNative(ChainedCodeTable(2,128,131)) &&
+               rejectNative(ChainedCodeTable(2,128,130,true,0xbf8c3f71)) &&
+               rejectNative(ChainedCodeTable(2,128,130,true,0xbf8c3f70,true)) &&
+               checkPair(ChainedCodeTable(),13u-signedIndex,canaries[0]) &&
+               checkPair(ChainedCodeTable(2,128,130,false),13u-unsignedIndex,canaries[0]),
+               "MED3 table lookup, underflow, upper bound, pending index and restored EXEC")) return false;
     if (!check(rejectNative(RemainderCodeTable(0xaaaaaaaau)) &&
                rejectNative(RemainderCodeTable(0xaaaaaaacu)) &&
                rejectNative(RemainderCodeTable(0xaaaaaaabu,0x7e020280)) &&

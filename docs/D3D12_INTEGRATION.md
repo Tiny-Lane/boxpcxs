@@ -599,8 +599,12 @@ loads and later writes to the guarded tail remain translation errors.
 
 A reflected compute shader can issue `S_BARRIER` for UAV traffic without
 allocating LDS. The rendezvous must be common to all continuing waves.
-Outside a loop, waves branching directly to END can park at the host
-barrier. A bypass to any live instruction remains unsupported. Scalar
+Waves branching directly to END can park at the host barrier. A single
+loop level can also park finished waves when both the barrier and latch
+prove all pending exits are terminal. A bypass to any live instruction
+remains unsupported. An initially undefined WRITELANE destination in a
+loop starts as unreadable scratch. Only a dominating definition in the
+current iteration permits a read of that lane. Scalar
 and vector loads still require their own waits.
 
 The queue snapshots and clears the private UAV outside guest predication.
@@ -659,6 +663,10 @@ inside the selected EXEC arm. The [interval check](../d3d12_xs/compute/native_co
 expands both endpoints for rounding and flush-to-zero. The final address
 proof includes the displacement, alignment and every loaded DWORD within
 the declared table. Masked lanes cannot issue table reads.
+Two nonnegative constant operands of MED3 bound its result. A validated
+load can supply another index when all reachable table words establish
+the bounds. Addition of a constant preserves that interval only when
+both endpoints have the same carry. Joins take the union of the bounds.
 Spilling both address words into fixed lanes preserves a scalar pointer
 only when the definition stamps match and the words return to an aligned
 pair in one block. For unsigned remainder indexing, the multiply-high

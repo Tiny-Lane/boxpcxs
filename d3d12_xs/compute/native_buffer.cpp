@@ -357,6 +357,26 @@ bool Emitter::GlobalCodeLoad(UINT op)
         body+=");\n";
     }
     PublishLoad(dst,width,name);
+    if (!graphicsStage && !narrow) {
+        // Only immutable, already range-checked code data can seed
+        // another index. Include every feasible displacement even when
+        // the address VGPR is overwritten by this very load.
+        for (UINT i=0;i<width;++i) {
+            UINT lower=UINT_MAX, upper=0, bits=0;
+            for (UINT offset=0;offset<=lo.Upper();offset+=4) {
+                if (offset&~lo.bits) continue;
+                UINT word=0;
+                const auto at=first*4+static_cast<size_t>(bias)+offset+4*i;
+                if (!ReadPod(program.code,at,word)) return false;
+                lower=(std::min)(lower,word);
+                upper=(std::max)(upper,word);
+                bits|=word;
+            }
+            codeFacts->v[dst+i].bits=bits;
+            codeFacts->v[dst+i].maximum=upper;
+            codeFacts->range.SaveMinimum(dst+i,lower);
+        }
+    }
     if (masked) body+="}\n";
     return true;
 }

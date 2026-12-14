@@ -56,12 +56,25 @@ std::string Emitter::CountMask(UINT src)
     return name;
 }
 
+bool Emitter::OnlyTerminalTargets() const
+{
+    if (earlyExit) return false;
+    for (const auto& edge:targets) {
+        UINT target=0;
+        if (!ReadPod(code,edge.first*4,target) || target!=0xbf810000) return false;
+    }
+    return true;
+}
+
 bool Emitter::CloseLoop(size_t target, UINT kind)
 {
     if (kind!=2 || loops.empty() || loops.back().header!=target ||
         schedule.loops.at(target)!=pc-1) return false;
     EndBlock();
     const auto& loop=loops.back();
+    // Recheck exits introduced after the barrier. A parked wave must
+    // not execute a live epilogue while its peers can still iterate.
+    if (loop.terminalBarrier && !OnlyTerminalTargets()) return false;
     for (UINT i=0;i<106;++i) {
         if (!loop.required[i]) continue;
         // A descriptor can already be pending on entry, then retire at
@@ -77,7 +90,11 @@ bool Emitter::CloseLoop(size_t target, UINT kind)
         if (!loop.spills || !state.spills) return false;
         for (const auto& [key,tag]:*loop.spills) {
             const auto it=state.spills->find(key);
-            if (it==state.spills->end() || it->second!=tag) return false;
+            if (it==state.spills->end()) return false;
+            // A scratch lane starts every pass unreadable, even if a
+            // previous pass left a numeric value. READLANE can only
+            // observe a new definition dominating that read.
+            if (it->second!=tag && !(tag==Unknown && it->second==Data)) return false;
         }
         for (const auto& [key,tag]:*state.spills) {
             if (loop.spills->contains(key)) continue;
@@ -211,6 +228,22 @@ bool Emitter::OpenLoop(size_t target)
         // LoopInput is a runtime word for arithmetic. A sampler relying
         // on it requires the same definition at every latch.
         if (state.s[i]==Immediate || (state.s[i]==Zero && !tableHigh)) state.s[i]=LoopInput;
+    }
+    // A loop can introduce its first sparse VGPR on a conditional
+    // edge. Classify the otherwise undefined register before lowering
+    // any path so an early exit cannot expose it as a whole vector.
+    // Consumed excludes literal and operand words resembling WRITELANE.
+    const auto latch=schedule.loops.at(target);
+    for (size_t i=target;i<latch;++i) {
+        UINT op=0;
+        if (!ReadPod(code,i*4,op)) return false;
+        if (op>>16!=0xd761 || !schedule.Consumed(i,i+2)) continue;
+        const UINT reg=op&255;
+        if (state.v[reg] || state.conditional[reg] || state.HasSpill(reg)) continue;
+        UINT arg=0,lane=0;
+        if (!ReadPod(code,(i+1)*4,arg) || !native_shader::InlineBits((arg>>9)&511,lane) ||
+            lane>=waveSize) return false;
+        state.EditSpills().emplace(reg*64+lane,Unknown);
     }
     loops.push_back({target,state.s,state.literals,{},state.spills});
     state.uniformScc=false;

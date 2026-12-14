@@ -34,6 +34,32 @@ inline std::vector<uint8_t> NarrowCodeTable(bool bytes=false, UINT extra=0, UINT
     return TwoTableProgram(words);
 }
 
+// Select a one-based index from the last three DWORDs, subtract
+// one and use it in a second lookup. The first result aliases its
+// address. A zero on any selectable path would wrap at subtraction.
+inline std::vector<uint8_t> ChainedCodeTable(UINT middle=2, UINT lower=128, UINT upper=130,
+                                             bool sign=true, UINT wait=0xbf8c3f70, bool restore=false)
+{
+    std::vector<UINT> words{
+        0xf4200606,0xfa000000,0xbf8cc07f,0xbe8a1f00,0x800aff0a,0,0x820b800b,
+        0x7e020218,sign ? 0xd5580002u : 0xd5590002u,257u|(lower<<9)|(upper<<18),
+        0x34040482,0xd70f6a02,0x00001502,0xd5286a03,0x01a81680,
+        0xdc30800c,0x027d0002,wait,0x4a0404c1,0x34040482,
+        0xd70f6a02,0x00001502,0xd5286a03,0x01a81680,
+        0xdc308000,0x007d0002,0xbf8c3f70,0xe0740000,0x80040000
+    };
+    if (restore) {
+        // Initialize v2 to zero on all lanes. Only lane zero performs
+        // the first lookup. Restoring EXEC before the subtraction
+        // reintroduces zero indices that the load did not overwrite.
+        words.insert(words.begin()+18,0xbefe041a);
+        words.insert(words.begin()+8,{0x7e040280,0xbe9a047e,0x7da40080});
+    }
+    words[5]=4u*(UINT(words.size())+3-4);
+    words.insert(words.end(),{0xbf810000,0xbf810000,6,11,12,13,3,middle,1});
+    return TwoTableProgram(words,9,restore ? 64u : 1u);
+}
+
 // Compute x % 3 via q=mulhi(x,m)>>1, then x-(2*q+q). The
 // multiplier and dividend definition both matter to the bound.
 inline std::vector<uint8_t> RemainderCodeTable(UINT multiplier=0xaaaaaaab, UINT update=0xbf800000)

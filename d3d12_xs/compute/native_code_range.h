@@ -27,6 +27,25 @@ struct CodeIndexRange {
     std::map<UINT,Bounds> predicates;
     UINT result=UINT_MAX, mask=UINT_MAX;
 
+    // A table value can be a one-based index into a second table.
+    // The unsigned upper bound alone cannot rule out subtraction
+    // underflow. Retain nonzero lower bounds for the current EXEC.
+    std::map<UINT,UINT> minimums;
+    UINT Minimum(UINT reg) const
+    {
+        const auto it=minimums.find(reg);
+        return it==minimums.end() ? 0u : it->second;
+    }
+    void SaveMinimum(UINT reg, UINT value)
+    {
+        if (value) minimums[reg]=value;
+    }
+    static UINT Cover(UINT maximum)
+    {
+        const auto width=std::bit_width(maximum);
+        return width==32 ? UINT_MAX : (1u<<width)-1;
+    }
+
     // Track k * floor(x * m / 2^(32+s)) modulo 2^32. The dividend
     // must still be the same VGPR definition on every incoming edge.
     struct Product {
@@ -79,6 +98,7 @@ struct CodeIndexRange {
     }
     void WriteVector(UINT dst, bool laneWrite)
     {
+        if (!minimums.empty()) minimums.erase(dst);
         if (!products.empty())
             std::erase_if(products,[&](const auto& p){ return p.first==dst || p.second.input==dst; });
         if (dst==scale.input || dst==scale.product) SetScale({});
@@ -93,6 +113,16 @@ struct CodeIndexRange {
     }
     void Merge(const CodeIndexRange& other)
     {
+        // Both incoming definitions must exclude zero. Take their
+        // union, independently of the upper-bound and bit-mask join.
+        for (auto it=minimums.begin();it!=minimums.end();) {
+            const UINT incoming=other.Minimum(it->first);
+            if (!incoming) it=minimums.erase(it);
+            else {
+                it->second=(std::min)(it->second,incoming);
+                ++it;
+            }
+        }
         std::erase_if(products,[&](const auto& p){return p.second!=other.Term(256+p.first);});
         if (scale!=other.scale) SetScale({});
         if (selected!=other.selected) selected={};

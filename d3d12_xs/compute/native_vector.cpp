@@ -1534,6 +1534,25 @@ bool Emitter::Vector(UINT op)
         expr=kind<=0x153 ? "min("+lo+","+third+")" : kind<=0x156 ? "max("+hi+","+third+")" :
             "max("+lo+",min("+hi+","+third+"))";
         Put(dst,sign ? "asuint("+expr+")" : expr,true);
+        if (codeFacts && !graphicsStage && (kind==0x158 || kind==0x159)) {
+            // MED3 lies between any two of its inputs. For the signed
+            // variant both bounds must be nonnegative to carry the
+            // result into an unsigned address calculation.
+            UINT lower=UINT_MAX, upper=0, known=0;
+            for (const UINT reg:{source0,source1,c}) {
+                UINT bound=0;
+                if (!state.Constant(reg,literal,bound) || (sign && (bound>>31))) continue;
+                lower=(std::min)(lower,bound);
+                upper=(std::max)(upper,bound);
+                ++known;
+            }
+            if (known>=2) {
+                auto& fact=codeFacts->v[dst];
+                fact.bits=CodeIndexRange::Cover(upper);
+                fact.maximum=upper;
+                codeFacts->range.SaveMinimum(dst,lower);
+            }
+        }
         return valid;
     }
     if (kind==0x109 || kind==0x10a || kind==0x10b || kind==0x10c || kind==0x142 || kind==0x143) {
@@ -1712,7 +1731,7 @@ bool Emitter::Vector(UINT op)
             }
         }
         CodeIndexRange::Product term;
-        UINT limit=UINT_MAX;
+        UINT limit=UINT_MAX, lower=0;
         if (codeFacts && !selected) {
             const auto& range=codeFacts->range;
             if ((kind==0x116 || kind==0x11a) && state.Constant(source0,literal,shift)) {
@@ -1723,11 +1742,26 @@ bool Emitter::Vector(UINT op)
                     else if (upper<=(UINT_MAX>>n)) limit=upper<<n;
                 }
             }
-            if (kind==0x125) term=range.Term(source0).Add(range.Term(source1));
+            if (kind==0x125) {
+                term=range.Term(source0).Add(range.Term(source1));
+                const UINT input=source0>=256 ? source0 : source1;
+                UINT addend=0;
+                if (!graphicsStage && input>=256 && codeFacts->v[input-256].base==UINT_MAX &&
+                    state.Constant(input==source0 ? source1 : source0,literal,addend)) {
+                    // ADD_NC is modulo 2^32. The translated interval is
+                    // contiguous only when both endpoints have the same
+                    // carry, including a negative immediate such as -1.
+                    const UINT64 lo=UINT64{range.Minimum(input-256)}+addend;
+                    const UINT64 hi=UINT64{codeFacts->v[input-256].Upper()}+addend;
+                    if (lo<=hi && (lo>>32)==(hi>>32)) {
+                        lower=static_cast<UINT>(lo);
+                        limit=static_cast<UINT>(hi);
+                    }
+                }
+            }
             if (kind==0x126) limit=range.Term(source1).RemainderLimit(source0);
             if (kind==0x127) limit=range.Term(source0).RemainderLimit(source1);
-            const auto width=std::bit_width(limit);
-            if (width<32) bits&=(1u<<width)-1;
+            bits&=CodeIndexRange::Cover(limit);
         }
         // A whole-parent shift of at least four bits proves a sampler
         // stride independently of how the source lane chose its slot.
@@ -1737,6 +1771,7 @@ bool Emitter::Vector(UINT op)
         if (!putInteger(expr,bits)) return false;
         if (codeFacts) {
             codeFacts->range.SaveProduct(dst,term);
+            codeFacts->range.SaveMinimum(dst,lower);
             codeFacts->v[dst].maximum=limit;
         }
         if (aligned) state.aligned16.set(dst);

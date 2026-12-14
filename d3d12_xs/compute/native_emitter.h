@@ -514,6 +514,8 @@ struct Emitter {
         // A later iteration may initialize a missing source. Only guard
         // holes which remain unwritten on every path through the loop.
         std::bitset<256> unavailable;
+        // Parked waves may only bypass a UAV rendezvous by finishing.
+        bool terminalBarrier=false;
     };
     std::vector<Loop> loops;
     bool runtimeLoop = false, firstActive = false;
@@ -643,6 +645,7 @@ struct Emitter {
     std::string CountMask(UINT src);
     std::string ScalarWord(UINT src, UINT literal=0);
     std::string NumericWord(UINT src, UINT literal, UINT needed=UINT_MAX);
+    bool OnlyTerminalTargets() const;
     bool CloseLoop(size_t target, UINT kind);
     bool FoldScalarLoop(size_t edge);
     bool OpenLoop(size_t target);

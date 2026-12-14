@@ -55,6 +55,24 @@ bool CheckNativeBranchSoppGap(const Reject& reject, const CheckPair& checkPair, 
         },9,1024);
         if (!checkPair(loop,2u+2050u,permuted+waveStarts)) return false;
     }
+    // Two wave32s visit the first barrier. Only lane zero of wave 0
+    // stores and repeats. Wave 1 parks at END and still participates in
+    // the second rendezvous. Spill the counter into a fresh lane on
+    // every pass: no value may be inferred from a previous iteration.
+    const auto barrierLoop=[](bool liveExit, bool skipWrite, UINT wait=0xbf8cc07f) {
+        std::vector<UINT> code{
+            0xf4200506,0xfa000000,wait,0xbe880380,
+            0xbf8a0000,skipWrite ? 0xbf880002u : 0xbf800000u,
+            0xd7610006,0x00010008,0xd7600009,0x00010106,0x80088109,
+            0x7da40080,0xbf880006,0x7e040214,0x7e060208,0xe0740000,0x80040200,
+            0xbf0a8208,0xbf85fff1
+        };
+        if (liveExit) code.push_back(0x80088108);
+        return TwoTableProgram(code,9,64,0,0,0,1,6,true);
+    };
+    if (!checkPair(barrierLoop(false,false),canary,2u) ||
+        !reject(barrierLoop(true,false)) || !reject(barrierLoop(false,true)) ||
+        !reject(barrierLoop(false,false,0xbf800000))) return false;
     // Non-canonical immediates of the zero-only forms, a non-default
     // s_round_mode (round16 bits 3:2 = 3, the reference example
     // immediate 12), and s_denorm_mode (37), which stays rejected at
