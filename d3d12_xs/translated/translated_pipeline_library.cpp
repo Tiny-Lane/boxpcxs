@@ -1197,6 +1197,16 @@ struct TranslatedPipelineLibrary::Impl {
         if (descFingerprint != 0ull) {
             const auto it = shard.activePsos.find(key);
             if (it != shard.activePsos.end() && it->second.pso &&
+                it->second.descFingerprint != 0ull &&
+                it->second.descFingerprint != descFingerprint) {
+                // Same name bound to a different fingerprint. Never return
+                // the resident PSO for this descriptor: count the conflict
+                // and report a miss (S_FALSE) so the caller cold-compiles.
+                fingerprintConflictCount.fetch_add(1u, std::memory_order_relaxed);
+                cacheLoadTiming.Record(pso_internal::ElapsedUs(start));
+                return S_FALSE;
+            }
+            if (it != shard.activePsos.end() && it->second.pso &&
                 it->second.descFingerprint == descFingerprint) {
                 const HRESULT qiHr = it->second.pso->QueryInterface(iid, out);
                 if (SUCCEEDED(qiHr) && *out) {
@@ -1282,7 +1292,7 @@ struct TranslatedPipelineLibrary::Impl {
             }
         }
         if (SUCCEEDED(hr) && *out) {
-            loadedCount.fetch_add(1, std::memory_order_relaxed);
+            bool fingerprintConflict = false;
             if (descFingerprint != 0ull) {
                 ComPtr<ID3D12PipelineState> pso;
                 if (IsEqualIID(iid, __uuidof(ID3D12PipelineState))) {
@@ -1291,12 +1301,23 @@ struct TranslatedPipelineLibrary::Impl {
                     (void)static_cast<IUnknown*>(*out)->QueryInterface(IID_PPV_ARGS(pso.GetAddressOf()));
                 }
                 try {
-                    // A load-side fingerprint mismatch retains the first
-                    // dedup entry; only the store path rejects it.
-                    (void)InsertDedupPsoLocked(shard, key, descFingerprint, std::move(pso), evictedDedup);
+                    fingerprintConflict = !InsertDedupPsoLocked(
+                        shard, key, descFingerprint, std::move(pso), evictedDedup);
                 } catch (const std::bad_alloc&) {
                     // The native Load already returned a caller-owned PSO. Dedup is optional.
                 }
+            }
+            if (fingerprintConflict) {
+                // The loaded PSO belongs to the name's first fingerprint, not
+                // to this descriptor. Release it instead of returning a
+                // wrong-fingerprint PSO as a hit; the resident entry stays
+                // unchanged and S_FALSE reports a miss for cold compile.
+                fingerprintConflictCount.fetch_add(1u, std::memory_order_relaxed);
+                static_cast<IUnknown*>(*out)->Release();
+                *out = nullptr;
+                hr = S_FALSE;
+            } else {
+                loadedCount.fetch_add(1, std::memory_order_relaxed);
             }
         }
         const uint64_t elapsed = pso_internal::ElapsedUs(start);

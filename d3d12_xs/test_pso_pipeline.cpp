@@ -2958,6 +2958,17 @@ bool CheckUrgentDemandCoalescingAndTelemetryParity(
             std::fprintf(stderr, "FAIL: dedup telemetry TryLoadCompute did not hit dedup\n");
             return false;
         }
+        // A conflicting request must leave the original resident entry intact.
+        ComPtr<ID3D12PipelineState> conflict;
+        bool conflictHit = true;
+        const auto beforeConflict = lib->Telemetry().fingerprintConflictCount;
+        const auto wrongFp = fp == 1ull ? 2ull : 1ull;
+        if (lib->TryLoadComputeWithFingerprint(key.c_str(), csDesc, wrongFp,
+                IID_PPV_ARGS(conflict.GetAddressOf()), &conflictHit) != S_FALSE ||
+            conflict || conflictHit || lib->Telemetry().fingerprintConflictCount != beforeConflict + 1) {
+            std::fprintf(stderr, "FAIL: fingerprint conflict must be a single cache miss\n");
+            return false;
+        }
         // The fingerprint-taking overload with the preparation-time fingerprint
         // must resolve to the identical dedup entry.
         ComPtr<ID3D12PipelineState> loadedWithFp;

@@ -223,8 +223,10 @@ struct PipelineLibraryTelemetry {
     // outside a test process, or a zero module content hash). The library
     // remains usable in memory; Path() stays empty in that case.
     uint64_t diskScopeDeniedCount = 0;
-    // A store reused a name already bound to a different descriptor
-    // fingerprint and was rejected with E_INVALIDARG.
+    // A store or load reused a name already bound to a different non-zero
+    // descriptor fingerprint. Stores are rejected with E_INVALIDARG; loads
+    // return S_FALSE (miss) without returning the resident PSO. Counted
+    // once per rejected store attempt or conflicting load attempt.
     uint64_t fingerprintConflictCount = 0;
 };
 
@@ -291,6 +293,13 @@ public:
     // including shader bytes, root-signature layout and fixed-function state.
     // TryLoad* first checks a 128-way sharded in-memory dedup table (verified by
     // descriptor fingerprint) before touching ID3D12PipelineLibrary1 on disk.
+    // If the name is resident with a different non-zero fingerprint, the load
+    // is a conflict: it increments Telemetry().fingerprintConflictCount,
+    // leaves the resident entry unchanged, sets *out to nullptr, and returns
+    // S_FALSE so the caller cold-compiles instead of receiving the wrong PSO.
+    // A zero request fingerprint, a zero resident fingerprint, a null-PSO
+    // placeholder, or an entry already evicted/pruned from the dedup table
+    // is not a conflict; those cases keep the name-level disk-load semantics.
     HRESULT TryLoadCompute(const wchar_t* name, const D3D12_COMPUTE_PIPELINE_STATE_DESC& desc,
                            REFIID iid, void** out, bool* outFromDedup = nullptr) noexcept;
     // Fingerprint-taking variants for callers that already computed the

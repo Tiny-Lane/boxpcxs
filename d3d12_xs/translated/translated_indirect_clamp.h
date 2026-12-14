@@ -12,6 +12,8 @@
 #include <utility>
 #include <vector>
 
+#include "compute_dispatch_geometry.h"
+
 namespace pc_compat {
 
 // A single optional snapshot of native allocations owned by indirect recording.
@@ -40,6 +42,8 @@ public:
     static constexpr UINT kMaxRecordsPerCall = 64u * D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
     static constexpr UINT kMaxBatchJobs = 256u;
     static constexpr UINT kMaxBatchInputBuffers = 20u;
+    // Per-batch record budget across all jobs. Open/Append reject above it;
+    // callers chunk or reopen a batch instead of truncating a request.
     static constexpr UINT kMaxBatchTotalRecords = 65536u;
     static constexpr UINT kMaxWalkingWindowRecords = 64u;
     static constexpr UINT kLiveBatchHeaderBytes = 16u;
@@ -50,6 +54,10 @@ public:
     static constexpr UINT kWideSegmentCount = 17u;
     static constexpr UINT kWideSegmentBytes = 16u;
     static constexpr UINT kWideDstStrideBytes = kWideSegmentCount * kWideSegmentBytes;
+    // The fixed segment slots must cover the full Xbox X axis exactly as the
+    // direct wide-dispatch segmentation arithmetic partitions it.
+    static_assert(kWideSegmentCount ==
+        scarlett_compute::WideDispatchSegmentCountX(scarlett_compute::kXboxMaxGroupsAxisX));
     static constexpr UINT kLiveBatchTableBytes =
         kLiveBatchHeaderBytes + kMaxBatchJobs * kLiveBatchJobDescBytes;
     static constexpr UINT kBudgetBytes = 2u * sizeof(UINT32);
@@ -99,9 +107,14 @@ public:
         UINT64 dstArgsOffsetBytes = 0ull;
         UINT flags = 0u;
         UINT64 countOffsetBytes = 0ull;
+        // Independent of the count input: without one the written value is
+        // maxRecords (times kWideSegmentCount for wide expansion); with one
+        // it is the active count after countRecordBase subtraction.
         bool writeCountToScratch = false;
         bool syncSourceUavBeforeRead = false;
         bool targetedSourceUavBarrier = false;
+        // Requires kFlagHasCountBuffer; the active count saturates at zero
+        // once the base reaches the producer count.
         UINT countRecordBase = 0u;
         UINT dispatchFlags = 0u;
         std::array<UINT, 3> threadGroupSize{1u, 1u, 1u};
@@ -443,6 +456,7 @@ public:
             UINT dispatchFlags = 0u;
             std::array<UINT, 3> threadGroupSize{1u, 1u, 1u};
             bool writeCountToScratch = false;
+            UINT dstPitch = 0u;
         };
         struct WalkingWindowState {
             bool active = false;

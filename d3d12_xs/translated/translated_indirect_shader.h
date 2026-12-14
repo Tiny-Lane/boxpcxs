@@ -122,6 +122,9 @@ uint LoadInput(uint slot, uint offset)
     }
 }
 
+// Count input and count output are independent: the record base only
+// saturates the active count, and StoreCount below may run with or without
+// a count buffer (active is then maxRecords).
 uint ActiveCount(Job job)
 {
     uint active = job.maxRecords;

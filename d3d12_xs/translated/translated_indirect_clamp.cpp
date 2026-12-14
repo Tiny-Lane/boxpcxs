@@ -235,9 +235,19 @@ bool ValidateOptionsBasic(
          (options.threadGroupSize[0] == 0u || options.threadGroupSize[1] == 0u ||
           options.threadGroupSize[2] == 0u)) ||
         (options.flags & ~kAllowedFlags) != 0u ||
-        (options.writeCountToScratch && (!outHasCount || options.maxRecords == 0u)) ||
-        (options.countRecordBase != 0u && (!outHasCount || !options.writeCountToScratch)) ||
-        ((options.strideBytes | options.payloadOffsetBytes) & 3u) != 0u ||
+        // Count input and count output are independent in the shader:
+        // ActiveCount saturates count-countRecordBase, StoreCount writes the
+        // active total (maxRecords without a count input, times the wide
+        // segment count for wide expansion). A record base still requires a
+        // count input to subtract from.
+        (options.writeCountToScratch && options.maxRecords == 0u) ||
+        (options.countRecordBase != 0u && !outHasCount) ||
+        ((options.strideBytes | options.payloadOffsetBytes | options.dstStrideBytes) & 3u) != 0u ||
+        // The non-wide shader writes a full source stride at every record
+        // pitch, so a smaller destination pitch would overlap the next
+        // record. Wide expansion writes exactly its fixed segment stride.
+        (!wideExpand && options.dstStrideBytes != 0u &&
+         options.dstStrideBytes < options.strideBytes) ||
         ((options.srcArgsOffsetBytes | options.dstArgsOffsetBytes | options.countOffsetBytes) & 3ull) != 0ull ||
         options.payloadOffsetBytes > options.strideBytes ||
         payloadBytes > (options.strideBytes - options.payloadOffsetBytes) ||
@@ -311,6 +321,13 @@ bool RangesOverlap(UINT64 aStart, UINT64 aEnd, UINT64 bStart, UINT64 bEnd) noexc
     return aStart < bEnd && bStart < aEnd;
 }
 
+// Reuse requires identical record spacing. Walking windows use source
+// offsets directly, so only equal source and destination pitches qualify.
+UINT DestinationPitch(const ScarlettIndirectClampPass::Options& options) noexcept
+{
+    return options.dstStrideBytes ? options.dstStrideBytes : options.strideBytes;
+}
+
 bool OptionsMatchWindowParams(
     const ScarlettIndirectClampPass::Options& opts,
     IndirectArgumentKind kind,
@@ -320,7 +337,7 @@ bool OptionsMatchWindowParams(
     UINT dispatchFlags,
     const std::array<UINT, 3>& threadGroupSize) noexcept
 {
-    return opts.kind == kind &&
+    return DestinationPitch(opts) == strideBytes && opts.kind == kind &&
            opts.strideBytes == strideBytes &&
            opts.payloadOffsetBytes == payloadOffsetBytes &&
            opts.flags == flags &&
@@ -854,6 +871,7 @@ bool ScarlettIndirectClampPass::ListScratch::TryFindDuplicateLiveBatchJob(
             (!hasCount || d.countOffset == job.options.countOffsetBytes) &&
             d.kind == job.options.kind &&
             d.strideBytes == job.options.strideBytes &&
+            d.dstPitch == DestinationPitch(job.options) &&
             d.payloadOffsetBytes == job.options.payloadOffsetBytes &&
             d.maxRecords == job.options.maxRecords &&
             d.flags == job.options.flags &&
@@ -938,7 +956,7 @@ void ScarlettIndirectClampPass::ListScratch::NoteSingleRecordClamped(
     if (!HasOpenLiveBatch() || !source || options.maxRecords != 1u ||
         (options.flags & kFlagHasCountBuffer) != 0u ||
         (options.flags & kFlagWideExpand) != 0u ||
-        options.writeCountToScratch) {
+        options.writeCountToScratch || DestinationPitch(options) != options.strideBytes) {
         return;
     }
     liveBatch_->lastSingle = LastSingleRecordState{
@@ -955,7 +973,8 @@ void ScarlettIndirectClampPass::ListScratch::RegisterWalkingWindow(
     UINT64 dstBase,
     UINT recordCount) noexcept
 {
-    if (!HasOpenLiveBatch() || !source || recordCount < 2u || options.strideBytes == 0u) {
+    if (!HasOpenLiveBatch() || !source || recordCount < 2u || options.strideBytes == 0u ||
+        DestinationPitch(options) != options.strideBytes) {
         return;
     }
     const UINT64 spanBytes = static_cast<UINT64>(recordCount) * static_cast<UINT64>(options.strideBytes);
@@ -1667,7 +1686,8 @@ HRESULT ScarlettIndirectClampPass::OpenLiveBatch(
         firstJob.options.countRecordBase,
         firstJob.options.dispatchFlags,
         firstJob.options.threadGroupSize,
-        firstJob.options.writeCountToScratch
+        firstJob.options.writeCountToScratch,
+        DestinationPitch(firstJob.options)
     };
     live.writeLogCount = 0u;
     live.window = {};
@@ -1767,7 +1787,8 @@ HRESULT ScarlettIndirectClampPass::AppendLiveBatchJob(
             job.options.countRecordBase,
             job.options.dispatchFlags,
             job.options.threadGroupSize,
-            job.options.writeCountToScratch
+            job.options.writeCountToScratch,
+            DestinationPitch(job.options)
         };
     }
     live.jobCount += 1u;

@@ -8,6 +8,7 @@
 #include "srv_backing/srv_backing_placed_heap_order.h"
 #include "test_common_runner.h"
 #include "tests/fixtures/buffer_readback_fixture.h"
+#include "tests/fixtures/native_indirect_gap_fixture.h"
 
 #include <algorithm>
 #include <array>
@@ -1881,6 +1882,12 @@ int TestIndirectWriteLogAndWalkingWindowGpu(IndirectPayloadGpuFixture& fx)
     CHECK(uScratch.TryFindDuplicateLiveBatchJob(700u, 77u, thread, rJob, dupDst));
     CHECK(dupDst == 0ull);
 
+    auto padded = rJob;
+    padded.options.dstStrideBytes = padded.options.strideBytes;
+    CHECK(uScratch.TryFindDuplicateLiveBatchJob(700u, 77u, thread, padded, dupDst));
+    padded.options.dstStrideBytes += 4u;
+    CHECK(!uScratch.TryFindDuplicateLiveBatchJob(700u, 77u, thread, padded, dupDst));
+
     // Disjoint write [0, 256) keeps the open batch alive for reads at [1024, ...).
     CHECK(!uScratch.InvalidateLiveBatchRange(ringBuf.Get(), 0ull, 256ull));
     CHECK(uScratch.HasOpenLiveBatch());
@@ -1905,6 +1912,8 @@ int TestIndirectWriteLogAndWalkingWindowGpu(IndirectPayloadGpuFixture& fx)
     uScratch.RegisterWalkingWindow(
         ringBuf.Get(), rJob.options, 1040u, 16u, ScarlettIndirectClampPass::kMaxWalkingWindowRecords);
 
+    CHECK(!uScratch.TryLookupWalkingWindow(
+        700u, 77u, thread, ringBuf.Get(), 1056u, padded.options, dupDst));
     // Verify walking window O(1) hits across all 64 slots and miss past end.
     for (UINT k = 0u; k < ScarlettIndirectClampPass::kMaxWalkingWindowRecords; ++k) {
         UINT64 winDst = UINT64_MAX;
@@ -2074,6 +2083,16 @@ pc_compat::test_runner::CaseResult WrapGpuCase(const pc_compat::test_runner::Cas
         : pc_compat::test_runner::CaseResult::Fail("assertion failed");
 }
 
+int TestIndirectGeometryBoundariesCpu()
+{
+    return pc_compat::test_fixtures::CheckNativeIndirectGeometryBoundaries() ? 0 : 1;
+}
+
+int TestIndirectGapGpu(IndirectPayloadGpuFixture& fx)
+{
+    return pc_compat::test_fixtures::CheckNativeIndirectGap(fx.Device()) ? 0 : 1;
+}
+
 }  // namespace
 
 int main(int argc, char** argv)
@@ -2134,6 +2153,12 @@ int main(int argc, char** argv)
         {"direct_bindless_shadow_gpu", "gpu", nullptr, kDepGpu, true, false, false,
          "batched unaligned +16B/+80B read-only buffer shadow copies with UAV barrier and GPU readback",
          &WrapGpuCase<TestDirectBindlessShadowGpuCopy>},
+        {"indirect_geometry_boundaries", "cpu", nullptr, kDepCpu, true, false, false,
+         "wide segment arithmetic overflow safety and indirect segment slot parity",
+         &WrapCpuCase<TestIndirectGeometryBoundariesCpu>},
+        {"indirect_gap_boundaries", "gpu", nullptr, kDepGpu, true, false, false,
+         "count decoupling, wide DispatchX/DispatchL2 conversion, explicit rejections, batch record budget",
+         &WrapGpuCase<TestIndirectGapGpu>},
     };
 
     return RunSuite(cfg, cases, argc, argv);

@@ -16,24 +16,34 @@ inline constexpr UINT kXboxMaxGroupsAxisX = 1048576u;
         return 0u;
     }
     constexpr UINT kHostMax = D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
-    return (groupsX + kHostMax - 1u) / kHostMax;
+    // Division form: (groupsX + kHostMax - 1) would wrap near UINT_MAX.
+    return (groupsX - 1u) / kHostMax + 1u;
 }
 
 [[nodiscard]] inline constexpr UINT WideDispatchSegmentBaseX(UINT segmentIndex) noexcept
 {
-    return segmentIndex * D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
+    // In-contract indices (< 17) never reach the saturation bound; an
+    // out-of-contract index saturates instead of wrapping to a small base
+    // that would alias an earlier segment.
+    constexpr UINT64 kHostMax = D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
+    const UINT64 base = static_cast<UINT64>(segmentIndex) * kHostMax;
+    return base > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<UINT>(base);
 }
 
 [[nodiscard]] inline constexpr UINT WideDispatchSegmentSizeX(UINT groupsX, UINT segmentIndex) noexcept
 {
-    constexpr UINT kHostMax = D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
-    const UINT base = WideDispatchSegmentBaseX(segmentIndex);
-    if (groupsX <= base) {
+    constexpr UINT64 kHostMax = D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
+    const UINT64 base = static_cast<UINT64>(segmentIndex) * kHostMax;
+    if (static_cast<UINT64>(groupsX) <= base) {
         return 0u;
     }
-    const UINT remaining = groupsX - base;
-    return remaining < kHostMax ? remaining : kHostMax;
+    const UINT64 remaining = static_cast<UINT64>(groupsX) - base;
+    return remaining < kHostMax ? static_cast<UINT>(remaining) : static_cast<UINT>(kHostMax);
 }
+
+static_assert(WideDispatchSegmentCountX(kXboxMaxGroupsAxisX) == 17u);
+static_assert(WideDispatchSegmentSizeX(kXboxMaxGroupsAxisX, 16u) == 16u);
+static_assert(WideDispatchSegmentCountX(0xFFFFFFFFu) == 65537u);
 
 // Segmentation applies only when the program carries the group-offset word
 // (its presence in lowered user data is the capability gate); Y/Z remain
