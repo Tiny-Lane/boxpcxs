@@ -5,7 +5,9 @@
 #include "../../memory/page_directory_test_access.h"
 #include "c01_c06_p03_queue_oracles.h"
 
+#include <latch>
 #include <source_location>
+#include <thread>
 
 #if defined(BOXPCXS_TEST_FAULT_INJECTION)
 namespace pc_compat::d3d12_internal::queue_sync_detail {
@@ -1232,6 +1234,54 @@ int RunDeviceTeardownComCleanup()
         if (afterReleaseRefs != 1u) {
             std::printf("FAIL: BUG-A ReleaseTranslatedIndirectCachesForDevice leaked rootSig refs=%lu\n",
                 static_cast<unsigned long>(afterReleaseRefs));
+            return 1;
+        }
+
+        // Race the same cold remap on independent recording threads. Every
+        // result must retain one shared signature, with just one root pin.
+        constexpr size_t callers = 8;
+        std::array<ComPtr<ID3D12CommandSignature>, callers> results;
+        {
+            std::latch arrived(callers), start(1);
+            std::array<std::jthread, callers> workers;
+            try {
+                for (size_t i = 0; i < callers; ++i) {
+                    workers[i] = std::jthread([&, i] {
+                        arrived.count_down();
+                        start.wait();
+                        if (!translated_gfx_detail::ResolveTranslatedComputeIndirectCommandSignature(
+                                device.Get(), rootSig.Get(), csPlan, sigMeta, results[i], false, 0u))
+                            results[i].Reset();
+                    });
+                }
+                arrived.wait();
+            } catch (...) {
+                start.count_down();
+                return 1;
+            }
+            start.count_down();
+        }
+        if (!results.front() || std::any_of(results.begin(),results.end(),
+                [&](const auto& value) { return value.Get()!=results.front().Get(); }) ||
+            ProbeComRefCount(rootSig.Get())!=cachedRootRefs) {
+            std::puts("FAIL: concurrent indirect remap duplicated a signature or root pin");
+            return 1;
+        }
+        // A cached descriptor must never cover a different user-data mapping.
+        // Hold the first signature while tearing down and use it afterwards.
+        auto shifted=csPlan;
+        shifted.userData[0].index=1u;
+        if (!translated_gfx_detail::ResolveTranslatedComputeIndirectCommandSignature(
+                device.Get(),rootSig.Get(),shifted,sigMeta,cmdSig,false,0u) ||
+            !cmdSig || cmdSig.Get()==results.front().Get()) return 1;
+        cmdSig.Reset();
+        translated_gfx_detail::ReleaseTranslatedIndirectCachesForDevice(device.Get());
+        ComPtr<ID3D12Device> owner;
+        if (FAILED(results.front()->GetDevice(IID_PPV_ARGS(owner.GetAddressOf()))) ||
+            owner.Get()!=device.Get()) return 1;
+        for (auto& sig : results) sig.Reset();
+        if (ProbeComRefCount(rootSig.Get())!=baseRootRefs) {
+            std::puts("FAIL: indirect teardown retained a root after the recording owners left");
             return 1;
         }
 

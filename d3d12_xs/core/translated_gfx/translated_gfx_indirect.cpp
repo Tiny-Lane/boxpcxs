@@ -14,7 +14,9 @@
 #include "../../translated/graphics_resource_access.h"
 #include "../../../common/pc_compat_hash.h"
 
+#include <condition_variable>
 #include <cwchar>
+#include <utility>
 
 namespace pc_compat::d3d12_internal {
 
@@ -61,17 +63,6 @@ struct TranslatedComputeIndirectSigCache {
     static constexpr UINT kMaxRemappedDescs = 65u;
     static constexpr size_t kMaxCacheEntries = 256u;
 
-    struct CachedSig {
-        ComPtr<ID3D12CommandSignature> cmdSig;
-
-        ~CachedSig() noexcept
-        {
-            if (pc_compat::pool_core::IsProcessShuttingDown()) {
-                static_cast<void>(cmdSig.Detach());
-            }
-        }
-    };
-
     struct Entry {
         ID3D12Device* device = nullptr;
         ComPtr<ID3D12RootSignature> root;
@@ -79,41 +70,39 @@ struct TranslatedComputeIndirectSigCache {
         UINT descCount = 0u;
         uint64_t descHash = 0ull;
         std::array<D3D12_INDIRECT_ARGUMENT_DESC, kMaxRemappedDescs> descs{};
-        std::shared_ptr<const CachedSig> sig;
+        ComPtr<ID3D12CommandSignature> cmdSig;
+        std::atomic<bool> complete{false};
+
+        ~Entry() noexcept
+        {
+            if (pc_compat::pool_core::IsProcessShuttingDown()) {
+                static_cast<void>(cmdSig.Detach());
+                static_cast<void>(root.Detach());
+            }
+        }
     };
 
     std::mutex mutex;
+    std::condition_variable space;
     std::atomic<uint64_t> resetEpoch{1ull};
-    ID3D12Device* cachedDevice = nullptr;
-    std::vector<Entry> entries;
+    std::array<std::shared_ptr<Entry>, kMaxCacheEntries> entries;
     size_t nextEvict = 0u;
-
-    static void ReleaseEntriesOutsideLock(std::vector<Entry>& dropped) noexcept
-    {
-        if (pc_compat::pool_core::IsProcessShuttingDown()) {
-            for (auto& e : dropped) {
-                static_cast<void>(e.root.Detach());
-            }
-        }
-        dropped.clear();
-    }
-
-    ~TranslatedComputeIndirectSigCache() noexcept { ReleaseEntriesOutsideLock(entries); }
 
     void ReleaseForDevice(ID3D12Device* device) noexcept
     {
         if (!device) return;
-        std::vector<Entry> dropped;
+        // Multiple devices can record concurrently. Teardown of one must
+        // neither evict the others nor call COM Release under the mutex.
+        decltype(entries) retired;
+        size_t count = 0;
         {
             const std::lock_guard lock(mutex);
-            if (cachedDevice == device) {
-                dropped.swap(entries);
-                cachedDevice = nullptr;
-                nextEvict = 0u;
-                resetEpoch.fetch_add(1ull, std::memory_order_release);
+            for (auto& entry : entries) {
+                if (entry && entry->device == device) retired[count++] = std::move(entry);
             }
+            resetEpoch.fetch_add(1ull, std::memory_order_release);
         }
-        ReleaseEntriesOutsideLock(dropped);
+        if (count) space.notify_all();
     }
 };
 
@@ -1323,139 +1312,106 @@ try
     descs[descCount++] = dispatchArg;
     }
 
-    auto& sigCache = GetTranslatedComputeIndirectSigCache();
-    const size_t descByteCount = static_cast<size_t>(descCount) * sizeof(D3D12_INDIRECT_ARGUMENT_DESC);
-    const uint64_t descHash = pc_compat::hash::Fnv1a64Bytes(descs.data(), descByteCount);
-
-    constexpr size_t kTlsSigCacheSlots = 8u;
-    struct TlsSigCache {
-        struct Slot {
-            uint64_t epoch = 0ull;
-            ID3D12Device* device = nullptr;
-            ID3D12RootSignature* root = nullptr;
-            UINT byteStride = 0u;
-            UINT descCount = 0u;
-            uint64_t descHash = 0ull;
-            std::array<D3D12_INDIRECT_ARGUMENT_DESC, kMaxRemappedDescs> descs{};
-            std::weak_ptr<const TranslatedComputeIndirectSigCache::CachedSig> sig;
-        };
-        std::array<Slot, kTlsSigCacheSlots> slots{};
-        uint32_t nextVictim = 0u;
+    using Cache = TranslatedComputeIndirectSigCache;
+    auto& cache = GetTranslatedComputeIndirectSigCache();
+    const size_t descBytes = static_cast<size_t>(descCount) * sizeof(descs[0]);
+    const uint64_t hash = pc_compat::hash::Fnv1a64Bytes(descs.data(), descBytes);
+    const auto matches = [&](const Cache::Entry& e) noexcept {
+        return e.device == device && e.root.Get() == translatedRoot &&
+            e.byteStride == effectiveByteStride && e.descCount == descCount && e.descHash == hash &&
+            std::memcmp(e.descs.data(), descs.data(), descBytes) == 0;
     };
-    static thread_local std::unique_ptr<TlsSigCache> s_tlsSigCache;
-    const uint64_t curResetEpoch = sigCache.resetEpoch.load(std::memory_order_acquire);
-    if (s_tlsSigCache) {
-        for (const auto& s : s_tlsSigCache->slots) {
-            if (s.epoch == curResetEpoch &&
-                s.device == device &&
-                s.root == translatedRoot &&
-                s.byteStride == effectiveByteStride &&
-                s.descCount == descCount &&
-                s.descHash == descHash &&
-                std::memcmp(s.descs.data(), descs.data(), descByteCount) == 0) {
-                if (auto sp = s.sig.lock(); sp && sp->cmdSig) {
-                    outCmdSig = sp->cmdSig;
-                    return true;
-                }
-            }
+
+    // A TLS hit borrows the same immutable key and COM lifetimes as the
+    // shared cache. Keep only a hash filter here, never a second key copy.
+    struct TlsSlot {
+        uint64_t epoch = 0;
+        uint64_t hash = 0;
+        std::weak_ptr<const Cache::Entry> job;
+    };
+    static thread_local std::array<TlsSlot, 8> slots;
+    static thread_local unsigned nextSlot = 0;
+    uint64_t epoch = cache.resetEpoch.load(std::memory_order_acquire);
+    for (const auto& slot : slots) {
+        if (slot.epoch != epoch || slot.hash != hash) continue;
+        if (auto hit = slot.job.lock(); hit && matches(*hit)) {
+            outCmdSig = hit->cmdSig;
+            return true;
         }
     }
-    const auto rememberTls = [&](const std::shared_ptr<const TranslatedComputeIndirectSigCache::CachedSig>& holder,
-                                 uint64_t storeEpoch) noexcept {
-        if (!holder || !holder->cmdSig) return;
+
+    std::shared_ptr<Cache::Entry> job;
+    size_t ownerSlot = Cache::kMaxCacheEntries;
+    {
+        // AddRef and final Release can enter the driver. Keep both outside
+        // the registry lock, including when a pending job is evicted by reset.
+        ComPtr<ID3D12RootSignature> rootPin{translatedRoot};
+        std::shared_ptr<Cache::Entry> retired;
+        std::unique_lock lock(cache.mutex);
+        for (;;) {
+            epoch = cache.resetEpoch.load(std::memory_order_relaxed);
+            size_t victim = Cache::kMaxCacheEntries;
+            for (size_t i = 0; i < cache.entries.size(); ++i) {
+                // Search newest first and prefer the oldest completed job
+                // only after all empty slots have been used.
+                const size_t index = (cache.nextEvict + cache.entries.size() - 1 - i) % cache.entries.size();
+                const auto& entry = cache.entries[index];
+                if (entry && matches(*entry)) {
+                    job = entry;
+                    break;
+                }
+                if (!entry || ((victim == Cache::kMaxCacheEntries || cache.entries[victim]) &&
+                               entry->complete.load(std::memory_order_relaxed))) {
+                    victim = index;
+                }
+            }
+            if (job) break;
+            if (victim == Cache::kMaxCacheEntries) {
+                // Every slot is in flight. Recheck for a concurrent hit too.
+                cache.space.wait(lock);
+                continue;
+            }
+            job = std::make_shared<Cache::Entry>();
+            job->device = device;
+            job->root = std::move(rootPin);
+            job->byteStride = effectiveByteStride;
+            job->descCount = descCount;
+            job->descHash = hash;
+            std::memcpy(job->descs.data(), descs.data(), descBytes);
+            ownerSlot = victim;
+            retired = std::exchange(cache.entries[victim], job);
+            cache.nextEvict = (victim + 1) % cache.entries.size();
+            break;
+        }
+    }
+
+    if (ownerSlot != Cache::kMaxCacheEntries) {
+        // Insert before creating. A teardown can detach this job, but its
+        // completion can never republish a signature into a newer generation.
+        const D3D12_COMMAND_SIGNATURE_DESC nativeDesc{effectiveByteStride, descCount, descs.data(), 0u};
+        ComPtr<ID3D12CommandSignature> created;
         try {
-            if (!s_tlsSigCache) {
-                s_tlsSigCache = std::make_unique<TlsSigCache>();
+            if (SUCCEEDED(device->CreateCommandSignature(
+                    &nativeDesc, translatedRoot, IID_PPV_ARGS(created.GetAddressOf())))) {
+                job->cmdSig = std::move(created);
             }
-            auto& slot = s_tlsSigCache->slots[s_tlsSigCache->nextVictim++ & (kTlsSigCacheSlots - 1u)];
-            slot.epoch = storeEpoch;
-            slot.device = device;
-            slot.root = translatedRoot;
-            slot.byteStride = effectiveByteStride;
-            slot.descCount = descCount;
-            slot.descHash = descHash;
-            std::memcpy(slot.descs.data(), descs.data(), descByteCount);
-            slot.sig = holder;
         } catch (...) {
+            // All joiners must wake even if a host wrapper throws.
         }
-    };
-
-    std::vector<TranslatedComputeIndirectSigCache::Entry> staleDeviceEntries;
-    std::shared_ptr<const TranslatedComputeIndirectSigCache::CachedSig> hitHolder;
-    uint64_t hitEpoch = curResetEpoch;
-    {
-        const std::lock_guard lock(sigCache.mutex);
-        if (sigCache.cachedDevice != device) {
-            staleDeviceEntries.swap(sigCache.entries);
-            sigCache.nextEvict = 0u;
-            sigCache.cachedDevice = device;
-            sigCache.resetEpoch.fetch_add(1ull, std::memory_order_release);
+        {
+            const std::lock_guard lock(cache.mutex);
+            if (!job->cmdSig && cache.entries[ownerSlot] == job) cache.entries[ownerSlot].reset();
+            job->complete.store(true, std::memory_order_release);
         }
-        hitEpoch = sigCache.resetEpoch.load(std::memory_order_acquire);
-        for (const auto& e : sigCache.entries) {
-            if (e.root.Get() == translatedRoot &&
-                e.byteStride == effectiveByteStride &&
-                e.descCount == descCount &&
-                e.descHash == descHash &&
-                std::memcmp(e.descs.data(), descs.data(), descByteCount) == 0) {
-                if (e.sig && e.sig->cmdSig) {
-                    hitHolder = e.sig;
-                    outCmdSig = e.sig->cmdSig;
-                }
-                break;
-            }
-        }
+        job->complete.notify_all();
+        // Several blocked callers can share the newly completed key.
+        cache.space.notify_all();
+    } else {
+        job->complete.wait(false, std::memory_order_acquire);
     }
-    if (!staleDeviceEntries.empty()) {
-        TranslatedComputeIndirectSigCache::ReleaseEntriesOutsideLock(staleDeviceEntries);
-    }
-    if (hitHolder && outCmdSig) {
-        rememberTls(hitHolder, hitEpoch);
-        return true;
-    }
-
-    D3D12_COMMAND_SIGNATURE_DESC nativeDesc{};
-    nativeDesc.ByteStride = effectiveByteStride;
-    nativeDesc.NumArgumentDescs = descCount;
-    nativeDesc.pArgumentDescs = descs.data();
-    ComPtr<ID3D12CommandSignature> created;
-    if (FAILED(device->CreateCommandSignature(
-            &nativeDesc, translatedRoot, IID_PPV_ARGS(created.GetAddressOf()))) || !created) {
-        return false;
-    }
-    auto createdHolder = std::make_shared<TranslatedComputeIndirectSigCache::CachedSig>();
-    createdHolder->cmdSig = created;
-    std::vector<TranslatedComputeIndirectSigCache::Entry> evictedEntries;
-    uint64_t storedEpoch = 0ull;
-    {
-        const std::lock_guard lock(sigCache.mutex);
-        if (sigCache.cachedDevice == device) {
-            TranslatedComputeIndirectSigCache::Entry entry{};
-            entry.device = device;
-            entry.root = translatedRoot;
-            entry.byteStride = effectiveByteStride;
-            entry.descCount = descCount;
-            entry.descHash = descHash;
-            std::memcpy(entry.descs.data(), descs.data(), descByteCount);
-            entry.sig = createdHolder;
-            if (sigCache.entries.size() < TranslatedComputeIndirectSigCache::kMaxCacheEntries) {
-                sigCache.entries.push_back(std::move(entry));
-            } else {
-                evictedEntries.push_back(std::move(sigCache.entries[sigCache.nextEvict]));
-                sigCache.entries[sigCache.nextEvict] = std::move(entry);
-                sigCache.nextEvict =
-                    (sigCache.nextEvict + 1u) % TranslatedComputeIndirectSigCache::kMaxCacheEntries;
-            }
-            storedEpoch = sigCache.resetEpoch.load(std::memory_order_acquire);
-        }
-    }
-    if (!evictedEntries.empty()) {
-        TranslatedComputeIndirectSigCache::ReleaseEntriesOutsideLock(evictedEntries);
-    }
-    if (storedEpoch != 0ull) {
-        rememberTls(createdHolder, storedEpoch);
-    }
-    outCmdSig = std::move(created);
+    if (!job->cmdSig) return false;
+    slots[nextSlot++ % slots.size()] = {epoch, hash, job};
+    outCmdSig = job->cmdSig;
     return true;
 }
 catch (...) {
@@ -1512,10 +1468,15 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
     const auto& activeGraphics=graphicsRecording.Active();
     const bool nativeDraw=!lastPipelineWasCompute && activeGraphics &&
         activeGraphics->translatedPlan && activeGraphics->translatedPlan->nativeLayout;
+    // A bad argument range or an unmappable constant prefix can fail before
+    // the dispatch binder runs. Preserve those errors on native CS lists too.
+    const auto& activeCompute=computeRecording.ActivePso();
+    const bool nativeDispatch=lastPipelineWasCompute && activeCompute &&
+        activeCompute->translatedPlan && activeCompute->translatedPlan->RequiresNativeViews();
     const auto skipIndirect = [&](IndirectSkipBucket bucket, bool poisonList = false) noexcept -> bool {
         if (desktop) RestoreTextureStates();
         RecordIndirectSkip(bucket);
-        if (!poisonList && !nativeDraw) return true;
+        if (!poisonList && !nativeDraw && !nativeDispatch) return true;
         if (SUCCEEDED(recordingStatus)) {
             RecordFailure("ExecuteIndirectX: recording rejected", 0x1E8, _ReturnAddress(),
                           E_NOTIMPL, maxCount, static_cast<UINT64>(bucket));

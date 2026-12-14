@@ -1210,7 +1210,11 @@ Targeted coverage in `d3d12_xs_binding_uma_coherency_test.exe` includes `--root-
   are translated via `kFlagPreservePrefix` and `plan.cs.userData` remapping,
   invalidating cached compute root constants/BindSame state after execution;
   indirect signatures carrying raw GPU VAs or unsupported root arguments
-  remain rejected. This does not merge separate
+  remain rejected. Native indirect argument errors propagate to Close.
+  Concurrent misses share one signature creation per device, root,
+  stride and full remapped descriptor sequence. The driver call runs
+  outside the cache lock. Failed creations can retry and teardown detaches
+  pending entries for that device. This does not merge separate
   ExecuteIndirect calls or skip resource validation, barriers or refreshes.
   Inactive counted records contribute no diagnostic cost. Source argument
   and count buffers stay unchanged. Scratch growth retains the current

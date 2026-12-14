@@ -6748,12 +6748,12 @@ bool RunWideTableGpuReadback(TestRunState& s)
                    rootBlob->GetBufferSize(),IID_PPV_ARGS(root.ReleaseAndGetAddressOf()))) &&
                root.Get()!=psoRoot.Get();
     };
-    const auto recordIndirect=[&](bool stageTable,bool copyResult) -> HRESULT {
+    const auto recordIndirect=[&](bool stageTable,bool copyResult,UINT64 argumentOffset=0) -> HRESULT {
         if (FAILED(allocator->Reset()) || FAILED(list->Reset(allocator.Get(),pso.Get()))) return E_UNEXPECTED;
         setRoot(list.Get(),root.Get());
         setHeaps(list.Get(),1,tables);
         if (stageTable) setTable(list.Get(),0,gpuStart+UINT64{kRewriteSlot}*increment);
-        indirect(list.Get(),signature.Get(),1,arguments.Get(),0,nullptr,0);
+        indirect(list.Get(),signature.Get(),1,arguments.Get(),argumentOffset,nullptr,0);
         if (copyResult) {
             transitionOut(D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_SOURCE);
             list->CopyBufferRegion(readback.Get(),0,outBuffer.Get(),48,sizeof(UINT));
@@ -6773,6 +6773,9 @@ bool RunWideTableGpuReadback(TestRunState& s)
     readback->Unmap(0,nullptr);
     if (!check(exact && recordIndirect(false,false)==E_FAIL,
                "indirect RAW readback and missing table rejection")) return false;
+    // End-of-buffer arguments fail before the descriptor binder runs.
+    if (!check(recordIndirect(true,false,arguments->GetDesc().Width)==E_NOTIMPL,
+               "reject out-of-range native indirect arguments at Close")) return false;
     uav.Format=DXGI_FORMAT_UNKNOWN;
     uav.Buffer.Flags=D3D12_BUFFER_UAV_FLAG_NONE;
     uav.Buffer.StructureByteStride=4;
