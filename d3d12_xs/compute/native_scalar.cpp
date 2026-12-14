@@ -242,6 +242,10 @@ bool Emitter::ScalarBinary(UINT op)
     if (dst==124) {
         state.hasM0=true;
         state.m0.reset();
+    } else if (kind==30 && a<106 && state.s[a]>=RootWord && state.s[a]<RootSamplerOffset &&
+               state.Constant(b,literal,y) && (y&31u)==4) {
+        // Only a proven 16-byte stride preserves a root sampler index.
+        state.s[dst]=RootSamplerOffset+(state.s[a]-RootWord);
     } else state.s[dst]=Data;
     state.scc=state.uniformScc=true;
     return valid;
@@ -520,6 +524,8 @@ bool Emitter::Instruction(UINT op)
             UINT bits = src==255 ? Next() : 0;
             const auto word = Read(src,bits);
             if (state.Constant(src,bits,bits)) state.SetConstant(dst,bits);
+            else if (src<106 && state.s[src]>=RootWord && state.s[src]<RootSampler)
+                state.s[dst]=state.s[src];
             else state.s[dst]=Data;
             body += S(dst)+"="+word+";\n";
         }

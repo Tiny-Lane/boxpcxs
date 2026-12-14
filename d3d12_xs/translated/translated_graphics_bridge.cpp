@@ -55,6 +55,7 @@ struct DrawBindings {
     D3D12_GPU_VIRTUAL_ADDRESS rootVas[kMaxRootParams];
     UINT64 rootBytes[kMaxRootParams];
     D3D12_GPU_DESCRIPTOR_HANDLE rootTables[kMaxRootParams];
+    const UINT* originalWords[kMaxRootParams];
     size_t rootCount = 0;
     std::array<UINT, 2> strideParams{UINT_MAX, UINT_MAX};
     D3D12_GPU_VIRTUAL_ADDRESS strideVa = 0;
@@ -222,13 +223,46 @@ bool Prepare(const TranslatedDrawContext& ctx, bool mesh, DrawBindings& bindings
     const UINT effectiveRawLimit = (ctx.rawViewsBase != 0u)
         ? (plan.viewHeapLimit != 0u ? plan.viewHeapLimit : (ctx.rawViewsBase - 1u))
         : plan.viewHeapLimit;
-    if (!ctx.heapContentsReady || !viewCount || !effectiveSamplerCount ||
+    const bool needsViews=!plan.nativeLayout || !plan.nativeLayout->views.empty();
+    if (!ctx.heapContentsReady || (needsViews && !viewCount) ||
+        (!plan.nativeLayout && !effectiveSamplerCount) ||
         (plan.viewHeapLimit && plan.viewHeapLimit >= viewCount) ||
         (ctx.rawViewsBase && (UINT64{ctx.rawViewsBase} + UINT64{effectiveRawLimit} >= viewCount ||
                              ctx.rawViewsBase <= effectiveRawLimit))) {
         return Skip(counters.skipHeapNotBound, "translated-incompatible-heaps", outReason);
     }
 
+    if (const auto& layout=plan.nativeLayout) {
+        // Desktop shaders compiled for the original root use its tables
+        // directly. Never upload a synthetic user-data block into slot 0.
+        if (externalMesh || plan.rootDescriptors.size()>kMaxRootParams ||
+            (!layout->samplers.empty() && (!ctx.nativeSamplersReady || !samplerCount)))
+            return Skip(counters.skipInvalidDraw,"native-graphics-layout",outReason);
+        for (const auto& block:layout->constants) {
+            UINT count=0,value=0;
+            if (block.slot>=kMaxRootParams || !ctx.constants ||
+                !ctx.constants->TryGetPadded(block.slot,bindings.originalWords[block.slot],count) ||
+                count!=block.count)
+                return Skip(counters.skipInvalidDraw,"native-graphics-constants",outReason);
+            for (UINT i=0;i<count;++i)
+                if (!ctx.constants->TryGetWrittenDword(block.slot,i,value))
+                    return Skip(counters.skipInvalidDraw,"native-graphics-constant-hole",outReason);
+        }
+        for (size_t i=0;i<plan.rootDescriptors.size();++i) {
+            const auto& table=plan.rootDescriptors[i];
+            const auto slot=table.titleSlot;
+            ResolvedGraphicsTable resolved{};
+            if (!table.boundedTable || table.paramType!=D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE ||
+                table.desktopParamIndex!=slot || slot>=ctx.tables.size() || !ctx.tables[slot].bound ||
+                !ctx.resolveTableEx || !ctx.resolveTableEx(ctx.tableContext,
+                    {slot,ctx.tables[slot].titleHandle},resolved) ||
+                resolved.isSampler || resolved.heap!=ctx.viewHeap || !resolved.gpu.ptr ||
+                !resolved.resolvedSpan || UINT64{resolved.heapIndex}+resolved.resolvedSpan>viewCount)
+                return Skip(counters.skipUnboundTable,"native-graphics-table",outReason);
+            bindings.rootTables[i]=resolved.gpu;
+        }
+        return true;
+    }
     uint32_t features = plan.featureMask;
     UINT64 usedParams = 0;
     UINT rootCost = 0;
@@ -919,8 +953,9 @@ void Bind(const TranslatedDrawContext& ctx, const DrawBindings& bindings) noexce
     ID3D12DescriptorHeap* const heaps[]{ctx.viewHeap, samplerHeap};
     const bool needHeaps = !cache || !cache->heapsValid ||
         cache->boundHeaps[0] != heaps[0] || cache->boundHeaps[1] != heaps[1];
-    if (needHeaps) {
-        list->SetDescriptorHeaps(static_cast<UINT>(std::size(heaps)), heaps);
+    if (needHeaps && (ctx.viewHeap || samplerHeap)) {
+        // Keep the two cache slots typed even when only one heap is bound.
+        list->SetDescriptorHeaps(ctx.viewHeap && samplerHeap ? 2u : 1u, heaps+(ctx.viewHeap ? 0 : 1));
         if (cache) {
             cache->boundHeaps[0] = heaps[0];
             cache->boundHeaps[1] = heaps[1];
@@ -954,6 +989,10 @@ void Bind(const TranslatedDrawContext& ctx, const DrawBindings& bindings) noexce
         }
     }
 
+    if (const auto& layout=ctx.plan->nativeLayout) {
+        for (const auto& block:layout->constants)
+            list->SetGraphicsRoot32BitConstants(block.slot,block.count,bindings.originalWords[block.slot],0);
+    }
     for (size_t i = 0; i < bindings.stageCount; ++i) {
         const auto& stage = bindings.stages[i];
         bool needConsts = true;
@@ -1207,6 +1246,9 @@ bool TryRecordTranslatedExecuteIndirect(
     if (!cmdSig || !maxCommandCount || !argumentBuffer) {
         return Skip(counters.skipInvalidDraw, "translated-invalid-execute-indirect", outSkipReason);
     }
+    // Root-changing indirect records require GPU-side descriptor validation.
+    if (ctx.plan && ctx.plan->nativeLayout && signatureMutatesState)
+        return Skip(counters.skipInvalidDraw,"native-indirect-root-change",outSkipReason);
     if (!isMesh) {
         if (!ValidIa(ctx)) {
             return Skip(counters.skipInvalidDraw, "translated-invalid-indirect-ia", outSkipReason);

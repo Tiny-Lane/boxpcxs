@@ -358,7 +358,8 @@ DemandedGraphicsPipeline ResolveDemandedGraphicsPipeline(
     const pipeline_binding::GraphicsPipelineRegistry::Binding& binding,
     bool indirectDemand = false) noexcept;
 const char* PrepareTranslatedGraphicsHeaps(
-    ScarlettCommandList& list, ID3D12DescriptorHeap*& viewHeap,
+    ScarlettCommandList& list, const pc_compat::translated_shader_cache::TranslatedGraphicsPlan& plan,
+    ID3D12DescriptorHeap*& viewHeap,
     ID3D12DescriptorHeap*& samplerHeap, ID3D12DescriptorHeap*& fallbackSamplerHeap) noexcept;
 bool PrepareTranslatedGraphicsState(
     ScarlettCommandList& list,

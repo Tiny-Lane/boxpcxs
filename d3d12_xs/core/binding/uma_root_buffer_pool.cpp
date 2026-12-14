@@ -404,8 +404,11 @@ HRESULT RootSignatureCatalog::Register(
                 const auto& src = parameters[i];
                 ParamInfo info{};
                 info.type = src.ParameterType;
+                info.visibility = src.ShaderVisibility;
                 if (src.ParameterType == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS) {
                     info.num32BitValues = src.Constants.Num32BitValues;
+                    info.constantRegister = src.Constants.ShaderRegister;
+                    info.constantSpace = src.Constants.RegisterSpace;
                 } else if (src.ParameterType == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE) {
                     info.numRanges = src.DescriptorTable.NumDescriptorRanges;
                     if (src.DescriptorTable.pDescriptorRanges && src.DescriptorTable.NumDescriptorRanges > 0u) {

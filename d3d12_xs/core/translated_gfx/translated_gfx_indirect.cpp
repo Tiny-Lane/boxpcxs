@@ -1507,10 +1507,15 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
     void* countBuffer, UINT64 countOffset, void* caller) noexcept
 {
     GetPhaseProfileCounters().indirectRecordingAttempts.fetch_add(1ull);
+    // Signature and buffer checks run before resolving the target. Preserve
+    // failures there as well as on a rejected first chunk of a native draw.
+    const auto& activeGraphics=graphicsRecording.Active();
+    const bool nativeDraw=!lastPipelineWasCompute && activeGraphics &&
+        activeGraphics->translatedPlan && activeGraphics->translatedPlan->nativeLayout;
     const auto skipIndirect = [&](IndirectSkipBucket bucket, bool poisonList = false) noexcept -> bool {
         if (desktop) RestoreTextureStates();
         RecordIndirectSkip(bucket);
-        if (!poisonList) return true;
+        if (!poisonList && !nativeDraw) return true;
         if (SUCCEEDED(recordingStatus)) {
             RecordFailure("ExecuteIndirectX: recording rejected", 0x1E8, _ReturnAddress(),
                           E_NOTIMPL, maxCount, static_cast<UINT64>(bucket));
@@ -1777,7 +1782,7 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
     ID3D12DescriptorHeap* boundViewHeap = nullptr;
     ID3D12DescriptorHeap* boundSamplerHeap = nullptr;
     ID3D12DescriptorHeap* fallbackSamplerHeap = nullptr;
-    if (PrepareTranslatedGraphicsHeaps(*this, boundViewHeap, boundSamplerHeap, fallbackSamplerHeap)) {
+    if (PrepareTranslatedGraphicsHeaps(*this, plan, boundViewHeap, boundSamplerHeap, fallbackSamplerHeap)) {
         return skipIndirect(IndirectSkipBucket::GfxHeap);
     }
     const TranslatedGraphicsCommand synthCmd{

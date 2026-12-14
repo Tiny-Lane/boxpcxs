@@ -8,7 +8,7 @@ namespace pc_compat::native_shader {
 // logical registers and spaces, while resolving SMEM through physical
 // descriptor offsets. This path must never require the compute remap.
 inline bool GraphicsBindings(compute_detail::rdna::Emitter& emitter, Bytes psv, Stage stage,
-                             std::string& source)
+                             std::string& source, GraphicsSignature& signature)
 {
     using compute_detail::ContainsRange;
     using compute_detail::ReadPod;
@@ -29,6 +29,20 @@ inline bool GraphicsBindings(compute_detail::rdna::Emitter& emitter, Bytes psv, 
         (layout<used+20ull*count && used<layout+20ull*ranges)) return false;
     const size_t end=(program.code.data()-p.data())+program.code.size();
     if (layout<end || used<end) return false;
+    // Implicit heap bases occupy SGPRs but have no PSV resource record.
+    for (UINT j=0;j<ranges;++j) {
+        std::array<UINT,5> entry{};
+        if (!ReadPod(p,layout+20ull*j,entry)) return false;
+        if (entry[0]!=6) continue;
+        // The root layout is shared by all stages. Declaring a sampler
+        // base on a vertex stage does not imply it performs a sample.
+        if (entry[4]>=32) return false;
+        const UINT user=entry[4]+(stage==Stage::Mesh ? 8u : 0u);
+        if (entry[1] || entry[2]!=1 || entry[3] ||
+            emitter.state.s[user]!=Unknown || emitter.out.heapRegisters[1]!=UINT_MAX) return false;
+        emitter.state.s[user]=SamplerHeap;
+        emitter.out.heapRegisters[1]=user;
+    }
     std::bitset<compute_detail::ImageProgram::maxViews> consumed;
     for (UINT i=0; i<count; ++i) {
         std::array<UINT,5> binding{};
@@ -39,11 +53,14 @@ inline bool GraphicsBindings(compute_detail::rdna::Emitter& emitter, Bytes psv, 
         // A matching register is insufficient: the layout and resource
         // tables must also agree on the slot, SGPR and dword address.
         bool declared=false;
+        const bool constant=type==2;
+        UINT width=0;
         for (UINT j=0;j<ranges;++j) {
             std::array<UINT,5> entry{};
             if (!ReadPod(p,layout+20ull*j,entry)) return false;
-            if (entry[0]!=3 || entry[1]!=offset || entry[4]!=(identity>>8)) continue;
-            if (declared || entry[2]!=1 || entry[3]!=reg) return false;
+            if (entry[0]!=(constant ? 0u : 3u) || entry[1]!=offset || entry[4]!=(identity>>8)) continue;
+            if (declared || !entry[2] || (!constant && entry[2]!=1) || entry[3]!=reg) return false;
+            width=entry[2];
             declared=true;
         }
         if (!declared) return false;
@@ -57,7 +74,9 @@ inline bool GraphicsBindings(compute_detail::rdna::Emitter& emitter, Bytes psv, 
             if (!ReadPod(psv,12ull+info+24ull*j,reflection)) return false;
             const auto [kind,bank,lo,hi,shape,flags]=reflection;
             if (reg!=lo || lo!=hi || flags) continue;
-            if (type==0x302 && words==4 && !step && kind==2 && shape==13) {
+            if (constant && words==4 && !step && !offset && kind==2 && shape==13) {
+                if (width>32-first) return false;
+            } else if (type==0x302 && words==4 && !step && kind==2 && shape==13) {
                 view.kind=Kind::Constants;
                 storage="ConstantBuffer<Constants> ";
             } else if (type==0x300 && words==4 && ((step==1 && kind==4 && shape==11) ||
@@ -90,14 +109,34 @@ inline bool GraphicsBindings(compute_detail::rdna::Emitter& emitter, Bytes psv, 
         if (match==UINT_MAX) return false;
         consumed.set(match);
         const UINT user=first+(stage==Stage::Mesh ? 8u : 0u);
+        if (constant) {
+            // Scalars in a cbuffer pack consecutively. Keep the original
+            // parameter index separately from its HLSL register number.
+            auto& blocks=signature.layout.constants;
+            for (const auto& block:blocks) if (block.slot==slot) return false;
+            blocks.push_back({slot,width,reg,space});
+            const auto prefix="root"+to_string(slot);
+            source+="cbuffer "+prefix+":register(b"+to_string(reg)+",space"+to_string(space)+"){";
+            for (UINT k=0;k<width;++k) {
+                if (emitter.state.s[user+k]!=Unknown) return false;
+                emitter.state.s[user+k]=RootWord+int(slot*32+k);
+                const auto word=prefix+"_"+to_string(k);
+                source+="uint "+word+";";
+                emitter.body+=emitter.S(user+k)+"="+word+";\n";
+            }
+            source+="};\n";
+            continue;
+        }
         auto& pointer=emitter.state.s[user];
         const int tableId=Table-static_cast<int>(slot);
         if (pointer!=Unknown && pointer!=tableId) return false;
         for (const auto& other : emitter.out.views)
             if (view.table==other.table && view.ordinal==other.ordinal) return false;
         pointer=tableId;
+        signature.registers.push_back({reg,space});
+        const auto id=emitter.out.views.size();
         emitter.out.views.push_back(view);
-        source+=storage+"r"+to_string(i)+":register("+(view.kind==Kind::Constants ? "b" : "t")+
+        source+=storage+"r"+to_string(id)+":register("+(view.kind==Kind::Constants ? "b" : "t")+
                 to_string(reg)+",space"+to_string(space)+");\n";
     }
     return true;

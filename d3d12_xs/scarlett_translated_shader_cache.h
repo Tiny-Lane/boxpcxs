@@ -695,6 +695,19 @@ struct NativeSamplerUse {
     UINT slot;
     bool comparison;
     bool gather;
+    // For a root-derived index, slot is the additional slot bias.
+    UINT root=UINT_MAX, dword=0;
+};
+
+struct NativeConstantBlock {
+    UINT slot, count, reg, space;
+};
+
+// Physical requirements retained for command recording on the original root.
+struct NativeGraphicsLayout {
+    std::vector<NativeView> views;
+    std::vector<NativeConstantBlock> constants;
+    std::vector<NativeSamplerUse> samplers;
 };
 
 struct TranslatedComputePlan {
@@ -721,6 +734,8 @@ struct TranslatedComputePlan {
 };
 
 struct TranslatedGraphicsPlan {
+    // Absent for stages that use a synthesized user-data root.
+    std::shared_ptr<const NativeGraphicsLayout> nativeLayout;
     struct InputElement {
         UINT inputSlot = 0u;
         UINT alignedByteOffset = 0u;

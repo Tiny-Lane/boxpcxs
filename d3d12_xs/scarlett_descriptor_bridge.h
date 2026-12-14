@@ -3200,14 +3200,23 @@ private:
 
     static UINT ViewStride(const D3D12_SHADER_RESOURCE_VIEW_DESC* desc) noexcept
     {
-        if (desc && (desc->ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D ||
-                     desc->ViewDimension == D3D12_SRV_DIMENSION_TEXTURE1D) &&
-            desc->Format != DXGI_FORMAT_UNKNOWN && !srv_backing::IsIntegerUmaSrvFormat(desc->Format))
-            return desc->ViewDimension == D3D12_SRV_DIMENSION_TEXTURE1D
-                ? stride_layout::texture1D : stride_layout::texture2D;
-        return desc && desc->ViewDimension == D3D12_SRV_DIMENSION_BUFFER
-            ? EncodeBufferSrvStride(desc->Format, desc->Buffer.StructureByteStride,
-                                 (desc->Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW) != 0u) : 0u;
+        if (!desc) return 0u;
+        if (desc->ViewDimension == D3D12_SRV_DIMENSION_BUFFER)
+            return EncodeBufferSrvStride(desc->Format, desc->Buffer.StructureByteStride,
+                                         (desc->Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW) != 0u);
+        // The same allocation can expose a cube and an array of faces.
+        // Publish the actual floating-point SRV class for heap indexing.
+        if (desc->Format == DXGI_FORMAT_UNKNOWN || IsStencilSrvViewFormat(desc->Format) ||
+            srv_backing::IsIntegerUmaSrvFormat(desc->Format))
+            return 0u;
+        switch (desc->ViewDimension) {
+        case D3D12_SRV_DIMENSION_TEXTURE1D:      return stride_layout::texture1D;
+        case D3D12_SRV_DIMENSION_TEXTURE2D:      return stride_layout::texture2D;
+        case D3D12_SRV_DIMENSION_TEXTURE3D:      return stride_layout::texture3D;
+        case D3D12_SRV_DIMENSION_TEXTURECUBE:    return stride_layout::textureCube;
+        case D3D12_SRV_DIMENSION_TEXTURE2DARRAY: return stride_layout::texture2DArray;
+        default: return 0u;
+        }
     }
 
     static UINT ViewStride(const D3D12_UNORDERED_ACCESS_VIEW_DESC* desc) noexcept

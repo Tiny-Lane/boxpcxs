@@ -35,6 +35,9 @@ inline constexpr char registerHelpers[] =
     "struct Constants{uint4 words[4096];};\n";
 
 struct GraphicsSignature {
+    translated_shader_cache::NativeGraphicsLayout layout;
+    // Only needed while matching each physical view to the original root.
+    std::vector<std::array<UINT,2>> registers;
     UINT inputElements = 0;
     UINT colorTargets = 0;
     UINT uintTargets = 0, intTargets = 0;

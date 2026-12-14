@@ -207,7 +207,8 @@ bool Emitter::Run(UINT config, UINT wave)
     }
     // GFX10 supplies S,T in [1,2] and a face number. Undo the division by
     // the major axis in face order +X,-X,+Y,-Y,+Z,-Z before sampling.
-    if (std::any_of(out.views.begin(),out.views.end(),[](const auto& v){return v.kind==Kind::TextureCube;}))
+    if (out.directTextureRead ||
+        std::any_of(out.views.begin(),out.views.end(),[](const auto& v){return v.kind==Kind::TextureCube;}))
         out.source+="float3 cubeDirection(float3 stf){float2 uv=stf.xy*2.0f-3.0f;"
             "float u=uv.x,v=uv.y;uint f=uint(stf.z);"
             "return f==1?float3(-1,-v,u):f==2?float3(u,1,v):f==3?float3(u,-1,-v):"
@@ -246,26 +247,25 @@ bool Emitter::Run(UINT config, UINT wave)
                 "t.GetDimensions(n);if(element<n)return asuint(t[element]);}";
         out.source+="return 0u;}\n";
     }
-    if (out.directTextureRead) out.source+=
-        "uint textureTag(uint o){if((o&31u)||(o>>5)>=directCount())return 0u;"
-        "return heapStrides.Load((o>>5)*4u);}\n"
-        "bool isTexture(uint o){return textureTag(o)=="+Bits(stride_layout::texture2D)+";}\n"
+    if (out.directTextureRead) {
         // SMEM does not encode a dimension. An explicit GET_RESINFO
         // must instead agree with the current SRV's published class.
-        "uint4 measureImage(uint o,uint lod,uint expected){uint tag=textureTag(o);"
-        "if(expected!=0u&&tag!=expected)return 0u;"
-        "[branch]if(tag=="+Bits(stride_layout::texture1D)+"){"
-        "Texture1D<float4> t=ResourceDescriptorHeap[NonUniformResourceIndex(o>>5)];"
-        "uint w,n;t.GetDimensions(lod,w,n);return uint4(w,1u,1u,n);}"
-        "[branch]if(tag!="+Bits(stride_layout::texture2D)+")return 0u;"
-        "Texture2D<float4> t=ResourceDescriptorHeap[NonUniformResourceIndex(o>>5)];"
-        "uint w,h,n;t.GetDimensions(lod,w,h,n);return uint4(w,h,1u,n);}\n"
-        "uint4 fetch1D(uint o,int2 p){[branch]if(textureTag(o)!="+Bits(stride_layout::texture1D)+")return 0u;"
-        "Texture1D<float4> t=ResourceDescriptorHeap[NonUniformResourceIndex(o>>5)];"
-        "return asuint(t.Load(p));}\n"
-        "uint4 fetch2D(uint o,int3 p){[branch]if(!isTexture(o))return 0u;"
-        "Texture2D<float4> t=ResourceDescriptorHeap[NonUniformResourceIndex(o>>5)];"
-        "return asuint(t.Load(p));}\n";
+        out.source+="uint textureTag(uint o){if((o&31u)||(o>>5)>=directCount())return 0u;"
+            "return heapStrides.Load((o>>5)*4u);}\n"
+            "uint4 measureImage(uint o,uint lod,uint expected){uint tag=textureTag(o);"
+            "if(expected!=0u&&tag!=expected)return 0u;";
+        for (const auto& shape:imageShapes) {
+            // Cube faces are selected by a direction, not an array index.
+            // As in DXIL GetDimensions, missing axes contribute one.
+            out.source+="[branch]if(tag=="+Bits(shape.heapTag)+"){"+shape.texture+
+                "<float4> t=ResourceDescriptorHeap[NonUniformResourceIndex(o>>5)];"
+                "uint w,h=1u,d=1u,n;t.GetDimensions(lod,w";
+            if (shape.coords>=2) out.source+=",h";
+            if (shape.coords==3 && shape.srv!=Kind::TextureCube) out.source+=",d";
+            out.source+=",n);return uint4(w,h,d,n);}";
+        }
+        out.source+="return 0u;}\n";
+    }
     std::string declarations;
     for (size_t i=0; !direct && i<out.views.size(); ++i) {
         const auto& view=out.views[i];

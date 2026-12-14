@@ -397,9 +397,12 @@ on accepted instructions. Scratch reads and writes remain unsupported.
 Missing live stride metadata rejects the dispatch or draw. No zero-filled
 allocation can substitute for the active heap.
 
-An eight-word resource-heap load accepts 1D and 2D float SRVs for
-integer texel reads, and 2D float SRVs for filtered reads. The live slot
-metadata distinguishes these views from integers, buffers and empty slots.
+An eight-word resource-heap load uses the same image shape table as a
+descriptor table. The heap records the actual 1D, 2D, 2D array, 3D or
+cube SRV dimension. Only floating-point sample types qualify. Integer
+texel loads exclude cubes. Filtered cube reads use direction vectors.
+Implicit compute gradients exclude the array slice and are evaluated
+before the heap guard. Direct heap gathers remain unsupported.
 A mip query uses the level relative to the bound SRV. Width minus one is
 split across descriptor words 1 and 2. Word 2 also carries height minus one,
 and word 3 carries the last visible level. The host base address is never
@@ -513,11 +516,24 @@ requires bounded output counts, vertex positions and triangle indices.
 Dynamic mesh allocation, unsupported resource shapes, native amplification
 programs and unhandled instructions still reject the native translation.
 
+The graphics proxy retains a binding plan for shaders compiled against
+the original root. PSO creation matches stage visibility, register, space, type and table
+ordinal against the root catalog. Draw recording checks live table leases,
+all required constant words and the selected sampler. A pixel shader can
+index the sampler heap with a root word scaled by the descriptor size
+(16 bytes) when SFI0 declares the heap. The host uses implicit pixel
+derivatives for ordinary samples. Indirect commands that change root
+arguments require additional validation and are rejected on this path.
+
 Run `scarlett_pipeline_stream` to validate real PSO creation, two uniform
-colors and an interpolated 8×8 gradient on the GPU. The fixture uses the
-native PSO unwrapped from the graphics proxy. It also tests invalid export
-offsets, sparse rows, interleaved P1/P2 pairs, duplicate exports and
-mismatched signature rows. Title submission is checked separately.
+colors and an interpolated 8×8 gradient on the GPU. These checks unwrap
+the graphics proxy. The dynamic sampler case submits Draw and ExecuteIndirect
+through the Scarlett command list and queue against the same PSO, then
+checks 32 clamp and 32 wrap pixels. It rejects missing constant words
+and unwritten samplers. A second guest case verifies the 8×8 gradient
+without a descriptor heap. The suite also checks invalid export offsets,
+sparse rows, interleaved P1/P2 pairs, duplicate exports and mismatched
+signature rows. Title submission is checked separately.
 
 Run the GPU case `wide_table_gpu_readback` for a synthetic compressed store,
 invalid zlib, unknown instruction, root mismatch, and two different values

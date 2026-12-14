@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../translated/native_program.h"
+#include "../descriptors/stride_layout.h"
 
 namespace pc_compat::compute_detail {
 
@@ -11,13 +12,15 @@ struct ImageShape {
     using Kind = translated_shader_cache::NativeView::Kind;
     UINT psv, dim, coords;
     Kind srv, uav;
+    const char* texture;
+    UINT heapTag;
 };
 inline constexpr std::array<ImageShape,5> imageShapes{{
-    {1,0,1,ImageShape::Kind::Texture1D,      ImageShape::Kind::Line},
-    {2,1,2,ImageShape::Kind::Texture2D,      ImageShape::Kind::Surface},
-    {4,2,3,ImageShape::Kind::Texture3D,      ImageShape::Kind::Volume},
-    {5,3,3,ImageShape::Kind::TextureCube,    ImageShape::Kind::None},
-    {7,5,3,ImageShape::Kind::Texture2DArray, ImageShape::Kind::SurfaceArray},
+    {1,0,1,ImageShape::Kind::Texture1D,      ImageShape::Kind::Line,         "Texture1D",      stride_layout::texture1D},
+    {2,1,2,ImageShape::Kind::Texture2D,      ImageShape::Kind::Surface,      "Texture2D",      stride_layout::texture2D},
+    {4,2,3,ImageShape::Kind::Texture3D,      ImageShape::Kind::Volume,       "Texture3D",      stride_layout::texture3D},
+    {5,3,3,ImageShape::Kind::TextureCube,    ImageShape::Kind::None,         "TextureCube",    stride_layout::textureCube},
+    {7,5,3,ImageShape::Kind::Texture2DArray, ImageShape::Kind::SurfaceArray, "Texture2DArray", stride_layout::texture2DArray},
 }};
 
 // The compact views name physical FSSM offsets. Root arguments and table

@@ -4,11 +4,14 @@
 namespace pc_compat::stride_layout {
 // t255 contains direct, leased and auxiliary slots. Only the prefix
 // recorded in the trailer can be addressed by a guest heap byte offset.
-// Bit 30 alone is unused by buffer strides (signed sets both high bits).
+// Resolved buffers use 00 (float/raw), 10 (UINT) or 11 (SINT) in bits
+// 31:30. Reserve 01 for sampled images. Keep bit 29 (typedSrv) clear
+// and preserve the original 1D/2D encodings when adding dimensions.
 inline constexpr uint32_t texture2D = 1u << 30;
-// Keep the reserved 01 class in bits 31:30 and typedSrv clear. Bit
-// 28 is outside the legal buffer-stride range and distinguishes a line.
 inline constexpr uint32_t texture1D = texture2D | (1u << 28);
+inline constexpr uint32_t texture2DArray = texture2D | (1u << 27);
+inline constexpr uint32_t textureCube = texture2D | (1u << 26);
+inline constexpr uint32_t texture3D = texture2D | (1u << 25);
 // Bits 31:30 retain UINT/SINT. A typed SRV needs a separate bit:
 // an untagged float stride is indistinguishable from a RAW projection
 // of a structure of that size. UAVs never set this bit.
@@ -18,7 +21,7 @@ inline constexpr uint32_t elementBytes = typedSrv-1;
 // descriptors store a heap identity in the same token field.
 constexpr bool IsBuffer(uint32_t encoded) noexcept
 {
-    return encoded != 0 && encoded != texture2D && encoded != texture1D;
+    return encoded != 0 && (encoded >> 30) != 1u;
 }
 
 inline constexpr uint32_t slots = 1u << 21;

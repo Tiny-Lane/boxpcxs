@@ -23,7 +23,11 @@ enum Value : int {
     Unknown = -1, Data = -2, LoopInput = -3, Zero = -4, Predicate = -5, Immediate = -6,
     ResourceHeap = -7, SamplerHeap = -8, Table = -64, HeapBuffer = ImageProgram::maxViews*8, HeapTexture = HeapBuffer+108,
     HeapTextureTail = HeapTexture+108, CodeLow=HeapTextureTail+108, CodeHigh, JoinedImage,
-    HeapSampler=JoinedImage+8
+    HeapSampler=JoinedImage+8,
+    // These identities describe values, never guest addresses. The low
+    // five bits of the index identify the word within its root block.
+    RootWord=HeapSampler+4*D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE,
+    RootSamplerOffset=RootWord+1024, RootSampler=RootSamplerOffset+1024
 };
 using ViewSet = std::bitset<ImageProgram::maxViews>;
 struct State {
@@ -213,6 +217,7 @@ struct Emitter {
     size_t pc = 0;
     bool valid = true, reachable = true, guarded = false, hasStore = false, reduces = false;
     bool masked = false;
+    bool pixelShader = false;
     UINT temp = 0;
     UINT waveSize = 0, threads = 0, snapshots = 0;
     UINT localWords = 0;
@@ -277,7 +282,8 @@ struct Emitter {
     {
         if (src==124 && state.hasM0) return "m0";
         if (src<106 && state.pendingScalar[src]) { valid=false; return {}; }
-        if (src < 106 && (state.s[src]==Data || state.s[src]==LoopInput ||
+        if (src < 106 && ((state.s[src]>=RootWord && state.s[src]<RootSampler) ||
+                          state.s[src]==Data || state.s[src]==LoopInput ||
                           state.s[src]==Zero || state.s[src]==Immediate ||
                           state.s[src]==CodeLow || state.s[src]==CodeHigh)) return S(src);
         if (src<106 && state.s[src]>=0 && needed!=UINT_MAX) {
@@ -325,7 +331,7 @@ struct Emitter {
     std::string Lanes(UINT reg);
     bool Swizzle(UINT op);
     bool LocalMemory(UINT op);
-    bool DirectImage(UINT op, UINT arg, UINT base);
+    bool DirectImage(UINT op, UINT arg, UINT base, const ImageShape& shape);
     bool HeapImage(UINT base);
     std::string DimensionWord(UINT src, UINT needed);
     bool DeclareImage(UINT index, const std::string& handle, std::string& declarations);

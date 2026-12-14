@@ -335,10 +335,12 @@ static bool FloatBufferFormat(DXGI_FORMAT format, UINT stride, UINT channels) no
     }
 }
 
+} // namespace
+
 // A table argument can span hundreds of descriptors. Validate only the
 // physical slots referenced by this shader, against this recording's lease.
 // A published UAV already provides the format, resource and original stride.
-static bool MatchesNativeViews(
+bool binding_detail::MatchesNativeViews(
     std::span<const translated_shader_cache::NativeView> views, UINT slot, UINT count,
     const ScarlettDescriptorBridge& bridge, const ScarlettDescriptorBridge::DynamicTableLease* lease,
     UINT64 handle, ID3D12DescriptorHeap* visible, std::span<uint32_t> viewMask) noexcept
@@ -503,6 +505,8 @@ static bool MatchesNativeViews(
     }
     return matched;
 }
+
+namespace {
 
 // FSSM describes the physical user-data words. A different guest root
 // can stage those words for the same synthesized host root. For a rebind

@@ -1628,19 +1628,24 @@ try
     bool allMatchedExactAccess = true;
     bool anyMatchedTableSpec = false;
     uint8_t unionTableAccessFlags = 0u;
-    const binding_detail::PreResolvedGraphicsTablePlan* preTablePlan = nullptr;
-    {
-        auto& stateCache = state.list.desktopGfxCache;
-        if (stateCache.cachedPreTablePlanKey == &state.plan) {
-            preTablePlan = static_cast<const binding_detail::PreResolvedGraphicsTablePlan*>(
-                stateCache.cachedPreTablePlanPtr);
-        } else {
-            preTablePlan = binding_detail::AcquirePreResolvedGraphicsTablePlan(state.plan);
-            stateCache.cachedPreTablePlanKey = &state.plan;
-            stateCache.cachedPreTablePlanPtr = preTablePlan;
-        }
-    }
-    if (preTablePlan) {
+    // The slot is explicit on the original root. Equal handles on other
+    // slots do not change the descriptor count or the resource classes.
+    // For synthesized roots the lookup returns an evictable TLS entry.
+    // Never keep that pointer on a command list across calls or threads.
+    if (state.plan.nativeLayout) {
+        const auto include=[&](const cache::TranslatedStagePlan& stage) {
+            const auto span=stage.TableSpan(request.tableSlot);
+            if (!span.descriptors) return;
+            anyMatchedTableSpec=true;
+            allMatchedExactAccess&=span.HasExactAccessFlags();
+            unionTableAccessFlags|=span.accessFlags;
+            shaderCount=(std::max)(shaderCount,span.descriptors);
+            hasShaderCbv|=span.hasCbv;
+        };
+        include(state.plan.hasMs ? state.plan.ms : state.plan.vs);
+        if (state.plan.hasPs) include(state.plan.ps);
+        if (!anyMatchedTableSpec || !allMatchedExactAccess) return false;
+    } else if (const auto* preTablePlan=binding_detail::AcquirePreResolvedGraphicsTablePlan(state.plan)) {
         for (const auto& spec : preTablePlan->slots) {
             if (spec.slot >= state.list.translatedGraphicsTables.size()) {
                 continue;
@@ -1753,7 +1758,9 @@ try
         shaderCount = (std::max)(shaderCount, halfMinSpan);
     }
     tableCount = (std::max)(tableCount, shaderCount);
-    for (UINT i = 0u; i < state.cachedTableCount; ++i) {
+    // Equal handles at different slots can have different physical
+    // requirements. Revalidate the lease against each native table.
+    for (UINT i = 0u; !state.plan.nativeLayout && i < state.cachedTableCount; ++i) {
         if (state.cachedTables[i].titleHandle == titleHandle &&
             state.cachedTables[i].tableCount == tableCount &&
             state.cachedTables[i].resolved.resolvedSpan >= shaderCount &&
@@ -2150,6 +2157,12 @@ try
         return false;
     }
     out.resolvedSpan = resolvedCount;
+    if (const auto& layout=state.plan.nativeLayout) {
+        if (out.isSampler || !native.ptr || out.heap!=state.boundViewHeap ||
+            !binding_detail::MatchesNativeViews(layout->views,request.tableSlot,resolvedCount,
+                *state.list.descriptors,lease.Get(),titleHandle,out.heap,{})) return false;
+        out.gpu=native;
+    }
     if (lease) {
         const auto* const leaseRaw = lease.Get();
         if (state.list.AppendDynamicTableLeaseUnique(std::move(lease)) == UINT_MAX) {
@@ -3724,12 +3737,20 @@ DemandedGraphicsPipeline ResolveDemandedGraphicsPipeline(
     return target;
 }
 
-// Both recording paths require a view heap and a valid sampler heap.
+// Only synthesized roots require both heaps unconditionally.
 const char* PrepareTranslatedGraphicsHeaps(
-    ScarlettCommandList& list, ID3D12DescriptorHeap*& viewHeap,
+    ScarlettCommandList& list, const cache::TranslatedGraphicsPlan& plan, ID3D12DescriptorHeap*& viewHeap,
     ID3D12DescriptorHeap*& samplerHeap, ID3D12DescriptorHeap*& fallbackSamplerHeap) noexcept
 {
     viewHeap = samplerHeap = fallbackSamplerHeap = nullptr;
+    if (const auto& layout=plan.nativeLayout) {
+        if (layout->views.empty() && layout->samplers.empty()) return nullptr;
+        if (!list.descriptors) return "skip=descriptor-heaps-required";
+        ResolveGraphicsDescriptorHeaps(list, viewHeap, samplerHeap);
+        if (!layout->views.empty() && !viewHeap) return "skip=view-heap-required";
+        if (!layout->samplers.empty() && !samplerHeap) return "skip=sampler-heap-required";
+        return nullptr;
+    }
     if (!list.descriptors || list.activeDesktopDescriptorHeapCount < 1u) {
         return "skip=descriptor-heaps-required";
     }
@@ -3896,7 +3917,22 @@ PreparedDrawContextStatus PrepareTranslatedDrawContextAndRetain(
     outCtx.firstVertexBufferSlot = ready.firstVertexBufferSlot;
     outCtx.vertexBuffers = ready.vertexBuffers;
     outCtx.indexBuffer = ready.indexBuffer;
-    outCtx.allowZeroDefaultConstants = true;
+    outCtx.allowZeroDefaultConstants = !plan.nativeLayout;
+    if (const auto& layout=plan.nativeLayout) {
+        // Resolve root-indexed sampler reads against this draw's staged
+        // words. The fallback heap cannot certify a title sampler.
+        for (auto use:layout->samplers) {
+            UINT index=0;
+            if ((use.root!=UINT_MAX &&
+                 !list.stagedGraphicsRootConstants.TryGetWrittenDword(use.root,use.dword,index)) ||
+                index>UINT_MAX-use.slot || !boundSamplerHeap || !list.descriptors)
+                return PreparedDrawContextStatus::RetentionFailed;
+            use.slot+=index;
+            if (!list.descriptors->PrepareDirectSamplers(boundSamplerHeap,{&use,1}))
+                return PreparedDrawContextStatus::RetentionFailed;
+        }
+        outCtx.nativeSamplersReady=true;
+    }
     outCtx.rectListExpandedByGs = rectListExpandedByGs;
     outCtx.bvhEmpty = cache::BvhEmptyUserData(list.bvhRaytracingActive);
     auto& stateCache = list.desktopGfxCache;
@@ -4539,7 +4575,7 @@ bool ScarlettCommandList::TryRecordTranslatedGraphics(const TranslatedGraphicsCo
         TraceResult(*this, command, kind, reason, a, b);
         // Returning true drops only this individual draw without poisoning the
         // entire command list; poisonList=true propagates to the fail-closed wrapper.
-        return !poisonList;
+        return !poisonList && !targetPlan->nativeLayout;
     };
     const auto& plan = *targetPlan;
     const bool mesh = command.operation == TranslatedGraphicsOperation::DispatchMesh;
@@ -4581,7 +4617,7 @@ bool ScarlettCommandList::TryRecordTranslatedGraphics(const TranslatedGraphicsCo
     ID3D12DescriptorHeap* boundSamplerHeap = nullptr;
     ID3D12DescriptorHeap* fallbackSamplerHeap = nullptr;
     if (const char* heapFailure = PrepareTranslatedGraphicsHeaps(
-            *this, boundViewHeap, boundSamplerHeap, fallbackSamplerHeap)) {
+            *this, plan, boundViewHeap, boundSamplerHeap, fallbackSamplerHeap)) {
         return skip(TraceKind::Heaps, SkipBucket::Heaps, heapFailure, activeDesktopDescriptorHeapCount);
     }
     TranslatedGraphicsReadyState ready{};
@@ -4772,6 +4808,7 @@ bool ScarlettCommandList::TryRecordTranslatedGraphics(const TranslatedGraphicsCo
         RollbackDynamicTableLeases(retainMark.leasesBefore);
         TraceResult(*this, command, TraceKind::Bridge, reason ? reason : "skip=bridge-rejected",
                     resolvers.lastTitleHandle, resolvers.lastTitleVa);
+        if (plan.nativeLayout) return false;
         // Drop only this single draw on transient descriptor/VA rejection so the
         // rest of the render pass remains alive.
         return true;
@@ -4899,6 +4936,8 @@ void STDMETHODCALLTYPE ScarlettCommandList::DrawIndexedInstancedX(
                             DXGI_ERROR_INVALID_CALL, indexCount, instanceCount);
         return;
     }
+    // An empty draw has no shader invocations or resource accesses.
+    if (!indexCount || !instanceCount) return;
     if (self->TryRecordTranslatedGraphics(
             {TranslatedGraphicsOperation::DrawIndexed, indexCount, instanceCount,
              startIndex, baseVertex, startInstance, caller})) {
@@ -4922,6 +4961,7 @@ void STDMETHODCALLTYPE ScarlettCommandList::DrawInstancedX(
                             vertexCount, instanceCount);
         return;
     }
+    if (!vertexCount || !instanceCount) return;
     if (self->TryRecordTranslatedGraphics(
             {TranslatedGraphicsOperation::DrawInstanced, vertexCount, instanceCount,
              startVertex, 0, startInstance, caller})) {

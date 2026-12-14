@@ -51,8 +51,7 @@ bool Emitter::DeclareImage(UINT index, const std::string& handle, std::string& d
     if (type==Kind::None || shape==imageShapes.end()) return false;
     const auto id=to_string(index);
     const bool srv=type==shape->srv;
-    const std::string texture=shape->dim==0 ? "Texture1D" : shape->dim==1 ? "Texture2D" :
-                              shape->dim==2 ? "Texture3D" : shape->dim==3 ? "TextureCube" : "Texture2DArray";
+    const std::string texture=shape->texture;
     const std::string position=shape->coords==1 ? "uint" : "uint"+to_string(shape->coords);
     const auto primary=(srv ? "" : "RW")+texture+(view.uint4 ? "<uint4>" : "<float4>");
     const auto select="[branch]if((viewMask"+to_string(index/32)+"&"+Bits(1u<<(index%32))+")!=0u)";
@@ -229,6 +228,17 @@ static void PublishImage(Emitter& e, UINT dst, UINT mask, bool d16, const std::s
     e.PublishLoad(dst,width,width==1 ? pair(0) : "uint2("+pair(0)+","+pair(2)+")");
 }
 
+// Never construct a handle for an incompatible slot, including a cube
+// viewed as an array. SMEM snapshots the byte offset before any later SGPR
+// overwrite. A failed dimension, alignment or range check leaves zero.
+static std::string DirectRead(const ImageShape& shape, const std::string& offset,
+                              const std::string& result, const std::string& expression)
+{
+    return "[branch]if(textureTag("+offset+")=="+Emitter::Bits(shape.heapTag)+"){"+
+        shape.texture+"<float4> directImage=ResourceDescriptorHeap[NonUniformResourceIndex("+
+        offset+">>5)];"+result+"=asuint("+expression+");}\n";
+}
+
 bool Emitter::SampleImage(UINT op, UINT arg, const ImageShape& shape)
 {
     const UINT coord=arg&255, dst=(arg>>8)&255, base=((arg>>16)&31)*4, ss=((arg>>21)&31)*4;
@@ -250,11 +260,12 @@ bool Emitter::SampleImage(UINT op, UINT arg, const ImageShape& shape)
         (packed && (!flat || (!zeroLod && opcode!=0xf0900000))) ||
         ss>102) return false;
     if (direct) {
-        // The live heap classification currently proves only a 2D SRV.
         // Validate all eight words, including any clobber after SMEM.
-        if (!flat || (!zeroLod && !compare && opcode!=0xf0900000) || !HeapImage(base)) return false;
+        // Explicit gather also needs the handle while setting up its taps.
+        if (gather || !HeapImage(base)) return false;
     } else if (!Descriptor(base,8,shape.srv,index)) return false;
-    const bool heapSampler=state.s[ss]>=HeapSampler;
+    const bool rootSampler=state.s[ss]>=RootSampler;
+    const bool heapSampler=rootSampler || (state.s[ss]>=HeapSampler && state.s[ss]<RootWord);
     if (heapSampler && (explicitGather || (state.s[ss]-HeapSampler)%4)) return false;
     // All four words must name the same live slot or prove an inline
     // state on every path. Mixed or partly overwritten tuples are invalid.
@@ -272,12 +283,24 @@ bool Emitter::SampleImage(UINT op, UINT arg, const ImageShape& shape)
         }
     }
     UINT slot=0;
+    std::string samplerIndex;
     if (heapSampler) {
         RequireIdentity(ss,4);
-        slot=UINT(state.s[ss]-HeapSampler)/4;
+        UINT root=UINT_MAX,word=0;
+        if (rootSampler) {
+            const auto key=UINT(state.s[ss]-RootSampler)/4;
+            root=key/32;
+            word=key%32;
+            samplerIndex="root"+to_string(root)+"_"+to_string(word);
+        } else {
+            slot=UINT(state.s[ss]-HeapSampler)/4;
+            samplerIndex=Bits(slot);
+        }
         auto& slots=out.directSamplerSlots;
-        const auto it=std::find_if(slots.begin(),slots.end(),[&](const auto& use){return use.slot==slot;});
-        if (it==slots.end()) slots.push_back({slot,compare,gather});
+        const auto it=std::find_if(slots.begin(),slots.end(),[&](const auto& use){
+            return use.slot==slot && use.root==root && use.dword==word;
+        });
+        if (it==slots.end()) slots.push_back({slot,compare,gather,root,word});
         else {
             if (it->comparison!=compare) return false;
             it->gather|=gather;
@@ -311,9 +334,13 @@ bool Emitter::SampleImage(UINT op, UINT arg, const ImageShape& shape)
     body+="{";
     if (heapSampler) {
         body+=compare ? "SamplerComparisonState " : "SamplerState ";
-        body+="liveSampler=SamplerDescriptorHeap["+Bits(slot)+"];\n";
+        body+="liveSampler=SamplerDescriptorHeap["+samplerIndex+"];\n";
     }
-    if (implicit) {
+    if (implicit && pixelShader) {
+        // Host pixel derivatives include helper invocations. Compute's
+        // linear lane indices do not describe the rasterizer's quads.
+        sample=texture+".Sample("+sampler+","+coords+")";
+    } else if (implicit) {
         // GFX10 computes one gradient pair per four consecutive lanes.
         // SampleGrad uses the spatial part only, never the array slice.
         // A complete wave32 on the host preserves each guest quad.
@@ -321,9 +348,10 @@ bool Emitter::SampleImage(UINT op, UINT arg, const ImageShape& shape)
         const auto type=shape.coords==1 ? std::string("float") : "float"+to_string(shape.coords);
         const auto spatial=array ? "coord.xy" : "coord";
         body+=type+" coord="+coords+";uint q=WaveGetLaneIndex()&~3u;";
-        body+=std::string(array ? "float2" : type)+" origin=WaveReadLaneAt("+spatial+",q);";
-        sample=texture+".SampleGrad("+sampler+",coord,WaveReadLaneAt("+spatial+
-               ",q+1u)-origin,WaveReadLaneAt("+spatial+",q+2u)-origin)";
+        // Read all quad lanes before the heap guard can diverge.
+        body+=std::string(array ? "float2" : type)+" origin=WaveReadLaneAt("+spatial+",q),"
+              "gx=WaveReadLaneAt("+spatial+",q+1u)-origin,gy=WaveReadLaneAt("+spatial+",q+2u)-origin;";
+        sample=texture+".SampleGrad("+sampler+",coord,gx,gy)";
     } else if (compare) {
         sample=texture+".SampleCmpLevelZero("+sampler+","+coords+",asfloat("+operand(0)+"))";
     } else if (!gather) {
@@ -351,13 +379,8 @@ bool Emitter::SampleImage(UINT op, UINT arg, const ImageShape& shape)
     }
     // Capture all coordinates before writing overlapping destination VGPRs.
     if (direct) {
-        // A non-image or out-of-range slot yields zero, with no handle
-        // created on that path. The descriptor offset was saved at SMEM
-        // issue and may already have been overwritten in the guest SGPR.
         const auto heapAddress="heapOffset["+to_string(base/4)+"]";
-        body+="uint4 "+name+"=0u;[branch]if(isTexture("+heapAddress+")){Texture2D<float4> "+
-              texture+"=ResourceDescriptorHeap[NonUniformResourceIndex("+heapAddress+">>5)];"+
-              name+"=asuint("+sample+");}\n";
+        body+="uint4 "+name+"=0u;"+DirectRead(shape,heapAddress,name,sample);
     } else body+="uint4 "+name+"=asuint("+sample+");\n";
     PublishImage(*this,dst,result,d16,name);
     body+="}\n";
@@ -375,27 +398,26 @@ bool Emitter::HeapImage(UINT base)
     return true;
 }
 
-bool Emitter::DirectImage(UINT op, UINT arg, UINT base)
+bool Emitter::DirectImage(UINT op, UINT arg, UINT base, const ImageShape& shape)
 {
     const UINT mask=(op>>8)&15, data=(arg>>8)&255, x=arg&255;
-    const bool query=(op&~0xf08u)==0xf0381000, separate=op&2, mip=op&0x40000;
-    const bool line=!(op&8);
-    if ((!query && (op&~0x40f0au)!=0xf0001000) || (arg&0xffe00000) ||
+    const bool query=(op&~0xf38u)==0xf0381000, separate=op&2, mip=op&0x40000;
+    if ((!query && (shape.srv==Kind::TextureCube || (op&~0x40f3au)!=0xf0001000)) || (arg&0xffe00000) ||
         !mask || data+std::popcount(mask)>256 || !HeapImage(base)) return false;
     const ImageAddress address{x,separate ? Next() : 0,separate};
-    const UINT coordinates=line ? 1u : 2u;
-    if (!address.Valid(query ? 1u : coordinates+mip)) return false;
+    if (!address.Valid(query ? 1u : shape.coords+mip)) return false;
     const auto name="image"+to_string(temp++), offset="heapOffset["+to_string(base/4)+"]";
     const auto first=Read(256+x,0);
     body+="uint4 "+name+"=0u;";
-    if (masked) body+="if(active)";
-    if (query) body+=name+"=measureImage("+offset+","+first+","+
-                    Bits(line ? stride_layout::texture1D : stride_layout::texture2D)+");\n";
+    if (masked) body+="if(active){";
+    if (query) body+=name+"=measureImage("+offset+","+first+","+Bits(shape.heapTag)+");\n";
     else {
-        const auto level=mip ? Read(address.Source(coordinates),0) : "0u";
-        if (line) body+=name+"=fetch1D("+offset+",int2("+first+","+level+"));\n";
-        else body+=name+"=fetch2D("+offset+",int3("+first+","+Read(address.Source(1),0)+","+level+"));\n";
+        auto position="int"+to_string(shape.coords+1)+"("+first;
+        for (UINT i=1;i<shape.coords;++i) position+=","+Read(address.Source(i),0);
+        position+=","+(mip ? Read(address.Source(shape.coords),0) : "0u")+")";
+        body+=DirectRead(shape,offset,name,"directImage.Load("+position+")");
     }
+    if (masked) body+="}\n";
     // DMASK compacts selected channels into consecutive VGPRs.
     const auto compact=SwizzleMask(mask);
     PublishLoad(data,static_cast<UINT>(compact.size()),name+"."+compact);
@@ -416,7 +438,7 @@ bool Emitter::Image(UINT op)
         [op](const auto& image) { return image.dim==((op>>3)&7); });
     if (shape==imageShapes.end()) return false;
     if (!(op&0x1000)) return SampleImage(op,arg,*shape);
-    if (base<106 && state.s[base]==HeapWord(base,0,true)) return DirectImage(op,arg,base);
+    if (base<106 && state.s[base]==HeapWord(base,0,true)) return DirectImage(op,arg,base,*shape);
     // Cubes have no integer texel Load or UAV form. In a load/store,
     // A16 packs two unsigned coordinates while D16 packs data separately.
     const bool packed=(arg&0x40000000)!=0, d16=(arg>>31)!=0;

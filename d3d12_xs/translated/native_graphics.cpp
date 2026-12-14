@@ -174,7 +174,7 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps)
         if (e.masked && (op>>16)!=0xbf8c && (op>>16)!=0xbf80) return false;
         if (ps->outstanding.any() && family==0x3d) return false;
     }
-    if (family==0x3d || family==0x38 || (family==0x3c && (op&0x1000)) ||
+    if (family==0x3d || family==0x38 || (family==0x3c && ((op&0x1000) || (ps && !e.masked))) ||
         ((op>>30)==2 && (op>>28)!=11 && ((op>>16)&127)<106 &&
          (((op>>23)&127)==2 || ((op>>23)&127)==3 || ((op>>23)&127)==14 ||
           ((op>>23)&127)==16 || ((op>>23)&127)==30 || ((op>>23)&127)==32 ||
@@ -197,9 +197,10 @@ bool Lower(Program& program, Stage stage, Bytes container, Bytes psv, std::strin
     if (!link.Read(program.io,stage) || (pixel && !outputs.Prepare(program,container))) return false;
     compute_detail::ImageProgram resources;
     Emitter e{program,resources};
+    e.pixelShader=pixel;
     UINT flags=0;
     source=registerHelpers;
-    if (!ReadPod(program.payload,program.record+20,flags) || !GraphicsBindings(e,psv,stage,source))
+    if (!ReadPod(program.payload,program.record+20,flags) || !GraphicsBindings(e,psv,stage,source,signature))
         return false;
     e.waveSize=(flags&32) ? 32 : 64;
     std::string args;
@@ -290,6 +291,14 @@ bool Lower(Program& program, Stage stage, Bytes container, Bytes psv, std::strin
     }
     if (!ended || e.accessed.count()!=resources.views.size() ||
         std::any_of(partial.begin(),partial.end(),[](UINT i){return i!=0;})) return false;
+    if (!resources.directSamplerSlots.empty()) {
+        Bytes sfi;
+        UINT features=0;
+        if (!pixel || !translated_shader_cache::detail::FindDxbcChunk(container,"SFI0",sfi) ||
+            !ReadPod(sfi,0,features) || !(features&0x04000000u)) return false;
+    }
+    signature.layout.views=std::move(resources.views);
+    signature.layout.samplers=std::move(resources.directSamplerSlots);
     if (vertex) {
         if (!position || written!=link.rows || fetched!=bool(link.fetchCount)) return false;
         if (link.rows) args+=","+link.Parameters(true);
@@ -360,7 +369,7 @@ try {
     GraphicsSignature io{};
     const bool supported = SUCCEEDED(hr) && Lower(program,stage,container,chunks.psv0Chunk,source,rows,io);
     // Cache deterministic rejections, never compiler or allocation failures.
-    if (supported && FAILED(Compile(std::move(source), stage, false, code))) return false;
+    if (supported && FAILED(Compile(std::move(source), stage, !io.layout.samplers.empty(), code))) return false;
     if (bytes.size() + (code ? code->size() : 0) <= 8192) {
         Entry candidate{stage, std::string(bytes), code, rows, io};
         const std::lock_guard lock(bucket.mutex);

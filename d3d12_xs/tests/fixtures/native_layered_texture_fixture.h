@@ -72,6 +72,41 @@ inline std::vector<uint8_t> DirectLineShader(UINT slot, bool wrongShape=false)
     return TwoViewShader(words,4,true,true,true,7,1,true);
 }
 
+// Sample RGB from the direct slot and A from the leased SRV. Both see
+// the same allocation, but only the array view skips the first slice.
+// In the implicit case the four adjacent X lanes produce a two-texel
+// gradient (mip 1); the array index is not part of that derivative.
+inline std::vector<uint8_t> DirectLayerShader(UINT slot, UINT op, bool cube=false)
+{
+    const bool level=(op&0xfffc0000u)!=0xf09c0000u;
+    const uint32_t words[]{
+        0xbe850380,0xf40c0202,0xfa000000,0xf40c0402,0xfa000040,
+        0xb0000092,0xbe8103ff,0x100000,0xbe8203ff,0x04000000,0xbe830380,
+        0xbe870380,0x7e1802ff,slot<<5,0x7e30050c,0xf40c0603,0x30000000,
+        0x7e080d00,0x7e0a0d01,0x060808f0,0x060a0af0,
+        0x0e0808ff,0x3e800000,0x0e0a0aff,0x3e800000,0x7e0c0d02,0x7e0e02f2,
+        cube ? 0x060808f2u : 0x7e000000u,cube ? 0x060a0af2u : 0x7e000000u,
+        cube && level ? 0x060c0cf4u : 0x7e000000u,0xbf8cc07f,
+        op,0x00060804,
+        (level ? 0xf0900800u : 0xf09c0800u)|(cube ? 0x18u : 0x28u),0x00020b04,
+        0xbf8c3f70,0xf0201f28,0x00040800,0xbf810000
+    };
+    return TwoViewShader(words,4,true,true,true,7,cube ? 5 : 7,true,5,13);
+}
+
+// A volume load and an array load both take three coordinates. Verify
+// that the direct descriptor can still select the volume's Z plane.
+inline std::vector<uint8_t> DirectVolumeShader(UINT slot)
+{
+    const uint32_t words[]{
+        0xbe850380,0xf40c0202,0xfa000000,0xf40c0402,0xfa000040,
+        0xbe870380,0x7e1802ff,slot<<5,0x7e30050c,0xf40c0603,0x30000000,
+        0xbf8cc07f,0xf0001710,0x00060400,0xf0001810,0x00020700,
+        0xbf8c3f70,0xf0201f10,0x00040400,0xbf810000
+    };
+    return TwoViewShader(words,4,true,false,true,4,0,true,5,13);
+}
+
 // Query both views. The backing resources have six and five slices,
 // while each descriptor makes exactly four visible starting at slice 1.
 inline std::vector<uint8_t> LayerExtentShader()
@@ -114,6 +149,7 @@ bool CheckNativeLayeredTexture(ID3D12Device* device, CommandQueueFixture& copy,
         create(ArraySampleShader(0xf0900f2a,0x01070604))!=DXGI_ERROR_UNSUPPORTED ||
         create(ArraySampleShader(0xf0900f2a,0x00080604))!=DXGI_ERROR_UNSUPPORTED ||
         create(ArraySampleShader(0xf11c0328))!=DXGI_ERROR_UNSUPPORTED ||
+        create(DirectLayerShader(slot,0xf0001718,true))!=DXGI_ERROR_UNSUPPORTED ||
         create(ArraySampleShader(0xf09c0f28,0x7e000000,0xf0201f28,0x40000000))!=DXGI_ERROR_UNSUPPORTED)
         return false;
 
@@ -164,7 +200,7 @@ bool CheckNativeLayeredTexture(ID3D12Device* device, CommandQueueFixture& copy,
         TransitionBarrier(integerArray.Get(),D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
         TransitionBarrier(arrayIn.Get(),D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
     };
-    copy.List()->ResourceBarrier(3,ready);
+    copy.List()->ResourceBarrier(static_cast<UINT>(std::size(ready)),ready);
     if (FAILED(copy.SubmitAndWait())) return false;
 
     D3D12_SHADER_RESOURCE_VIEW_DESC vs{},as{};
@@ -188,7 +224,7 @@ bool CheckNativeLayeredTexture(ID3D12Device* device, CommandQueueFixture& copy,
     cubeSrv.TextureCube={0,2,0.f};
     lineSrv.ViewDimension=D3D12_SRV_DIMENSION_TEXTURE1D;
     lineSrv.Texture1D={0,1,0.f};
-    enum class Source { Array, Line, Cube, Gather, Half, Dimensions, Packed, WrongLine };
+    enum class Source { Array, Line, Cube, Gather, Half, Dimensions, Packed, WrongLine, WrongArray };
     const auto verify=[&](UINT mask, bool transpose=false, UINT mip=1, Source source=Source::Array) {
         const bool array=mask!=0;
         const bool packed=source==Source::Packed;
@@ -245,7 +281,8 @@ bool CheckNativeLayeredTexture(ID3D12Device* device, CommandQueueFixture& copy,
                 UINT dstChannel=0;
                 for (UINT i=0;i<4;++i)
                     if (mask&(1u<<i)) expected[dstChannel++]=texel[i];
-                if (source==Source::WrongLine) expected[0]=expected[1]=expected[2]=0.f;
+                if (source==Source::WrongLine || source==Source::WrongArray)
+                    expected[0]=expected[1]=expected[2]=0.f;
             }
             const auto* observed=static_cast<const uint8_t*>(mapped)+1024*z+256*y+16*x;
             if (exact && std::memcmp(observed,expected,sizeof(expected))!=0) {
@@ -270,7 +307,14 @@ bool CheckNativeLayeredTexture(ID3D12Device* device, CommandQueueFixture& copy,
         record(integerArray.Get(),intSrv,arrayOut.Get(),au)!=E_NOTIMPL ||
         record(arrayIn.Get(),as,integerArray.Get(),intUav)!=E_NOTIMPL ||
         record(arrayIn.Get(),as,volumeOut.Get(),vu)!=E_NOTIMPL || !verify(15)) return false;
-    return SUCCEEDED(create(ArraySampleShader(0xf0900328))) && verify(3) &&
+    return SUCCEEDED(create(DirectVolumeShader(slot))) && verify(0) &&
+           SUCCEEDED(create(DirectLayerShader(slot,0xf09c0728))) && verify(15,false,0) &&
+           SUCCEEDED(create(DirectLayerShader(slot,0xf0900728))) && verify(15) &&
+           SUCCEEDED(create(DirectLayerShader(slot,0xf0800728))) && verify(15) &&
+           SUCCEEDED(create(DirectLayerShader(slot,0xf09c0718))) && verify(15,false,0,Source::WrongArray) &&
+           SUCCEEDED(create(DirectLayerShader(slot,0xf09c0718,true))) && verify(15,false,0,Source::Cube) &&
+           SUCCEEDED(create(DirectLayerShader(slot,0xf0900718,true))) && verify(15,false,1,Source::Cube) &&
+           SUCCEEDED(create(ArraySampleShader(0xf0900328))) && verify(3) &&
            SUCCEEDED(create(ArraySampleShader(0xf0900728))) && verify(7) &&
            SUCCEEDED(create(ArraySampleShader(0xf090052a,0x00070604))) && verify(5,true) &&
            SUCCEEDED(create(ArraySampleShader(0xf09c0f28))) && verify(15,false,0) &&

@@ -1,4 +1,5 @@
 #pragma once
+#include "../../d3d12_xs_abi.h"
 #include "native_compute_fixture.h"
 #include "buffer_readback_fixture.h"
 #include "../../scarlett_pipeline_binding.h"
@@ -39,7 +40,8 @@ enum class NativeLinkCase {
     Single, Multiple, MissingExport, DuplicateExport, UnknownParameter, WrongRows,
     DuplicateRow, DuplicateAttribute, MaskedChannel, MismatchedPair, ReplacedBarycentric,
     PixelPosition, InvalidFlatSource, OverlappingPatch, SparseTargets, Quad, MissingQuadWait,
-    Discard32, Discard64, InvalidEmptyPath, IndexedCbv, MissingCbvWait
+    Discard32, Discard64, InvalidEmptyPath, IndexedCbv, MissingCbvWait,
+    RootSampler, MisalignedSampler
 };
 
 // Authored register program. Derive an oversized triangle from SV_VertexID
@@ -129,8 +131,17 @@ inline std::vector<uint8_t> NativeGraphicsShader(bool vertex, bool green, bool c
             }
         }
     }
+    const bool sample=!vertex && (link==Case::RootSampler || link==Case::MisalignedSampler);
+    if (sample) {
+        // Capture root word 1, overwrite the adjacent word with the high
+        // half of the SRV table and scale the index to a sampler offset.
+        ps={0xbe8f030a,0xbe890380,0xbe8c030b,0xbe8d0380,0xf40c0004,0xfa000000,
+            link==Case::RootSampler ? 0x8f0e840fu : 0x8f0e830fu,0xf4080406,0x1c000000,
+            mov(0,255),0x3fa00000,mov(1,240),0xbf8cc07f,0xf0800f08,0x00800400,
+            0xbf8c3f70,0xffffffff,0xffffffff,0xbf810000};
+    }
     const auto& words = vertex ? vs : ps;
-    std::vector<uint32_t> raw((16+code)/4 + words.size() + (cbv ? 10 : 0));
+    std::vector<uint32_t> raw((16+code)/4 + words.size() + (cbv ? 10 : sample ? 25 : 0));
     raw[0]=0x4d535346; raw[1]=0x101; raw[2]=static_cast<uint32_t>(raw.size()*4-16);
     auto* p = raw.data()+4;
     p[0]=6;
@@ -171,7 +182,7 @@ inline std::vector<uint8_t> NativeGraphicsShader(bool vertex, bool green, bool c
         for (int i=1; i<8; ++i) patches[i*101]=UINT_MAX;
         patches[0]=static_cast<UINT>(ps.size())-(corrupt ? 1u : 3u);
         patches[91]=0xf800180f;
-        patches[92]=row ? 0x07060504 : green ? 0x04050405 : 0x04050504;
+        patches[92]=(row || sample) ? 0x07060504 : green ? 0x04050405 : 0x04050504;
         if (kill) {
             patches[0]-=4;
             io[0x138/4]=0x50;
@@ -188,6 +199,24 @@ inline std::vector<uint8_t> NativeGraphicsShader(bool vertex, bool green, bool c
         }
     }
     std::memcpy(p+code/4,words.data(),words.size()*4);
+    if (sample) {
+        r[10]=code+r[2]; r[12]=r[10]+60; r[14]=3; r[15]=2;
+        const UINT binding[]{3,0,1,3,8, 0,0,2,7,0x109, 6,0,1,0,11,
+                             2,0,7,0,0x10904, 0x300,0,3,4,0x808};
+        std::memcpy(p+r[10]/4,binding,sizeof(binding));
+        const UINT psv[]{0x30565350,112,52,0,0,0,0,0,UINT32_MAX,0,0,0,0,0,0,0,
+                         2,24,2,0,7,7,13,0,3,1,3,3,2,0};
+        auto blob=AttachComputePsv(PackNativeShader(raw,0),psv);
+        if (blob.empty()) return {};
+        const UINT feature[]{0x30494653,8,0x04000000,0};
+        const UINT offset=static_cast<UINT>(blob.size())+4;
+        blob.insert(blob.begin()+40,4,0);
+        blob.resize(offset+sizeof(feature));
+        const UINT directory[]{offset+UINT(sizeof(feature)),3,44,offset-UINT(sizeof(psv)),offset};
+        std::memcpy(blob.data()+24,directory,sizeof(directory));
+        std::memcpy(blob.data()+offset,feature,sizeof(feature));
+        return blob;
+    }
     if (cbv) {
         r[10]=code+r[2]; r[12]=r[10]+20; r[14]=r[15]=1;
         const UINT binding[]{3,0,1,3,8, 0x302,0,3,0,0x804};
@@ -199,10 +228,132 @@ inline std::vector<uint8_t> NativeGraphicsShader(bool vertex, bool green, bool c
     return PackNativeShader(raw, vertex ? 1 : 0);
 }
 
+// Exercise the wrapped PSO and command-list ABI as well as driver DXIL.
+// A blue clear survives if the registry loses the plan and drops the draw.
+inline bool RecordGuestTriangle(ID3D12Device* guest, ID3D12Device* desktop, ID3D12PipelineState* pso,
+                                  ID3D12RootSignature* root, ID3D12Resource* input, ID3D12Resource* output)
+{
+    using Microsoft::WRL::ComPtr;
+    ComPtr<ID3D12DescriptorHeap> views,samplers,targets;
+    const auto makeHeap=[&](auto type,UINT count,auto& heap) {
+        const D3D12_DESCRIPTOR_HEAP_DESC desc{type,count,type==D3D12_DESCRIPTOR_HEAP_TYPE_RTV ?
+            D3D12_DESCRIPTOR_HEAP_FLAG_NONE : D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
+        return SUCCEEDED(guest->CreateDescriptorHeap(&desc,IID_PPV_ARGS(&heap)));
+    };
+    if (!makeHeap(D3D12_DESCRIPTOR_HEAP_TYPE_RTV,1,targets)) return false;
+    using Start=UINT64(STDMETHODCALLTYPE*)(void*);
+    const auto* table=*reinterpret_cast<const FARPROC* const*>(targets.Get());
+    const auto cpu=std::bit_cast<Start>(table[9]),gpu=std::bit_cast<Start>(table[10]);
+    const D3D12_CPU_DESCRIPTOR_HANDLE rtv{cpu(targets.Get())};
+    guest->CreateRenderTargetView(output,nullptr,rtv);
+    ComPtr<ID3D12CommandSignature> signature;
+    ComPtr<ID3D12Resource> arguments;
+    if (input) {
+        D3D12_INDIRECT_ARGUMENT_DESC draw{};
+        draw.Type=D3D12_INDIRECT_ARGUMENT_TYPE_DRAW;
+        const D3D12_DRAW_ARGUMENTS triangle{3,1,0,0};
+        const D3D12_COMMAND_SIGNATURE_DESC sig{sizeof(triangle),1,&draw};
+        if (!makeHeap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,1024,views) ||
+            !makeHeap(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,4,samplers) ||
+            FAILED(guest->CreateCommandSignature(&sig,nullptr,IID_PPV_ARGS(&signature))) ||
+            FAILED(CreateSeededUploadBuffer(desktop,&triangle,sizeof(triangle),arguments))) return false;
+        D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+        srv.Format=DXGI_FORMAT_R8G8B8A8_UNORM;
+        srv.ViewDimension=D3D12_SRV_DIMENSION_TEXTURE2D;
+        srv.Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        srv.Texture2D.MipLevels=1;
+        guest->CreateShaderResourceView(input,&srv,{cpu(views.Get())});
+        D3D12_CPU_DESCRIPTOR_HANDLE handle{cpu(samplers.Get())};
+        for (auto mode:{D3D12_TEXTURE_ADDRESS_MODE_CLAMP,D3D12_TEXTURE_ADDRESS_MODE_WRAP}) {
+            D3D12_SAMPLER_DESC desc{};
+            desc.Filter=D3D12_FILTER_MIN_MAG_MIP_POINT;
+            desc.AddressU=desc.AddressV=desc.AddressW=mode;
+            desc.ComparisonFunc=D3D12_COMPARISON_FUNC_NEVER;
+            desc.MaxAnisotropy=1;
+            guest->CreateSampler(&desc,handle);
+            handle.ptr+=guest->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
+        }
+    }
+    using Create=HRESULT(STDMETHODCALLTYPE*)(void*,const ScarlettCommandListDesc*,
+        ID3D12CommandAllocator*,ID3D12PipelineState*,REFIID,void**);
+    const auto create=std::bit_cast<Create>((*reinterpret_cast<const FARPROC* const*>(guest))[0x248/8]);
+    const ScarlettCommandListDesc desc{D3D12_COMMAND_LIST_TYPE_DIRECT,6,1,0};
+    ComPtr<ID3D12CommandQueue> queue;
+    ComPtr<ID3D12CommandAllocator> allocator;
+    ComPtr<ID3D12Fence> fence;
+    D3D12_COMMAND_QUEUE_DESC direct{};
+    if (FAILED(guest->CreateCommandQueue(&direct,IID_PPV_ARGS(&queue))) ||
+        FAILED(desktop->CreateCommandAllocator(desc.type,IID_PPV_ARGS(&allocator))) ||
+        FAILED(desktop->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&fence)))) return false;
+    for (UINT attempt=input ? 0u : 2u;attempt<3;++attempt) {
+        ComPtr<ID3D12GraphicsCommandList> list;
+        if (FAILED(allocator->Reset()) ||
+            FAILED(create(guest,&desc,allocator.Get(),nullptr,IID_PPV_ARGS(&list)))) return false;
+        ID3D12DescriptorHeap* heaps[]{views.Get(),samplers.Get()};
+        // Scarlett places query commands before the heap/root methods.
+        // Calling the desktop SetDescriptorHeaps slot would issue BeginQueryX.
+        const auto* slots=*reinterpret_cast<const FARPROC* const*>(list.Get());
+        using Heaps=void(STDMETHODCALLTYPE*)(void*,UINT,ID3D12DescriptorHeap* const*);
+        using Root=void(STDMETHODCALLTYPE*)(void*,const void*);
+        using Table=void(STDMETHODCALLTYPE*)(void*,UINT,UINT64);
+        using Targets=void(STDMETHODCALLTYPE*)(void*,UINT,const D3D12_CPU_DESCRIPTOR_HANDLE*,
+                                               BOOL,const D3D12_CPU_DESCRIPTOR_HANDLE*);
+        using Word=void(STDMETHODCALLTYPE*)(void*,UINT,UINT,UINT);
+        using Words=void(STDMETHODCALLTYPE*)(void*,UINT,UINT,const void*,UINT);
+        using Indirect=void(STDMETHODCALLTYPE*)(void*,void*,UINT,void*,UINT64,void*,UINT64);
+        if (input) std::bit_cast<Heaps>(slots[0x100/8])(list.Get(),2,heaps);
+        list->SetPipelineState(pso);
+        std::bit_cast<Root>(slots[0x110/8])(list.Get(),root);
+        if (input) std::bit_cast<Table>(slots[0x120/8])(list.Get(),0,gpu(views.Get()));
+        std::bit_cast<Targets>(slots[0x190/8])(list.Get(),1,&rtv,TRUE,nullptr);
+        list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        const D3D12_VIEWPORT vp{0,0,8,8,0,1};
+        list->RSSetViewports(1,&vp);
+        if (!input) {
+            // The interpolated gradient requires no descriptor heaps.
+            const D3D12_RECT full{0,0,8,8};
+            list->RSSetScissorRects(1,&full);
+            list->DrawInstanced(0,1,0,0);
+            list->DrawInstanced(3,0,0,0);
+            list->DrawInstanced(3,1,0,0);
+        } else for (UINT i=0;i<(attempt==2 ? 2u : 1u);++i) {
+            const D3D12_RECT half{LONG(i*4),0,LONG(i*4+4),8};
+            const UINT args[]{1-i,attempt==1 ? 3u : i};
+            list->RSSetScissorRects(1,&half);
+            // A hole in the root block and an unwritten sampler both fail Close.
+            if (!attempt) std::bit_cast<Word>(slots[0x130/8])(list.Get(),1,i,1);
+            else std::bit_cast<Words>(slots[0x140/8])(list.Get(),1,2,args,0);
+            if (i || attempt==1)
+                std::bit_cast<Indirect>(slots[0x1E8/8])(list.Get(),signature.Get(),1,arguments.Get(),0,nullptr,0);
+            else list->DrawInstanced(3,1,0,0);
+        }
+        const auto hr=list->Close();
+        if (attempt<2 && hr==E_NOTIMPL) continue;
+        if (attempt!=2 || FAILED(hr)) {
+            std::fprintf(stderr,"FAIL: guest graphics attempt %u Close=0x%08lx\n",attempt,hr);
+            return false;
+        }
+        ID3D12CommandList* submitted[]{list.Get()};
+        queue->ExecuteCommandLists(1,submitted);
+        using Signal=HRESULT(STDMETHODCALLTYPE*)(void*,ID3D12Fence*,UINT64);
+        const auto signal=std::bit_cast<Signal>((*reinterpret_cast<const FARPROC* const*>(queue.Get()))[0x80/8]);
+        HANDLE done=CreateEventW(nullptr,FALSE,FALSE,nullptr);
+        if (!done) return false;
+        const bool ok=SUCCEEDED(signal(queue.Get(),fence.Get(),1)) &&
+            SUCCEEDED(fence->SetEventOnCompletion(1,done)) && WaitForSingleObject(done,10000)==WAIT_OBJECT_0 &&
+            fence->GetCompletedValue()==1 && SUCCEEDED(desktop->GetDeviceRemovedReason());
+        CloseHandle(done);
+        return ok;
+    }
+    return false;
+}
+
 inline bool CheckNativeColor(ID3D12PipelineState* pipeline, ID3D12RootSignature* root, UINT expected,
-                             NativeLinkCase link=NativeLinkCase::Single)
+                             NativeLinkCase link=NativeLinkCase::Single, void* guest=nullptr)
 {
     const bool sparse=link==NativeLinkCase::SparseTargets;
+    const bool sample=link==NativeLinkCase::RootSampler;
+    const bool guestDraw=sample || (guest && link==NativeLinkCase::Multiple);
     using Microsoft::WRL::ComPtr;
     ID3D12Pageable* unwrapped = nullptr;
     if (!scarlett_pipeline::GraphicsPipelineView::TryUnwrapPageable(pipeline, unwrapped) || !unwrapped)
@@ -216,7 +367,7 @@ inline bool CheckNativeColor(ID3D12PipelineState* pipeline, ID3D12RootSignature*
     const auto props = HeapProps(D3D12_HEAP_TYPE_DEFAULT);
     const auto texture = Texture2DDesc(size,size,DXGI_FORMAT_R8G8B8A8_UNORM,1,1,
                                        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
-    const D3D12_DESCRIPTOR_HEAP_DESC heapDesc{D3D12_DESCRIPTOR_HEAP_TYPE_RTV,sparse ? 3u : 1u};
+    const D3D12_DESCRIPTOR_HEAP_DESC heapDesc{D3D12_DESCRIPTOR_HEAP_TYPE_RTV,sparse ? 3u : sample ? 2u : 1u};
     ComPtr<ID3D12DescriptorHeap> heap;
     ComPtr<ID3D12Resource> color, second, readback;
     const D3D12_CLEAR_VALUE clear{texture.Format, {0,0,1,1}};
@@ -229,9 +380,32 @@ inline bool CheckNativeColor(ID3D12PipelineState* pipeline, ID3D12RootSignature*
     device->CreateRenderTargetView(color.Get(),nullptr,rtv);
     auto* list = queue.List();
     list->ClearRenderTargetView(rtv,clear.Color,0,nullptr);
-    list->SetGraphicsRootSignature(root);
+    if (!guestDraw) list->SetGraphicsRootSignature(root);
     ComPtr<ID3D12DescriptorHeap> viewHeap;
     ComPtr<ID3D12Resource> constants;
+    if (sample) {
+        // Red left half, green right half. At U=1.25 wrapping reads
+        // red and clamping reads green, without a second PSO.
+        if (FAILED(device->CreateCommittedResource(&props,D3D12_HEAP_FLAG_NONE,&texture,
+                D3D12_RESOURCE_STATE_RENDER_TARGET,nullptr,IID_PPV_ARGS(&second)))) return false;
+        const D3D12_CPU_DESCRIPTOR_HANDLE target{
+            rtv.ptr+device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV)};
+        device->CreateRenderTargetView(second.Get(),nullptr,target);
+        const FLOAT red[]{1,0,0,1},green[]{0,1,0,1};
+        const D3D12_RECT right{size/2,0,size,size};
+        list->ClearRenderTargetView(target,red,0,nullptr);
+        list->ClearRenderTargetView(target,green,1,&right);
+        auto ready=TransitionBarrier(second.Get(),D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_COMMON);
+        list->ResourceBarrier(1,&ready);
+    }
+    if (guestDraw) {
+        auto ready=TransitionBarrier(color.Get(),D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_COMMON);
+        list->ResourceBarrier(1,&ready);
+        if (!guest || FAILED(queue.SubmitAndWait()) ||
+            !RecordGuestTriangle(static_cast<ID3D12Device*>(guest),device.Get(),pipeline,root,
+                                   second.Get(),color.Get()) || FAILED(queue.BeginRecording())) return false;
+        list=queue.List();
+    }
     if (link==NativeLinkCase::IndexedCbv) {
         const float values[64]{0,0,0,2, -1,1,0,1, 3,1,0,1, -1,-3,0,1};
         const D3D12_DESCRIPTOR_HEAP_DESC views{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,1,
@@ -253,14 +427,15 @@ inline bool CheckNativeColor(ID3D12PipelineState* pipeline, ID3D12RootSignature*
         device->CreateRenderTargetView(second.Get(),nullptr,target);
         list->ClearRenderTargetView(target,clear.Color,0,nullptr);
     }
-    list->OMSetRenderTargets(sparse ? 3 : 1,&rtv,TRUE,nullptr);
+    if (!guestDraw) list->OMSetRenderTargets(sparse ? 3 : 1,&rtv,TRUE,nullptr);
     const D3D12_VIEWPORT viewport{0,0,size,size,0,1};
     const D3D12_RECT rect{0,0,size,size};
     list->RSSetViewports(1,&viewport);
     list->RSSetScissorRects(1,&rect);
     list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-    list->DrawInstanced(3,1,0,0);
-    auto barrier = TransitionBarrier(color.Get(),D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_COPY_SOURCE);
+    if (!guestDraw) list->DrawInstanced(3,1,0,0);
+    auto barrier = TransitionBarrier(color.Get(),guestDraw ? D3D12_RESOURCE_STATE_COMMON :
+                                      D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_COPY_SOURCE);
     list->ResourceBarrier(1,&barrier);
     D3D12_TEXTURE_COPY_LOCATION dst{readback.Get(),D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
     dst.PlacedFootprint.Footprint = {texture.Format,size,size,1,pitch};
@@ -285,13 +460,16 @@ inline bool CheckNativeColor(ID3D12PipelineState* pipeline, ID3D12RootSignature*
         const UINT gradient = 0xff000000u | (blue<<16) | (unit(2*y+1)<<8) | unit(4*x-6);
         const auto actual = static_cast<const UINT*>(pixels)[y*pitch/4+x];
         const bool killed=(link==NativeLinkCase::Discard32 || link==NativeLinkCase::Discard64) && x>=3;
-        const auto want = killed ? 0xffff0000u : expected ? expected : gradient;
+        const auto want = sample ? (x<4 ? 0xff00ff00u : 0xff0000ffu) :
+                          killed ? 0xffff0000u : expected ? expected : gradient;
         if (ok && actual != want) std::fprintf(stderr,"pixel (%u,%u) expected %08X got %08X\n",x,y,want,actual);
         ok &= actual==want;
         if (sparse) ok &= static_cast<const UINT*>(pixels)[(y+size)*pitch/4+x]==0xff00ff00u;
     }
     const D3D12_RANGE none{};
     readback->Unmap(0,&none);
+    if (ok && sample)
+        std::puts("PASS: Scarlett Draw and ExecuteIndirect, root constant hole and unwritten sampler rejection, 32 clamp and 32 wrap pixels");
     return ok;
 }
 
@@ -315,15 +493,27 @@ inline bool CheckNativeVaryings(void* device, auto create, ID3D12RootSignature* 
     if (FAILED(serialize(&desc,blob.GetAddressOf(),nullptr)) ||
         FAILED(createRoot(device,0,blob->GetBufferPointer(),blob->GetBufferSize(),IID_PPV_ARGS(&withCbv))))
         return false;
+    D3D12_DESCRIPTOR_RANGE srv{D3D12_DESCRIPTOR_RANGE_TYPE_SRV,1,3,1,0};
+    D3D12_ROOT_PARAMETER params[2]{};
+    params[0].DescriptorTable={1,&srv};
+    params[1].ParameterType=D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    params[1].Constants={7,0,2};
+    desc.Desc_1_0={2,params,0,nullptr,D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED};
+    Microsoft::WRL::ComPtr<ID3D12RootSignature> withSampler;
+    if (FAILED(serialize(&desc,blob.ReleaseAndGetAddressOf(),nullptr)) ||
+        FAILED(createRoot(device,0,blob->GetBufferPointer(),blob->GetBufferSize(),IID_PPV_ARGS(&withSampler))))
+        return false;
     for (Case link : {Case::Multiple, Case::MissingExport, Case::DuplicateExport,
                       Case::UnknownParameter, Case::WrongRows, Case::DuplicateRow,
                       Case::DuplicateAttribute, Case::MaskedChannel, Case::MismatchedPair,
                       Case::ReplacedBarycentric, Case::PixelPosition, Case::InvalidFlatSource,
                       Case::SparseTargets, Case::OverlappingPatch, Case::Quad, Case::MissingQuadWait,
                       Case::Discard32, Case::Discard64, Case::InvalidEmptyPath, Case::IndexedCbv,
-                      Case::MissingCbvWait, Case::Multiple}) {
+                      Case::MissingCbvWait, Case::RootSampler, Case::MisalignedSampler, Case::Multiple}) {
         bytes=base;
         auto* selectedRoot=(link==Case::IndexedCbv || link==Case::MissingCbvWait) ? withCbv.Get() : root;
+        const bool sample=link==Case::RootSampler || link==Case::MisalignedSampler;
+        if (sample) selectedRoot=withSampler.Get();
         std::memcpy(bytes.data()+8,&selectedRoot,sizeof(selectedRoot));
         const bool sparse=link==Case::SparseTargets || link==Case::OverlappingPatch;
         if (sparse) {
@@ -332,8 +522,8 @@ inline bool CheckNativeVaryings(void* device, auto create, ID3D12RootSignature* 
             std::memcpy(bytes.data()+0x288,formats,sizeof(formats));
             std::memcpy(bytes.data()+0x2a4,&count,sizeof(count));
         }
-        const auto vs = NativeGraphicsShader(true,false,false,31,link);
-        const auto ps = NativeGraphicsShader(false,false,false,31,link);
+        const auto vs = NativeGraphicsShader(true,false,false,sample ? 0 : 31,link);
+        const auto ps = NativeGraphicsShader(false,false,false,sample ? 0 : 31,link);
         const D3D12_SHADER_BYTECODE vertex{vs.data(),vs.size()}, pixel{ps.data(),ps.size()};
         std::memcpy(bytes.data()+0x18,&vertex,sizeof(vertex));
         std::memcpy(bytes.data()+0x30,&pixel,sizeof(pixel));
@@ -342,9 +532,10 @@ inline bool CheckNativeVaryings(void* device, auto create, ID3D12RootSignature* 
         const auto hr = create(device,&stream,IID_PPV_ARGS(&pipeline));
         const bool valid = link==Case::Multiple || link==Case::PixelPosition ||
                            link==Case::SparseTargets || link==Case::Quad ||
-                           link==Case::Discard32 || link==Case::Discard64 || link==Case::IndexedCbv;
+                           link==Case::Discard32 || link==Case::Discard64 || link==Case::IndexedCbv ||
+                           link==Case::RootSampler;
         if (bytes != original || (valid ?
-            FAILED(hr) || !pipeline || !CheckNativeColor(pipeline.Get(),selectedRoot,0,link) :
+            FAILED(hr) || !pipeline || !CheckNativeColor(pipeline.Get(),selectedRoot,0,link,device) :
             hr != DXGI_ERROR_UNSUPPORTED || pipeline)) {
             std::fprintf(stderr,"FAIL: multi-row linkage case %u hr=0x%08lX\n",unsigned(link),hr);
             return false;

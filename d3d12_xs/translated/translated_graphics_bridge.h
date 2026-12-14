@@ -85,6 +85,8 @@ struct ResolvedGraphicsTable {
     UINT heapIndex = 0;
     bool isSampler = false;
     UINT resolvedSpan = 0;
+    // The original graphics root consumes a GPU handle, not a heap index.
+    D3D12_GPU_DESCRIPTOR_HANDLE gpu{};
 };
 
 inline constexpr uint32_t kMaxHalfViewSlotsPerTable = 64u;
@@ -152,6 +154,7 @@ struct TranslatedDrawContext {
     // The heap publisher certifies descriptor types, null/raw slots and the
     // full range this PSO may index, including indices computed on the GPU.
     bool heapContentsReady = false;
+    bool nativeSamplersReady = false;
 
     D3D12_PRIMITIVE_TOPOLOGY topology = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
     UINT firstVertexBufferSlot = 0;
@@ -293,9 +296,6 @@ struct TranslatedGraphicsStateCache {
     ID3D12DescriptorHeap* resolvedSamplerHeap = nullptr;
     ID3D12DescriptorHeap* resolvedFallbackSamplerHeap = nullptr;
 
-    const void* cachedPreTablePlanKey = nullptr;
-    const void* cachedPreTablePlanPtr = nullptr;
-
     bool overlayValid = false;
     const void* overlayBindingPtr = nullptr;
     const void* overlayBasePtr = nullptr;
@@ -394,8 +394,6 @@ struct TranslatedGraphicsStateCache {
         cachedStrideBytes = 0ull;
         desktopListTypeValid = false;
         cachedDesktopListType = D3D12_COMMAND_LIST_TYPE_BUNDLE;
-        cachedPreTablePlanKey = nullptr;
-        cachedPreTablePlanPtr = nullptr;
         fastDirtyFlagsSet = 0u;
         InvalidateHeapsAndRoot();
         InvalidatePso();

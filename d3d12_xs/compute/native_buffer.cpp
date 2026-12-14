@@ -71,13 +71,17 @@ bool Emitter::ScalarLoad(UINT op)
         if (state.s[base]==SamplerHeap) {
             // Sampler heap slots are 16 bytes. The four SGPR tags identify
             // a live descriptor, never the bit pattern of a static sampler.
-            if (kind!=2 || (dst&3) || dst+4>106 || !fixed || offset%16 ||
+            const bool indexed=pixelShader && scalar<106 && !offset &&
+                state.s[scalar]>=RootSamplerOffset && state.s[scalar]<RootSampler;
+            if (kind!=2 || (dst&3) || dst+4>106 || (!fixed && !indexed) || offset%16 ||
                 offset/16>=D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE ||
                 state.s[base+1]!=Zero || state.pendingScalar[base] || state.pendingScalar[base+1])
                 return false;
             RequireIdentity(base,2);
+            const int first=indexed ? RootSampler+4*(state.s[scalar]-RootSamplerOffset) :
+                                      HeapSampler+int(offset/4);
             for (UINT i=0;i<4;++i) {
-                state.s[dst+i]=HeapSampler+int(offset/4+i);
+                state.s[dst+i]=first+int(i);
                 state.descriptorDefined[dst+i]=pc;
                 state.pendingScalar.set(dst+i);
             }

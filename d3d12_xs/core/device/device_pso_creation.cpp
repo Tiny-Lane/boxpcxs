@@ -754,6 +754,9 @@ static_assert(static_cast<UINT>(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER2)
 struct GraphicsStages {
     native_shader::HostCode vertex, pixel;
     native_shader::GraphicsSignature vertexIO, pixelIO;
+    std::shared_ptr<const translated_shader_cache::TranslatedGraphicsPlan> plan;
+    UINT samples=1, sampleMask=UINT_MAX;
+    bool mesh=false;
     UINT vsRows = UINT_MAX, psRows = UINT_MAX;
     bool desktop = false;
 
@@ -786,8 +789,107 @@ struct GraphicsStages {
         if (host || !native_shader::TranslateGraphics(bc, stage, host, producer ? vsRows : psRows,
                                                       producer ? &vertexIO : &pixelIO))
             return DXGI_ERROR_UNSUPPORTED;
+        if (producer) mesh=ms;
         bc = {host->data(), host->size()};
         return S_OK;
+    }
+
+    // The C++ frontend uses the application's root signature. Publish
+    // physical tables and original registers together so direct and
+    // indirect recording can resolve them through the same lease path.
+    bool Plan(ScarlettDevice* device, ID3D12RootSignature* root, D3D12_INPUT_LAYOUT_DESC inputs,
+              UINT count, const DXGI_FORMAT* targets, DXGI_FORMAT depth) noexcept
+    try {
+        namespace cache=translated_shader_cache;
+        if (!Linked(root,inputs.NumElements,count,targets,depth)) return false;
+        if (!Translated()) return true;
+        if (!samples || inputs.NumElements>D3D12_IA_VERTEX_INPUT_STRUCTURE_ELEMENT_COUNT ||
+            (inputs.NumElements && !inputs.pInputElementDescs)) return false;
+        auto p=std::make_shared<cache::TranslatedGraphicsPlan>();
+        auto layout=std::make_shared<cache::NativeGraphicsLayout>();
+        const auto entry=device->rootSignatureCatalog ? device->rootSignatureCatalog->Find(root) : nullptr;
+        p->hasMs=mesh;
+        p->hasPs=bool(pixel);
+        p->numRenderTargets=count;
+        p->sampleCount=samples;
+        p->sampleMask=sampleMask;
+        p->dsvFormat=depth;
+        std::copy_n(targets,count,p->rtvFormats.begin());
+        p->primarySha256=ComputeSha256Array(vertex->data(),vertex->size());
+        if (pixel) p->psSha256=ComputeSha256Array(pixel->data(),pixel->size());
+        for (UINT i=0;i<inputs.NumElements;++i) {
+            const auto& v=inputs.pInputElementDescs[i];
+            if (v.InputSlot>=D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT) return false;
+            p->inputElements.push_back({v.InputSlot,v.AlignedByteOffset,v.Format,v.InputSlotClass});
+        }
+        const auto include=[&](const auto& io, cache::TranslatedStagePlan& stage, cache::Stage kind) {
+            stage.stage=kind;
+            const auto& src=io.layout;
+            const auto visible=[&](UINT slot) {
+                // The same register and space may occur in disjoint stage tables.
+                const auto vis=entry->params[slot].visibility;
+                return vis==D3D12_SHADER_VISIBILITY_ALL ||
+                       (kind==cache::Stage::Vertex && vis==D3D12_SHADER_VISIBILITY_VERTEX) ||
+                       (kind==cache::Stage::Pixel && vis==D3D12_SHADER_VISIBILITY_PIXEL) ||
+                       (kind==cache::Stage::Mesh && vis==D3D12_SHADER_VISIBILITY_MESH);
+            };
+            if (src.views.size()!=io.registers.size()) return false;
+            for (size_t i=0;i<src.views.size();++i) {
+                const auto& v=src.views[i];
+                if (!entry || !entry->AcceptsDescriptorTable(v.table) || !visible(v.table)) return false;
+                const auto [reg,space]=io.registers[i];
+                const bool cbv=v.kind==cache::NativeView::Kind::Constants;
+                const auto type=cbv ? D3D12_DESCRIPTOR_RANGE_TYPE_CBV : D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+                UINT64 end=0;
+                bool found=false;
+                for (const auto& range:entry->params[v.table].ranges) {
+                    const auto offset=range.offsetInDescriptorsFromTableStart;
+                    const UINT64 start=offset==D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND ? end : offset;
+                    end=start+range.numDescriptors;
+                    if (v.ordinal<start || v.ordinal>=end) continue;
+                    if (found || range.rangeType!=type || range.registerSpace!=space ||
+                        range.baseShaderRegister+UINT64{v.ordinal}-start!=reg) return false;
+                    found=true;
+                }
+                if (!found) return false;
+                layout->views.push_back(v);
+                auto& spans=stage.tableSpans;
+                auto it=std::find_if(spans.begin(),spans.end(),[&](auto& span){return span.slot==v.table;});
+                if (it==spans.end()) {
+                    spans.push_back({v.table,false,0,kShaderTableAccessClassified});
+                    it=spans.end()-1;
+                }
+                it->hasCbv|=cbv;
+                it->descriptors=(std::max)(it->descriptors,UINT(v.ordinal)+1);
+                it->accessFlags|=cbv ? kShaderTableAccessCbv :
+                    v.kind==cache::NativeView::Kind::Structured ? kShaderTableAccessBufferSrv :
+                    kShaderTableAccessTextureSrv;
+                auto& tables=p->rootDescriptors;
+                if (std::none_of(tables.begin(),tables.end(),[&](auto& t){return t.titleSlot==v.table;}))
+                    tables.push_back({v.table,v.table,D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,true});
+            }
+            for (const auto& block:src.constants) {
+                if (!entry || !entry->Accepts32BitConstants(block.slot,block.count,0) ||
+                    !visible(block.slot)) return false;
+                const auto& param=entry->params[block.slot];
+                if (param.num32BitValues!=block.count || param.constantRegister!=block.reg ||
+                    param.constantSpace!=block.space) return false;
+                if (std::none_of(layout->constants.begin(),layout->constants.end(),
+                    [&](auto& b){return b.slot==block.slot;})) layout->constants.push_back(block);
+            }
+            layout->samplers.insert(layout->samplers.end(),src.samplers.begin(),src.samplers.end());
+            if (!src.samplers.empty()) stage.featureMask|=cache::kFeatDirectHeap|
+                cache::kFeatDirectSamplerHeap|cache::kFeatPreciseDirectHeapClass;
+            p->featureMask|=stage.featureMask;
+            return true;
+        };
+        if (!include(vertexIO,mesh ? p->ms : p->vs,mesh ? cache::Stage::Mesh : cache::Stage::Vertex) ||
+            (pixel && !include(pixelIO,p->ps,cache::Stage::Pixel))) return false;
+        p->nativeLayout=std::move(layout);
+        plan=std::move(p);
+        return true;
+    } catch (...) {
+        return false;
     }
 
     bool Linked(ID3D12RootSignature* root, UINT inputs, UINT count,
@@ -1049,6 +1151,12 @@ bool TranslateScarlettPipelineStateStream(
             } else if (rawTag == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT) {
                 std::memcpy(&inputs, payloadPtr, sizeof(inputs));
                 if (!appendDesktop(desktopTag, &inputs, sizeof(inputs), payloadAlign)) return false;
+            } else if (rawTag == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC ||
+                       rawTag == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK) {
+                auto& field=rawTag==D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC ?
+                    out.stages.samples : out.stages.sampleMask;
+                std::memcpy(&field,payloadPtr,sizeof(field));
+                if (!appendDesktop(desktopTag,payloadPtr,payloadSize,payloadAlign)) return false;
             } else if (rawTag == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO) {
                 if (hasCache) return false;
                 hasCache = true;
@@ -1205,8 +1313,8 @@ bool TranslateScarlettPipelineStateStream(
     if (hasCache && !out.stages.Translated() &&
         !appendDesktop(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO,
                        &cache, sizeof(cache), alignof(D3D12_CACHED_PIPELINE_STATE))) return false;
-    return !out.desktopBytes.empty() && out.stages.Linked(
-        out.rootSignature, inputs.NumElements, rts.NumRenderTargets, rts.RTFormats, dsvFormat);
+    return !out.desktopBytes.empty() && out.stages.Plan(
+        self,out.rootSignature,inputs,rts.NumRenderTargets,rts.RTFormats,dsvFormat);
 }
 
 // Preserve desktop descriptor callers' native COM identity. Guest graphics
@@ -1214,7 +1322,8 @@ bool TranslateScarlettPipelineStateStream(
 template<class Create>
 HRESULT CreateHostPipeline(ScarlettDevice* self, const char* method, void* callerAddr,
                            REFIID iid, void** out, bool titleGraphics,
-                           ID3D12RootSignature* root, uint8_t renderFlags, Create&& create)
+                           ID3D12RootSignature* root, uint8_t renderFlags, const GraphicsStages& stages,
+                           Create&& create)
 {
     // A null output on the standard entry requests driver validation only.
     const bool wrap = titleGraphics && out && self->pipelineRegistry;
@@ -1233,7 +1342,7 @@ HRESULT CreateHostPipeline(ScarlettDevice* self, const char* method, void* calle
     }
     if (!wrap) return hr;
     return pipeline_binding::GraphicsPipelineView::Create(
-        *self->pipelineRegistry, native.Get(), root, root, iid, out, renderFlags);
+        *self->pipelineRegistry, native.Get(), root, root, iid, out, renderFlags,stages.plan);
 }
 
 HRESULT CreateNativeScarlettPipelineStream(
@@ -1255,7 +1364,7 @@ HRESULT CreateNativeScarlettPipelineStream(
     const D3D12_PIPELINE_STATE_STREAM_DESC desktopStream{
         translated.desktopBytes.size(), translated.desktopBytes.data()};
     return CreateHostPipeline(self, "CreateGraphicsStreamX(translated_stream)", callerAddr,
-        iid, out, !translated.hasComputeShader, translated.rootSignature, translated.renderFlags,
+        iid, out, !translated.hasComputeShader, translated.rootSignature, translated.renderFlags,translated.stages,
         [&](REFIID id, void** result) {
             return dev2->CreatePipelineState(&desktopStream, id, result);
         });
@@ -1572,7 +1681,9 @@ HRESULT STDMETHODCALLTYPE CreateGraphicsPipelineStateWithOomRecovery(
         if (SUCCEEDED(hr)) hr = stages.Prepare(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS, sanitizedDesc.GS);
         if (FAILED(hr)) return hr;
         TranslateScarlettGraphicsPsoFormats(self, sanitizedDesc);
-        if (!stages.Linked(sanitizedDesc.pRootSignature, sanitizedDesc.InputLayout.NumElements,
+        stages.samples=sanitizedDesc.SampleDesc.Count;
+        stages.sampleMask=sanitizedDesc.SampleMask;
+        if (!stages.Plan(self,sanitizedDesc.pRootSignature, sanitizedDesc.InputLayout,
                            sanitizedDesc.NumRenderTargets, sanitizedDesc.RTVFormats, sanitizedDesc.DSVFormat)) {
             return DXGI_ERROR_UNSUPPORTED;
         }
@@ -1585,7 +1696,7 @@ HRESULT STDMETHODCALLTYPE CreateGraphicsPipelineStateWithOomRecovery(
         }
     }
     return CreateHostPipeline(self, "CreateGraphicsPipelineState", _ReturnAddress(),
-        riid, ppPipelineState, stages.Translated(), sanitizedDesc.pRootSignature, renderFlags,
+        riid, ppPipelineState, stages.Translated(), sanitizedDesc.pRootSignature, renderFlags,stages,
         [&](REFIID id, void** result) {
             return self->desktop->CreateGraphicsPipelineState(pDesc ? &sanitizedDesc : nullptr, id, result);
         });

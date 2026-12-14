@@ -17,6 +17,11 @@ namespace pc_compat::d3d12_internal {
 
 namespace binding_detail {
 
+bool MatchesNativeViews(
+    std::span<const translated_shader_cache::NativeView> views, UINT slot, UINT count,
+    const ScarlettDescriptorBridge& bridge, const ScarlettDescriptorBridge::DynamicTableLease* lease,
+    UINT64 handle, ID3D12DescriptorHeap* visible, std::span<uint32_t> viewMask) noexcept;
+
 inline binding_common::BindingCacheVersion CaptureBindingCacheVersion(
     const ScarlettCommandList& list) noexcept
 {
