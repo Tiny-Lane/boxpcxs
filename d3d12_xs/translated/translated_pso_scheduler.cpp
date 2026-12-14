@@ -892,6 +892,9 @@ struct AsyncPsoCompiler::Impl {
     Queue coldBackgroundQueue;
     Queue coldBackgroundSlowQueue;
 
+    // Under mutex, a shared worker that bypasses queued preparation
+    // for an urgent compile gives the next turn back to the load queue.
+    bool sharedLoadTurn = false;
     size_t activeColdWorkers = 0u;
     size_t activeColdHeavyWorkers = 0u;
     size_t activeColdBackgroundWorkers = 0u;
@@ -1342,9 +1345,9 @@ struct AsyncPsoCompiler::Impl {
             return j;
         };
 
-        // 1. Dedicated Cache-Load / Prepare workers: NEVER blocked by memory
-        //    pressure or slow-compile throttling!
-        if (role == WorkerRole::CacheLoad) {
+        // Cache and preparation callbacks must be able to run even if
+        // memory pressure or slow-compile limits block cold work.
+        auto popLoad = [&]() noexcept {
             std::shared_ptr<Job> j = popFront(cacheHighWaitQueue);
             if (!j) j = popFront(cacheHighQueue);
             if (!j) j = popFront(cacheNormalWaitQueue);
@@ -1354,9 +1357,10 @@ struct AsyncPsoCompiler::Impl {
                 outIsPhase1 = true;
             }
             return j;
-        }
+        };
+        if (role == WorkerRole::CacheLoad) return popLoad();
 
-        // 2. Dedicated Screen-Pass / Critical-Demand workers: HighWait/High in
+        // Dedicated Screen-Pass / Critical-Demand workers: HighWait/High in
         //    both Phase 1 (cache) and Phase 2 (cold), never blocked by slow caps.
         if (role == WorkerRole::ScreenCritical) {
             if (auto j = popFront(cacheHighWaitQueue)) { outIsPhase1 = true; return j; }
@@ -1382,19 +1386,21 @@ struct AsyncPsoCompiler::Impl {
             return nullptr;
         }
 
-        // 3. General Cold-Compile workers.
-        //    In single-worker mode (cacheLoadWorkers == 0), also service Phase 1 first.
+        // Shared pools must service real preparation and load callbacks
+        // even while cold work is throttled. Let an awaited cold job pass
+        // unrelated loads, but never drain a stream of requests before the
+        // next load. A queued load may itself produce the next demanded PSO.
+        const size_t coldCap = EffectiveColdConcurrencyCapLocked();
         if (alloc.cacheLoadWorkers == 0u) {
-            if (auto j = popFront(cacheHighWaitQueue))     { outIsPhase1 = true; return j; }
-            if (auto j = popFront(cacheHighQueue))         { outIsPhase1 = true; return j; }
-            if (auto j = popFront(cacheNormalWaitQueue))   { outIsPhase1 = true; return j; }
-            if (auto j = popFront(cacheNormalQueue))       { outIsPhase1 = true; return j; }
-            if (!stopping) {
-                if (auto j = popFront(cacheBackgroundQueue)) { outIsPhase1 = true; return j; }
+            const bool canDemand = !coldHighWaitQueue.empty() && activeColdWorkers < coldCap;
+            if (!sharedLoadTurn && canDemand) {
+                sharedLoadTurn = TotalCacheQueueDepthLocked() != 0u;
+            } else {
+                sharedLoadTurn = false;
+                if (auto j = popLoad()) return j;
             }
         }
 
-        const size_t coldCap = EffectiveColdConcurrencyCapLocked();
         const bool anyColdWork = HasHighColdWorkLocked() || HasNormalColdWorkLocked() ||
                                  (!stopping && HasBgColdWorkLocked());
         if (!anyColdWork) {
@@ -1982,6 +1988,7 @@ struct AsyncPsoCompiler::Impl {
     HRESULT EnqueueOrCoalesceAsyncJob(
         std::wstring key,
         Phase1RunnerFn phase1,
+        ColdCompileFn directCompile,
         PhasedCompletionFn completion,
         const PsoBuildExecutionOptions& options)
     {
@@ -2046,7 +2053,8 @@ struct AsyncPsoCompiler::Impl {
                 job->key = std::move(key);
                 job->submitKey = job->key;
                 job->phase1 = std::move(phase1);
-                job->inPhase1 = true;
+                job->compile = std::move(directCompile);
+                job->inPhase1 = static_cast<bool>(job->phase1);
                 job->inspectOnly = options.inspectOnly;
                 job->priority = options.priority;
                 job->isScreenPass = isHigh;
@@ -2067,6 +2075,7 @@ struct AsyncPsoCompiler::Impl {
                     const QueueId qId = TargetQueueIdForJobLocked(*job);
                     EnqueueJobLocked(job, qId, /*toFront=*/isUrgent);
                     EnsureWorkersForQueuedTargetLocked(qId);
+                    if (!job->inPhase1) EnsureSaverStartedLocked();
                 } catch (...) {
                     if (job->queueId != QueueId::None) {
                         QueueForId(job->queueId).erase(job->position);
@@ -2262,6 +2271,17 @@ struct AsyncPsoCompiler::Impl {
             return S_OK;
         }
 
+        // Native source-keyed builds cannot look up the final DXIL key
+        // before compilation. With no preparation, lookup or rekey callback
+        // there is no Phase 1 work. Admit these through the normal cold
+        // queues so deduplication, throttling and publication still apply.
+        if (!options.inspectOnly && !phases.prepare && !phases.tryLoad && !phases.resolveColdKey) {
+            ColdCompileFn direct = [lib = library.get(), compile = std::move(phases.compileAndStore)](
+                Pipeline& out) { return compile(lib, out); };
+            return EnqueueOrCoalesceAsyncJob(
+                std::move(key), {}, std::move(direct), std::move(phases.publish), options);
+        }
+
         // Async 4-phase path: CacheLoad lane runs Phase 1 (Prepare) + Phase 2 (TryLoad);
         // genuine misses transition to ColdCompile lane for Phase 2 recheck + Phase 3 (CompileAndStore).
         auto sharedPhases = std::make_shared<PsoBuildPhaseCallbacks>(std::move(phases));
@@ -2320,7 +2340,7 @@ struct AsyncPsoCompiler::Impl {
         };
 
         return EnqueueOrCoalesceAsyncJob(
-            std::move(key), std::move(phase1Runner), std::move(publishFn), options);
+            std::move(key), std::move(phase1Runner), {}, std::move(publishFn), options);
     }
 
     std::shared_ptr<Job> FindJobForPromotionLocked(const std::wstring& key, bool includeCoalesced) noexcept

@@ -2459,6 +2459,78 @@ bool CheckGraphicsFourPhasePipeline(ID3D12Device* device)
     return true;
 }
 
+bool CheckSharedDemandOrder()
+{
+    using namespace pc_compat::translated_shader_cache;
+    pc_compat::scarlett_pipeline::GraphicsPipelineRegistry registry;
+    ComPtr<ID3D12PipelineState> pipeline;
+    if (FAILED(pc_compat::scarlett_pipeline::GraphicsPipelineView::CreatePending(
+            registry, nullptr, nullptr, IID_PPV_ARGS(pipeline.GetAddressOf())))) return false;
+
+    // Pin the sole shared worker in a real lookup while both queues fill.
+    // Only that worker writes the order, read after Shutdown has joined it.
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool entered = false, release = false, timedOut = false;
+    std::array<unsigned, 4> order{};
+    size_t count = 0;
+    AsyncPsoCompiler compiler(nullptr, 1u, true);
+    PsoBuildPhaseCallbacks gate{};
+    gate.tryLoad = [&](TranslatedPipelineLibrary*, ComPtr<ID3D12PipelineState>& out, bool&) {
+        std::unique_lock lock(mutex);
+        entered = true;
+        cv.notify_all();
+        if (!cv.wait_for(lock, std::chrono::seconds(10), [&] { return release; })) {
+            timedOut = true;
+            return E_FAIL;
+        }
+        out = pipeline;
+        return S_OK;
+    };
+    if (compiler.SubmitPhased(L"C_shared_gate", std::move(gate)) != S_FALSE) return false;
+    struct ReleaseWorker {
+        std::mutex& mutex;
+        std::condition_variable& cv;
+        bool& release;
+        void Open() const {
+            const std::lock_guard lock(mutex);
+            release = true;
+            cv.notify_all();
+        }
+        ~ReleaseWorker() { Open(); }
+    } worker{mutex, cv, release};
+    {
+        std::unique_lock lock(mutex);
+        if (!cv.wait_for(lock, std::chrono::seconds(5), [&] { return entered; })) return false;
+    }
+    const auto submit = [&](const wchar_t* key, unsigned id, bool load) {
+        PsoBuildPhaseCallbacks phases{};
+        auto execute = [&, id](TranslatedPipelineLibrary*, ComPtr<ID3D12PipelineState>& out) {
+            if (count < order.size()) order[count] = id;
+            ++count;
+            out = pipeline;
+            return S_OK;
+        };
+        if (load) {
+            phases.tryLoad = [execute](TranslatedPipelineLibrary* lib,
+                                       ComPtr<ID3D12PipelineState>& out, bool&) { return execute(lib, out); };
+        } else {
+            phases.compileAndStore = execute;
+        }
+        return compiler.SubmitPhased(key, std::move(phases)) == S_FALSE;
+    };
+    if (!submit(L"C_load_first", 1u, true) || !submit(L"C_load_second", 3u, true) ||
+        !submit(L"C_cold_first", 2u, false) || !submit(L"C_cold_second", 0u, false) ||
+        !compiler.PriorityPromoteAtLeast(L"C_cold_first", PsoCompilePriority::High) ||
+        !compiler.PriorityPromoteAtLeast(L"C_cold_second", PsoCompilePriority::High)) return false;
+    const auto pool = compiler.WorkerPoolTelemetry();
+    if (pool.cacheQueueDepth != 2u || pool.coldQueueDepth != 2u ||
+        pool.cacheLoadWorkers || pool.screenWorkers || pool.coldCompileWorkers != 1u) return false;
+    worker.Open();
+    return SUCCEEDED(compiler.Shutdown()) && !timedOut && count == order.size() &&
+        order == std::array<unsigned, 4>{0u, 1u, 2u, 3u};
+}
+
 bool CheckCoalescedFollowerPromotesOwner()
 {
     using namespace pc_compat::translated_shader_cache;
@@ -5549,6 +5621,11 @@ int main(int argc, char** argv)
              if (!ensureCs()) return tr::CaseResult::Blocked("could not compile minimal cs_5_0 shader");
              return wrap(CheckPublishRetryAndPersistenceEdgeCases(device.Get(), csBytecode),
                          "publish retry and persistence edge cases failed");
+         }},
+        {"shared_demand_order", "cpu", nullptr, tr::kDepCpu, true, true, false,
+         "Shared workers prioritize promoted cold demand while allowing queued loads to progress",
+         [&](const tr::CaseContext&) {
+             return wrap(CheckSharedDemandOrder(), "shared worker queue depth or demand order incorrect");
          }},
         {"coalesced_follower_promotes_owner", "cpu", nullptr, tr::kDepCpu, true, true, false,
          "A demand by a late follower key promotes its canonical PSO owner",
