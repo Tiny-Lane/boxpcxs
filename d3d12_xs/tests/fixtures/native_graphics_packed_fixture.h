@@ -4,7 +4,8 @@
 
 namespace pc_compat::test_fixtures {
 
-enum class PackedCase { Gradient, Clipped, WidthMismatch, ReadPadding, BadClipMask, SwappedClipRow, BadMode, OtherHalfOp };
+enum class PackedCase { Gradient, Clipped, WidthMismatch, ReadPadding, BadClipMask, SwappedClipRow,
+                        BadMode, OtherHalfOp, LiveMode, ConditionalMode };
 
 // One PARAM carries a half3 and a half1. The third component ends a
 // dword early, so the following element starts in dword two. The same
@@ -26,7 +27,7 @@ inline std::vector<uint8_t> PackedVaryingShader(bool vertex,PackedCase mode)
         0xbf810000
     };
     const UINT x=mode==PackedCase::ReadPadding ? 0x145u : 0x105u, y=0x85;
-    const UINT ps[]{
+    std::vector<UINT> ps{
         0xbefc0308,
         0xd7420004,x|(256u<<9),0xd7420005,y|(256u<<9),
         // P2 reads P1 through src2. Reuse the accumulator for X, then
@@ -46,7 +47,23 @@ inline std::vector<uint8_t> PackedVaryingShader(bool vertex,PackedCase mode)
         0x7d840cff,0x3c013c00,0xd5010006,242u|(128u<<9)|(106u<<18),
         0x7e0e02f2,0xffffffff,0xffffffff,0xbf810000
     };
-    const UINT bytes=static_cast<UINT>(vertex ? sizeof(vs) : sizeof(ps));
+    const bool live=mode==PackedCase::LiveMode;
+    if (!vertex && (live || mode==PackedCase::ConditionalMode)) {
+        const auto at=std::find(ps.begin(),ps.end(),0xba800881u);
+        if (at==ps.end()) return {};
+        if (live) {
+            // Kill red > .25 before the RTZ/RNE pair. The null exit
+            // consumes no half values and cannot rejoin this path.
+            const auto delta=static_cast<UINT>(ps.end()-at)+1;
+            ps.insert(at,{0xbe8a047e,0xbe8c047e,0x7c2208ff,0x3e800000,
+                          0x8a8a7e0a,0xbf840000u|delta,0x87fe0a0c});
+            ps.insert(ps.end(),{0xbefe040a,0xf8001890,0u,0xbf810000});
+        } else {
+            // A real join has two reaching rounding modes.
+            ps.insert(at,{0xbf068080,0xbf840002});
+        }
+    }
+    const UINT bytes=static_cast<UINT>(vertex ? sizeof(vs) : ps.size()*sizeof(UINT));
     std::vector<UINT> raw((16+code+bytes)/4);
     raw[0]=0x4d535346; raw[1]=0x101; raw[2]=code+bytes;
     auto* p=raw.data()+4;
@@ -69,10 +86,11 @@ inline std::vector<uint8_t> PackedVaryingShader(bool vertex,PackedCase mode)
         io[0x124/4]=1; io[0x134/4]=2; io[0x13c/4]=15; io[0x148/4]=2;
         auto* patch=io+0x14c/4;
         for (UINT i=1;i<8;++i) patch[101*i]=UINT_MAX;
-        patch[0]=bytes/4-3;
+        patch[0]=bytes/4-(live ? 7 : 3);
+        if (live) io[0x138/4]=0x50;
         patch[91]=0xf800180f; patch[92]=0x07060504;
     }
-    std::memcpy(p+code/4,vertex ? vs : ps,bytes);
+    std::memcpy(p+code/4,vertex ? vs : ps.data(),bytes);
     constexpr char names[]="SV_Position\0TEXCOORD\0SV_ClipDistance";
     constexpr UINT first=8+5*32, length=first+((sizeof(names)+3)&~3u);
     const UINT width=!vertex && mode==PackedCase::WidthMismatch ? 3u : 1u;
@@ -105,7 +123,8 @@ inline bool CheckPackedVaryings(void* device,auto create,ID3D12RootSignature* ro
     }
     using Case=PackedCase;
     for (auto mode:{Case::Gradient,Case::Clipped,Case::WidthMismatch,Case::ReadPadding,
-                   Case::BadClipMask,Case::SwappedClipRow,Case::BadMode,Case::OtherHalfOp}) {
+                   Case::BadClipMask,Case::SwappedClipRow,Case::BadMode,Case::OtherHalfOp,
+                   Case::LiveMode,Case::ConditionalMode}) {
         const auto vs=PackedVaryingShader(true,mode), ps=PackedVaryingShader(false,mode);
         if (vs.empty() || ps.empty()) return false;
         const D3D12_SHADER_BYTECODE vertex{vs.data(),vs.size()}, pixel{ps.data(),ps.size()};
@@ -114,9 +133,10 @@ inline bool CheckPackedVaryings(void* device,auto create,ID3D12RootSignature* ro
         const D3D12_PIPELINE_STATE_STREAM_DESC stream{bytes.size(),bytes.data()};
         Microsoft::WRL::ComPtr<ID3D12PipelineState> pipeline;
         const HRESULT hr=create(device,&stream,IID_PPV_ARGS(&pipeline));
-        const bool valid=mode==Case::Gradient || mode==Case::Clipped;
+        const bool valid=mode==Case::Gradient || mode==Case::Clipped || mode==Case::LiveMode;
         if (valid ? (FAILED(hr) || !pipeline ||
-                     !CheckNativeColor(pipeline.Get(),root,mode==Case::Clipped ? 0xffff0000u : 0u)) :
+                     !CheckNativeColor(pipeline.Get(),root,mode==Case::Clipped ? 0xffff0000u : 0u,
+                         mode==Case::LiveMode ? NativeLinkCase::Discard64 : NativeLinkCase::Single)) :
                     (hr!=DXGI_ERROR_UNSUPPORTED || pipeline)) {
             std::fprintf(stderr,"FAIL: packed signature case %u hr=0x%08lX\n",UINT(mode),hr);
             return false;

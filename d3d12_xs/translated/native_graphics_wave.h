@@ -16,6 +16,7 @@ struct PixelFlow {
     std::vector<Arm> arms;
     std::map<size_t,size_t> latches;
     Predicates uniform;
+    size_t execVote=0;
     struct Loop {
         size_t start, end, body;
         State entry;
@@ -100,6 +101,7 @@ struct PixelFlow {
         const bool same=(a>=126 || uniform[a]) && (b>=126 || uniform[b]);
         if (!e.Instruction(op) || !e.IsPredicate(dst)) return false;
         uniform.set(dst,same);
+        if (dst==106 && same && (kind|1u)==15 && (a==126 || b==126)) execVote=e.pc;
         return true;
     }
 
@@ -117,7 +119,10 @@ struct PixelFlow {
     {
         const UINT kind=op>>16;
         const bool nonzero=kind&1, scalar=kind==0xbf84 || kind==0xbf85;
-        if (e.masked && (!live || (!scalar && kind!=0xbf82))) return false;
+        // After a kill, a uniform comparison is a whole-wave vote
+        // only on nonempty EXEC, explicitly intersected with that EXEC.
+        if (e.masked && (!live || (!scalar && kind!=0xbf82 &&
+            (execVote!=e.pc-1 || (op&0x8000))))) return false;
         if (kind==0xbf82) {
             // A jump immediately before the false edge starts the else arm.
             // Lower it with the state at the original split, then merge it
@@ -193,7 +198,8 @@ struct PixelExecution {
     // is side-effect free and the other arm exports under that same mask.
     UINT survivors=UINT_MAX;
     UINT expanded=UINT_MAX;
-    bool quadInputs=false;
+    UINT localSave=UINT_MAX;
+    bool quadInputs=false, coveredWrites=false, mixedLgkm=false;
     size_t emptyPath=0;
     bool nullPath=false, nullExport=false, discarded=false, testSurvivors=false;
 
@@ -224,6 +230,10 @@ struct PixelExecution {
     bool Begin(Emitter& e)
     {
         if ((join && e.pc>join) || (emptyPath && !nullPath && e.pc>=emptyPath)) return false;
+        // Swizzle ages are local to an arm. An outstanding read cannot
+        // escape through a join whose bypass never issued it.
+        if (!flow.arms.empty() && e.pc==flow.arms.back().end &&
+            (outstanding.any() || localSave!=UINT_MAX)) return false;
         if (survivors!=UINT_MAX && (Mask(e,survivors)!=Scope::Surviving || !e.masked)) return false;
         if (join && e.pc==join) {
             // EXECZ may have bypassed every scalar descriptor write.
@@ -238,7 +248,8 @@ struct PixelExecution {
 
     bool Select(Emitter& e, UINT op, bool save=false)
     {
-        if (scope==Scope::Selected || outstanding.any() || discarded || flow.Open() ||
+        if (scope==Scope::Selected || outstanding.any() || discarded ||
+            (flow.Open() && (!save || scope!=Scope::LiveQuad || !flow.loops.empty())) ||
             (survivors!=UINT_MAX && !Live())) return false;
         flow.uniform.reset();
         // VGPRs written on the selected edge become available to that
@@ -254,6 +265,7 @@ struct PixelExecution {
             (e.waveSize==64 && e.state.pendingScalar[dst+1]) ||
             !e.IsPredicate(op&255) || !e.Instruction(op) || !e.masked) return false;
         saved[dst]=beforeSelect;
+        if (flow.Open()) localSave=dst;
         return e.valid;
     }
 
@@ -311,9 +323,23 @@ struct PixelExecution {
     {
         const UINT src=op&255, other=(op>>8)&255;
         const auto a=Mask(e,src), b=Mask(e,other);
-        if (join || a==Scope::Unknown || b==Scope::Unknown || a==Scope::Selected ||
-            b==Scope::Selected || !e.Instruction(op)) return false;
+        if (join || a==Scope::Unknown || b==Scope::Unknown ||
+            ((a==Scope::Selected || b==Scope::Selected) && expanded==UINT_MAX) ||
+            !e.Instruction(op)) return false;
         if (expanded!=UINT_MAX) {
+            // The selected lanes can be narrowed by WQM once more
+            // before a second WQM restores the saved parent mask.
+            if ((src==126 && other==expanded) || (other==126 && src==expanded)) {
+                saved[expanded]=Scope::Unknown;
+                expanded=UINT_MAX;
+                return true;
+            }
+            if (localSave!=UINT_MAX) {
+                if (src!=localSave && other!=localSave) return false;
+                saved[localSave]=Scope::Unknown;
+                saved[expanded]=Scope::Unknown;
+                localSave=UINT_MAX;
+            }
             // Only the fresh WQM result, intersected with the saved
             // whole-quad scope, may resume helper execution.
             if (!((src==expanded && b==beforeSelect) || (other==expanded && a==beforeSelect)) ||
@@ -352,10 +378,10 @@ struct PixelExecution {
         // Every quad reaching this unguarded site contains at least one
         // covered lane. Pixel-shader QuadRead* includes its helper lanes.
         if (join || scope==Scope::Selected || survivors!=UINT_MAX) return false;
-        // A value computed only by covered lanes is not a definition
-        // for a helper. Re-entry after a kill currently requires WQM
-        // before any VGPR definition, including system inputs.
-        if (scope==Scope::Covered) quadInputs=e.state.v.none();
+        // Rasterizer-provided SV_Position and SV_IsFrontFace are also
+        // defined for helpers. A guest VGPR write before WQM, including
+        // an overwrite of one of these inputs, is covered lanes only.
+        if (scope==Scope::Covered) quadInputs=!coveredWrites;
         scope=Scope::Quad;
         // S_WQM also replaces SCC with a nonzero test. An entering
         // covered quad is nonempty, regardless of any prior comparison.
@@ -368,7 +394,7 @@ struct PixelExecution {
     bool ExpandSurvivors(Emitter& e, UINT op)
     {
         const UINT dst=(op>>16)&127;
-        if (!quadInputs || expanded!=UINT_MAX || testSurvivors || !emptyPath || nullPath ||
+        if (!quadInputs || expanded!=UINT_MAX || dst==localSave || testSurvivors || !emptyPath || nullPath ||
             scope!=Scope::Selected || (beforeSelect!=Scope::Quad && beforeSelect!=Scope::LiveQuad) ||
             (op&255)!=survivors || dst==survivors || dst>=106 || e.state.pendingScalar[dst] ||
             (e.waveSize==64 && ((dst&1) || e.state.pendingScalar[dst+1]))) return false;
@@ -518,8 +544,9 @@ struct PixelExecution {
         const UINT arg=e.Next(), src=arg&255, dst=arg>>24;
         const auto whole=scope==Scope::Selected ? beforeSelect : scope;
         if (!e.valid || (arg&0xffff00) || outstanding[dst] || e.state.pendingBuffer[dst] ||
-            e.state.pendingScalar.any() || (whole!=Scope::Quad && whole!=Scope::LiveQuad))
+            (whole!=Scope::Quad && whole!=Scope::LiveQuad))
             return false;
+        mixedLgkm|=e.state.pendingScalar.any();
         // Bit 15 selects a two-bit source per corner. The alternate
         // AND/OR/XOR encoding is quad-local only if bits 2..4 survive.
         if (!(op&0x8000) && ((op&28)!=28 || ((op>>5)&28) || ((op>>10)&28))) return false;
@@ -555,6 +582,10 @@ struct PixelExecution {
     void Wait(Emitter& e, UINT op)
     {
         const UINT left=(op>>8)&63;
+        // SMEM and DS share LGKM but do not retire in a common issue
+        // order. Only a complete drain proves both classes have retired.
+        if (mixedLgkm && left) return;
+        mixedLgkm=false;
         for (UINT i=0;i<age.size();++i) if (age[i]>left && left<63) {
             age[i]=0;
             outstanding.reset(i);

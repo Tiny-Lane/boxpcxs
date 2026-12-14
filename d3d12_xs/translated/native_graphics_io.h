@@ -251,7 +251,11 @@ struct GraphicsLinkage {
                 for (UINT high=0;high<2;++high) {
                     const auto component=halves[slot][2*ch+high];
                     if (!component) continue;
-                    e.body+=prefix+Attribute(component-1)+"=f16tof32("+word+(high ? ">>16);\n" : ");\n");
+                    // Preserve the guest bits, including NaN payloads. A
+                    // logical pair can arrive in different PARAM exports.
+                    if (mesh) e.body+="if(active)";
+                    e.body+="halfBits["+std::to_string(component-1)+"]="+word+
+                            (high ? ">>16;\n" : "&65535u;\n");
                 }
             } else {
                 const auto field=clip ? std::string("clipValue.")+"xyzw"[ch] : Attribute(4*rowBySlot[slot]+ch);
@@ -269,7 +273,37 @@ struct GraphicsLinkage {
     std::string Declaration(UINT row) const
     {
         const auto n=std::to_string(row);
-        return "float"+std::to_string(std::popcount(channels[row]))+" attr"+n+":TEXCOORD"+n;
+        const auto width=std::popcount(channels[row]);
+        const bool half=(halfRows&(1u<<row))!=0;
+        return (half ? "uint" : "float")+std::to_string(half ? (width+1)/2 : width)+
+               " attr"+n+":TEXCOORD"+n;
+    }
+
+    // Keep the D3D12 mesh output within the 32 KiB allocation limit by
+    // carrying two half components per DWORD. Pack in logical row order
+    // after every export, independent of each stage's physical layout.
+    void PackOutputs(std::string& body,bool mesh) const
+    {
+        if (!halfRows) return;
+        body.insert(0,"uint halfBits[128];\n");
+        for (UINT set=halfRows;set;set&=set-1) {
+            const UINT row=std::countr_zero(set);
+            for (UINT i=0;i<4;i+=2) {
+                if (!(channels[row]&(1u<<i))) continue;
+                if (mesh) body+="meshVertex.";
+                body+=Attribute(4*row+i/2)+"=halfBits["+std::to_string(4*row+i)+"]";
+                if (channels[row]&(2u<<i))
+                    body+="|(halfBits["+std::to_string(4*row+i+1)+"]<<16)";
+                body+=";\n";
+            }
+        }
+    }
+
+    static std::string HalfBits(UINT component,int vertex=-1)
+    {
+        auto value=Attribute(4*(component/4)+(component%4)/2);
+        if (vertex>=0) value="GetAttributeAtVertex("+value+","+std::to_string(vertex)+")";
+        return "("+value+((component&1) ? ">>16)" : "&65535u)");
     }
 
     std::string ClipDeclaration() const
@@ -318,9 +352,8 @@ struct GraphicsLinkage {
             (op&0x3f00) || (arg>>29) || (!second && ((op&0xc000) || (arg>>18)))) return false;
         const UINT component=halves[slot][2*ch+high];
         if (!component) return false;
-        const auto value=Attribute(component-1);
-        const auto first="GetAttributeAtVertex("+value+",0)";
-        auto other="GetAttributeAtVertex("+value+(second ? ",2)" : ",1)");
+        const auto first="f16tof32("+HalfBits(component-1,0)+")";
+        const auto other="f16tof32("+HalfBits(component-1,second ? 2 : 1)+")";
         if (!second) {
             e.Put(dst,"asuint(mad(bary.y,"+other+"-"+first+","+first+"))");
             return true;
@@ -362,8 +395,8 @@ struct GraphicsLinkage {
             if (halfSlots&(1u<<slot)) {
                 const auto lo=halves[slot][2*chan], hi=halves[slot][2*chan+1];
                 if (!lo) return false;
-                auto value="halfNearestEven(asuint("+Attribute(lo-1)+"))";
-                if (hi) value+="|(halfNearestEven(asuint("+Attribute(hi-1)+"))<<16)";
+                auto value=HalfBits(lo-1);
+                if (hi) value+="|("+HalfBits(hi-1)+"<<16)";
                 e.Put(dst,value,true);
                 return true;
             }

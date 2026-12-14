@@ -10,7 +10,7 @@ namespace pc_compat::native_shader {
 struct MeshExports {
     UINT lanes=0, maxVertices=0, maxPrimitives=0, vertices=0, primitives=0;
     bool indices=false, distance=false;
-    UINT localWords=0;
+    UINT localWords=0, firstLaneWords=0;
     bool localWrites=false;
     std::bitset<256> pendingLocal;
 
@@ -179,9 +179,15 @@ struct MeshExports {
             } else if (op>>25==62 || (family==0x35 && (op>>16)<0xd500)) {
                 // A comparison names the VGPR version at the compare,
                 // not a lane ID reconstructed later inside the branch.
-                flow.laneCompare=vg[((ext ? arg : op)>>9)&255].tag==Lane;
+                const bool sdwa=!ext && (op&511)==249;
+                flow.laneCompare=!sdwa && vg[((ext ? arg : op)>>9)&255].tag==Lane;
                 uniform=false;
-                if (ext && d<128) scalar(d);
+                if (sdwa && !ReadPod(e.code,e.pc*4+4,arg)) return false;
+                // SDWA can redirect a predicate into an SGPR pair.
+                // Invalidate facts for both words before reusing a bound.
+                const UINT target=ext ? d : sdwa && (arg&0x8000) ? (arg>>8)&127 : 106;
+                if (target<128) scalar(target);
+                if (e.waveSize==64 && target<127) scalar(target+1);
             } else {
                 const UINT x=arg&511,y=(arg>>9)&511,z=(arg>>18)&511;
                 Fact result;
@@ -207,6 +213,24 @@ struct MeshExports {
 
     template<class Flow> bool Instruction(Emitter& e, UINT op, const Flow& flow)
     {
+        if ((op&0xfe01ff00)==0x7e000500 && e.state.v[op&255]) {
+            // A logical wave may span multiple host waves. At a converged
+            // instruction lane zero of each guest wave supplies its SGPR.
+            // Give each site its own words so that a later store cannot
+            // race a slow reader, including in a partial final wave.
+            const UINT src=op&255, dst=(op>>17)&255;
+            if (dst>=106 || e.state.pendingScalar[dst] || e.masked ||
+                !flow.Full() || flow.Open() || e.guarded || e.state.pendingBuffer[src]) return false;
+            const auto word=e.Read(256+src,0);
+            if (!e.valid) return false;
+            const auto slot="firstWords["+e.Bits(firstLaneWords)+"+lane/"+e.Bits(e.waveSize)+"]";
+            firstLaneWords+=(lanes+e.waveSize-1)/e.waveSize;
+            if (localWords+firstLaneWords>28672/4) return false;
+            e.body+="if((lane&"+e.Bits(e.waveSize-1)+")==0u)"+slot+"="+word+";\n"
+                    "GroupMemoryBarrierWithGroupSync();\n"+e.S(dst)+"="+slot+";\n";
+            e.state.s[dst]=compute_detail::rdna::Data;
+            return true;
+        }
         if ((op>>26)==0x36) return e.LocalMemory(op) && e.valid;
         if (op==0xbf900009) {
             if (allocated || !e.state.hasM0) return false;
@@ -330,7 +354,7 @@ struct MeshExports {
     bool Finish(Emitter& e,const GraphicsLinkage& link) const
     {
         if (!allocated || !position || !indices || written!=link.slots || e.guarded ||
-            pendingLocal.any() || localWords+UINT(broadcast)>28672/4 ||
+            pendingLocal.any() || localWords+firstLaneWords+UINT(broadcast)>28672/4 ||
             distance!=bool(link.clipMask) ||
             !e.targets.empty() || !e.loops.empty() || (broadcast && (!nullPrim || !nullPos))) return false;
         // Keep the snapshots private. The sole allocating group lane
@@ -341,8 +365,9 @@ struct MeshExports {
         if (broadcast) e.body+="GroupMemoryBarrierWithGroupSync();\n";
         e.body+="uint meshV=meshRequest&2047u,meshP=(meshRequest>>12)&2047u;\n";
         if (broadcast) e.body+="if(meshRequest>>31){meshV=0u;meshP=0u;}\n";
-        e.body+="SetMeshOutputCounts(meshV,meshP);\n"
-                "if(lane<meshV)result[lane]=meshVertex;\n"
+        e.body+="SetMeshOutputCounts(meshV,meshP);\nif(lane<meshV){\n";
+        link.PackOutputs(e.body,true);
+        e.body+="result[lane]=meshVertex;}\n"
                 "if(lane<meshP){uint3 tri=uint3(meshTriangle,meshTriangle>>10,meshTriangle>>20)&1023u;"
                 "primitive[lane].culled=(meshTriangle>>31)!=0||any(tri>=meshV);"
                 "corners[lane]=min(tri,meshV-1u);}\n";
@@ -353,6 +378,7 @@ struct MeshExports {
     {
         using std::to_string;
         std::string text=broadcast ? "groupshared uint meshRequest;\n" : "";
+        if (firstLaneWords) text+="groupshared uint firstWords["+to_string(firstLaneWords)+"];\n";
         if (localWords) text+="groupshared uint lds["+to_string(localWords)+"];\n";
         text+="struct Vertex{float4 pos:SV_Position;";
         for (UINT pending=linkage.rows;pending;pending&=pending-1)

@@ -34,7 +34,12 @@ inline std::vector<uint8_t> NativeMeshShader(bool overflow=false, MeshCase mode=
     if (mode==MeshCase::NoIndices) ops.erase(ops.end()-5,ops.end()-3);
     if (mode==MeshCase::NoPosition) ops.erase(ops.end()-3,ops.end()-1);
     if (mode==MeshCase::NullOnly) ops[ops.size()-3]=0xf80008c0;
-    if (mode==MeshCase::PositionOnlyPS) ops.insert(ops.end()-1,{0xf800020f,0x0b0a0001});
+    if (mode==MeshCase::PositionOnlyPS) {
+        // Each first lane supplies zero. Using the current invocation
+        // instead would change W to 3 on vertices 1 and 2, losing pixels.
+        ops.insert(ops.end()-3,{0x7e000501,0x7e020500,0x06161600,0x06161601});
+        ops.insert(ops.end()-1,{0xf800020f,0x0b0a0001});
+    }
     const UINT length=static_cast<UINT>(ops.size()*4);
     std::vector<UINT> raw((16+code+length)/4);
     raw[0]=0x4d535346; raw[1]=0x101; raw[2]=code+length;
@@ -266,10 +271,23 @@ inline std::vector<uint8_t> NativeGraphicsShader(bool vertex, bool green, bool c
                 const UINT restore=wide ? 0x87fe0c7eu : 0x877e0c7eu;
                 ps.insert(ps.begin(),{wide ? 0xbe8c047eu : 0xbe8c037eu,
                                       wide ? 0xbefe0a7eu : 0xbefe097eu});
-                if (link==Case::UnprovenHelpers) ps.insert(ps.begin(),mov(6,128));
+                // Raster inputs exist for helpers. A guest write to
+                // position.x before WQM destroys that proof.
+                if (link==Case::UnprovenHelpers) ps.insert(ps.begin(),mov(2,128));
                 ps.insert(ps.end()-3,{wide ? 0xbe8a047eu : 0xbe8a037eu,0x7c2208ff,0x3e800000,
-                    wide ? 0x8a8c7e0cu : 0x8a0c7e0cu,0xbf840009,
+                    wide ? 0x8a8c7e0cu : 0x8a0c7e0cu,0xbf84001a,
                     wide ? 0xbe880a0cu : 0xbe88090cu,wide ? 0x87fe080au : 0x877e080au,
+                    // CSELECT must preserve the scalar condition and
+                    // the null destination must not overwrite a mask.
+                    0xbf068080,0x850e8081,0xbefd0380,0xbf06810e,0xbf84000f,
+                    // A second conditional exclusion restores the same
+                    // live quad. Its empty edge shares the first EXP_NULL.
+                    0x7c020af4,wide ? 0xbe8a246au : 0xbe8a3c6au,
+                    wide ? 0x8a8c7e0cu : 0x8a0c7e0cu,0xbf84000f,
+                    wide ? 0xbe880a0cu : 0xbe88090cu,wide ? 0x87fe087eu : 0x877e087eu,
+                    wide ? 0xbe880a0cu : 0xbe88090cu,wide ? 0x87fe080au : 0x877e080au,
+                    // Uniform VCC must be qualified by the current EXEC.
+                    0xd402006a,0x00010080,wide ? 0x87ea6a7eu : 0x876a6a7eu,0xbf860003,
                     0xd8d480b1,0x06000004,0xbf8cc07f,
                     link==Case::QuadBeforeCoverage ? 0xbf800000u : restore});
                 ps.insert(ps.end(),{restore,wide ? 0xbefe040cu : 0xbefe030cu,0xf8001890,0u,0xbf810000});
@@ -413,6 +431,7 @@ inline std::vector<uint8_t> NativeGraphicsShader(bool vertex, bool green, bool c
                 if (link == Case::DuplicateAttribute) entries[3] = 2;
                 if (link == Case::MaskedChannel) entries[2] = 2;
                 if (position) { entries[7]=1; io[0x134/4]=0x302; }
+                if (reenter) io[0x134/4]=0x302;
                 std::memcpy(io+0x24/4, entries, sizeof(entries));
             }
         }

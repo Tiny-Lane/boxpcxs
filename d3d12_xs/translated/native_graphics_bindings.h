@@ -179,7 +179,7 @@ inline bool GraphicsBindings(compute_detail::rdna::Emitter& emitter, Bytes psv, 
                 // and volume distinctions. No typed-to-raw alias here.
                 for (const auto& image : compute_detail::imageShapes)
                     if (image.psv==shape) view.kind=image.srv;
-                if (view.kind==Kind::None || view.kind==Kind::TextureCube) return false;
+                if (view.kind==Kind::None) return false;
             } else continue;
             if (match!=UINT_MAX || consumed[j]) return false;
             match=j;
@@ -277,11 +277,13 @@ inline bool FinishStaticSamplers(const compute_detail::ImageProgram& resources,
 // FORMAT and unformatted loads can share the same FSSM/PSV declaration.
 // Emit the HLSL resource only after the instructions establish its access
 // class and channel count. The live descriptor is checked at draw time.
-inline bool FinishGraphicsBindings(const compute_detail::ImageProgram& resources,
+inline bool FinishGraphicsBindings(compute_detail::rdna::Emitter& emitter,
                                    std::string& source, GraphicsSignature& signature)
 {
     using compute_detail::rdna::Kind;
     using std::to_string;
+    const auto& resources=emitter.out;
+    std::string measurements;
     if (resources.views.size()!=signature.registers.size() || !FinishStaticSamplers(resources,source,signature))
         return false;
     for (size_t id=0;id<resources.views.size();++id) {
@@ -303,12 +305,19 @@ inline bool FinishGraphicsBindings(const compute_detail::ImageProgram& resources
         case Kind::Texture1D: source+="Texture1D<float4> "; break;
         case Kind::Texture2D: source+="Texture2D<float4> "; break;
         case Kind::Texture3D: source+="Texture3D<float4> "; break;
+        case Kind::TextureCube: source+="TextureCube<float4> "; break;
         case Kind::Texture2DArray: source+="Texture2DArray<float4> "; break;
         default: return false; // Includes a DWORD SRV with no proven access.
         }
         source+="r"+to_string(id)+":register("+(view.kind==Kind::Constants ? "b" : "t")+
                 to_string(reg)+",space"+to_string(space)+");\n";
+        if (view.kind==Kind::Structured) emitter.DeclareRecordCount(UINT(id),measurements);
+        else if (emitter.measured[id] && !emitter.DeclareImage(UINT(id),{},measurements)) return false;
     }
+    // Read each measured SRV once per invocation, before any guest
+    // control flow. DimensionWord refers to the same view-relative data.
+    if (!measurements.empty()) emitter.body.insert(0,measurements);
+    compute_detail::rdna::AppendCubeHelper(resources,source);
     return true;
 }
 

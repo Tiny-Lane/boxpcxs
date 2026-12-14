@@ -176,6 +176,12 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps)
     if (ps) {
         const bool wide=e.waveSize==64;
         const UINT scalar=(op>>23)&127, kind=scalar|1u;
+        // Numeric CSELECT is distinct from a mask select, even when
+        // the wave is 64 lanes wide. Never ballot a varying SCC here.
+        if (op>>23==0x10a && ((op>>16)&127)<106 && (op&255)!=126 && ((op>>8)&255)!=126 &&
+            !e.IsPredicate(op&255) && !e.IsPredicate((op>>8)&255))
+            return (!e.masked || ps->Live()) && ps->flow.loops.empty() && e.state.uniformScc &&
+                   !e.state.pendingScalar[(op>>16)&127] && e.Instruction(op);
         if ((op>>30)==2 && (scalar&1)==UINT(wide) &&
             (kind==11 || kind==15 || kind==17 || kind==19 || kind==21) &&
             ((op>>16)&127)<=106 && !(e.masked && kind==21)) {
@@ -216,10 +222,12 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps)
             if (ps->LoadParameter(e,src))
                 return dst<106 && !e.state.pendingScalar[dst] && e.Instruction(op);
             // A scalar write to NULL only consumes its source (and literal).
-            if (dst==125) return !e.masked && e.Instruction(op);
+            if (dst==125) return (!e.masked || ps->Live()) && e.Instruction(op);
         }
         const bool allowScopeChange=!ps->flow.Open();
-        if ((op>>16)==0xd8d4) return allowScopeChange && ps->Swizzle(e,op);
+        // Uniform branches do not split a quad. Require retirement
+        // before the branch joins and keep loop latches free of DS.
+        if ((op>>16)==0xd8d4) return ps->flow.loops.empty() && ps->Swizzle(e,op);
         if ((op>>16)==0xbf88) return allowScopeChange && ps->BranchEmpty(e,op);
         if ((op>>23)==(wide ? 0x115u : 0x114u)) return allowScopeChange && ps->Exclude(e,op);
         if ((op&0xff80ff00)==(wide ? 0xbe800400u : 0xbe800300u) &&
@@ -229,13 +237,15 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps)
         if ((op>>16)==0xbf8c && ps->outstanding.any()) ps->Wait(e,op);
         if (e.masked && (!ps->Live() || family==0x3c) && (op>>16)!=0xbf8c && (op>>16)!=0xbf80)
             return ps->SelectedLoad(e,op);
-        if (ps->outstanding.any() && family==0x3d) return false;
+        if (ps->outstanding.any() && family==0x3d) ps->mixedLgkm=true;
     }
+    // SampleImage validates explicit LOD and gradient forms for VS/MS.
+    // SelectedLoad above owns the separate pixel-quad execution rules.
     if (family==0x3d || family==0x38 || family==0x3a ||
         (!ps && (op>>8)==0xbefd03) || (op&0xff80ff00)==0xbe800b00 ||
         ((op&0xff80ff00)==0xbe800400 && e.RootWordAt(op&255,0)) ||
         ((op&0xff80ff00)==0xbe801d00 && e.RootWordAt((op>>16)&127,1)) ||
-        (family==0x3c && ((op&0x1000) || (ps && !e.masked))) ||
+        (family==0x3c && ((op&0x1000) || !ps || !e.masked)) ||
         ((op>>30)==2 && (op>>28)!=11 && ((op>>16)&127)<106 &&
          (((op>>23)&127)==2 || ((op>>23)&127)==3 ||
           (((op>>23)&127)>=6 && ((op>>23)&127)<=9) || ((op>>23)&127)==14 ||
@@ -302,6 +312,9 @@ bool Lower(Program& program, Stage stage, Bytes container, Bytes psv, std::strin
         if (mesh && !geometry.Observe(e,waveFlow)) return false;
         const UINT op=e.Next();
         if (!e.valid || e.body.size()>compute_detail::rdna::kMaxNativeSourceBytes) return false;
+        if (pixel && execution.scope==PixelExecution::Scope::Covered &&
+            (op>>30)!=2 && (op>>26)!=0x3d && (op>>16)!=0xd580 && op!=0x7e000000)
+            execution.coveredWrites=true;
         if (execution.flow.Open() && (op==0xbf810000 || (op>>26)==0x3e ||
             ((op>>8)==0xbefc03 && (!m0 || !execution.flow.loops.empty())))) return false;
         if (pixel && ((op>>16)==0xbf82 || (op>>18)==(0xbf84u>>2)) && partialPair()) return false;
@@ -317,8 +330,8 @@ bool Lower(Program& program, Stage stage, Bytes container, Bytes psv, std::strin
             if (handled) continue;
             if (mesh && (op==0xbf900009 || (op>>8)==0xbefc03 || (op>>23)==0x175 || (op>>26)==0x36 ||
                 (op>>16)==0xd765 || (op>>16)==0xd766 || (op&0xff80ffff)==0x9380ff03 ||
-                ((op&0xfe01ffff)==0x7e000505 && !e.state.v[5] &&
-                 !e.state.payloadLow[5] && !e.state.payloadHigh[5]))) {
+                ((op&0xfe01ff00)==0x7e000500 && (e.state.v[op&255] ||
+                 ((op&255)==5 && !e.state.payloadLow[5] && !e.state.payloadHigh[5]))))) {
                 if (!geometry.Instruction(e,op,waveFlow) || !e.valid) return false;
                 continue;
             }
@@ -381,11 +394,10 @@ bool Lower(Program& program, Stage stage, Bytes container, Bytes psv, std::strin
             continue;
         }
         if (pixel && link.halfSlots && op==0xba800881) {
-            // Only an unconditional full-field S_SETREG_IMM32_B32 can
-            // change the static mode. No path-dependent write may cross
-            // a join, a saved EXEC region or a loop backedge.
-            if (e.masked || execution.flow.Open() || execution.join || execution.emptyPath ||
-                execution.survivors!=UINT_MAX || execution.scope==PixelExecution::Scope::Selected)
+            // The early empty edge terminates with EXP_NULL and cannot
+            // observe MODE. The surviving path still has a single mode
+            // until an actual split, EXECZ region or backedge.
+            if ((e.masked && !execution.Live()) || execution.flow.Open() || execution.join)
                 return false;
             const UINT mode=e.Next();
             if (!e.valid || (mode!=0 && mode!=3)) return false;
@@ -409,7 +421,9 @@ bool Lower(Program& program, Stage stage, Bytes container, Bytes psv, std::strin
     if (!resources.directSamplerSlots.empty()) {
         Bytes sfi;
         UINT features=0;
-        if (!pixel || !translated_shader_cache::detail::FindDxbcChunk(container,"SFI0",sfi) ||
+        // Heap sampler visibility is a root flag for all graphics stages.
+        // The sampled slots still require validation at command recording.
+        if (!translated_shader_cache::detail::FindDxbcChunk(container,"SFI0",sfi) ||
             !ReadPod(sfi,0,features) || !(features&0x04000000u)) return false;
     }
     // Heap bases can be carried by shared stage prologues. A direct
@@ -424,9 +438,10 @@ bool Lower(Program& program, Stage stage, Bytes container, Bytes psv, std::strin
         compute_detail::rdna::AppendHeapHelpers(resources,source,translated_shader_cache::kNativeRootBoundSpace);
         e.body.insert(0,"uint heapOffset[26];\n");
     }
-    if (!FinishGraphicsBindings(resources,source,signature)) return false;
+    if (!FinishGraphicsBindings(e,source,signature)) return false;
     signature.layout.views=std::move(resources.views);
     signature.layout.samplers=std::move(resources.directSamplerSlots);
+    if (vertex) link.PackOutputs(e.body,false);
     if (vertex) {
         if (!position || written!=link.slots || fetched!=bool(link.fetchCount) ||
             distance!=bool(link.clipMask)) return false;

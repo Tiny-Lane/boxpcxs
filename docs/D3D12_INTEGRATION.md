@@ -417,7 +417,10 @@ the address. Both images and buffers participate in the ordered VM wait.
 The [image shape table](../d3d12_xs/compute/native_image.h) relates PSV
 resource kind to MIMG dimension and coordinate count for 1D, 2D, 3D,
 2D array and cube views. Cube sampling needs an SRV. Image loads accept
-an explicit mip on SRVs and the selected mip on UAVs. Implicit samples
+an explicit mip on SRVs and the selected mip on UAVs. Vertex and mesh
+sampling requires explicit level or gradient information. Pixel shaders
+can use rasterizer derivatives for bias and LOD queries. Cube coordinates
+use the same face-to-direction conversion across stages. Implicit compute samples
 compute gradients from neighboring guest lanes within a quad and exclude
 the array slice. Coordinates can occupy consecutive VGPRs or separately
 named VGPRs. A16 packs binary16 X and Y in one word. DMASK compacts
@@ -450,12 +453,22 @@ before reading or overwriting any register. The recorder checks the leased SRV, 
 views, including original structured strides and lazy textures already
 published in the access summary.
 
+For a table SRV backed by a byte-address view, descriptor DWORD 2
+reports the view's byte count for RAW or its element count for a proven
+structure stride. The other descriptor fields stay opaque. A pending
+scalar load, a root address or a direct heap index cannot supply this
+count. Unformatted buffer loads with OFFEN can combine a byte displacement
+and a VGPR offset into a DWORD-aligned address. Check the field and view
+extents before addition so wrapping cannot admit an out-of-bounds load.
+
 Comparisons can update a predicate or narrow the active lane mask. Saving,
 inverting and restoring that mask controls vector writes. Constant SCC
 back-edges expand across resolved forward joins, at most 64 repeats per
 static edge, with limits on expanded words and emitted source size.
 Dynamic M0 addressing checks the VGPR range declared in RECORD_REGS.
-Every selectable source must be defined and ready. A write preserves
+An out-of-range relative source selects v0 and an out-of-range destination
+suppresses the write (RDNA 2 ISA §6.2.6). Every selectable in-range source
+and any required v0 must be defined and ready. A write preserves
 unselected registers and inactive lanes. Scalar countdown, sentinel,
 VCC and saved-EXEC loops run in lockstep
 across the group. Each wave that finishes parks at its exit until every
@@ -488,7 +501,10 @@ Compute reports `source-size` separately from instruction failures.
 The compiler checks the independent 1 MiB DXIL limit and validates the
 complete signed container before publication. The signed DXIL
 [compile cache](../d3d12_xs/translated/native_compile_cache.h) keys up to
-128 entries by full source, stage and heap indexing mode. Callers for the
+128 entries by full source, stage and heap indexing mode. A fixed-size
+key locates candidates under the map lock. Readers pin a generation and
+compare its immutable source outside that lock, advancing to the next
+generation on a hash collision. Callers for the
 same key wait on that generation's completion flag. Up to eight request
 threads compile and validate different keys outside the cache lock.
 Each completion releases one compiler slot. Failure wakes that key's waiters
@@ -522,7 +538,11 @@ pass requires a depth format and zero color targets.
 
 [Vertex and mesh control flow](../d3d12_xs/translated/native_graphics_flow.h)
 tracks saved EXEC scopes across forward branches. A wave-wide test needs a
-uniform predicate or a proven single participant. Mesh exports snapshot
+uniform predicate or a proven single participant. Complementary EXEC arms
+share the scalar memory scoreboard. At a converged mesh read of the first
+lane, each guest wave publishes one DWORD per instruction site before a
+group barrier. These words and mesh allocation scratch share the 28 KiB
+budget with guest LDS. Mesh exports snapshot
 positions, parameters and triangles before register reuse. The translator
 proves allocation limits and write coverage before emitting a single
 converged `SetMeshOutputCounts`. An empty mesh requires evidence of both
@@ -531,7 +551,9 @@ exports and ambiguous merges fail translation.
 
 [Amplification](../d3d12_xs/translated/native_amplification.h) reads the
 native task record at directory offset 56. It tracks the payload store
-and indirect launch addresses separately. The supported launch is
+and indirect launch addresses separately. Split stores snapshot their
+source values at issue and must cover each launch word exactly once.
+The supported launch is
 group-uniform and one-dimensional with no user resources. The
 [mesh consumer](../d3d12_xs/translated/native_graphics_payload.h)
 checks the complete load range and VM waits. The stream linker requires
@@ -543,7 +565,10 @@ PS can therefore use either producer with additional outputs. For user
 parameters, linkage checks the original rows, component masks, packed
 half channels and clip distance row. Two equally wide rows cannot trade
 clip and ordinary semantics. Explicit half interpolation uses shader
-model 6.1 barycentrics and the original vertex values. The primitive mask
+model 6.1 barycentrics and the original vertex values. VS and MS transport
+two half components per DWORD in logical row order. PS extracts the bits
+at each vertex before interpolation and preserves raw bits for flat inputs.
+The primitive mask
 follows the pixel user SGPRs and keeps its identity through scalar moves.
 Pixel paths that re-enter whole-quad mode require a proven helper-lane
 state and restore live coverage before export.
