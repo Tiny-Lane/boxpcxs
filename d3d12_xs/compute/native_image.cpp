@@ -267,14 +267,7 @@ bool Emitter::Run(UINT config, UINT wave)
         out.source+=comparison ? "SamplerComparisonState " : "SamplerState ";
         out.source+="samp"+to_string(i)+":register(s"+to_string(i)+");\n";
     }
-    // GFX10 supplies S,T in [1,2] and a face number. Undo the division by
-    // the major axis in face order +X,-X,+Y,-Y,+Z,-Z before sampling.
-    if (out.directTextureRead ||
-        std::any_of(out.views.begin(),out.views.end(),[](const auto& v){return v.kind==Kind::TextureCube;}))
-        out.source+="float3 cubeDirection(float3 stf){float2 uv=stf.xy*2.0f-3.0f;"
-            "float u=uv.x,v=uv.y;uint f=uint(stf.z);"
-            "return f==1?float3(-1,-v,u):f==2?float3(u,1,v):f==3?float3(u,-1,-v):"
-            "f==4?float3(u,-v,1):f==5?float3(-u,-v,-1):float3(1,-v,-u);}\n";
+    AppendCubeHelper(out,out.source);
     if (snapshots) out.source += "groupshared uint lanes["+to_string(snapshots)+"]["+
                                  to_string(threads)+"];\n";
     const bool direct=out.directRegister!=UINT_MAX;
@@ -320,6 +313,7 @@ bool Emitter::Run(UINT config, UINT wave)
             continue;
         }
         declarations+="r"+to_string(i)+"="+handle+";\n";
+        if (type==Kind::Structured) DeclareRecordCount(UINT(i),declarations);
     }
     if (!direct && program.resources) out.source+="[WaveSize(32)]";
     out.source +=

@@ -689,13 +689,11 @@ bool Emitter::Vector(UINT op)
         bool packed=true;
         if (!read || state.m0) {
             const UINT offset=read ? *state.m0 : 0;
-            // LARP indexed_read returns zero only for an out-of-file
-            // offset. An unavailable in-range operand still fails Read.
-            if (offset>=regs-base) input="0u";
-            else {
-                input=Read(a+offset,0);
-                packed=state.packed[base+offset];
-            }
+            // RDNA 2 ISA 6.2.6 selects VGPR0 on an out-of-range
+            // source. An undefined in-range word still fails Read().
+            const UINT sourceIndex=offset<regs-base ? base+offset : 0u;
+            input=Read(256+sourceIndex,0);
+            packed=state.packed[sourceIndex];
         } else {
             // Keep ordinary VGPR accesses statically indexed. A balanced
             // select tree avoids making every VGPR addressable in DXIL.
@@ -708,12 +706,16 @@ bool Emitter::Vector(UINT op)
                 auto left=self(self,lo,mid),right=self(self,mid,hi);
                 return "(m0<"+Bits(mid)+"?"+left+":"+right+")";
             };
-            input="(m0<"+Bits(regs-base)+"?"+select(select,0,regs-base)+":0u)";
+            input="(m0<"+Bits(regs-base)+"?"+select(select,0,regs-base)+":"+Read(256,0)+")";
+            packed&=state.packed[0];
         }
         if (!valid) return false;
         if (!write || state.m0) {
             const UINT offset=write ? *state.m0 : 0;
-            if (offset>=regs-dst || state.pendingBuffer[dst+offset]) return false;
+            // An out-of-range destination suppresses the write. Its
+            // source instruction still consumes its operands above.
+            if (offset>=regs-dst) return true;
+            if (state.pendingBuffer[dst+offset]) return false;
             Put(dst+offset,input,packed);
             return true;
         }

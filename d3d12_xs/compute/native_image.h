@@ -51,6 +51,10 @@ struct ImageProgram {
     std::vector<translated_shader_cache::NativeSamplerUse> directSamplerSlots;
 };
 
+namespace rdna {
+void AppendCubeHelper(const ImageProgram& program, std::string& source);
+}
+
 // FSSM ordinals select the compact records. PSV supplies the distinct
 // logical keys and each consuming MIMG must still match a decoded state.
 bool ResolveCompactSamplers(native_shader::Bytes container, UINT params, native_shader::Bytes declarations,

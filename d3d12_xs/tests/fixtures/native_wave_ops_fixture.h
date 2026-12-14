@@ -229,16 +229,18 @@ bool CheckNativeWaveOps(const Reject& reject, const CheckPair& checkPair, UINT c
     // Copy the low three bits of the root into M0, then clobber its
     // source. Offset four reads v6 and writes it back through v[2+M0].
     // Offset twenty lies outside the declared seven-register file.
+    // Seed v0 with 37 to distinguish hardware fallback from a zero fill.
     const auto relative=[](UINT select,UINT middle,UINT readBack) {
         return TwoTableProgram({
             0xf4200506,0xfa000000,0xbf8cc07f,select,0xbefc0315,0xbe950380,
-            0x7e040285,0x7e060295,middle,0x7e0a0280,0x7e0c0214,
+            0x7e0002a5,0x7e040285,0x7e060295,middle,0x7e0a0280,0x7e0c0214,
             0x7e008702,0x7e048503,readBack,0xe0740000,0x80040000
         });
     };
     if (!reject(relative(0x87158706,0xbf800000,0x7e028702)) ||
         !checkPair(relative(0x87158706,0x7e080280,0x7e028702),canary,21u) ||
-        !checkPair(relative(0xbe950306,0x7e080280,0x7e020306),0u,canary)) return false;
+        !checkPair(relative(0xbe950306,0x7e080280,0x7e020306),37u,canary) ||
+        !checkPair(relative(0xbe950394,0x7e080280,0x7e020306),37u,canary)) return false;
 
     // Only bit 17 of s21 is set. Preserve s20 and s22, save the complete
     // ballot in lane 31 and select the old EXEC using BCNT's nonzero SCC.

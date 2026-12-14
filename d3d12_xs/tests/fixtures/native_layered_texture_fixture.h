@@ -99,6 +99,24 @@ inline std::vector<uint8_t> ArraySampleShader(UINT op, UINT tail=0x7e000000,
     return TwoViewShader(words,4,true,true,true,7);
 }
 
+// Seven addresses span two NSA words. X and Y are transposed, slice
+// remains independent, and a gradient of two texels selects mip one.
+inline std::vector<uint8_t> ArrayGradientShader(bool coarse, UINT tail=0x00000604,
+                                                UINT op=0xf0880f2c)
+{
+    const uint32_t words[]{
+        0xbe850380,0xf40c0202,0xfa000000,0xf40c0402,0xfa000040,
+        0xb0000092,0xbe8103ff,0x100000,0xbe8203ff,0x04000000,0xbe830380,
+        0x7e080d00,0x7e0a0d01,0x060808f0,0x060a0af0,
+        0x0e0808ff,0x3e800000,0x0e0a0aff,0x3e800000,0x7e0c0d02,
+        0x7e0e02ff,coarse ? 0x3f000000u : 0x3e800000u,
+        0x7e100280,0x7e1202ff,0x3e800000,0xbf8cc07f,
+        op,0x00020407,0x05090808,tail, // (v7,v8), (v8,v9), (v5,v4,v6)
+        0xbf8c3f70,0xf0201f28,0x00040400,0xbf810000
+    };
+    return TwoViewShader(words,4,true,true,true,7);
+}
+
 // The 1D load and sample supply RG and BA respectively. A cube sample
 // takes face-relative S,T and a face number rather than a direction.
 inline std::vector<uint8_t> LayerSourceShader(bool line, bool lastFaces=false)
@@ -119,16 +137,19 @@ inline std::vector<uint8_t> LayerSourceShader(bool line, bool lastFaces=false)
 }
 
 // RGB comes from the direct heap and alpha from the independently
-// leased table. A different MIMG.DIM must not reinterpret a line as 2D.
-inline std::vector<uint8_t> DirectLineShader(UINT slot, bool wrongShape=false)
+// leased table. With D16 each supplies a pair, packed into v4 and v5.
+// A different MIMG.DIM must not reinterpret a line as 2D.
+inline std::vector<uint8_t> DirectLineShader(UINT slot, bool wrongShape=false, bool half=false)
 {
     const uint32_t words[]{
         0xbe850380,0xf40c0202,0xfa000000,0xf40c0402,0xfa000040,
         0xb0000092,0xbe8103ff,0x100000,0xbe8203ff,0x04000000,0xbe830380,
         0xbe870380,0x7e1802ff,slot<<5,0x7e30050c,0xf40c0603,0x30000000,
         0x7e100d00,0x061010f0,0x0e1010ff,0x3e800000,0xbf8cc07f,
-        wrongShape ? 0xf0001708u : 0xf0001700u,0x00060400,
-        0xf09c0800,0x00020708,0xbf8c3f70,0xf0201f28,0x00040400,0xbf810000
+        wrongShape ? 0xf0001708u : half ? 0xf0001300u : 0xf0001700u,
+        half ? 0x80060400u : 0x00060400u,
+        half ? 0xf09c0c00u : 0xf09c0800u,half ? 0x80020508u : 0x00020708u,
+        0xbf8c3f70,0xf0201f28,half ? 0x80040400u : 0x00040400u,0xbf810000
     };
     return TwoViewShader(words,4,true,true,true,7,1,true);
 }
@@ -209,6 +230,9 @@ bool CheckNativeLayeredTexture(ID3D12Device* device, CommandQueueFixture& copy,
         create(ArraySampleShader(0xf0900f28,0x7e000000,0xf0201f10))!=DXGI_ERROR_UNSUPPORTED ||
         create(ArraySampleShader(0xf0900f2a,0x01070604))!=DXGI_ERROR_UNSUPPORTED ||
         create(ArraySampleShader(0xf0900f2a,0x00080604))!=DXGI_ERROR_UNSUPPORTED ||
+        create(ArrayGradientShader(true,0x00010604))!=DXGI_ERROR_UNSUPPORTED ||
+        create(ArrayGradientShader(true,0x00000604,0xf0880f2a))!=DXGI_ERROR_UNSUPPORTED ||
+        create(ArrayGradientShader(true,0x00001e04))!=DXGI_ERROR_UNSUPPORTED ||
         create(ArraySampleShader(0xf11c0328))!=DXGI_ERROR_UNSUPPORTED ||
         create(DirectLayerShader(slot,0xf0001718,true))!=DXGI_ERROR_UNSUPPORTED ||
         create(ArraySampleShader(0xf09c0f28,0x7e000000,0xf0201f28,0x40000000))!=DXGI_ERROR_UNSUPPORTED)
@@ -378,12 +402,15 @@ bool CheckNativeLayeredTexture(ID3D12Device* device, CommandQueueFixture& copy,
            SUCCEEDED(create(ArraySampleShader(0xf0900328))) && verify(3) &&
            SUCCEEDED(create(ArraySampleShader(0xf0900728))) && verify(7) &&
            SUCCEEDED(create(ArraySampleShader(0xf090052a,0x00070604))) && verify(5,true) &&
+           SUCCEEDED(create(ArrayGradientShader(false))) && verify(15,true,0) &&
+           SUCCEEDED(create(ArrayGradientShader(true))) && verify(15,true,1) &&
            SUCCEEDED(create(ArraySampleShader(0xf09c0f28))) && verify(15,false,0) &&
            SUCCEEDED(create(ArraySampleShader(0xf11c0128))) && verify(15,false,0,Source::Gather) &&
            SUCCEEDED(create(ArraySampleShader(0xf0900728,0x7e000000,0xf0201f28,0x80000000))) &&
            verify(7,false,1,Source::Half) &&
            SUCCEEDED(create(LayerSourceShader(true))) && verify(15,false,0,Source::Line) &&
            SUCCEEDED(create(DirectLineShader(slot))) && verify(15,false,0,Source::Line) &&
+           SUCCEEDED(create(DirectLineShader(slot,false,true))) && verify(15,false,0,Source::Line) &&
            SUCCEEDED(create(DirectLineShader(slot,true))) && verify(15,false,0,Source::WrongLine) &&
            SUCCEEDED(create(LayerSourceShader(false))) && verify(15,false,0,Source::Cube) &&
            SUCCEEDED(create(LayerSourceShader(false,true))) && verify(15,false,1,Source::Cube) &&

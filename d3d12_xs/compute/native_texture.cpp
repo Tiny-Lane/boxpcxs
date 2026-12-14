@@ -2,7 +2,19 @@
 
 namespace pc_compat::compute_detail::rdna {
 
-// Only a proven subset of an image DWORD is available as scalar data.
+// GFX10 supplies S,T in [1,2] and a face number. Undo the division by
+// the major axis in face order +X,-X,+Y,-Y,+Z,-Z before sampling.
+void AppendCubeHelper(const ImageProgram& program, std::string& source)
+{
+    if (program.directTextureRead ||
+        std::any_of(program.views.begin(),program.views.end(),[](const auto& v){return v.kind==Kind::TextureCube;}))
+        source+="float3 cubeDirection(float3 stf){float2 uv=stf.xy*2.0f-3.0f;"
+            "float u=uv.x,v=uv.y;uint f=uint(stf.z);"
+            "return f==1?float3(-1,-v,u):f==2?float3(u,1,v):f==3?float3(u,-1,-v):"
+            "f==4?float3(u,-v,1):f==5?float3(-u,-v,-1):float3(1,-v,-u);}\n";
+}
+
+// Only proven descriptor fields are available as scalar data.
 // In particular, slot selectors, addresses, format and tiling are never
 // observable as numbers. Check the live word, not its seven neighbours:
 // guest code may reuse a dead SGPR before extracting another field.
@@ -12,6 +24,15 @@ std::string Emitter::DimensionWord(UINT src, UINT needed)
     const bool heap=tag==static_cast<int>(HeapTexture+src);
     if (!state.descriptorDefined[src] || (!heap && (tag<0 || tag>=HeapBuffer))) return {};
     const UINT word=heap ? src%4 : UINT(tag)%8;
+    const UINT index=UINT(tag)/8;
+    // The table binding proves a byte-address SRV and its logical
+    // stride. Neither an unbounded root SRV nor a direct heap tag does.
+    if (!heap && word==2 && index<out.views.size() && out.views[index].kind==Kind::Structured) {
+        if (!out.views[index].stride || !UseView(index,Kind::Structured)) return {};
+        RequireIdentity(src,1);
+        measured.set(index);
+        return "records"+to_string(index);
+    }
     constexpr UINT known[]{0,0xc0000000u,0x3fffffffu,0x000ff000u,0x0000ffffu,0,0,0};
     if (!known[word] || (needed&~known[word])) return {};
     if (heap) {
@@ -21,7 +42,6 @@ std::string Emitter::DimensionWord(UINT src, UINT needed)
         RequireIdentity(src-word,4);
         return S(src);
     }
-    const UINT index=UINT(tag)/8;
     if (index>=out.views.size()) return {};
     const auto type=out.views[index].kind;
     if (type==Kind::None || (word==4 && type==Kind::TextureCube) ||
@@ -36,6 +56,16 @@ std::string Emitter::DimensionWord(UINT src, UINT needed)
     if (word==2) return "(("+name+".x>>2)|("+name+".y<<14))";
     if (word==3) return "("+name+".w<<16)";
     return name+".z";
+}
+
+void Emitter::DeclareRecordCount(UINT index, std::string& declarations) const
+{
+    if (!measured[index]) return;
+    // MatchesNativeViews checks the RAW start, stride and divisibility.
+    // ByteAddressBuffer measures the visible view, not its allocation.
+    const auto id=to_string(index), count="records"+id;
+    declarations+="uint "+count+";r"+id+".GetDimensions("+count+");\n";
+    if (out.views[index].stride>1) declarations+=count+"/="+Bits(out.views[index].stride)+";\n";
 }
 
 // Infer the resource type after all accesses have been seen. An image
@@ -61,7 +91,9 @@ bool Emitter::DeclareImage(UINT index, const std::string& handle, std::string& d
         // Never instantiate an incompatible descriptor on the other arm.
         return select+"{RW"+texture+"<uint> t="+handle+";"+scalar+"}else{"+normal+"}";
     };
-    if (srv) declarations+=primary+" r"+id+"="+handle+";\n";
+    // Graphics SRVs already have a global register declaration. Only
+    // compute constructs a local typed handle from the descriptor heap.
+    if (srv && !graphicsStage) declarations+=primary+" r"+id+"="+handle+";\n";
     if (imageReads[index]) {
         // Scalar UINT is selected only for an X-only read, so the other
         // three words are unreachable in the consuming DMASK.
@@ -187,19 +219,31 @@ static std::string MipGather(const std::string& texture, const std::string& xy,
     return "float4("+tap(0,1)+","+tap(1,1)+","+tap(1,0)+","+tap(0,0)+")";
 }
 
-// All supported forms have one to four address registers. For NSA
-// each additional register occupies one byte, starting at the low end.
+// The longest supported address is a 3D gradient pair plus XYZ. NSA
+// keeps the first VGPR in VADDR and packs the rest low byte first.
 struct ImageAddress {
-    UINT first, extra;
-    bool separate;
+    UINT first, nsa;
+    uint64_t extra=0;
+
+    ImageAddress(Emitter& e, UINT op, UINT coord) : first(coord), nsa((op>>1)&3)
+    {
+        if (nsa && nsa<=2) {
+            extra=e.Next();
+            if (nsa==2) extra|=uint64_t(e.Next())<<32;
+        }
+    }
 
     bool Valid(UINT count) const
     {
-        return separate ? count>=2 && count<=4 && !(extra>>(8*(count-1))) : first+count<=256;
+        if (!nsa) return first+count<=256;
+        // Do not eat an instruction as an extra address word, or accept
+        // a nonzero padding byte as part of a shorter operand list.
+        return count>=2 && count<=9 && nsa==(count+2)/4 &&
+               (count==9 || !(extra>>(8*(count-1))));
     }
     UINT Source(UINT i) const
     {
-        return 256+(separate && i ? (extra>>(8*(i-1)))&255 : first+i);
+        return 256+(nsa && i ? UINT(extra>>(8*(i-1)))&255 : first+i);
     }
 };
 
@@ -242,27 +286,35 @@ static std::string DirectRead(const ImageShape& shape, const std::string& offset
 bool Emitter::SampleImage(UINT op, UINT arg, const ImageShape& shape)
 {
     const UINT coord=arg&255, dst=(arg>>8)&255, base=((arg>>16)&31)*4, ss=((arg>>21)&31)*4;
-    const UINT channel=(op>>8)&15, opcode=op&~0x00000f3au;
-    const bool implicit=opcode==0xf0800000, compare=opcode==0xf0bc0000;
+    const UINT channel=(op>>8)&15, opcode=op&~0x00000f3eu;
+    const bool implicit=opcode==0xf0800000, query=opcode==0xf1800000;
+    const bool bias=opcode==0xf0940000, compareImplicit=opcode==0xf0a00000;
+    const bool compare=opcode==0xf0bc0000 || compareImplicit;
+    const bool gradient=opcode==0xf0880000;
     const bool zeroLod=opcode==0xf09c0000, explicitGather=(opcode&~0x00400000u)==0xf1100000;
     const bool gather=explicitGather || (opcode&~0x00400000u)==0xf11c0000;
-    const bool separate=(op&2)!=0, packed=(arg&0x40000000)!=0, d16=(arg>>31)!=0;
+    const bool packed=(arg&0x40000000)!=0, d16=(arg>>31)!=0;
     const bool array=shape.srv==Kind::Texture2DArray, flat=shape.srv==Kind::Texture2D;
     const bool direct=base<106 && state.s[base]==HeapWord(base,0,true);
     // Gather selects one component of four taps. Comparison only reads
     // the first component, with an extra reference VGPR before the UVs.
     const UINT result=gather ? 15u : channel;
     UINT index=0;
-    if ((!implicit && !compare && !zeroLod && !gather && opcode!=0xf0900000) ||
+    // Only a PS can obtain rasterizer derivatives. The separate compute
+    // quad path cannot be used for VS/MS. Gather here always names a mip.
+    if ((!implicit && !query && !bias && !compare && !gradient && !zeroLod && !gather && opcode!=0xf0900000) ||
+        ((query || bias || compareImplicit || (implicit && graphicsStage)) && !pixelShader) ||
+        (gradient && shape.srv==Kind::TextureCube) ||
+        (query && ((channel&~3u) || d16 || shape.srv==Kind::TextureCube)) ||
         (arg&0x3c000000) || !channel || dst+ImageWords(result,d16)>256 ||
         (implicit && threads%4) || (compare && ((!flat && !array) || channel!=1)) ||
         (gather && !flat && (!array || explicitGather)) ||
-        (packed && (!flat || (!zeroLod && opcode!=0xf0900000))) ||
+        (packed && !query && (!flat || compare || gather)) ||
         ss>102) return false;
     if (direct) {
         // Validate all eight words, including any clobber after SMEM.
         // Explicit gather also needs the handle while setting up its taps.
-        if (gather || !HeapImage(base)) return false;
+        if (explicitGather || !HeapImage(base)) return false;
     } else if (!Descriptor(base,8,shape.srv,index)) return false;
     const bool rootSampler=state.s[ss]>=RootSampler;
     const bool joinedSampler=state.s[ss]==JoinedSampler;
@@ -329,32 +381,57 @@ bool Emitter::SampleImage(UINT op, UINT arg, const ImageShape& shape)
     const auto sampler=heapSampler ? std::string("liveSampler") : "samp"+to_string(slot);
     const auto name="sampled"+to_string(temp++);
     const auto texture=direct ? std::string("directImage") : "r"+to_string(index);
-    const ImageAddress address{coord,separate ? Next() : 0,separate};
+    const ImageAddress address{*this,op,coord};
     const auto operand=[&](UINT i) { return Read(address.Source(i),0); };
     // Offset or depth reference come before the coordinates as a full
     // word. A16 packs both coordinates and the optional trailing LOD.
     const bool offset=gather && (op&0x400000);
-    const UINT first=offset || compare;
-    const UINT count=shape.coords+(opcode==0xf0900000 || explicitGather);
+    // IMAGE_SAMPLE_D supplies dPdx, then dPdy, then the position.
+    // The array index never contributes to a gradient. A16 packs the
+    // position independently of G16, which has its own opcode.
+    const UINT components=shape.coords-UINT(array);
+    const UINT first=gradient ? 2*components : UINT(offset || compare || bias);
+    // CalculateLOD takes spatial coordinates only, never an array slice.
+    const UINT coordsCount=shape.coords-UINT(query && array);
+    const UINT count=coordsCount+(opcode==0xf0900000 || explicitGather);
     if (!address.Valid(first+(packed ? (count+1)/2 : count))) return false;
     const auto component=[&](UINT i) {
         if (!packed) return "asfloat("+operand(first+i)+")";
         return "f16tof32("+operand(first+i/2)+(i%2 ? ">>16)" : "&65535u)");
     };
     std::string coords=component(0);
-    if (shape.coords>1) {
-        coords="float"+to_string(shape.coords)+"("+coords+","+component(1);
-        if (shape.coords==3) coords+=","+component(2);
+    if (coordsCount>1) {
+        coords="float"+to_string(coordsCount)+"("+coords+","+component(1);
+        if (coordsCount==3) coords+=","+component(2);
         coords+=")";
     }
     if (shape.srv==Kind::TextureCube) coords="cubeDirection("+coords+")";
     std::string sample;
-    body+="{";
+    // In a narrowed VS/MS wave only selected lanes have coordinates.
+    // PS quad execution and compute's wave reads have their own guards.
+    body+=graphicsStage && !pixelShader && masked ? "if(active){" : "{";
     if (heapSampler) {
         body+=compare ? "SamplerComparisonState " : "SamplerState ";
         body+="liveSampler=SamplerDescriptorHeap["+samplerIndex+"];\n";
     }
-    if (implicit && pixelShader) {
+    if (query) {
+        // GFX10 DMASK X asks for the clamped LOD and Y for the raw
+        // derivative result. Keep both before compacting the destination.
+        const auto args="("+sampler+","+coords+")";
+        sample="float4("+texture+".CalculateLevelOfDetail"+args+","+
+               texture+".CalculateLevelOfDetailUnclamped"+args+",0.0f,0.0f)";
+    } else if (gradient) {
+        const auto derivative=[&](UINT src) {
+            std::string value="asfloat("+operand(src)+")";
+            if (components==1) return value;
+            for (UINT i=1;i<components;++i) value+=",asfloat("+operand(src+i)+")";
+            return "float"+to_string(components)+"("+value+")";
+        };
+        sample=texture+".SampleGrad("+sampler+","+coords+","+derivative(0)+","+derivative(components)+")";
+    } else if (bias || compareImplicit) {
+        const auto value=packed ? "f16tof32("+operand(0)+"&65535u)" : "asfloat("+operand(0)+")";
+        sample=texture+(bias ? ".SampleBias(" : ".SampleCmp(")+sampler+","+coords+","+value+")";
+    } else if (implicit && pixelShader) {
         // Host pixel derivatives include helper invocations. Compute's
         // linear lane indices do not describe the rasterizer's quads.
         sample=texture+".Sample("+sampler+","+coords+")";
@@ -419,10 +496,11 @@ bool Emitter::HeapImage(UINT base)
 bool Emitter::DirectImage(UINT op, UINT arg, UINT base, const ImageShape& shape)
 {
     const UINT mask=(op>>8)&15, data=(arg>>8)&255, x=arg&255;
-    const bool query=(op&~0xf38u)==0xf0381000, separate=op&2, mip=op&0x40000;
-    if ((!query && (shape.srv==Kind::TextureCube || (op&~0x40f3au)!=0xf0001000)) || (arg&0xffe00000) ||
-        !mask || data+std::popcount(mask)>256 || !HeapImage(base)) return false;
-    const ImageAddress address{x,separate ? Next() : 0,separate};
+    const bool query=(op&~0xf38u)==0xf0381000, mip=op&0x40000;
+    const bool d16=(arg>>31)!=0;
+    if ((!query && (shape.srv==Kind::TextureCube || (op&~0x40f3au)!=0xf0001000)) || (arg&0x7fe00000) ||
+        (query && d16) || !mask || data+ImageWords(mask,d16)>256 || !HeapImage(base)) return false;
+    const ImageAddress address{*this,op,x};
     if (!address.Valid(query ? 1u : shape.coords+mip)) return false;
     const auto name="image"+to_string(temp++), offset="heapOffset["+to_string(base/4)+"]";
     const auto first=Read(256+x,0);
@@ -436,9 +514,8 @@ bool Emitter::DirectImage(UINT op, UINT arg, UINT base, const ImageShape& shape)
         body+=DirectRead(shape,offset,name,"directImage.Load("+position+")");
     }
     if (masked) body+="}\n";
-    // DMASK compacts selected channels into consecutive VGPRs.
-    const auto compact=SwizzleMask(mask);
-    PublishLoad(data,static_cast<UINT>(compact.size()),name+"."+compact);
+    // Match table loads: compact DMASK before packing D16 pairs.
+    PublishImage(*this,data,mask,d16,name);
     return valid;
 }
 
@@ -462,9 +539,8 @@ bool Emitter::Image(UINT op)
     const bool packed=(arg&0x40000000)!=0, d16=(arg>>31)!=0;
     if (shape->srv==Kind::TextureCube || (packed && shape->coords!=2)) return false;
     UINT index = 0;
-    const bool separate = (op&2)!=0;
     const bool mip = (op&0x40000)!=0;
-    const ImageAddress address{addr,separate ? Next() : 0,separate};
+    const ImageAddress address{*this,op,addr};
     const auto operand=[&](UINT i) { return Read(address.Source(i),0); };
     const auto position=[&]() {
         const auto x=operand(0);

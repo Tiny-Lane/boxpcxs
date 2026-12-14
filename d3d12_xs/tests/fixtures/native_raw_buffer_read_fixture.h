@@ -4,16 +4,9 @@
 
 namespace pc_compat::test_fixtures {
 
-// The PSV typed SRV has no format in the instruction. BUFFER_LOAD_DWORD
-// reads the second element as raw bits. The index is stored alongside it.
-inline std::vector<uint8_t> NativeRawBufferRead(UINT stride=4, UINT load=0xe0302000u)
+template<size_t N>
+inline std::vector<uint8_t> PackNativeBufferPair(const UINT (&words)[N], UINT stride, UINT type, UINT shape)
 {
-    const UINT words[]{
-        0xbe880305,0xbe890380,0xbe850380,
-        0xf4080302,0xfa000000,0xf4080404,0xfa000000,0xbf8cc07f,
-        0x7e020281,load,0x80030001,0xbf8c3f70,
-        0xe0740000,0x80040000,0xbf810000
-    };
     constexpr UINT layout=256, used=layout+40, code=used+40;
     std::vector<UINT> raw((16+code+sizeof(words))/4);
     raw[0]=0x4d535346;
@@ -40,9 +33,35 @@ inline std::vector<uint8_t> NativeRawBufferRead(UINT stride=4, UINT load=0xe0302
     std::memcpy(p+code/4,words,sizeof(words));
     const UINT psv[]{
         0x30565350,112,52,0,0,0,0,0,UINT32_MAX,5,0,0,1,1,1,0,
-        2,24, 3,3,7,7,10,0, 8,3,6,6,12,0
+        2,24, type,3,7,7,shape,0, 8,3,6,6,12,0
     };
     return AttachComputePsv(PackNativeShader(raw,5),psv);
+}
+
+// The PSV typed SRV has no format in the instruction. BUFFER_LOAD_DWORD
+// reads the second element as raw bits. The index is stored alongside it.
+inline std::vector<uint8_t> NativeRawBufferRead(UINT stride=4, UINT load=0xe0302000u)
+{
+    const UINT words[]{
+        0xbe880305,0xbe890380,0xbe850380,
+        0xf4080302,0xfa000000,0xf4080404,0xfa000000,0xbf8cc07f,
+        0x7e020281,load,0x80030001,0xbf8c3f70,
+        0xe0740000,0x80040000,0xbf810000
+    };
+    return PackNativeBufferPair(words,stride,3,10);
+}
+
+// S_CSELECT consumes the complete descriptor DWORD, then V_MOV reads
+// it again. Only the third DWORD has numeric meaning on a RAW SRV.
+inline std::vector<uint8_t> NativeBufferCount(UINT stride, UINT src=14, UINT wait=0xbf8cc07f)
+{
+    const UINT words[]{
+        0xbe880305,0xbe890380,0xbe850380,
+        0xf4080302,0xfa000000,0xf4080404,0xfa000000,wait,
+        0xbf068080,0x85058000u|src,0x7e000205,0x7e02020e,
+        0xe0740000,0x80040000,0xbf810000
+    };
+    return stride==1 ? PackNativeBufferPair(words,1,4,11) : PackNativeBufferPair(words,stride,5,12);
 }
 
 } // namespace pc_compat::test_fixtures

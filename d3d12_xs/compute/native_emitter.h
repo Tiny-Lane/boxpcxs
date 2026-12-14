@@ -335,7 +335,9 @@ struct Emitter {
                           state.s[src]==Data || state.s[src]==LoopInput ||
                           state.s[src]==Zero || state.s[src]==Immediate ||
                           state.s[src]==CodeLow || state.s[src]==CodeHigh)) return S(src);
-        if (src<106 && state.s[src]>=0 && needed!=UINT_MAX) {
+        if (src<106 && state.s[src]>=0) {
+            // NUM_RECORDS is a complete DWORD. DimensionWord still
+            // rejects any unknown bits of a texture or address field.
             auto value=DimensionWord(src,needed);
             if (!value.empty()) return value;
         }
@@ -401,6 +403,7 @@ struct Emitter {
     bool DirectImage(UINT op, UINT arg, UINT base, const ImageShape& shape);
     bool HeapImage(UINT base);
     std::string DimensionWord(UINT src, UINT needed);
+    void DeclareRecordCount(UINT index, std::string& declarations) const;
     bool DeclareImage(UINT index, const std::string& handle, std::string& declarations);
     static std::string SwizzleMask(UINT mask);
     bool Image(UINT op);

@@ -343,9 +343,12 @@ bool Emitter::Buffer(UINT op)
     constexpr UINT widths[]{1,2,4,3};
     const UINT width=mtbuf ? (format==69 ? 2u : 1u) : atomic ? 1 : widths[opcode&3];
     const UINT offset=op&4095, end=offset+4*width;
+    // For unformatted OFFEN loads the displacement is only one term
+    // of the byte address (RDNA 2 ISA 8.1.7). Check the sum below.
+    const bool byteOffset=load && !mtbuf && offsetEnabled;
     UINT index=0;
     if ((arg&0xe00000) || (op&(mtbuf ? 0x8000 : 0x38000)) || (!atomic && (op&0x4000)) ||
-        (offset&3) || (compareSwap && data==255) || (indexEnabled && offsetEnabled && addr==255) ||
+        ((offset&3) && !byteOffset) || (compareSwap && data==255) || (indexEnabled && offsetEnabled && addr==255) ||
         (!indexEnabled && !offsetEnabled && addr)) return false;
     if (!mtbuf && (opcode&127)<8) {
         const bool d16=(opcode&128)!=0, read=(opcode&4)==0;
@@ -445,7 +448,7 @@ bool Emitter::Buffer(UINT op)
     if ((!store && !load && !atomic) || data+(mtbuf ? channels : width)>256 ||
         (scalar>=106 && scalar!=128 && scalar!=125)) return false;
     if (base<106 && state.s[base]>=HeapBuffer)
-        return load && DirectBufferLoad(base,data,addr,width,offset,indexEnabled,offsetEnabled,
+        return load && !(offset&3) && DirectBufferLoad(base,data,addr,width,offset,indexEnabled,offsetEnabled,
                                         scalar,format,channels);
     // As in LARP buffer_atomic, CMPSWAP consumes replacement then
     // comparison, but DXIL compares first. Only one DWORD is addressed.
@@ -535,7 +538,11 @@ bool Emitter::Buffer(UINT op)
         // SOFFSET biases the view's base, it is not a field offset
         // inside the selected record. Check the final extent before use.
         condition+="&&"+bias+"<="+n+"-("+address+"+"+off+")-"+Bits(4*width);
-        body+="bool "+ok+"="+condition+"&&(("+off+"|"+bias+")&3u)==0;uint "+at+"="+address+"+"+off+"+"+bias+";\n";
+        // Keep the range checks on separate terms so a wrapped sum cannot
+        // pass as an access at the start of a record or the start of a view.
+        const auto alignment=byteOffset && ((offset&3) || !noScalar)
+            ? address+"+"+off+"+"+bias : off+"|"+bias;
+        body+="bool "+ok+"="+condition+"&&(("+alignment+")&3u)==0;uint "+at+"="+address+"+"+off+"+"+bias+";\n";
         condition=ok;
         address=at;
     }

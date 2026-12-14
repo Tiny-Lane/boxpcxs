@@ -6410,6 +6410,22 @@ bool RunWideTableGpuReadback(TestRunState& s)
     const auto rejectNative=[&](std::vector<uint8_t> code) {
         return createStore(std::move(code))==DXGI_ERROR_UNSUPPORTED && !pso;
     };
+    if (!check(rejectNative(NativeBufferCount(16,13)) && rejectNative(NativeBufferCount(16,15)) &&
+               rejectNative(NativeBufferCount(16,14,0xbf800000)) &&
+               checkPair(NativeBufferCount(16),2,2),
+               "structured SRV count, address, format and pending descriptor rejection")) return false;
+    {
+        // The view spans three DWORDs at a nonzero offset. A stride-one
+        // descriptor counts its twelve visible bytes, not the allocation.
+        auto raw=makePoolSrvDesc(4);
+        raw.Format=DXGI_FORMAT_R32_TYPELESS;
+        raw.Buffer.Flags=D3D12_BUFFER_SRV_FLAG_RAW;
+        raw.Buffer.NumElements=3;
+        createSRV(titleDeviceVoid,pool.Get(),&raw,slotHandle(kRewriteSlot));
+        if (!check(recordMulti(20,false)==E_NOTIMPL && checkPair(NativeBufferCount(1),12,12),
+                   "RAW byte count and incompatible structured binding")) return false;
+        createSRV(titleDeviceVoid,pool.Get(),&inputDesc,slotHandle(kRewriteSlot));
+    }
     if (!check(CheckNativeIntegerOps(rejectNative,checkPair,canaries[0]),
                "GFX10 wide predicates, SDWA, alignment, integer bounds and whole quad")) return false;
     if (!CheckNativePermutations(rejectNative,checkPair,check,canaries[0])) return false;
@@ -6467,10 +6483,15 @@ bool RunWideTableGpuReadback(TestRunState& s)
     createSRV(titleDeviceVoid,pool.Get(),&inputDesc,slotHandle(kRewriteSlot));
     // Use the same two descriptors with a packed SNORM load, an explicit
     // UINT format and a scalar base displacement across structure boundaries.
-    const auto readPair=[](UINT op, UINT operands) {
-        return TwoTableProgram({0x7e000280,op,operands,0xbf8c3f70,0xe0740000,0x80040000});
+    const auto readPair=[](UINT op, UINT operands, UINT address=0) {
+        return TwoTableProgram({0x7e0002ff,address,op,operands,0xbf8c3f70,0xe0740000,0x80040000});
     };
     if (!check(rejectNative(readPair(0xe8c31000,0x80030000)) &&
+               rejectNative(readPair(0xe0340003,0x80030000)) &&
+               rejectNative(readPair(0xe9e31003,0x80030000,1)) &&
+               checkPair(readPair(0xe0341003,0x80030000,1),canaries[1],canaries[2]) &&
+               checkPair(readPair(0xe0341003,0x80030000,0xfffffffdu),0,0) &&
+               checkPair(readPair(0xe0341003,0x80030000,9),0,0) &&
                checkPair(readPair(0xe8c11000,0x80030000),0,std::bit_cast<UINT>(-24304.0f/32767.0f)) &&
                checkPair(readPair(0xe9e31004,0x80030000),1,0) &&
                checkPair(readPair(0xe0342000,0x06030000),canaries[5],canaries[6]),
