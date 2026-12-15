@@ -682,7 +682,7 @@ bool Emitter::Vector(UINT op)
         // in the inactive half of a guest wave. Like LARP's general lane
         // write, select by guest lane and preserve every other word.
         UINT lane=0;
-        if ((op&0xff00) || a>=128 || (arg>>18) || !native_shader::InlineBits(b,lane) ||
+        if ((op&0xff00) || a>=256 || (arg>>18) || !native_shader::InlineBits(b,lane) ||
             lane>=waveSize || threads%waveSize || state.PendingVector(dst)) return false;
         const UINT key=dst*64+lane;
         if (a<106 && symbolic(state.s[a])) {
@@ -732,7 +732,12 @@ bool Emitter::Vector(UINT op)
             // Snapshot the selector and the exact dimension projection
             // before the source SGPRs or heapOffset slot can be reused.
             value=component && component<4 ? S(a) : "heapOffset["+to_string(base/4)+"]";
-        } else value=ScalarWord(a);
+        } else {
+            // SRC0 can be an inline scalar or the VOP3 trailing literal.
+            // ScalarWord validates reserved encodings. Writing a constant
+            // still defines only the selected lane of a sparse register.
+            value=ScalarWord(a,a==255 ? Next() : 0);
+        }
         if (!valid) return false;
         // Data proves that this particular lane holds a runtime word.
         // Keep the write itself here, before the SGPR can be reused.
@@ -1169,50 +1174,101 @@ bool Emitter::Vector(UINT op)
             input=Read(256+sourceIndex,0);
             packed=state.packed[sourceIndex];
         } else {
+            // A runtime M0 can span separate VGPR ranges. Exclude
+            // never-defined intervals from the selector itself. Pending
+            // loads and opaque spills cannot participate at all.
+            const auto missing=[&](UINT reg) {
+                return !state.v[reg] && !state.conditional[reg] &&
+                       !state.PendingVector(reg) && !state.HasSpill(reg);
+            };
+            std::array<UINT,256> offsets;
+            UINT count=0;
+            std::string holes;
+            const bool checked=!write && !loops.empty() && program.resources &&
+                out.directRegister==UINT_MAX && guarded && pc<0xf00000u;
+            for (UINT i=base;i<regs;) {
+                if (state.HasSpill(i)) {
+                    // Numeric WRITELANE words are real VGPR data only at
+                    // their individual guest lanes. No symbolic or merged
+                    // word may enter this selector, even on another lane.
+                    if (!checked || state.PendingVector(i) || relativeDestinations[i]) return false;
+                    UINT lanes[2]{};
+                    auto it=state.spills->lower_bound(i*64);
+                    for (;it!=state.spills->end() && it->first/64==i;++it) {
+                        const UINT lane=it->first%64;
+                        if (lane>=waveSize || (it->second!=Data && it->second!=Zero)) return false;
+                        lanes[lane/32]|=1u<<(lane&31);
+                    }
+                    auto mask=Bits(lanes[0]);
+                    if (waveSize==64) mask="((lane&32u)?"+Bits(lanes[1])+":"+mask+")";
+                    if (!holes.empty()) holes+="||";
+                    holes+="(m0=="+Bits(i-base)+"&&!("+mask+"&(1u<<(lane&31u))))";
+                    for (auto& loop:loops) loop.unavailable.set(i);
+                    offsets[count++]=i-base;
+                    ++i;
+                    continue;
+                }
+                if (!missing(i)) {
+                    offsets[count++]=i-base;
+                    ++i;
+                    continue;
+                }
+                if (!checked) return false;
+                const UINT first=i;
+                do {
+                    // A subsequent definition on any backedge would
+                    // make this interval depend on the iteration.
+                    for (auto& loop:loops) loop.unavailable.set(i);
+                    if (relativeDestinations[i]) offsets[count++]=i-base;
+                    ++i;
+                } while (i<regs && missing(i));
+                if (!holes.empty()) holes+="||";
+                holes+="(m0>="+Bits(first-base)+"&&m0<"+Bits(i-base)+")";
+            }
+            if (!count) return false;
             // Keep ordinary VGPR accesses statically indexed. A balanced
             // select tree avoids making every VGPR addressable in DXIL.
             const auto select=[&](auto&& self,UINT lo,UINT hi)->std::string {
                 if (hi-lo==1) {
-                    packed&=state.packed[base+lo];
-                    return Read(a+lo,0);
+                    const UINT reg=base+offsets[lo];
+                    packed&=state.packed[reg];
+                    // For a dynamic MOVRELD or sparse numeric WRITELANE,
+                    // the guard below tests the exact lane and word.
+                    if (state.HasSpill(reg) || (missing(reg) && relativeDestinations[reg])) return V(reg);
+                    return Read(256+reg,0);
                 }
                 const UINT mid=lo+(hi-lo)/2;
                 auto left=self(self,lo,mid),right=self(self,mid,hi);
-                return "(m0<"+Bits(mid)+"?"+left+":"+right+")";
+                return "(m0<"+Bits(offsets[mid])+"?"+left+":"+right+")";
             };
-            // A runtime loop can use a descriptor-sourced bound. Check
-            // only a never-written tail; holes, spills and pending loads
-            // inside the selection still go through Read and fail closed.
-            UINT end=regs;
-            while (end>base && !state.v[end-1] && !state.conditional[end-1] &&
-                   !state.PendingVector(end-1) && !state.HasSpill(end-1)) --end;
-            if (end!=regs) {
-                if (end==base || write || loops.empty() || !program.resources ||
-                    out.directRegister!=UINT_MAX || !guarded || pc>=0xf00000u) return false;
-                out.registerFaults=true;
-                for (auto& loop:loops)
-                    for (UINT i=end;i<regs;++i) loop.unavailable.set(i);
+            input="(m0<"+Bits(regs-base)+"?"+select(select,0,count)+":"+Read(256,0)+")";
+            packed&=state.packed[0];
+            if (!holes.empty()) {
+                if (!valid || state.PendingVector(dst)) return false;
+                out.registerFaults=earlyExit=true;
                 // Vote outside jump guards so parked waves participate in
                 // all barriers. An empty EXEC never reads the source. A
                 // fault parks the entire guest wave, including both halves.
                 EndBlock();
                 reduces=true;
                 const auto bad="bad"+to_string(temp++);
-                const auto hole="(m0>="+Bits(end-base)+"&&m0<"+Bits(regs-base)+")";
+                auto hole="("+holes+")";
+                if (relativeDestinations.any()) {
+                    // Clamp the bitset lookup even for out-of-file M0,
+                    // where RDNA selects VGPR0 instead of raising a fault.
+                    const auto index="(m0+"+Bits(base)+")";
+                    hole="("+hole+"&&!(relativeWritten[("+index+">>5)&7u]&(1u<<("+index+"&31u))))";
+                }
                 body+="bool "+bad+"=anyLane(select(jump<="+Bits(UINT(pc-1))+
                       ",active&&"+hole+",false),lane);\n";
                 BeginBlock(pc-1);
                 body+="if("+bad+"){uint old;registerFaults.InterlockedCompareExchange(0u,0u,"+
                       Bits(UINT(pc)<<8)+"|(m0+"+Bits(base)+"),old);jump=~0u;}else if(!"+hole+"){\n";
-                input="(m0<"+Bits(end-base)+"?"+select(select,0,end-base)+":"+Read(256,0)+")";
-                if (!valid || state.PendingVector(dst)) return false;
-                Put(dst,input,packed && state.packed[0]);
+                Put(dst,input,packed);
                 body+="}\n";
                 EndBlock();
                 return valid;
             }
-            input="(m0<"+Bits(regs-base)+"?"+select(select,0,regs-base)+":"+Read(256,0)+")";
-            packed&=state.packed[0];
         }
         if (!valid) return false;
         if (!write || state.m0) {
@@ -1230,6 +1286,14 @@ bool Emitter::Vector(UINT op)
         ResetVectorFacts();
         const auto savedWord="relative"+to_string(temp++);
         body+="uint "+savedWord+"="+input+";\n";
+        if (!graphicsStage && program.resources && out.directRegister==UINT_MAX) {
+            // Mark only actual writes. An inactive lane, an out-of-range
+            // offset or a parked wave cannot initialize another lane.
+            for (UINT i=dst;i<regs;++i) relativeDestinations.set(i);
+            const auto index="(m0+"+Bits(dst)+")";
+            body+="if(active&&m0<"+Bits(regs-dst)+")relativeWritten[("+index+
+                  ">>5)&7u]|=1u<<("+index+"&31u);\n";
+        }
         for (UINT i=dst;i<regs;++i) {
             for (const auto& loop:loops) if (loop.unavailable[i]) return false;
             if (state.PendingVector(i) || state.HasSpill(i)) return false;

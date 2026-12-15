@@ -311,6 +311,29 @@ inline std::vector<uint8_t> TransposeShader(uint32_t y=0)
     return TwoViewShader(words,4,true);
 }
 
+enum class UnusedInput { None, Fetched, WrongRegister, WrongSampler, MissingDictionary };
+
+// FSSM and PSV retain both t7 and s3. Only u6 is used, at ordinal one.
+// An unused descriptor load must be distinguished from no load at all.
+inline std::vector<uint8_t> NativeUnusedInput(UnusedInput mode=UnusedInput::None)
+{
+    const bool load=mode==UnusedInput::Fetched;
+    const UINT words[]{
+        0xbe850380,load ? 0xf40c0202u : 0xbf800000u,load ? 0xfa000000u : 0xbf800000u,
+        0xf40c0402,0xfa000020,0xbf8cc07f,
+        0x7e040d00,0x7e060d01,0x7e080280,0x7e0a02f2,
+        0xf0201f08,0x00040200,0xbf810000
+    };
+    const auto code=TwoViewShader(words,4,true,true);
+    if (mode==UnusedInput::MissingDictionary) return code;
+    const uint8_t priv[]{
+        0xdc,0xe2,1,0,0,1,0,1,
+        0x2c,0,0x10,0,uint8_t(mode==UnusedInput::WrongRegister ? 0xa0 : 0xe0),0x10,0,0xc0,0,0,
+        0,0,0x33,0x13,1,24,24,uint8_t(mode==UnusedInput::WrongSampler ? 24 : 32),0xc3,0
+    };
+    return AttachComputePriv(code,priv);
+}
+
 // Point sample a clamped 4x4 source into an 8x8 group. Exchange each
 // adjacent pair's red channel and broadcast lane 63's green channel.
 inline std::vector<uint8_t> SampleLaneShader(uint32_t address=0x92, uint32_t filter=0x04000000,

@@ -540,6 +540,9 @@ struct Emitter {
     ComputeSchedule schedule;
     State state;
     std::map<size_t, State> targets;
+    // The runtime mask is private to each lane. This set only controls
+    // code generation: a possible M0 destination is never proof of a write.
+    std::bitset<256> relativeDestinations;
     std::bitset<ImageProgram::maxViews> accessed;
     // Views born as the unspecialized DwordSrv placeholder. Only these
     // may gain one opposite-kind twin sharing the same table slot.
@@ -666,6 +669,12 @@ struct Emitter {
     bool AppendCodeTable(std::string& source) const;
     bool AppendGroupHelpers();
     bool AppendComputeSource(UINT x, UINT y, UINT z);
+    bool GuestMemory()
+    {
+        if (graphicsStage || !program.resources || out.directRegister!=UINT_MAX) return false;
+        out.guestMemory=out.registerFaults=true;
+        return true;
+    }
     bool GraphicsVccWord(UINT src) const
     {
         return graphicsStage && usesVccWords && (src==106 || (waveSize==64 && src==107)) &&
@@ -681,6 +690,17 @@ struct Emitter {
                           state.s[src]==Zero || state.s[src]==Immediate ||
                           state.s[src]==CodeLow || state.s[src]==CodeHigh || state.s[src]==FirstCodeLow)) return S(src);
         if (src<106 && state.s[src]>=0) {
+            // Only the address pair of a reflected acceleration structure
+            // has a numeric value. The table selector is never a GPU VA.
+            const UINT tag=UINT(state.s[src]), index=tag/8;
+            if (tag<HeapBuffer && index<out.views.size() && tag%8<2 &&
+                out.views[index].kind==Kind::Bvh && state.descriptorDefined[src] &&
+                !out.views[index].variableAddress && GuestMemory()) {
+                RequireIdentity(src,1);
+                accessed.set(index);
+                out.views[index].guestAddress=true;
+                return "bvhAddress"+to_string(index)+(tag%8 ? ".y" : ".x");
+            }
             // NUM_RECORDS is a complete DWORD. DimensionWord still
             // rejects any unknown bits of a texture or address field.
             auto value=DimensionWord(src,needed);

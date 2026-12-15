@@ -87,6 +87,41 @@ int Emitter::HeapWord(UINT first, UINT component, bool texture)
     return tag+static_cast<int>(first+component);
 }
 
+// SMEM ignores EXEC. VMEM snapshots the address pair for participating
+// lanes only. Neither operation can publish a partial tuple on a fault.
+static bool LoadGuestWords(Emitter& e, bool scalar, UINT dst, UINT width, UINT addr,
+                           const std::string& extra, int displacement)
+{
+    if (!e.out.guestMemory || e.graphicsStage || e.pc<2 || (displacement&3)) return false;
+    for (UINT i=0;i<width;++i)
+        if (scalar ? e.state.pendingScalar[dst+i] : e.state.PendingVector(dst+i)) return false;
+    const auto lo=e.Read(addr,0), hi=e.Read(addr+1,0);
+    if (!e.valid) return false;
+    e.body+=scalar ? "{\n" : "[branch]if(active){\n";
+    e.body+="uint2 va=guestAdd(uint2("+lo+","+hi+"),"+extra+","+to_string(displacement)+");\n";
+    std::string check;
+    for (UINT i=0;i<width;i+=4) {
+        const auto words="words"+to_string(i/4);
+        e.body+="uint4 "+words+";\n";
+        if (i) check+="&&";
+        check+="guestLoad(guestAdd(va,"+e.Bits(4*i)+",0),"+
+            e.Bits((std::min)(width-i,4u))+","+words+")";
+    }
+    e.body+="[branch]if("+check+"){\n";
+    if (scalar) {
+        for (UINT i=0;i<width;++i) {
+            e.body+=e.S(dst+i)+"=words"+to_string(i/4)+"["+to_string(i%4)+"];\n";
+            e.state.s[dst+i]=Data;
+            e.state.pendingScalar.set(dst+i);
+        }
+    } else e.PublishLoad(dst,width,width==1 ? "words0.x" : "words0");
+    e.body+="}else{uint prev;registerFaults.InterlockedCompareExchange(0u,0u,"
+        "0xf6000000u|(va.x&0xffffffu),prev);jump=~0u;}}\n";
+    e.earlyExit=true;
+    e.EndBlock();
+    return e.valid;
+}
+
 bool Emitter::ScalarLoad(UINT op)
 {
     const UINT arg = Next(), kind = (op>>18)&255, dst = (op>>6)&127, base = (op&63)*2;
@@ -138,6 +173,17 @@ bool Emitter::ScalarLoad(UINT op)
         }
         body+="}\n";
         return valid;
+    }
+    // Keep descriptor, table and GETPC operands on their own paths.
+    // A numeric pair can address registered pages only in a program
+    // that already requires the verified guest-memory ABI.
+    if (kind<=4 && out.guestMemory &&
+        state.s[base]==Data && (state.s[base+1]==Data || state.s[base+1]==Zero ||
+                               state.s[base+1]==Immediate)) {
+        const UINT width=1u<<kind;
+        if (dst+width>106 || dst%(std::min)(width,4u) || (!dynamic && !fixed)) return false;
+        const int displacement=int((arg&0x1fffffu)^0x100000u)-0x100000;
+        return LoadGuestWords(*this,true,dst,width,base,scalar==125 ? "0u" : Read(scalar,0),displacement);
     }
     if (kind == 2 || kind == 3) {
         if (state.s[base]==SamplerHeap) {
@@ -210,6 +256,9 @@ bool Emitter::ScalarLoad(UINT op)
         const auto type = out.views[index].kind;
         if (type==Kind::None || type==Kind::RootSrv) return false;
         if (width != (IsBufferDescriptor(type) ? 4u : 8u)) return false;
+        // Track the physical load across every branch, including descriptors
+        // overwritten before UseView or replaced by a specialized twin.
+        if (!graphicsStage) out.tableLoads.set(index);
         // Preserve the selected compact view along the executed edge.
         // The descriptor tag still prevents scalar reads of guest VA
         // fields. DXC can discard the selector when there is no join.
@@ -324,8 +373,20 @@ bool Emitter::GlobalCodeLoad(UINT op)
     const UINT bytes=narrow ? (kind<2 ? 1u : 2u) : 4*width;
     const UINT alignment=narrow ? bytes : 4u;
     const int displacement=int((op&4095)^2048)-2048;
-    if (!codeFacts || !schedule.tableStart || (op&~0x001c0fffu)!=0xdc208000 ||
+    if ((op&~0x001c0fffu)!=0xdc208000 ||
         (arg&0x00ffff00)!=0x007d0000 || addr==255 || dst+width>256) return false;
+    if (!narrow && out.guestMemory) {
+        // Programs may use GETPC literals as well as scene addresses.
+        // Keep every code base, checked pair, index pair and known-zero
+        // high word on the code path even when its bounds proof fails.
+        const auto plain=[](const CodeFacts::VectorWord& v) {
+            return v.base==UINT_MAX && !v.address && !v.offset && v.checkedBase==UINT_MAX;
+        };
+        if (!schedule.tableStart || (codeFacts && plain(codeFacts->v[addr]) &&
+            plain(codeFacts->v[addr+1]) && codeFacts->v[addr+1].Upper()))
+            return LoadGuestWords(*this,false,dst,width,256+addr,"0u",displacement);
+    }
+    if (!codeFacts || !schedule.tableStart) return false;
     const auto lo=codeFacts->v[addr],hi=codeFacts->v[addr+1];
     const auto first=schedule.tableStart;
     UINT words=0;

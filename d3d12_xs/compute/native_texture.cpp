@@ -296,9 +296,9 @@ static std::string MipGather(const std::string& texture, const std::string& xy,
     return "float4("+tap(0,1)+","+tap(1,1)+","+tap(1,0)+","+tap(0,0)+")";
 }
 
-// A 3D gradient pair plus XYZ and a LOD clamp takes ten addresses,
-// a resource-relative BVH test eleven. NSA keeps the first VGPR in
-// VADDR and packs the rest low byte first.
+// A 3D gradient pair plus XYZ and a LOD clamp takes ten addresses.
+// BVH tests take eleven or twelve. NSA keeps the first VGPR in VADDR
+// and packs the rest low byte first.
 struct ImageAddress {
     UINT first, nsa;
     std::array<UINT,3> extra{};
@@ -313,7 +313,7 @@ struct ImageAddress {
         if (!nsa) return first+count<=256;
         // Do not eat an instruction as an extra address word, or accept
         // a nonzero padding byte as part of a shorter operand list.
-        if (count<2 || count>11 || nsa!=(count+2)/4) return false;
+        if (count<2 || count>12 || nsa!=(count+2)/4) return false;
         const UINT tail=(count-1)%4;
         return !tail || !(extra[nsa-1]>>(8*tail));
     }
@@ -407,6 +407,21 @@ static void JoinedRead(Emitter& e, UINT base, const ViewSet& choices,
     }
 }
 
+// A folded descriptor field must have a single value on every intervening
+// backedge. If its definition predates all open headers, CloseLoop has
+// already validated its passage through each preceding sibling.
+static bool DescriptorLiteral(Emitter& e, UINT i)
+{
+    if (e.state.s[i]==Zero || e.state.s[i]==Immediate) return true;
+    if (e.state.s[i]!=LoopInput || e.loops.empty()) return false;
+    for (auto it=e.loops.rbegin();it!=e.loops.rend();++it) {
+        if (it->initial[i]!=LoopInput || it->literals[i]!=e.state.literals[i]) return false;
+        it->required.set(i);
+        if (it->literalInputs[i]) break;
+    }
+    return true;
+}
+
 bool Emitter::SampleImage(UINT op, UINT arg, const ImageShape& shape,
                           const std::bitset<256>* quadInputs)
 {
@@ -485,17 +500,7 @@ bool Emitter::SampleImage(UINT op, UINT arg, const ImageShape& shape,
             if (state.s[i]!=state.s[ss]+int(i-ss)) return false;
             continue;
         }
-        if (state.s[i]==Zero || state.s[i]==Immediate) continue;
-        if (state.s[i]!=LoopInput || loops.empty()) return false;
-        // Each word may be materialized at a different nesting depth.
-        // Require the same word on every intervening backedge. If it
-        // predates all open headers, CloseLoop has already validated
-        // its passage through each preceding sibling.
-        for (auto it=loops.rbegin();it!=loops.rend();++it) {
-            if (it->initial[i]!=LoopInput || it->literals[i]!=state.literals[i]) return false;
-            it->required.set(i);
-            if (it->literalInputs[i]) break;
-        }
+        if (!DescriptorLiteral(*this,i)) return false;
     }
     UINT slot=0;
     std::string samplerIndex;
@@ -918,34 +923,55 @@ static bool AtomicSurface(Emitter& e, UINT op, UINT arg, const ImageAddress& add
     return e.valid;
 }
 
-// Resource-relative IMAGE_BVH_INTERSECT_RAY. As in LARP intersect,
-// the pointer carries a node kind and a 64-byte record index. A guest
-// VA or a 64-bit node reference needs a different address space.
+// As in LARP intersect, the descriptor identifies the address space.
+// The wide form adds a high pointer VGPR before the ray's ten operands.
 static bool IntersectNode(Emitter& e, UINT op, UINT arg)
 {
     // Require R128, UNORM, all four return words and full-width inputs.
-    // Only NSA changes the encoding of this operation.
     const UINT dst=(arg>>8)&255, base=((arg>>16)&31)*4;
-    if (e.graphicsStage || (op&~6u)!=0xf1989f01u || arg>>21 || dst>252) return false;
+    const bool wide=(op&~6u)==0xf19c9f01u;
+    if (e.graphicsStage || (!wide && (op&~6u)!=0xf1989f01u) ||
+        arg>>21 || dst>252 || base+4>106) return false;
     const ImageAddress address{e,op,arg&255};
-    if (!e.valid || !address.Valid(11)) return false;
-    for (UINT i=0;i<4;++i) if (e.state.PendingVector(dst+i)) return false;
-    UINT index=0;
-    if (!e.Descriptor(base,4,Kind::Bvh,index)) return false;
-    std::array<std::string,11> words;
-    for (UINT i=0;i<words.size();++i) words[i]=e.Read(address.Source(i),0);
+    const UINT ray=wide ? 2 : 1;
+    if (!e.valid || !address.Valid(ray+10)) return false;
+    for (UINT i=0;i<4;++i)
+        if (e.state.PendingVector(dst+i) || e.state.pendingScalar[base+i]) return false;
+    std::array<std::string,12> words;
+    for (UINT i=0;i<ray+10;++i) words[i]=e.Read(address.Source(i),0);
     if (!e.valid) return false;
     const auto triple=[&](UINT i) {
         return "asfloat(uint3("+words[i]+","+words[i+1]+","+words[i+2]+"))";
     };
-    e.out.views[index].variableAddress=true;
+    std::string test;
+    if (e.state.s[base]>=0) {
+        // A RAW table view has a 32-bit byte range and its own strict
+        // binding rules. Never reinterpret the table token as a VA.
+        UINT index=0;
+        if (wide || !e.Descriptor(base,4,Kind::Bvh,index) || e.out.views[index].guestAddress)
+            return false;
+        e.out.views[index].variableAddress=true;
+        test="guestNodeChecked(r"+to_string(index)+","+words[0];
+    } else {
+        // SGPRs contain a 40-bit base, sorted-box flag, full node range
+        // and type 8 with barycentric returns. The low base word can
+        // change between traversals, including switches to a BLAS.
+        UINT low;
+        if (e.state.s[base]!=Data && e.state.s[base]!=LoopInput &&
+            !e.state.Constant(base,0,low)) return false;
+        for (UINT i=base+1;i<base+4;++i) if (!DescriptorLiteral(e,i)) return false;
+        const UINT flags=e.state.literals[base+1];
+        if ((flags&~255u)!=0x80000000u || e.state.literals[base+2]!=UINT_MAX ||
+            e.state.literals[base+3]!=0x890003ffu || !e.GuestMemory()) return false;
+        test="guestNodeMemoryChecked(uint2("+e.Read(base,0)+","+e.Bits(flags&255u)+
+             "),uint2("+words[0]+","+(wide ? words[1] : "0u")+")";
+    }
     e.out.registerFaults=true;
     // Snapshot the entire result before VDATA overwrites any input.
     // A failed access publishes no VGPRs. Park the offending lane
     // without returning early across group barriers.
-    e.body+="[branch]if(active){uint4 nodeResult;[branch]if(guestNodeChecked(r"+
-        to_string(index)+","+words[0]+",asfloat("+words[1]+"),"+triple(2)+","+
-        triple(5)+","+triple(8)+",nodeResult)){\n";
+    e.body+="[branch]if(active){uint4 nodeResult;[branch]if("+test+",asfloat("+
+        words[ray]+"),"+triple(ray+1)+","+triple(ray+4)+","+triple(ray+7)+",nodeResult)){\n";
     e.PublishLoad(dst,4,"nodeResult",true);
     e.body+="}else{uint prev;registerFaults.InterlockedCompareExchange(0u,0u,"
         "0xf7000000u|("+words[0]+"&0xffffffu),prev);jump=~0u;}}\n";

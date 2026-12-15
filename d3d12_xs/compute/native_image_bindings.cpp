@@ -208,7 +208,7 @@ static NativeRootLayout CompleteRootLayout(const native_shader::Program& program
 // The shader's user SGPR can move before s_load. Cross-check the physical
 // address, declaration and reflection independently of the registered root.
 bool ReadImageBindings(const native_shader::Program& program, Bytes psv, Bytes root,
-                       ImageProgram& out, Bytes container)
+                       ImageProgram& out, Bytes container, const ImageProgram* measured)
 {
     const auto p = program.payload;
     const auto r = program.record;
@@ -240,6 +240,8 @@ bool ReadImageBindings(const native_shader::Program& program, Bytes psv, Bytes r
     std::array<UINT,ImageProgram::maxViews> samplerOrdinals{};
     std::bitset<256> samplerSlots;
     UINT numRequired=0;
+    UINT viewIndex=0;
+    std::bitset<ImageProgram::maxViews> unusedRanges;
     std::bitset<ImageProgram::maxViews> matched;
     std::bitset<32> occupied;
     for (UINT i=0; i<count; ++i) {
@@ -374,6 +376,15 @@ bool ReadImageBindings(const native_shader::Program& program, Bytes psv, Bytes r
         if (!resolved) return false;
         if (sampler) continue;
 
+        // Rebuild table spans, flags and host input indices in one pass.
+        // FSSM offsets and guest SGPR numbers always retain their values.
+        // Keep every entry in required[] until PRIV has verified it.
+        if (measured && !constant && measured->unusedViews[viewIndex++]) {
+            if ((b[0]!=0x300 && b[0]!=0x302) || !numRequired) return false;
+            unusedRanges.set(numRequired-1);
+            continue;
+        }
+
         // A guest SGPR belongs to exactly one root argument. Host constants
         // are packed by argument, independent of the order in the signature.
         const auto kind=constant ? cache::kRootKindConstants :
@@ -455,6 +466,26 @@ bool ReadImageBindings(const native_shader::Program& program, Bytes psv, Bytes r
         if (!ResolveCompactSamplers(container,full.count,p.subspan(layout,ranges*20ull),
                                     {samplerOrdinals.data(),compact.size()},compact,
                                     native_shader::Stage::Compute)) compact.clear();
+    }
+    if (measured) {
+        if (unusedRanges.none() || unusedRanges.count()!=measured->unusedViews.count() ||
+            measured->samplerBindings.size()!=out.samplerBindings.size() ||
+            !HasCompleteImageDictionary(root,full,{required.data(),numRequired},
+                                        measured->samplerBindings,compact)) return false;
+        // Recheck the reduced signature independently. A removed resource
+        // cannot be the only witness for a shifted table or sampler.
+        UINT kept=0;
+        for (UINT i=0;i<numRequired;++i)
+            if (!unusedRanges[i]) required[kept++]=required[i];
+        numRequired=kept;
+        kept=0;
+        for (size_t i=0;i<compact.size();++i) {
+            if (!measured->samplerBindings[i].referenced) continue;
+            out.samplerBindings[kept]=out.samplerBindings[i];
+            compact[kept++]=compact[i];
+        }
+        out.samplerBindings.resize(kept);
+        compact.resize(kept);
     }
     return HasComputeTableRanges(root,{required.data(),numRequired},out.samplerBindings,full,compact);
 }

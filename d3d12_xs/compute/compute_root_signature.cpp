@@ -649,7 +649,7 @@ static bool ProvesRenamedPrefix(const NativeRootLayout& layout,
     return constant && output && seen.count()==count;
 }
 
-enum class EmbeddedMatch { Remap, ExactHeap, SamplerShift, ProjectedTables, CollapsedTable, RebasedTable };
+enum class EmbeddedMatch { Remap, ExactHeap, SamplerShift, ProjectedTables, CollapsedTable, RebasedTable, Dictionary };
 
 // As in LARP user(), a table pointer occupies a specific root slot.
 // A public register namespace cannot change a byte offset in that table.
@@ -985,7 +985,7 @@ static bool MatchEmbeddedTable(const NativeRootLayout& layout,
         for (const auto& b:bindings)
             if (b.rangeType!=D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER) declared+=b.numDescriptors;
         if (declared!=total) return false;
-    } else if (!shifted && !(tables==1 && constants && !srvs &&
+    } else if (match!=EmbeddedMatch::Dictionary && !shifted && !(tables==1 && constants && !srvs &&
         ((!layout.heapFlags && (!priv[7] || match==EmbeddedMatch::Remap) &&
           ProvesOutputProjection(layout,bindings,ranges,priv[7]!=0,tableSrvs)) ||
          (match==EmbeddedMatch::Remap && ProvesRenamedPrefix(layout,bindings,ranges))))) {
@@ -1017,6 +1017,48 @@ static bool MatchEmbeddedTable(const NativeRootLayout& layout,
     if (std::adjacent_find(keys.begin(),keys.begin()+total)!=keys.begin()+total) return false;
     if (samplerRecords) *samplerRecords=records;
     return true;
+}
+
+// The original and reduced binding sets must each pass HasComputeTableRanges.
+// This additional check proves every physical declaration, including unused
+// entries omitted by the second pass. It never establishes a public remap.
+bool HasCompleteImageDictionary(std::span<const uint8_t> root, const NativeRootLayout& layout,
+                                std::span<const NativeTableRange> ranges,
+                                std::span<const NativeStaticSampler> measured,
+                                std::span<const NativeStaticSampler> compact) noexcept
+{
+    if (!layout.count || measured.size()!=compact.size() || measured.size()>ImageProgram::maxViews ||
+        !MatchEmbeddedTable(layout,{},ranges,EmbeddedMatch::Dictionary)) return false;
+    if (std::all_of(measured.begin(),measured.end(),[](const auto& s){return s.referenced;}))
+        return true;
+
+    // An unused sampler cannot prove its state via MIMG. Require the same
+    // name and complete state in the creation root and the embedded root.
+    // Neither an inline-only declaration nor a renamed state can stand in.
+    std::array<NativeStaticSampler,ImageProgram::maxViews> named{};
+    std::copy(compact.begin(),compact.end(),named.begin());
+    NativeRootInfo native{{named.data(),compact.size()},compact};
+    SmallBuf<ProvidedRootBinding,128> provided;
+    UINT flags=0;
+    if (!ParseComputeRootSigProvided(root,provided,flags,&native) || native.missingSamplers)
+        return false;
+    for (size_t i=0;i<measured.size();++i) {
+        const auto& s=measured[i];
+        if (s.referenced) continue;
+        if (s.inlineState || s.reg!=named[i].reg || s.space!=named[i].space ||
+            !SameSamplerState(s.spec,named[i].spec) || !SameSamplerState(s.spec,compact[i].spec))
+            return false;
+    }
+    return true;
+}
+
+// A smaller dictionary must select exactly the same inline descriptors
+// and host states in first-use order, even for aliased gather footprints.
+bool SameImageSamplers(const ImageProgram& measured, const ImageProgram& live) noexcept
+{
+    return measured.samplerWords==live.samplerWords &&
+        std::equal(measured.samplers.begin(),measured.samplers.end(),
+                   live.samplers.begin(),live.samplers.end(),SameSamplerState);
 }
 
 static bool HasResourceHeapFeature(const NativeRootLayout& layout) noexcept

@@ -5,6 +5,29 @@
 
 namespace pc_compat::test_fixtures {
 
+// Write v[2 + (root & 4)], then read v[2 + (root & 7)] twice. Only
+// v2/v4 are statically defined. Root 20 selects the dynamic write to
+// v6, root 3 selects the unwritten v5 between valid registers. A later
+// definition on the backedge must still prevent translation.
+inline std::vector<uint8_t> CheckedRelativeGap(UINT after=0xbf800000,UINT laneSource=UINT_MAX)
+{
+    std::vector<UINT> words{0xf4200506,0xfa000000,0xbf8cc07f,0x87168706,0xbe950380,
+                            0x7e040285,0x7e08028d};
+    if (laneSource==UINT_MAX) {
+        words.insert(words.end(),{0x7e020281,0x7e000214,0x87178416,0xbefc0317,0x7e048500});
+    } else {
+        // Root 20 selects only the populated lane of v6. Root 4 reads
+        // the same register with all lanes active and must raise a fault.
+        words.insert(words.end(),{0x7e020282,0xd7610006,0x00010000u|laneSource,
+                                  0xbf069406,0xbf840001,0x7da40080});
+    }
+    words.insert(words.end(),{
+        0xbefc0316,0x7e008702,after,0x4a020300,0x81158115,
+        0xbf0a8215,0xbf840001,0xbf82fff8,0xe0740000,0x80040000
+    });
+    return TwoTableProgram(words,9,laneSource==UINT_MAX ? 1u : 32u,0,0,0,1,6,true,9);
+}
+
 template<class Reject, class CheckPair>
 bool CheckNativeBranchSoppGap(const Reject& reject, const CheckPair& checkPair, UINT canary)
 {
@@ -35,6 +58,48 @@ bool CheckNativeBranchSoppGap(const Reject& reject, const CheckPair& checkPair, 
     for (const UINT word : {0xbf8effffu,0xbf8f0003u,0xbf940001u,0xbf950001u,
                             0xbf960001u,0xbfa10002u,0xbfa20000u,0xbfa30010u,0xbfa81234u})
         if (!checkPair(program(word),canary,20u)) return false;
+    // Both SUB/SUBB and ADD/ADDC with a negative offset return to
+    // s8 += 1. The long loop's synthetic latch also exceeds SOPP range.
+    // Reject a target in the literal, a partial DWORD and a bad high word.
+    const auto farLoop=[](bool subtract, UINT padding, UINT extra=0, UINT high=128) {
+        std::vector<UINT> code{0xf4200506,0xfa000000,0xbf8cc07f,0xbe880380};
+        const UINT header=UINT(code.size());
+        code.insert(code.end(),{0x8008ff08,1});
+        code.insert(code.end(),padding,0xbf800000);
+        code.insert(code.end(),{0xbf0a8208,0xbf840005,0xbe8a1f00});
+        const UINT delta=(UINT(code.size())-header)*4-extra;
+        code.insert(code.end(),{subtract ? 0x808aff0au : 0x800aff0au,subtract ? delta : 0u-delta,
+            subtract ? 0x828b000bu|(high<<8) : 0x820bc10bu,0xbe80200a,
+            0x7e000214,0x7e020208,0xe0740000,0x80040000});
+        return TwoTableProgram(code);
+    };
+    if (!checkPair(farLoop(true,32768),canary,2u) || !checkPair(farLoop(false,0),canary,2u) ||
+        !reject(farLoop(true,0,4)) || !reject(farLoop(true,0,2)) ||
+        !reject(farLoop(true,0,0,129))) return false;
+    // WRITELANE ignores EXEC. Preserve lane 63 across the inline
+    // write and keep unwritten lanes of a sparse VGPR unreadable.
+    const auto literalLane=[](UINT readLane) {
+        return TwoTableProgram({
+            0xf4200506,0xfa000000,0xbf8cc07f,0x7da40080,
+            0xd7610002,0x000118ff,0xbf810000,0xd7600015,0x00010102u|(readLane<<9),
+            0x7e000214,0x7e020215,0xe0740000,0x80040000
+        },9,32,0,0,0,1,6,true);
+    };
+    if (!checkPair(WriteInactiveLane(0x00017ec1),UINT_MAX,63u) ||
+        !checkPair(WriteInactiveLane(0x00017e80),0u,63u) ||
+        !checkPair(literalLane(12),canary,0xbf810000u) || !reject(literalLane(13)) ||
+        !reject(WriteInactiveLane(0x00017ee9)) || !reject(WriteInactiveLane(0x00017f00))) return false;
+    // The first backedge depends on VCC, the second on a constant
+    // induction variable. Each MOVRELD initializes just one VGPR.
+    const auto indexedLoop=[](UINT first) {
+        return TwoTableProgram({
+            0xf4200506,0xfa000000,0xbf8cc07f,0x7d840081,0xbf87fffe,
+            0x7e000214,0xbe880380u|first,
+            0xbefc0308,0x7e048500,0x4a000081,0x81088108,0xbf0a8208,0xbf85fffa,
+            0xe0740000,0x80040200
+        });
+    };
+    if (!checkPair(indexedLoop(0),canary,canary+1u) || !reject(indexedLoop(1))) return false;
     // The same fallthrough inside a scheduled backward loop:
     // WaveLoopShader with s_wakeup and s_sleep inserted before the
     // latch and its s_cbranch_scc1 delta widened by the two words.

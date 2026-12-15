@@ -653,7 +653,9 @@ bool Emitter::Instruction(UINT op)
         const UINT dst=(op>>16)&127, src=op&255;
         if (dst>=106 || state.pendingScalar[dst]) return false;
         const UINT literal=src==255 ? Next() : 0;
-        const auto operand=Read(src,literal);
+        // Complement the original DWORD including lanes outside EXEC.
+        // A predicate is a numeric source only for a complete guest wave.
+        const auto operand=NumericWord(src,literal);
         UINT bits=0;
         const bool known=state.Constant(src,literal,bits);
         body+=S(dst)+"=~("+operand+");scc="+S(dst)+"!=0u;\n";

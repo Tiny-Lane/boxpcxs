@@ -1837,6 +1837,20 @@ bool ScarlettTranslatedPageDirectory::IsWritableTitleBufferRange(
     uint64_t titleAddress, uint64_t byteLength, ID3D12Resource* nativeBuffer,
     uint64_t nativeOffset) const noexcept
 {
+    return MatchesTitleBufferRange(titleAddress, byteLength, nativeBuffer, nativeOffset, true);
+}
+
+bool ScarlettTranslatedPageDirectory::IsReadableTitleBufferRange(
+    uint64_t titleAddress, uint64_t byteLength, ID3D12Resource* nativeBuffer,
+    uint64_t nativeOffset) const noexcept
+{
+    return MatchesTitleBufferRange(titleAddress, byteLength, nativeBuffer, nativeOffset, false);
+}
+
+bool ScarlettTranslatedPageDirectory::MatchesTitleBufferRange(
+    uint64_t titleAddress, uint64_t byteLength, ID3D12Resource* nativeBuffer,
+    uint64_t nativeOffset, bool write) const noexcept
+{
     if (!impl_ || !nativeBuffer || !byteLength || titleAddress >= (uint64_t{kClampSentinelPage} << kPageShift) ||
         byteLength > (uint64_t{kClampSentinelPage} << kPageShift) - titleAddress) {
         return false;
@@ -1851,17 +1865,17 @@ bool ScarlettTranslatedPageDirectory::IsWritableTitleBufferRange(
         const auto& page = m.directoryShadow[titleAddress >> kPageShift];
         const auto copyIndex = translated_shader_cache::DecodePageDirectoryCopyIndex(page.copyIndexAndFlags);
         if (!copyIndex || copyIndex > m.copies.size() ||
-            translated_shader_cache::IsPageDirectoryEntryReadOnly(page.copyIndexAndFlags)) {
+            (write && translated_shader_cache::IsPageDirectoryEntryReadOnly(page.copyIndexAndFlags))) {
             return false;
         }
         const auto& copy = m.copies[copyIndex - 1u];
         const uint64_t within = titleAddress & (kPageBytes - 1ull);
         const uint64_t chunk = (std::min)(remaining, kPageBytes - within);
         if (copy.kind != Impl::CopyKind::TitleBuffer || copy.resource.Get() != nativeBuffer ||
-            !copy.openForAddressWrites ||
+            (write && !copy.openForAddressWrites) ||
             uint64_t{page.byteOffsetInCopy} + within != nativeOffset ||
             std::none_of(copy.titleBindings.begin(), copy.titleBindings.end(), [&](const auto& binding) {
-                return binding.writable && binding.Covers(titleAddress, nativeOffset, chunk);
+                return (!write || binding.writable) && binding.Covers(titleAddress, nativeOffset, chunk);
             })) {
             return false;
         }

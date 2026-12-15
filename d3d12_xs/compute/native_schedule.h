@@ -100,10 +100,17 @@ class ComputeSchedule {
             decoded[i]=true;
             getPc|=(op&0xff80ffffu)==0xbe801f00u;
             if (SetPc(op)) {
-                // Only forward, aligned code targets qualify. The
-                // ends[] check below rejects literal and operand words.
+                // Like gfx10::far_jump, allow either sign of the PC
+                // delta. A target inside its own address calculation
+                // cannot establish a fresh PC on the next iteration.
+                // ends[] below also rejects literal and operand words.
                 const Index dest=value.low/4;
-                if ((op&255)!=value.pair || value.low%4 || dest<end || dest>=n) return false;
+                if ((op&255)!=value.pair || value.low%4 || dest>=n ||
+                    (dest>=value.origin && dest<end)) return false;
+                if (dest<end) {
+                    reverse=true;
+                    onlyScc=false;
+                }
                 edges.emplace(value.origin,dest);
                 edges.emplace(i,dest);
                 starts.emplace(dest,0);
@@ -182,7 +189,7 @@ class ComputeSchedule {
             for (const auto& b:blocks) {
                 if (!b.reachable) continue;
                 if (words[b.last]==0xbf810000) terminal=b.end;
-                if (!terminal || words[b.last]>>16!=0xbf82) continue;
+                if (!terminal || (words[b.last]>>16!=0xbf82 && !SetPc(words[b.last]))) continue;
                 const auto& join=blocks[b.next.front()];
                 if (join.begin>=terminal) continue;
                 for (const auto pred:join.prev) {
@@ -326,10 +333,14 @@ class ComputeSchedule {
             const auto [id,back]=order[k];
             if (back) {
                 const auto here=output.size();
-                if (here<=address[id] || here+1-address[id]>32768) return false;
+                if (here<=address[id]) return false;
                 latch[id]=here;
                 loops.emplace(address[id],here);
-                output.push_back(0xbf820000u|static_cast<uint16_t>(address[id]-here-1));
+                // Synthetic latches share the relocation map with long
+                // forward edges. Never truncate an out-of-range delta.
+                output.push_back(0xbf820000u);
+                if (here+1-address[id]>32768) locations[here].target=address[id];
+                else output.back()|=static_cast<uint16_t>(address[id]-here-1);
                 decoded.push_back(true);
                 continue;
             }
@@ -474,14 +485,11 @@ public:
     {
         if (liveInputs.empty()) {
             const auto& stream=Active() ? output : words;
-            const auto destination=[&](Index i,UINT op) {
-                return Branch(op) && (op&0x8000) ? i+1-(65536-(op&65535)) : ForwardTarget(i,op);
-            };
             for (Index i=0;i<stream.size();++i) {
                 if (!decoded[i]) continue;
                 const UINT op=stream[i];
                 if (!Branch(op) && !SetPc(op)) continue;
-                const auto dest=destination(i,op);
+                const auto dest=BranchTarget(i,op);
                 liveInputs[dest].backedge|=dest<=i;
             }
             bool changed=false;
@@ -499,7 +507,7 @@ public:
                     if (op==0xbf810000) live.reset();
                     else if (Branch(op) || SetPc(op)) {
                         if (op>>16==0xbf82 || SetPc(op)) live.reset();
-                        live|=liveInputs.at(destination(i,op)).inputs;
+                        live|=liveInputs.at(BranchTarget(i,op)).inputs;
                         if (SetPc(op)) use(op&255);
                     } else ScalarOperands(stream,i,waveSize,kill,use);
                     if (i==next->first) {
@@ -573,13 +581,20 @@ public:
         const auto it=locations.find(start);
         return it==locations.end() ? 0 : it->second.guest;
     }
-    Index ForwardTarget(Index start,UINT op) const
+    Index BranchTarget(Index start,UINT op) const
     {
         const auto it=locations.find(start);
-        return it!=locations.end() && it->second.target!=SIZE_MAX ?
-            it->second.target : start+1+(op&65535);
+        if (it!=locations.end() && it->second.target!=SIZE_MAX) return it->second.target;
+        return start+1+static_cast<int16_t>(op);
     }
     bool Active() const { return !output.empty(); }
+    bool RelativeAccess(Index first,Index edge) const
+    {
+        if (!relative) return false;
+        for (Index i=first;i<edge;++i)
+            if (decoded[i] && RelativeVector(output[i])) return true;
+        return false;
+    }
     bool Consumed(Index start,Index end) const
     {
         // Constant-folded M0 loops change PC during lowering. Their

@@ -325,17 +325,75 @@ static bool FloatBufferFormat(DXGI_FORMAT format, UINT stride, UINT channels) no
     }
 }
 
-} // namespace
+// One snapshot feeds page preparation and both user-data packers. A
+// required node address must never use the nullable legacy view fallback.
+struct GuestBvhBindings {
+    struct Entry {
+        UINT slot, dword;
+        UINT64 va, bytes, offset;
+        ComPtr<ID3D12Resource> resource;
+        bool checked = false;
+    };
+    std::vector<Entry> entries;
+
+    Entry* Find(UINT slot, UINT dword) noexcept
+    {
+        for (auto& e:entries) if (e.slot==slot && e.dword==dword) return &e;
+        return nullptr;
+    }
+
+    bool Aliases(ID3D12Resource* resource) const noexcept
+    {
+        return std::any_of(entries.begin(),entries.end(),[&](const auto& e) { return e.resource.Get()==resource; });
+    }
+
+    static bool Resolve(void* context, uint8_t slot, uint32_t dword, uint64_t& va) noexcept
+    {
+        auto* entry=static_cast<GuestBvhBindings*>(context)->Find(slot,dword);
+        if (!entry) return false;
+        va=entry->va;
+        return true;
+    }
+
+    bool Capture(ScarlettCommandList& list, const translated_shader_cache::TranslatedComputePlan& plan) noexcept
+    try {
+        using namespace translated_shader_cache;
+        if (!list.resourceRegistry || !plan.memory.HasDirectory() || !plan.memory.HasFaults() ||
+            !plan.memory.usesMemoryBaseUserData || !plan.memory.usesViewAddressUserData) return false;
+        for (const auto& view:plan.nativeViews) {
+            if (!view.guestAddress) continue;
+            const auto table=list.computeRecording.GetStagedTable(view.table);
+            const UINT dword=UINT(view.ordinal)*8u;
+            if (view.kind!=NativeView::Kind::Bvh || !table.bound || Find(view.table,dword) ||
+                table.titleHandle>UINTPTR_MAX-UINT64{dword}*4-sizeof(ScarlettDescriptorBridge::CpuMirrorToken))
+                return false;
+            UINT64 va=0, bytes=0;
+            bool uav=false;
+            ScarlettResourceAddressRegistry::ResolvedEntry binding{};
+            if (!ResolveTableViewTitleVaFromHandle(&list,table.titleHandle,dword,va,&uav,&bytes) ||
+                !va || uav || (va&63) || !bytes || bytes<view.bytes ||
+                !list.resourceRegistry->ResolveAny(va,binding,D3D12_RESOURCE_DIMENSION_BUFFER) ||
+                !binding.native || binding.desc.Dimension!=D3D12_RESOURCE_DIMENSION_BUFFER ||
+                (binding.desc.Flags&D3D12_RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE) ||
+                binding.offset>binding.backingBytes || bytes>binding.backingBytes-binding.offset ||
+                binding.nativeBaseOffset>UINT64_MAX-binding.offset) return false;
+            entries.push_back({view.table,dword,va,bytes,binding.nativeBaseOffset+binding.offset,binding.native});
+        }
+        return !entries.empty();
+    } catch (...) {
+        return false;
+    }
+};
 
 // A table argument can span hundreds of descriptors. Validate only the
 // physical slots referenced by this shader, against this recording's lease.
 // A published UAV already provides the format, resource and original stride.
-bool binding_detail::MatchesNativeViews(
+bool MatchesNativeViewsImpl(
     std::span<const translated_shader_cache::NativeView> views, UINT slot, UINT count,
     const ScarlettDescriptorBridge& bridge, const ScarlettDescriptorBridge::DynamicTableLease* lease,
     UINT64 handle, ID3D12DescriptorHeap* visible, std::span<uint32_t> viewMask,
     std::vector<NativeUavBinding>* uavs,
-    std::vector<NativeBufferSrvBinding>* bufferSrvs) noexcept
+    std::vector<NativeBufferSrvBinding>* bufferSrvs, GuestBvhBindings* guest) noexcept
 {
     using Kind = translated_shader_cache::NativeView::Kind;
     using Token = ScarlettDescriptorBridge::CpuMirrorToken;
@@ -346,7 +404,7 @@ bool binding_detail::MatchesNativeViews(
         const auto& view=views[viewIndex];
         if (view.table!=slot) continue;
         matched=true;
-        if (!ValidNativeAtomicView(view)) return false;
+        if (!ValidNativeAtomicView(view) || (view.guestAddress && (!guest || view.kind!=Kind::Bvh))) return false;
         const UINT i=view.ordinal;
         if (i>=count) return false;
         const auto address=handle+i*sizeof(Token);
@@ -436,6 +494,34 @@ bool binding_detail::MatchesNativeViews(
                     !desc.Buffer.NumElements || (UINT64{desc.Buffer.NumElements}*4)%view.stride)
                     return false;
             }
+            if (view.guestAddress) {
+                // Only the guest address is consumed. The same allocation is
+                // accessed through a page UAV and cannot be bound as an SRV.
+                auto* e=guest->Find(slot,i*8u);
+                if (!e || e->resource.Get()!=resource.Get() || e->offset/4!=desc.Buffer.FirstElement ||
+                    (e->offset&3) || e->bytes!=UINT64{desc.Buffer.NumElements}*4) return false;
+                if (lease) {
+                    const auto& summary=lease->ResourceAccessSummary();
+                    if (!summary) return false;
+                    const auto& entries=summary->bufferEntries;
+                    if (std::none_of(entries.begin(),entries.end(),[&](const auto& b) {
+                        return b.relativeSlot==i && b.nativeBuffer==resource.Get() &&
+                            HasResourceAccessFlag(b.flags,ResourceAccessFlags::ReadSrv) &&
+                            !HasResourceAccessFlag(b.flags,ResourceAccessFlags::HasShadow) &&
+                            b.nativeBaseOffset<=e->offset && b.byteOffset==e->offset-b.nativeBaseOffset &&
+                            b.byteLength==e->bytes;
+                    })) return false;
+                } else {
+                    try {
+                        directShadows.reserve(2u);
+                        bridge.CollectUavShadowsForGpuRange({address},1u,directShadows);
+                    } catch (...) { return false; }
+                    if (!directShadows.empty()) return false;
+                }
+                e->checked=true;
+                continue;
+            }
+            if (guest && guest->Aliases(resource.Get())) return false;
             if (lease) {
                 const auto& summary = lease->ResourceAccessSummary();
                 if (!summary) return false;
@@ -444,7 +530,7 @@ bool binding_detail::MatchesNativeViews(
                     return b.relativeSlot == i && b.nativeBuffer && b.byteLength >= view.bytes &&
                         HasResourceAccessFlag(b.flags, ResourceAccessFlags::ReadSrv);
                 });
-                if (match == entries.end()) return false;
+                if (match == entries.end() || (guest && guest->Aliases(match->nativeBuffer))) return false;
                 // A shadow's source is only a copy input. Its shader-facing
                 // allocation already has its own pre/post-sync transitions.
                 if (!bufferSrvs || HasResourceAccessFlag(match->flags, ResourceAccessFlags::HasShadow)) continue;
@@ -540,6 +626,7 @@ bool binding_detail::MatchesNativeViews(
                     ScarlettDescriptorBridge::UavMirrorInspection::Resource || !resource) return mismatch("staging");
                 bound=resource.Get();
             }
+            if (guest && guest->Aliases(bound)) return mismatch("page-buffer-alias");
             // The caller consumes this snapshot only if the entire table
             // passes. Never reread a mutable mirror to select a writer.
             if (uavs) {
@@ -610,6 +697,18 @@ bool binding_detail::MatchesNativeViews(
     return matched;
 }
 
+} // namespace
+
+bool binding_detail::MatchesNativeViews(
+    std::span<const translated_shader_cache::NativeView> views, UINT slot, UINT count,
+    const ScarlettDescriptorBridge& bridge, const ScarlettDescriptorBridge::DynamicTableLease* lease,
+    UINT64 handle, ID3D12DescriptorHeap* visible, std::span<uint32_t> viewMask,
+    std::vector<NativeUavBinding>* uavs,
+    std::vector<NativeBufferSrvBinding>* bufferSrvs) noexcept
+{
+    return MatchesNativeViewsImpl(views,slot,count,bridge,lease,handle,visible,viewMask,uavs,bufferSrvs,nullptr);
+}
+
 namespace {
 
 // FSSM describes the physical user-data words. A different guest root
@@ -641,7 +740,16 @@ static bool MatchesNativeArguments(
         }
         return false;
     };
+    namespace cache=translated_shader_cache;
+    const bool memory=plan.memory.HasDirectory() && plan.memory.HasFaults() && plan.memory.usesMemoryBaseUserData;
+    std::array<bool,cache::kMaxUserDataDwords> occupied{};
+    bool memoryBase=false;
     for (const auto& arg:plan.cs.userData) {
+        if (memory) {
+            if (arg.index>=occupied.size() || arg.index>=plan.cs.userData.size() || occupied[arg.index])
+                return reject("user-data-index",arg.slot,arg.index);
+            occupied[arg.index]=true;
+        }
         if (arg.rootKind==translated_shader_cache::kRootKindTable) {
             const auto table=recording.GetStagedTable(arg.slot);
             if (!root.AcceptsDescriptorTable(arg.slot)) return reject("table-type",arg.slot);
@@ -649,6 +757,14 @@ static bool MatchesNativeArguments(
         } else if (arg.rootKind==translated_shader_cache::kRootKindConstants) {
             if (!root.Accepts32BitConstants(arg.slot,1,arg.dword) ||
                 !recording.HasStagedConstant(arg.slot,arg.dword)) return reject("constant",arg.slot,arg.dword);
+        } else if (memory && arg.rootKind==cache::kRootKindOther && arg.otherCode==cache::kUserMemoryBase) {
+            if (memoryBase) return reject("duplicate-memory-base",arg.slot);
+            memoryBase=true;
+        } else if (memory && arg.rootKind==cache::kRootKindOther &&
+                   (arg.otherCode==cache::kUserViewAddressLo || arg.otherCode==cache::kUserViewAddressHi)) {
+            if (std::none_of(plan.nativeViews.begin(),plan.nativeViews.end(),[&](const auto& v) {
+                    return v.guestAddress && v.table==arg.slot && v.ordinal*8u==arg.dword;
+                })) return reject("view-address-identity",arg.slot,arg.dword);
         } else if (arg.rootKind==translated_shader_cache::kRootKindOther &&
                    arg.otherCode==translated_shader_cache::kUserViewBias) {
             // An alternate root may move a table. A directly staged VA must
@@ -664,6 +780,7 @@ static bool MatchesNativeArguments(
                 return reject("root-srv-identity",arg.slot);
         } else return reject("argument",arg.slot);
     }
+    if (memory && !memoryBase) return reject("missing-memory-base",UINT_MAX);
     for (const auto& rd:plan.rootDescriptors) {
         if (!rd.boundedTable || rd.paramType!=D3D12_ROOT_PARAMETER_TYPE_SRV ||
             std::none_of(plan.cs.userData.begin(),plan.cs.userData.end(),[&](const auto& u) {
@@ -672,6 +789,18 @@ static bool MatchesNativeArguments(
             })) return reject("root-srv-plan",rd.titleSlot);
     }
     for (const auto& view:plan.nativeViews) {
+        if (view.guestAddress) {
+            UINT lo=0,hi=0,tables=0;
+            for (const auto& u:plan.cs.userData) {
+                if (u.slot!=view.table) continue;
+                tables+=u.rootKind==cache::kRootKindTable;
+                if (u.rootKind!=cache::kRootKindOther || u.dword!=view.ordinal*8u) continue;
+                lo+=u.otherCode==cache::kUserViewAddressLo;
+                hi+=u.otherCode==cache::kUserViewAddressHi;
+            }
+            if (!memoryBase || !tables || lo!=1 || hi!=1 || view.kind!=cache::NativeView::Kind::Bvh)
+                return reject("view-address-pair",view.table,view.ordinal);
+        }
         if (view.kind==translated_shader_cache::NativeView::Kind::RootSrv) continue;
         if (!root.AcceptsDescriptorTable(view.table)) return reject("view-type",view.table);
         const auto [expected,access]=binding_detail::ClassifyNativeTableView(view.kind);
@@ -771,7 +900,13 @@ bool TryRecordTranslatedComputeOptimized(
     if (!activePso->translatedPlan || !activePso->translatedRoot || !activePso->root)
         return unavailable("translated-incomplete-plan");
     if (!activeRoot || !activeRoot->root) return unavailable("translated-no-bound-root");
-    if (activePso->root.Get()!=activeRoot->root.Get()) {
+    const auto& plan = *activePso->translatedPlan;
+    const bool nativeMemory=plan.RequiresNativeViews() && plan.memory.Required();
+    const bool guestBvh=nativeMemory && std::any_of(plan.nativeViews.begin(),plan.nativeViews.end(),
+        [](const auto& v) { return v.guestAddress; });
+    if (nativeMemory && (!plan.memory.HasDirectory() || !plan.memory.HasFaults() || !plan.memory.usesMemoryBaseUserData))
+        return unavailable("native-memory-contract");
+    if (activePso->root.Get()!=activeRoot->root.Get() || nativeMemory) {
         UINT failedSlot=UINT_MAX;
         const auto original=activePso->translatedPlan->rootDescriptors.empty() ? nullptr :
             LookupCachedRootSignature(self->rootSignatureCatalog.get(),activePso->root.Get());
@@ -782,7 +917,6 @@ bool TryRecordTranslatedComputeOptimized(
 
     ID3D12GraphicsCommandList* const desktop = self->desktop.Get();
     const pc_compat::ScarlettDescriptorBridge* const descriptors = self->descriptors.get();
-    const auto& plan = *activePso->translatedPlan;
     const PreResolvedComputeBinding* const prep =
         AcquirePreResolvedComputeBinding(activePso->translatedPlan, activeRoot);
     const auto access = prep
@@ -1164,6 +1298,15 @@ bool TryRecordTranslatedComputeOptimized(
     specialCtx.context = &specialHelper;
     specialCtx.resolveViewAddress = &OptSpecialUdHelper::ResolveViewAddress;
     specialCtx.resolveRootAddress = &OptSpecialUdHelper::ResolveRootAddress;
+    GuestBvhBindings guestBindings;
+    if (guestBvh) {
+        if (!guestBindings.Capture(*self,plan))
+            return rejectDispatch("native-bvh-view-address", &counters.skippedUnbackedRootVa);
+        specialCtx.context=&guestBindings;
+        specialCtx.resolveViewAddress=&GuestBvhBindings::Resolve;
+        // Native plans use bounded root SRVs, never nullable root VAs.
+        specialCtx.resolveRootAddress=nullptr;
+    }
     specialCtx.dispatchThreadsX = rawThreadsX;
     specialCtx.bvhEmpty = pc_compat::translated_shader_cache::BvhEmptyUserData(bvhTraversalEnabled);
 
@@ -1230,7 +1373,7 @@ bool TryRecordTranslatedComputeOptimized(
             }
             for (const auto& viewEntry : prep->memViewAddrEntries) {
                 uint64_t viewVa = 0ull;
-                if (OptSpecialUdHelper::ResolveViewAddress(&specialHelper, viewEntry.slot, viewEntry.dword, viewVa) &&
+                if (specialCtx.resolveViewAddress(specialCtx.context, viewEntry.slot, viewEntry.dword, viewVa) &&
                     viewVa != 0ull) {
                     appendRootAddr(viewVa);
                     if (specialHelper.cachedViewUav) {
@@ -1263,7 +1406,7 @@ bool TryRecordTranslatedComputeOptimized(
                                u.otherCode == pc_compat::translated_shader_cache::kUserViewAddressHi) {
                         hasViewAddrUd = true;
                         uint64_t viewVa = 0ull;
-                        if (OptSpecialUdHelper::ResolveViewAddress(&specialHelper, u.slot, u.dword, viewVa) &&
+                        if (specialCtx.resolveViewAddress(specialCtx.context, u.slot, u.dword, viewVa) &&
                             viewVa != 0ull) {
                             appendRootAddr(viewVa);
                             if (specialHelper.cachedViewUav) {
@@ -1359,14 +1502,19 @@ bool TryRecordTranslatedComputeOptimized(
             }
             return rejectDispatch("slot-memory-binding-unsatisfied", &counters.skippedUnbackedRootVa);
         }
+        for (const auto& e:guestBindings.entries) {
+            if (!pageDir->IsReadableTitleBufferRange(e.va,e.bytes,e.resource.Get(),e.offset) ||
+                !self->computeRecording.RetainExternalObject(e.resource.Get()))
+                return rejectDispatch("native-bvh-page-identity", &counters.skippedUnbackedRootVa);
+        }
         specialCtx.memoryHeapBaseSlot = memBinding.memoryHeapBaseSlot;
         specialCtx.hasMemoryHeapBase = true;
-        if (ID3D12Resource* dirRes = pageDir->DirectoryGpuResource()) {
-            (void)self->computeRecording.RetainExternalObject(dirRes);
-        }
-        if (ID3D12Resource* faultRes = pageDir->FaultResource()) {
-            (void)self->computeRecording.RetainExternalObject(faultRes);
-        }
+        auto* dirRes=pageDir->DirectoryGpuResource();
+        auto* faultRes=pageDir->FaultResource();
+        if ((plan.memory.HasDirectory() && !dirRes) || (plan.memory.HasFaults() && !faultRes) ||
+            (dirRes && !self->computeRecording.RetainExternalObject(dirRes)) ||
+            (faultRes && !self->computeRecording.RetainExternalObject(faultRes)))
+            return rejectDispatch("slot-memory-resource-retention", &counters.skippedUnbackedRootVa);
         self->slotMemoryUsedInList = true;
         // Size/counter kernels have a single thread and a bounded output.
         // Do not read back large builder or traversal buffers on every dispatch.
@@ -1666,7 +1814,9 @@ bool TryRecordTranslatedComputeOptimized(
             uint8_t pendingAccess = requestedAccess;
             if (reused != nullptr) {
                 pendingAccess &= static_cast<uint8_t>(~reused->preparedAccess);
-                if (reused->isSampler || pendingAccess == 0u) {
+                // A second root slot may share the lease but consume different
+                // ordinals. Still check its page identities and SRV/UAV aliases.
+                if ((reused->isSampler || pendingAccess == 0u) && !guestBvh) {
                     outHeapIndex = reused->heapIndex;
                     outIsSampler = reused->isSampler;
                     return true;
@@ -1827,8 +1977,10 @@ bool TryRecordTranslatedComputeOptimized(
                 }
             }
             if (plan.RequiresNativeViews() &&
-                (isSampler || !MatchesNativeViews(plan.nativeViews,titleSlot,resolvedCount,*descriptors,
-                    reused ? reused->lease : lease.Get(), titleHandle, state.viewHeap, viewMask))) {
+                (isSampler || (reused && reused->isSampler) ||
+                 !MatchesNativeViewsImpl(plan.nativeViews,titleSlot,resolvedCount,*descriptors,
+                    reused ? reused->lease : lease.Get(), titleHandle, state.viewHeap, viewMask,
+                    nullptr,nullptr,guestBvh ? &guestBindings : nullptr))) {
                 udFailSubcase = UdFailSubcase::TableResolve;
                 udTableResolveHr = E_INVALIDARG;
                 tableFailure = "native-table-view";
@@ -2058,7 +2210,13 @@ bool TryRecordTranslatedComputeOptimized(
                     case cache::kUserViewAddressLo:
                     case cache::kUserViewAddressHi: {
                         uint64_t titleVa = 0ull;
-                        if (!OptSpecialUdHelper::ResolveViewAddress(&specialHelper, su.slot, su.dword, titleVa)) {
+                        if (!specialCtx.resolveViewAddress(specialCtx.context, su.slot, su.dword, titleVa)) {
+                            if (guestBvh) {
+                                failedUdSlot=su.slot;
+                                udFailReason="native-bvh-view-address";
+                                udOk=false;
+                                break;
+                            }
                             titleVa = 0ull;
                         }
                         udDwords[su.udIndex] = (su.otherCode == cache::kUserViewAddressLo)
@@ -2165,6 +2323,32 @@ bool TryRecordTranslatedComputeOptimized(
         }
     }
 
+    if (udOk && nativeMemory) {
+        // Both fast and generic paths must have checked the exact table
+        // lease and packed the same address as PrepareForDispatch.
+        for (const auto& u:plan.cs.userData) {
+            namespace cache=translated_shader_cache;
+            if (u.rootKind!=cache::kRootKindOther) continue;
+            if (u.otherCode==cache::kUserMemoryBase) {
+                if (u.index>=udCount || udDwords[u.index]!=memBinding.memoryHeapBaseSlot) {
+                    udOk=false;
+                    failedUdSlot=u.slot;
+                    udFailReason="native-memory-base";
+                    break;
+                }
+                continue;
+            }
+            if (u.otherCode!=cache::kUserViewAddressLo && u.otherCode!=cache::kUserViewAddressHi) continue;
+            const auto* e=guestBindings.Find(u.slot,u.dword);
+            if (!e || !e->checked || u.index>=udCount ||
+                udDwords[u.index]!=UINT(e->va>>(u.otherCode==cache::kUserViewAddressLo ? 0 : 32))) {
+                udOk=false;
+                failedUdSlot=u.slot;
+                udFailReason="native-bvh-unverified-view";
+                break;
+            }
+        }
+    }
     if (!udOk) {
         self->RollbackDynamicTableLeases(leasesBefore);
         if (FAILED(self->recordingStatus)) {
@@ -2336,6 +2520,11 @@ bool TryRecordTranslatedComputeOptimized(
             translatedCounters.skipRootVa.fetch_add(1ull, std::memory_order_relaxed);
             return rejectDispatch("translated-unbacked-root-va", &counters.skippedUnbackedRootVa,
                                   rd.titleSlot, rd.paramType, staged.titleVa);
+        }
+        if (guestBvh && guestBindings.Aliases(resolved.resource.Get())) {
+            self->RollbackDynamicTableLeases(leasesBefore);
+            return rejectDispatch("native-bvh-root-alias", &counters.skippedUnbackedRootVa,
+                                  rd.titleSlot,rd.paramType,staged.titleVa);
         }
         if (resolved.isUmaPoolBacked) {
             hasUmaPoolRoots = true;

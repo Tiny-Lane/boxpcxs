@@ -366,11 +366,13 @@ single-entry loop components. Each component funnels returns through one
 latch. A lane group exiting a loop keeps its own destination until the other
 groups finish. Split a second loop entry by copying its path up to the
 header within the scheduler's block and word limits. GETPC keeps the
-original guest address in every copy. For a forward SETPC, the scheduler
+original guest address in every copy. For a relative SETPC, the scheduler
 uses a PC-relative low word to locate a candidate instruction boundary.
 The emitter verifies the full retired pair, including carry and the high
-word, on every incoming path. Relocated forward edges beyond the SOPP
-range keep their destination separately. Reject jumps into literals,
+word, on every incoming path. Relocated edges beyond the SOPP range
+keep their destination separately. A backward ADD/ADDC or SUB/SUBB pair
+must reach an instruction boundary and satisfy the same loop and LDS
+ordering checks as a direct backedge. Reject jumps into literals,
 counted data, malformed trailers and graphs exceeding these limits. The
 emitter cross-checks how many words it consumed for each instruction.
 Vector GLOBAL loads use the original counted table only when the guest
@@ -494,14 +496,32 @@ register space only when its full PRIV dictionary and FSSM ordinals agree
 with every PSV key and the registered argument has an unambiguous
 projection. Root constants and sampler identity are checked separately.
 
+An unused read-only table declaration can be removed only after a full
+binding pass and an independent match against the embedded dictionary.
+Every descriptor loaded on a reachable path must still have a consumer.
+The second pass keeps guest ordinals, rebuilds compact host inputs and
+checks both the reduced root and the states of all consumed samplers.
+An unused sampler must match the creation and embedded roots by name
+and state. Missing writes and ambiguous UAV projections remain errors.
+
 For compute, a reflected acceleration structure with a four-word FSSM
 descriptor has a distinct node view. The [node test](../d3d12_xs/compute/native_bvh.h)
-consumes a 32-bit resource-relative pointer and ten ray operands.
-The leased RAW buffer must expose whole 64-byte units at a 64-byte
-boundary. A host TLAS cannot supply guest node bytes. Bounds checks
-precede half- or full-precision box and triangle loads. Invalid nodes
-publish a register fault. Address-based traversal and BVH64 still require
-a separate guest memory lookup.
+accepts an E6 resource-relative pointer into a leased, 64-byte aligned
+RAW buffer, or an E6/E7 address assembled from the descriptor base in
+256-byte units and a node pointer in 64-byte units. A host TLAS cannot
+supply guest node bytes. Address extraction requires the reflected
+view's low and high title words, packed from the same verified lease and
+page mapping. An allocation serving this address cannot simultaneously
+serve as an ordinary bound buffer SRV or UAV.
+
+Address-based traversal shares the read-only page directory with scalar
+and vector DWORD loads. The [emitter](../d3d12_xs/compute/native_image.cpp)
+uses t254 and u253 in space 1 and a heap base after the guest user words.
+It checks each 64 KiB page, copy number and backing extent independently,
+including a full-precision box spanning two different backing UAVs.
+A missing page records its number in the fault ring. Invalid accesses
+park the affected invocation and report a register fault before publishing
+any destination word. A parked invocation still reaches group barriers.
 
 The synthesized root belongs to the host PSO. A different guest root
 at dispatch must supply every consumed table and constant DWORD.

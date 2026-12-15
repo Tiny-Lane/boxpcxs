@@ -3,6 +3,8 @@
 #include "../translated/native_program.h"
 #include "../descriptors/stride_layout.h"
 
+#include <bitset>
+
 namespace pc_compat::compute_detail {
 
 // PSV resource kind and GFX10 MIMG.DIM use different numbers. Keep the
@@ -41,8 +43,12 @@ struct ImageProgram {
     bool directBufferCount = false;
     bool dynamicSampler = false;
     bool registerFaults = false;
+    bool guestMemory = false;
     UINT directRegister = UINT_MAX;
     std::vector<translated_shader_cache::NativeView> views;
+    // A fetched descriptor is live even when no later memory instruction
+    // consumed it. Only a complete first pass may nominate unused entries.
+    std::bitset<maxViews> tableLoads, unusedViews;
     std::vector<translated_shader_cache::UserDataEntry> inputs;
     std::vector<translated_shader_cache::TranslatedTableSpan> spans;
     std::array<UINT,32> userRegisters{};
@@ -70,8 +76,14 @@ bool ReadCompactSampler(const uint8_t* record, translated_shader_cache::StaticSa
 bool ResolveCompactSamplers(native_shader::Bytes container, UINT params, native_shader::Bytes declarations,
                             std::span<const UINT> slots, std::span<NativeStaticSampler> bindings,
                             native_shader::Stage stage);
+bool HasCompleteImageDictionary(native_shader::Bytes root, const NativeRootLayout& layout,
+                                std::span<const NativeTableRange> ranges,
+                                std::span<const NativeStaticSampler> measured,
+                                std::span<const NativeStaticSampler> compact) noexcept;
+bool SameImageSamplers(const ImageProgram& measured, const ImageProgram& live) noexcept;
 bool ReadImageBindings(const native_shader::Program& program, native_shader::Bytes psv,
-                       native_shader::Bytes root, ImageProgram& out, native_shader::Bytes container={});
+                       native_shader::Bytes root, ImageProgram& out, native_shader::Bytes container={},
+                       const ImageProgram* measured=nullptr);
 bool LowerImageProgram(const native_shader::Program& program, native_shader::Bytes psv,
                        native_shader::Bytes root, ImageProgram& out, native_shader::Bytes container={});
 

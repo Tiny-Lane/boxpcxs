@@ -320,7 +320,14 @@ bool Emitter::Run(UINT config, UINT wave)
         (!(out.flags & (kShaderTableAccessTextureUav|kShaderTableAccessBufferUav)) &&
          !out.directTypedStore && !out.directTextureStore))) return false;
     out.rejection={"view-coverage"};
-    if (accessed.count()!=out.views.size()) return false;
+    if (accessed.count()!=out.views.size()) {
+        // A load without a consumer still has to fail coverage. Only
+        // declarations absent from every path can be reconsidered.
+        if ((out.tableLoads & ~accessed).none())
+            for (size_t i=0;i<out.views.size();++i)
+                if (!accessed[i]) out.unusedViews.set(i);
+        return false;
+    }
     out.rejection={"sampler-coverage"};
     if (sampled!=!out.samplerBindings.empty() ||
         std::any_of(out.samplerBindings.begin(),out.samplerBindings.end(),
@@ -476,6 +483,62 @@ bool groupAny(bool p,uint i) {
     return true;
 }
 
+// The directory maps 64 KiB pages to independent backing UAVs. Never
+// assume neighbouring pages share a resource, even for a single node.
+static void AppendGuestPages(std::string& source, UINT base)
+{
+    namespace cache=translated_shader_cache;
+    static_assert(cache::kMemoryPageBytes==65536 && cache::kMemoryPageDirectoryPages==(1u<<21) &&
+                  cache::kMemoryMaxCopies==4095 && cache::kMemoryFaultBufferDwords==4096);
+    source+="ByteAddressBuffer guestDirectory:register(t"+to_string(cache::kSlotMemoryRegister)+
+        ",space1);\nRWByteAddressBuffer guestFaults:register(u"+to_string(cache::kSlotFaultsRegister)+
+        ",space1);\n#define guestBase ud"+to_string(base)+R"(
+bool guestPage(uint2 va,uint bytes,out uint slot,out uint offset) {
+    slot=offset=0u;
+    uint page=(va.y<<16u)|(va.x>>16u), within=va.x&65535u;
+    // The title arena starts at 4 GiB. A code-relative byte offset
+    // can never name a title page, even if its low word is aligned.
+    [branch] if (!va.y || va.y>=32u || page>=0x1fffffu ||
+                 (within&3u) || bytes>65536u-within) return false;
+    uint2 entry=guestDirectory.Load2(page*8u);
+    uint copy=entry.x&0x7fffffffu;
+    [branch] if (!copy || copy>4095u) {
+        guestFaults.Store(4u*(1u+page%4095u),page);
+        return false;
+    }
+    slot=guestBase+copy;
+    offset=entry.y+within;
+    [branch] if(slot<guestBase || offset<entry.y || (offset&3u)) return false;
+    RWByteAddressBuffer backing=ResourceDescriptorHeap[NonUniformResourceIndex(slot)];
+    uint size;
+    backing.GetDimensions(size);
+    return offset<=size && bytes<=size-offset;
+}
+// Add unsigned SOFFSET first, then the sign-extended instruction
+// displacement. The page lookup checks both words of the resulting VA.
+uint2 guestAdd(uint2 va,uint extra,int displacement) {
+    uint lo=va.x+extra;
+    uint sum=lo+asuint(displacement);
+    return uint2(sum,va.y+uint(lo<va.x)+uint(sum<lo)-uint(displacement<0));
+}
+bool guestLoad(uint2 va,uint count,out uint4 value) {
+    uint slot,at;
+    value=0u;
+    uint first=min(count,(65536u-(va.x&65535u))>>2u);
+    [branch] if (!guestPage(va,first*4u,slot,at)) return false;
+    RWByteAddressBuffer head=ResourceDescriptorHeap[NonUniformResourceIndex(slot)];
+    [unroll] for(uint i=0;i<4;++i) if (i<first) value[i]=head.Load(at+4u*i);
+    [branch] if(first<count) {
+        va=guestAdd(va,first*4u,0);
+        [branch] if (!guestPage(va,(count-first)*4u,slot,at)) return false;
+        RWByteAddressBuffer tail=ResourceDescriptorHeap[NonUniformResourceIndex(slot)];
+        [unroll] for(uint j=1;j<4;++j) if(j>=first && j<count) value[j]=tail.Load(at+4u*(j-first));
+    }
+    return true;
+}
+)";
+}
+
 bool Emitter::AppendComputeSource(UINT x, UINT y, UINT z)
 {
     if (readsCode) {
@@ -492,6 +555,19 @@ bool Emitter::AppendComputeSource(UINT x, UINT y, UINT z)
     if (snapshots) out.source += "groupshared uint lanes["+to_string(snapshots)+"]["+
                                  to_string(threads)+"];\n";
     const bool direct=out.directRegister!=UINT_MAX;
+    namespace cache=translated_shader_cache;
+    // Append after the guest SGPRs. These words have no SGPR index and
+    // must not displace the original descriptor table or the UAV mask.
+    const UINT memoryBase=UINT(out.inputs.size());
+    if (out.guestMemory) {
+        out.inputs.push_back({memoryBase,0,cache::kRootKindOther,cache::kUserMemoryBase,0});
+        for (const auto& v:out.views) if (v.guestAddress) {
+            if (v.kind!=Kind::Bvh || v.variableAddress) return false;
+            for (UINT field:{cache::kUserViewAddressLo,cache::kUserViewAddressHi})
+                out.inputs.push_back({UINT(out.inputs.size()),v.table,cache::kRootKindOther,field,v.ordinal*8u});
+        }
+        if (out.inputs.size()+cache::NativeUavMaskDwords(out.views)>cache::kMaxUserDataDwords) return false;
+    }
     AppendValidationHelpers(out,out.source,translated_shader_cache::kRootDescriptorSpace);
     if (direct) {
         out.source+="RWByteAddressBuffer r0:register(u"+to_string(out.directRegister)+");\n";
@@ -503,19 +579,29 @@ bool Emitter::AppendComputeSource(UINT x, UINT y, UINT z)
         out.source+="};\n";
     }
     out.source += native_shader::registerHelpers;
-    if (std::any_of(out.views.begin(),out.views.end(),[](const auto& view){ return view.kind==Kind::Bvh; }))
+    if (out.guestMemory) AppendGuestPages(out.source,memoryBase);
+    if (out.guestMemory || std::any_of(out.views.begin(),out.views.end(),[](const auto& view){ return view.kind==Kind::Bvh; }))
         out.source+=kBvhSource;
+    if (out.guestMemory) out.source+=kBvhMemorySource;
     if (usesTruncation) out.source += native_shader::truncateHelper;
     const bool heapRead=out.directBufferRead || out.directTextureRead;
     AppendHeapHelpers(out,out.source,1);
     out.rejection={"view-declaration"};
     std::string declarations;
+    UINT addressWord=memoryBase+1;
     for (size_t i=0; !direct && i<out.views.size(); ++i) {
         const auto& view=out.views[i];
         const auto type=view.kind;
         const auto input=std::find_if(out.inputs.begin(),out.inputs.end(),
             [&](const auto& arg){return arg.slot==view.table;});
         if (input==out.inputs.end() || type==Kind::None || type==Kind::DwordSrv) return false;
+        if (view.guestAddress) {
+            if (!out.guestMemory || input->rootKind!=cache::kRootKindTable) return false;
+            declarations+="uint2 bvhAddress"+to_string(i)+"=uint2(ud"+to_string(addressWord)+
+                ",ud"+to_string(addressWord+1)+");\n";
+            addressWord+=2;
+            continue;
+        }
         if (type==Kind::RootSrv) {
             if (input->rootKind!=translated_shader_cache::kRootKindOther ||
                 input->otherCode!=translated_shader_cache::kUserViewBias) return false;
@@ -567,6 +653,7 @@ bool Emitter::AppendComputeSource(UINT x, UINT y, UINT z)
         "void main(uint3 group:SV_GroupID,uint3 local:SV_GroupThreadID,uint lane:SV_GroupIndex){\n"
         "uint s[106],v[256]=(uint[256])0,jump=0,m0;bool mask[108],scc=false,active=true;mask[106]=false;\n";
     if (heapRead) out.source+="uint heapOffset[26];\n";
+    if (relativeDestinations.any()) out.source+="uint relativeWritten[8]=(uint[8])0;\n";
     if (quadLanes) {
         // As in LARP thread_id, assign guest coordinates in physical
         // lane order. A 2D host quad need not contain four consecutive
@@ -629,8 +716,27 @@ bool LowerImageProgram(const native_shader::Program& program, Bytes psv, Bytes r
     if (!x || !y || !z || x>1024 || y>1024 || z>64 || x*y*z>1024) return false;
     out.rejection={"bindings"};
     if (!ReadImageBindings(program,psv,root,out,container)) return false;
-    out.rejection={"user-data"};
-    rdna::Emitter emitter{program,out};
-    return emitter.Run(config,(flags&32) ? 32 : 64);
+    const auto emit=[&](ImageProgram& image) {
+        image.rejection={"user-data"};
+        rdna::Emitter emitter{program,image};
+        return emitter.Run(config,(flags&32) ? 32 : 64);
+    };
+    if (emit(out)) return true;
+    if (out.unusedViews.none()) return false;
+    // Regenerate compact selectors and user words from the original input.
+    // The retry has the same coverage gates and cannot request another pass.
+    ImageProgram live{};
+    live.group=out.group;
+    if (!ReadImageBindings(program,psv,root,live,container,&out)) return false;
+    if (!emit(live)) {
+        out.rejection=live.rejection;
+        return false;
+    }
+    if (!SameImageSamplers(out,live)) {
+        out.rejection={"sampler-coverage"};
+        return false;
+    }
+    out=std::move(live);
+    return true;
 }
 } // namespace pc_compat::compute_detail

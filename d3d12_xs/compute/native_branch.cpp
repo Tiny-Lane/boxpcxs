@@ -199,24 +199,26 @@ bool Emitter::CloseLoop(size_t target, UINT kind)
 // A dynamic condition goes through the ordinary CFG.
 bool Emitter::FoldScalarLoop(size_t edge)
 {
-    // A single-block SCC loop can index a code table using an induction
-    // SGPR. Opening a runtime loop would discard that exact value. Probe
+    // A single-block SCC loop can index a code table or a VGPR via M0.
+    // A separate dynamic backedge forces scheduling of the whole shader,
+    // but this loop may still have a constant induction SGPR. Probe
     // all instructions in isolation, including waits and VGPR writers,
     // then replay on the real emitter only after proving every backedge.
-    const bool table=state.codeFacts && schedule.tableStart;
-    if (!loops.empty() || (!table && (guarded || !targets.empty() || earlyExit))) return true;
+    if (!loops.empty()) return true;
+    const bool replay=(state.codeFacts && schedule.tableStart) || schedule.RelativeAccess(pc,edge);
+    if (!replay && (guarded || !targets.empty() || earlyExit)) return true;
     UINT op=0;
     if (!ReadPod(code,edge*4,op)) return false;
     ImageProgram preview;
-    if (table) preview=out;
-    Emitter trial{program,table ? preview : out};
+    if (replay) preview=out;
+    Emitter trial{program,replay ? preview : out};
     trial.code=code;
     trial.state=state;
     trial.temp=temp;
     trial.indexSerial=indexSerial;
     trial.waveSize=waveSize;
-    if (table) {
-        trial.schedule=schedule;
+    if (replay) {
+        if (schedule.tableStart) trial.schedule=schedule;
         trial.masked=masked;
         trial.threads=threads;
         trial.localWords=localWords;
@@ -227,7 +229,7 @@ bool Emitter::FoldScalarLoop(size_t edge)
         while (trial.pc<edge) {
             const auto start=trial.pc;
             const UINT word=trial.Next();
-            if (!table) {
+            if (!replay) {
                 if (word>>23!=0x17e && (word>>30!=2 || word>>28==11)) return true;
                 // Without a private output the probe may only touch constants.
                 UINT bits=0;
@@ -235,7 +237,7 @@ bool Emitter::FoldScalarLoop(size_t edge)
                     !trial.state.Constant((word>>8)&255,0,bits)) return true;
             }
             if (!trial.Instruction(word) || !trial.valid || !schedule.Consumed(start,trial.pc)) return true;
-            if (!table && (trial.masked || trial.ballots || trial.reduces || !trial.state.uniformScc))
+            if (!replay && (trial.masked || trial.ballots || trial.reduces || !trial.state.uniformScc))
                 return true;
         }
         if (trial.pc!=edge || !trial.state.scc || !trial.state.uniformScc || trial.state.knownScc<0)
@@ -246,7 +248,7 @@ bool Emitter::FoldScalarLoop(size_t edge)
         }
         if (trial.state.knownScc==int((op>>16)&1)) continue;
         const auto header=pc;
-        if (table) {
+        if (replay) {
             for (unsigned n=0;n<=pass;++n) {
                 pc=header;
                 while (pc<edge) {
@@ -353,32 +355,30 @@ bool Emitter::Branch(UINT op)
 {
     const UINT kind = (op>>16)&127;
     if (FallthroughSopp(op)) return true;
-    if (op&0x8000) {
+    const size_t target=schedule.BranchTarget(pc-1,op);
+    if (target>=code.size()/4) return false;
+    if (target<pc) {
         // Expand loops with a constant SCC and resolved joins. Each
         // pass re-evaluates the induction SGPR and any M0-relative reads.
         // All runtime backedges point at a scheduler-generated latch.
-        const size_t delta=65536-(op&65535);
-        if (delta>pc) return false;
-        if (schedule.Active()) return CloseLoop(pc-delta,kind);
+        if (schedule.Active()) return CloseLoop(target,kind);
         ResetVectorFacts();
         if ((kind!=4 && kind!=5) || state.knownScc<0) return false;
         if (state.knownScc==int(kind&1)) {
             // Bound each induction independently. A nested reduction
             // can finish many short inner loops in one outer loop.
             // Also cap total expanded code, including no-op instructions.
-            if (++staticPasses[pc]>64 || (expandedWords+=delta)>262144) return false;
-            if (pc-delta<blockStart) {
+            if (++staticPasses[pc]>64 || (expandedWords+=pc-target)>262144) return false;
+            if (target<blockStart) {
                 EndBlock();
                 // Reset only participants. Waves parked beyond this
                 // latch by an outer conditional keep their exit PC.
-                body+="if(jump<="+to_string(pc-1)+"u)jump="+to_string(pc-delta)+"u;\n";
+                body+="if(jump<="+to_string(pc-1)+"u)jump="+to_string(target)+"u;\n";
             }
-            pc-=delta;
+            pc=target;
         } else staticPasses.erase(pc);
         return true;
     }
-    const size_t target = schedule.ForwardTarget(pc-1,op);
-    if (target>=code.size()/4) return false;
     // An impossible EXECZ edge cannot supply a descriptor-free
     // predecessor to a later join. Never fold a loop assumption.
     if (kind==8 && !graphicsStage && state.nonemptyExec && !NeedsLdsJoin()) return true;

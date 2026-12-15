@@ -6313,6 +6313,22 @@ bool RunWideTableGpuReadback(TestRunState& s)
         return matches;
     };
     if (!check(checkSampleLane(),"sample address modes, swizzle and guest lane 63")) return false;
+    {
+        const auto savedPso=pso;
+        for (auto mode:{UnusedInput::Fetched,UnusedInput::WrongRegister,UnusedInput::WrongSampler,UnusedInput::MissingDictionary})
+            if (!check(createStore(NativeUnusedInput(mode))==DXGI_ERROR_UNSUPPORTED && !pso,
+                       "unused input requires no load and identical dictionary and sampler")) return false;
+        if (!check(SUCCEEDED(createStore(NativeUnusedInput())) && pso && sampleReadback(1),
+                   "unused reflected input retains physical UAV ordinal")) return false;
+        bool matches=true;
+        for (UINT y=0;y<8;++y) for (UINT x=0;x<8;++x) {
+            const float expected[]{float(x),float(y),0.f,1.f};
+            matches&=!std::memcmp(static_cast<const uint8_t*>(mapped)+256*y+16*x,expected,sizeof(expected));
+        }
+        pixels->Unmap(0,nullptr);
+        if (!check(matches,"all 64 texels after unused input reduction")) return false;
+        pso=savedPso;
+    }
     std::puts("PASS: native static sampler, swizzle and lane 63 broadcast, all 64 RGBA texels");
     {
         // The creation root moved t7 to ordinal 1 and omitted u6 and s3.
@@ -6861,8 +6877,14 @@ bool RunWideTableGpuReadback(TestRunState& s)
         readback->Unmap(0,nullptr);
         return check(untouched,"faulted wave did not reach its store");
     };
-    if (!expectFault(5,canaries[0],canaries[0]+62u)) return false;
-    std::puts("PASS: dynamic M0, last defined source and GPU fault before an undefined tail read");
+    if (!expectFault(5,canaries[0],canaries[0]+62u) ||
+        !check(rejectNative(CheckedRelativeGap(0x7e0a0280)) &&
+               checkPair(CheckedRelativeGap(),canaries[0],1u+2u*canaries[0]) &&
+               expectFault(3,canaries[0],1u+2u*canaries[0]),"M0 interior gap and backedge definition") ||
+        !check(rejectNative(CheckedRelativeGap(0xbf800000,12)) &&
+               checkPair(CheckedRelativeGap(0xbf800000,20),canaries[0],2u+2u*canaries[0]) &&
+               expectFault(4,canaries[0],2u+2u*canaries[0]),"M0 numeric lane and sparse fault")) return false;
+    std::puts("PASS: dynamic M0, disjoint source ranges and GPU faults before undefined reads");
     if (!check(rejectNative(CheckedLdsCodeTable(0x01a81680)) &&
                rejectNative(CheckedLdsCodeTable(0x01aa060b,0xbf800000)) &&
                checkPair(CheckedLdsCodeTable(),canaries[0]+41u,42u) &&
@@ -6907,6 +6929,10 @@ bool RunWideTableGpuReadback(TestRunState& s)
             "resource-relative BVH box ordering, triangle weights and descriptor bounds")) return false;
     createSRV(titleDeviceVoid,pool.Get(),&inputDesc,slotHandle(kRewriteSlot));
     std::puts("PASS: raw BVH, FP16/FP32 boxes, triangle winding, barycentric numerators and misses");
+    if (!check(SUCCEEDED(s.api.serialize(&rootDesc,rootBlob.ReleaseAndGetAddressOf(),nullptr)) &&
+               CheckNativePagedReads(copy,rootBlob.Get()),
+               "paged BVH and SMEM/GLOBAL address packing, page carry and missing tail fault")) return false;
+    std::puts("PASS: BVH E6/E7 dynamic bases, split FP32 node, SMEM, split GLOBAL pair and missing page");
     if (!check(createStore(NativeRawBufferRead(8))==DXGI_ERROR_UNSUPPORTED && !pso &&
                createStore(NativeRawBufferRead(4,0xe0102000u))==DXGI_ERROR_UNSUPPORTED && !pso &&
                SUCCEEDED(createStore(NativeRawBufferRead())) && pso && recordMulti(20,false)==E_NOTIMPL,

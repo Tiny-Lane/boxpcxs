@@ -219,7 +219,16 @@ $testSpecs = @(
     @{ Exe = 'd3d12_xs_writable_alias_gpu_test.exe'; Src = '..\test_writable_alias_gpu.cpp'; Gate = 'gpu'; Requires = @('gpu', 'xmem'); StructuredRunner = $true; LinkDllInputs = $true; Deps = @(); SysLibs = @('user32.lib') }
     @{ Exe = 'd3d12_xs_pass_probe_rtv_mip_gpu_test.exe'; Src = '..\tests\present\test_pass_probe_rtv_mip_gpu.cpp'; Gate = 'gpu'; Requires = @('gpu'); StructuredRunner = $false; Deps = @('obj\scarlett_present_capture.obj'); SysLibs = @() }
     @{ Exe = 'd3d12_xs_present_hdr_overlay_test.exe'; Src = '..\test_present_hdr_overlay.cpp'; Gate = 'gpu'; Requires = @('gpu'); StructuredRunner = $false; LinkDllInputs = $true; Deps = @(); SysLibs = @('user32.lib') }
-    @{ Exe = 'd3d12_xs_test.exe'; Src = '..\test.cpp'; Gate = 'gpu'; Requires = @('gpu'); StructuredRunner = $true; RuntimeDll = $true; Deps = @('..\..\third_party\libdeflate\lib\libdeflate.lib', 'obj\compute_shader_compiler.obj'); SysLibs = @() }
+    # Exercise the production compute compiler against an isolated GPU page
+    # directory without exposing directory controls through the runtime DLL.
+    @{ Exe = 'd3d12_xs_test.exe'; Src = '..\test.cpp'; Gate = 'gpu'; Requires = @('gpu'); StructuredRunner = $true; RuntimeDll = $true
+       Deps = @('..\..\third_party\libdeflate\lib\libdeflate.lib', 'obj\compute_shader_compiler.obj',
+                'obj\translated_shader_cache.obj', 'obj\translated_root_signature_cache.obj',
+                'obj\native_compute.obj', 'obj\native_buffer.obj', 'obj\native_texture.obj',
+                'obj\native_vector.obj', 'obj\native_branch.obj', 'obj\native_scalar.obj',
+                'obj\native_image.obj', 'obj\native_image_bindings.obj', 'obj\native_program.obj',
+                'obj\compute_shader_inspector.obj', 'obj\compute_root_signature.obj', 'obj\dxbc_bitcode_parser.obj')
+       SysLibs = @('user32.lib') }
 )
 
 if ($PSBoundParameters.ContainsKey('TestArgs') -and ($ListTests -or $ShowManifest -or $SkipTests -or $BuildTestsOnly)) {
@@ -328,7 +337,7 @@ rule link_dll
   restat = 1
 
 rule link_exe
-  command = link.exe /nologo /OUT:$out /INCREMENTAL:NO @$out.rsp $syslibs
+  command = link.exe /nologo /OUT:$out /INCREMENTAL:NO $stack @$out.rsp $syslibs
   rspfile = $out.rsp
   rspfile_content = $in_newline
   description = LINK $out
@@ -442,6 +451,11 @@ foreach ($spec in $testSpecs) {
     # Tests that LoadLibrary the shim need a current DLL but do not link it.
     $runtimeInputs = if ($spec['RuntimeDll']) { ' || d3d12_xs.dll' } else { '' }
     [void]$sbBody.AppendLine("build $($spec.Exe): link_exe $($inputs -join ' ')$runtimeInputs")
+    # Use the host's stack reservation for tests running DXC. Its default
+    # 1 MiB worker stack overflows on large, valid register programs.
+    if ($spec['RuntimeDll'] -or $inputs -contains 'obj\compute_shader_compiler.obj') {
+        [void]$sbBody.AppendLine('  stack = /STACK:2097152')
+    }
     if ($spec.SysLibs.Count -gt 0) {
         [void]$sbBody.AppendLine("  syslibs = $($spec.SysLibs -join ' ')")
     }

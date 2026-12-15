@@ -2388,6 +2388,12 @@ static int CheckPageDirectoryTrackerDiffPublishAndAliases(ID3D12Device* device) 
     CHECK(aliasEntry.byteOffsetInCopy == pageBytes &&
           aliasEntry.byteOffsetInCopy == primaryEntry.byteOffsetInCopy);
     CHECK(directory.SnapshotStats().titleBufferCopyCount == copiesBeforeAlias);
+    // BVH reads accept a read-only alias but still require the original
+    // backing allocation, exact native offset and full title VA range.
+    CHECK(directory.IsReadableTitleBufferRange(aliasVa, pageBytes, native.Get(), pageBytes));
+    CHECK(!directory.IsReadableTitleBufferRange(aliasVa, 4u, fx.readback.Get(), pageBytes));
+    CHECK(!directory.IsReadableTitleBufferRange(aliasVa, 4u, native.Get(), 0u));
+    CHECK(!directory.IsReadableTitleBufferRange(aliasVa, pageBytes + 4u, native.Get(), pageBytes));
     CHECK(!directory.IsWritableTitleBufferRange(aliasVa, 4u, native.Get(), pageBytes));
     CHECK(directory.IsWritableTitleBufferRange(titleVa + pageBytes, 4u, native.Get(), pageBytes));
     CHECK(!directory.RegisterTitleBuffer(native.Get(), aliasVa, pageBytes, true, 0u));
@@ -2429,6 +2435,7 @@ static int CheckPageDirectoryTrackerDiffPublishAndAliases(ID3D12Device* device) 
     CHECK(std::memcmp(&gpuEntries[1], &aliasEntry, sizeof(aliasEntry)) == 0);
     CHECK(gpuWords[0] == snapshots[4] && gpuWords[1] == snapshots[5]);
     CHECK(directory.UnregisterTitleBufferBinding(native.Get(), aliasVa));
+    CHECK(!directory.IsReadableTitleBufferRange(aliasVa, 4u, native.Get(), pageBytes));
     CHECK(!directory.IsWritableTitleBufferRange(aliasVa, 4u, native.Get(), pageBytes));
     CHECK(directory.SnapshotStats().titleBufferCopyCount + 1u == copiesBeforeAlias);
     CHECK(!directory.UnregisterTitleBuffer(native.Get()));

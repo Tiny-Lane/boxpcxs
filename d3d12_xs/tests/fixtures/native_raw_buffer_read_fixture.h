@@ -2,6 +2,8 @@
 
 #include "buffer_readback_fixture.h"
 #include "native_compute_fixture.h"
+#include "../../compute/compute_internal.h"
+#include "../../translated/translated_root_signature_cache.h"
 #include <array>
 #include <bit>
 
@@ -376,6 +378,183 @@ bool CheckNativeRayNodes(ID3D12Device* device,ID3D12Resource* readback,
            run(24,{bits(-96),bits(-16),bits(-4),bits(-2)}) &&
            run(25,{0x7f800000,bits(1),0,0}) &&
            run(27,{bits(96),bits(16),bits(10),bits(2)});
+}
+
+// The table supplies a byte VA, whereas the hardware descriptor uses
+// 256-byte units. NSA places the high pointer before the low one in
+// the register file. Both forms overwrite their inputs with the result.
+inline std::vector<uint8_t> NativePagedRayNode(bool wide,UINT64 pointer)
+{
+    constexpr UINT nop=0xbf800000;
+    const UINT words[]{
+        0xbe880305,0xbe890380,0xbe850380,
+        0xf4080302,0xfa000000,0xf4080404,0xfa000000,0xbf8cc07f,
+        0x9080880c, // s_lshr_b64 s[0:1], s[12:13], 8
+        0xbe8103ff,0x80000000,0xbe8203c1,0xbe8303ff,0x890003ff,
+        0x7e0002ff,UINT(pointer>>32),0x7e0202ff,UINT(pointer),
+        0x7e0402ff,0x40800000,0x7e0602f2,0x7e0802f0,0x7e0a0280,
+        0x7e0c0280,0x7e0e0280,0x7e1002f2,
+        0x7e1202ff,0x7f800000,0x7e140309,0x7e1602f2,
+        wide ? 0xf19c9f07u : 0xf1989f01u,0x00000001,
+        wide ? 0x04030200u : nop,wide ? 0x08070605u : nop,wide ? 0x000b0a09u : nop,
+        0xbf8c3f70,0xe0780000,0x80040000,0xbf810000
+    };
+    return PackNativeBufferPair(words,4,4,16);
+}
+
+// Compute the byte address from the same table as the BVH instructions.
+// Two scalar loads read distinct child IDs. The global pair overwrites
+// its address VGPRs and straddles both a page and a 32-bit carry.
+inline std::vector<uint8_t> NativePagedLoads()
+{
+    const UINT words[]{
+        0xbe880305,0xbe890380,0xbe850380,
+        0xf4080302,0xfa000000,0xf4080404,0xfa000000,0xbf8cc07f,
+        0x8000ff0c,0xff00,0x8201800d, // s[0:1] = s[12:13] + 0xff00
+        0xf4000500,0xfa0000c0,0xf4000540,0xfa0000cc,
+        0xbf8cc07f,0x7e040214,0x7e060215,
+        0x7e000200,0x7e020201,0xdc3480fc,0x007d0000,
+        0xbf8c3f70,0xe0780000,0x80040000,0xbf810000
+    };
+    return PackNativeBufferPair(words,4,4,16);
+}
+
+// Exercise the actual compiler, root packing and hardware dispatch with
+// a controlled directory. The runtime would repopulate a withdrawn page
+// and retire its fault ring before the test could inspect the exact slot.
+inline bool CheckNativePagedReads(CommandQueueFixture& queue,ID3DBlob* root)
+{
+    using Microsoft::WRL::ComPtr;
+    namespace cache=translated_shader_cache;
+    auto* device=queue.Device();
+    cache::ScopedDeviceTranslationCacheCleanup cleanup(device);
+    constexpr UINT page=cache::kMemoryPageBytes,heapBase=7,tailPage=0xa0000;
+    constexpr UINT64 address=UINT64{tailPage}*page-64;
+    constexpr UINT sentinel=0xdecafbad,registerWord=4,faultStart=8;
+    using Output=std::array<UINT,faultStart+cache::kMemoryFaultBufferDwords>;
+    Output initial{sentinel,sentinel,sentinel,sentinel};
+    // Two independently indexed RAW UAVs. The second view has a full
+    // guard page before its data. Using copy 1 or ignoring the directory
+    // offset loses children 2 and 3 on the second page.
+    std::array<UINT,28> node{};
+    constexpr float depths[]{3,1,2,0};
+    for (UINT i=0;i<4;++i) {
+        node[i]=0x10u+i;
+        // Distinguish the first DWORD of the second page from the guard.
+        const float box[]{0.125f,0,depths[i],2,2,depths[i]+1};
+        std::memcpy(node.data()+4+6*i,box,sizeof(box));
+    }
+    std::vector<uint8_t> seed(3*page+sizeof(initial));
+    std::memcpy(seed.data()+page-64,node.data(),64);
+    std::memcpy(seed.data()+2*page,node.data()+16,48);
+    std::memcpy(seed.data()+3*page,initial.data(),sizeof(initial));
+    ComPtr<ID3D12Resource> upload,data,readback;
+    if (FAILED(CreateSeededUploadBuffer(device,seed.data(),seed.size(),upload)) ||
+        FAILED(CreateCommittedBuffer(device,D3D12_HEAP_TYPE_DEFAULT,D3D12_RESOURCE_STATE_COPY_DEST,
+            seed.size(),data,D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)) ||
+        FAILED(CreateCommittedBuffer(device,D3D12_HEAP_TYPE_READBACK,D3D12_RESOURCE_STATE_COPY_DEST,
+            sizeof(initial),readback))) return false;
+    ComPtr<ID3D12DescriptorHeap> heap;
+    const D3D12_DESCRIPTOR_HEAP_DESC layout{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,heapBase+3,
+        D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,0};
+    if (FAILED(device->CreateDescriptorHeap(&layout,IID_PPV_ARGS(&heap)))) return false;
+    const auto raw=[&](UINT slot,UINT start,UINT bytes) {
+        auto dest=heap->GetCPUDescriptorHandleForHeapStart();
+        dest.ptr+=SIZE_T{slot}*device->GetDescriptorHandleIncrementSize(layout.Type);
+        D3D12_UNORDERED_ACCESS_VIEW_DESC view{};
+        view.ViewDimension=D3D12_UAV_DIMENSION_BUFFER;
+        view.Format=DXGI_FORMAT_R32_TYPELESS;
+        view.Buffer={start/4,bytes/4,0,0,D3D12_BUFFER_UAV_FLAG_RAW};
+        device->CreateUnorderedAccessView(data.Get(),nullptr,&view,dest);
+    };
+    raw(heapBase+1,0,page);
+    raw(heapBase+2,page,2*page);
+    raw(1,3*page,16);
+    std::vector<cache::PageDirectoryEntry> table(cache::kMemoryPageDirectoryPages);
+    table[tailPage-1]=cache::EncodePageDirectoryEntry(1,0,true);
+    const std::span<const uint8_t> rootBytes{static_cast<const uint8_t*>(root->GetBufferPointer()),
+                                             root->GetBufferSize()};
+    enum class Read { E6,E7,Loads };
+    for (auto op:{Read::E6,Read::E7,Read::Loads}) {
+        const bool wide=op==Read::E7,loads=op==Read::Loads;
+        const char* label=loads ? "SMEM/GLOBAL" : wide ? "BVH E7" : "BVH E6";
+        // E7 requires bit 32 of the node pointer. Both additions must
+        // carry the tail address into the next high DWORD.
+        UINT64 base=loads ? UINT64{tailPage-1}*page : wide ? 0x1fff00000ull : 0x9fff00000ull;
+        const UINT64 pointer=((address-base)>>3)|5;
+        compute_detail::NativeComputeOutput native;
+        ComputeShaderInspection inspection{};
+        const auto shader=loads ? NativePagedLoads() : NativePagedRayNode(wide,pointer);
+        auto hr=compute_detail::PrepareNativeCompute(device,shader,rootBytes,inspection,native);
+        if (SUCCEEDED(hr)) hr=compute_detail::CompileNativeCompute(native);
+        if (FAILED(hr) || !native.plan) {
+            std::fprintf(stderr,"FAIL: %s %s word=%zu op=%08x hr=%08lx\n",label,
+                native.rejection.stage,native.rejection.word,native.rejection.op,hr);
+            return false;
+        }
+        const auto& plan=*native.plan;
+        if (!plan.memory.HasDirectory() || !plan.memory.HasFaults() || !plan.memory.IsContractComplete() ||
+            !plan.memory.usesViewAddressUserData || plan.registerFaultParam==UINT_MAX) return false;
+        D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
+        desc.pRootSignature=native.root.Get();
+        desc.CS={native.code.data(),native.code.size()};
+        ComPtr<ID3D12PipelineState> pipeline;
+        if (FAILED(device->CreateComputePipelineState(&desc,IID_PPV_ARGS(&pipeline)))) return false;
+        cache::SpecialUserDataContext context{};
+        context.memoryHeapBaseSlot=heapBase;
+        context.hasMemoryHeapBase=true;
+        context.context=&base;
+        context.resolveViewAddress=[](void* p,uint8_t slot,UINT dword,UINT64& va) noexcept {
+            if (slot || dword) return false;
+            va=*static_cast<const UINT64*>(p);
+            return true;
+        };
+        std::array<UINT,cache::kMaxUserDataDwords> args{};
+        UINT count=0;
+        if (!cache::FillTranslatedUserDataDwords(plan.cs,
+            [](uint8_t,UINT,UINT&){return false;},
+            [](uint8_t slot,UINT& index,bool& sampler){index=slot; sampler=false; return slot<2;},
+            args,count,nullptr,nullptr,&context)) return false;
+        for (bool missing:{false,true}) {
+            table[tailPage]=missing ? cache::PageDirectoryEntry{} : cache::EncodePageDirectoryEntry(2,page,true);
+            ComPtr<ID3D12Resource> directory;
+            if (FAILED(CreateSeededUploadBuffer(device,table.data(),cache::kMemoryPageDirectoryBytes,directory)) ||
+                FAILED(queue.BeginRecording(pipeline.Get()))) return false;
+            auto* list=queue.List();
+            list->CopyResource(data.Get(),upload.Get());
+            auto barrier=TransitionBarrier(data.Get(),D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            list->ResourceBarrier(1,&barrier);
+            list->SetDescriptorHeaps(1,heap.GetAddressOf());
+            list->SetComputeRootSignature(native.root.Get());
+            list->SetComputeRoot32BitConstants(plan.cs.desktopUserDataParamIndex,count,args.data(),0);
+            list->SetComputeRootShaderResourceView(plan.memory.slotMemoryParamIndex,directory->GetGPUVirtualAddress());
+            const auto output=data->GetGPUVirtualAddress()+3*page;
+            list->SetComputeRootUnorderedAccessView(plan.registerFaultParam,output+4*registerWord);
+            list->SetComputeRootUnorderedAccessView(plan.memory.slotFaultsParamIndex,output+4*faultStart);
+            list->Dispatch(1,1,1);
+            barrier=TransitionBarrier(data.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_SOURCE);
+            list->ResourceBarrier(1,&barrier);
+            list->CopyBufferRegion(readback.Get(),0,data.Get(),3*page,sizeof(initial));
+            barrier=TransitionBarrier(data.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_COPY_DEST);
+            list->ResourceBarrier(1,&barrier);
+            if (FAILED(queue.SubmitAndWait())) return false;
+            Output expected{0x13,0x11,0x12,0x10},actual{};
+            if (loads) expected={node[15],node[16],node[0],node[3]};
+            if (missing) {
+                expected=initial;
+                expected[registerWord]=loads ? 0xf6000000u|UINT((address+60)&0xffffffu) :
+                                               0xf7000000u|(UINT(pointer)&0xffffffu);
+                expected[faultStart+1+tailPage%(cache::kMemoryFaultBufferDwords-1)]=tailPage;
+            }
+            if (FAILED(ReadbackBufferBytes(readback.Get(),0,actual.data(),sizeof(actual)))) return false;
+            for (size_t i=0;i<actual.size();++i) if (actual[i]!=expected[i]) {
+                std::fprintf(stderr,"FAIL: %s missing=%d word=%zu expected=%08x actual=%08x\n",
+                             label,int(missing),i,expected[i],actual[i]);
+                return false;
+            }
+        }
+    }
+    return true;
 }
 
 // Assemble a RAW descriptor from s4:s5, then read it through both

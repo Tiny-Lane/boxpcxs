@@ -55,6 +55,12 @@ try {
         // Table reads use their leases. Direct reads use live view metadata and
         // request refresh for the resource classes consumed by this shader.
         stage.featureMask = cache::kFeatPreciseDirectHeapClass | cache::kFeatUavWriteKinds;
+        if (image.guestMemory) {
+            stage.rootSrvs.push_back(cache::kSlotMemoryRegister);
+            stage.rootUavs.push_back(cache::kSlotFaultsRegister);
+            stage.featureMask |= cache::kFeatSlotMemory | cache::kFeatSlotMemoryReadOnly |
+                cache::kFeatSpecialUserData | cache::kFeatDirectHeap;
+        }
         for (const auto& view:plan->nativeViews) {
             using Kind=cache::NativeView::Kind;
             if (view.kind==Kind::RootSrv) {

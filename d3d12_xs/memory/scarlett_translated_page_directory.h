@@ -383,6 +383,8 @@ public:
     // resource, not an arena alias or an overlapping registered buffer.
     [[nodiscard]] bool IsWritableTitleBufferRange(uint64_t titleAddress, uint64_t byteLength,
         ID3D12Resource* nativeBuffer, uint64_t nativeOffset) const noexcept;
+    [[nodiscard]] bool IsReadableTitleBufferRange(uint64_t titleAddress, uint64_t byteLength,
+        ID3D12Resource* nativeBuffer, uint64_t nativeOffset) const noexcept;
     [[nodiscard]] bool HasRawArenaOverlap(uint64_t titleAddress, uint64_t byteLength) const noexcept;
     // Hold the current raw-arena view stable through actual native enqueue.
     // Submission retries contention without keeping its native queue lock.
@@ -435,6 +437,9 @@ public:
 
 private:
     friend struct PageDirectoryTestAccess;
+
+    bool MatchesTitleBufferRange(uint64_t titleAddress, uint64_t byteLength,
+        ID3D12Resource* nativeBuffer, uint64_t nativeOffset, bool write) const noexcept;
 
     HRESULT InstallConfig(
         ID3D12Device* device,

@@ -692,6 +692,9 @@ struct NativeView {
     // PSV UsedByAtomic64 plus a matching wide MIMG instruction require a
     // single 64-bit atomic texel, bound as R32G32_UINT under SM 6.6.
     bool atomic64 = false;
+    // BVH table entries can supply a title VA to the page directory.
+    // This path never binds the same entry as a host TLAS or RAW SRV.
+    bool guestAddress = false;
 };
 
 // Typed and RAW aliases share a physical descriptor ordinal. Keep the
