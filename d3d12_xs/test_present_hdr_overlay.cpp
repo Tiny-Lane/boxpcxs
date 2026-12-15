@@ -8,6 +8,7 @@
 #include <cstring>
 #include <span>
 #include <vector>
+#include <wrl/implements.h>
 
 namespace {
 
@@ -40,6 +41,49 @@ void RequireOk(HRESULT hr, const char* label)
         std::exit(1);
     }
 }
+
+// Drive the public Present recovery path without submitting to a GPU or DXGI.
+class PresentRecoveryQueueFence final : public Microsoft::WRL::RuntimeClass<
+    Microsoft::WRL::RuntimeClassFlags<Microsoft::WRL::ClassicCom>, ID3D12CommandQueue, ID3D12Fence> {
+public:
+    HRESULT signalResult = S_OK;
+    UINT64 completedOnSignal = 0u;
+    UINT64 completed = 0u;
+    UINT signalCalls = 0u;
+
+    HRESULT STDMETHODCALLTYPE Signal(ID3D12Fence* fence, UINT64 value) noexcept override
+    {
+        Require(fence == static_cast<ID3D12Fence*>(this) && value == 1u, "recover the failed Present marker");
+        ++signalCalls;
+        if (SUCCEEDED(signalResult)) completed = completedOnSignal;
+        return signalResult;
+    }
+    UINT64 STDMETHODCALLTYPE GetCompletedValue() noexcept override { return completed; }
+    HRESULT STDMETHODCALLTYPE SetEventOnCompletion(UINT64, HANDLE) noexcept override { return E_UNEXPECTED; }
+    HRESULT STDMETHODCALLTYPE Signal(UINT64) noexcept override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetDevice(REFIID, void**) noexcept override { return E_NOINTERFACE; }
+    HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID, UINT*, void*) noexcept override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID, UINT, const void*) noexcept override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE SetPrivateDataInterface(REFGUID, const IUnknown*) noexcept override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE SetName(LPCWSTR) noexcept override { return E_NOTIMPL; }
+    void STDMETHODCALLTYPE UpdateTileMappings(ID3D12Resource*, UINT, const D3D12_TILED_RESOURCE_COORDINATE*,
+        const D3D12_TILE_REGION_SIZE*, ID3D12Heap*, UINT, const D3D12_TILE_RANGE_FLAGS*,
+        const UINT*, const UINT*, D3D12_TILE_MAPPING_FLAGS) noexcept override {}
+    void STDMETHODCALLTYPE CopyTileMappings(ID3D12Resource*, const D3D12_TILED_RESOURCE_COORDINATE*,
+        ID3D12Resource*, const D3D12_TILED_RESOURCE_COORDINATE*, const D3D12_TILE_REGION_SIZE*,
+        D3D12_TILE_MAPPING_FLAGS) noexcept override {}
+    void STDMETHODCALLTYPE ExecuteCommandLists(UINT, ID3D12CommandList* const*) noexcept override
+    {
+        Require(false, "failed recovery must not submit another list");
+    }
+    void STDMETHODCALLTYPE SetMarker(UINT, const void*, UINT) noexcept override {}
+    void STDMETHODCALLTYPE BeginEvent(UINT, const void*, UINT) noexcept override {}
+    void STDMETHODCALLTYPE EndEvent() noexcept override {}
+    HRESULT STDMETHODCALLTYPE Wait(ID3D12Fence*, UINT64) noexcept override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetTimestampFrequency(UINT64*) noexcept override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetClockCalibration(UINT64*, UINT64*) noexcept override { return E_NOTIMPL; }
+    D3D12_COMMAND_QUEUE_DESC STDMETHODCALLTYPE GetDesc() noexcept override { return {}; }
+};
 
 // Independent ST 2084 reference. The last sample starts with a quantized
 // background, so decode its real R10 code before applying the expected blend.
@@ -109,6 +153,48 @@ void SeedSdrPixels(ID3D12GraphicsCommandList& commands, D3D12_CPU_DESCRIPTOR_HAN
 namespace pc_compat {
 
 struct ScarlettHdr10OverlayTestAccess {
+    static void VerifyRecoveryErrors()
+    {
+        const auto verify = [](HRESULT retryResult, UINT64 completed, HRESULT expected,
+                              UINT64 queuedMarker, UINT64 retainedMarker, const char* label) {
+            const auto mockHold = Microsoft::WRL::Make<PresentRecoveryQueueFence>();
+            auto* const mock = mockHold.Get();
+            Require(mock != nullptr, "make synthetic Present queue and fence");
+            auto* const queue = static_cast<ID3D12CommandQueue*>(mock);
+            mock->signalResult = retryResult;
+            mock->completedOnSignal = completed;
+
+            ScarlettPresenter presenter;
+            presenter.queue_ = queue;
+            presenter.fence_ = static_cast<ID3D12Fence*>(mock);
+            presenter.queueStatus_ = E_FAIL;
+            UINT planeMask = UINT_MAX;
+            auto& telemetry = GetScarlettPresentPlaneTelemetry();
+            const auto failures = telemetry.preSubmitFailures.load(std::memory_order_relaxed);
+            const auto noOps = telemetry.headlessNoOps.load(std::memory_order_relaxed);
+            const auto result = presenter.Present(queue, 0u, nullptr, nullptr,
+                D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COMMON, &planeMask);
+            Require(result == expected, label);
+            Require(mock->signalCalls == 1u && planeMask == 0u, "recovery publishes no planes");
+            Require(presenter.lastSignaledFenceValue_ == queuedMarker &&
+                presenter.copySlots_[0].fenceValue == retainedMarker,
+                "unretired copy keeps its marker");
+            Require(telemetry.preSubmitFailures.load(std::memory_order_relaxed) ==
+                failures + (FAILED(expected) ? 1u : 0u), "account for the recovery error");
+            Require(telemetry.headlessNoOps.load(std::memory_order_relaxed) ==
+                noOps + (SUCCEEDED(expected) ? 1u : 0u), "only completed recovery reaches presentation");
+
+            // Let the presenter destructor retire the synthetic marker safely.
+            mock->signalResult = S_OK;
+            mock->completed = mock->completedOnSignal = 1u;
+        };
+        verify(S_OK, UINT64_MAX, DXGI_ERROR_DEVICE_REMOVED, 1u, 1u,
+            "return the retirement error even after the replacement signal succeeds");
+        verify(E_ACCESSDENIED, 0u, E_ACCESSDENIED, 0u, 0u, "return the actual recovery signal error");
+        verify(S_OK, 1u, S_OK, 1u, 0u, "successful recovery retires the slot and can present");
+        std::puts("PASS: Present recovery preserves signal and retirement errors");
+    }
+
     static void ReadRenderedPixels(ID3D12Device& device, fixtures::CommandQueueFixture& gpu,
         ID3D12Resource& output, D3D12_RESOURCE_STATES outputState, std::span<UINT> pixels)
     {
@@ -397,6 +483,7 @@ struct ScarlettHdr10OverlayTestAccess {
 
 int main()
 {
+    pc_compat::ScarlettHdr10OverlayTestAccess::VerifyRecoveryErrors();
     fixtures::NativeDeviceFixture native;
     RequireOk(native.Initialize(), "create native D3D12 device");
     fixtures::CommandQueueFixture gpu;

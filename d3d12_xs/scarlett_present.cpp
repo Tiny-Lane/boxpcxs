@@ -29,9 +29,11 @@ HRESULT ScarlettPresenter::Present(
             return queueStatus_;
         }
         // Attempt recovery from transient non-device-removed signal failures.
-        if (FAILED(WaitForAllCopies())) {
+        const HRESULT retireHr = WaitForAllCopies();
+        if (FAILED(retireHr)) {
             planeTelemetry.preSubmitFailures.fetch_add(1ull, std::memory_order_relaxed);
-            return queueStatus_;
+            // A recovery signal can clear queueStatus_ before the wait fails.
+            return retireHr;
         }
         queueStatus_ = S_OK;
     }
