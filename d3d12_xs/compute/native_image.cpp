@@ -352,9 +352,13 @@ bool Emitter::Run(UINT config, UINT wave)
     out.rejection={"missing-end"};
     if (!ended) return false;
     out.rejection={"missing-store"};
-    if (program.resources && (!hasStore ||
-        (!(out.flags & (kShaderTableAccessTextureUav|kShaderTableAccessBufferUav)) &&
-         !out.directTypedStore && !out.directTextureStore))) return false;
+    // Keep the guest's write classification separate from the host fault
+    // UAV. A read-only heap kernel still executes descriptor checks. Only
+    // a fully lowered image access can establish that contract, never a
+    // fetched descriptor, a declared heap or an unrelated fault helper.
+    const bool writable=(out.flags & (kShaderTableAccessTextureUav|kShaderTableAccessBufferUav)) ||
+        out.directTypedStore || out.directTextureStore;
+    if (program.resources && (writable!=hasStore || (!writable && !checkedImageRead))) return false;
     out.rejection={"view-coverage"};
     if (accessed.count()!=out.views.size()) {
         // A load without a consumer still has to fail coverage. Only

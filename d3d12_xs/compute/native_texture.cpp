@@ -373,6 +373,7 @@ static bool BeginImageCheck(Emitter& e, const ImageShape& shape, const std::stri
     if (e.masked) e.body+="if(active)";
     e.body+="{uint imageTag;[branch]if(checkImage("+offset+","+Emitter::Bits(shape.heapTag)+
             (floatOnly ? ",true" : ",false")+",imageTag,jump)){";
+    e.checkedImageRead=true;
     return true;
 }
 

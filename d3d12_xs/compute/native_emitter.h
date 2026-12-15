@@ -782,6 +782,8 @@ struct Emitter {
     std::string body;
     size_t pc = 0;
     bool valid = true, reachable = true, guarded = false, hasStore = false, reduces = false;
+    // A descriptor fetch or a dimension field alone never executes checkImage.
+    bool checkedImageRead = false;
     bool masked = false;
     bool graphicsStage = false;
     // Only VS invocations can retire independently here. Compute and

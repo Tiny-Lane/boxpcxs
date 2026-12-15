@@ -1312,8 +1312,8 @@ bool HasComputeTableRanges(std::span<const uint8_t> root,
         }
     }
 
-    // With no static UAV the implicit resource heap is the sole output
-    // path. Require SFI0, PRIV, FSSM and RTS0 to agree before lowering.
+    // With no static UAV both direct writes and checked read-only images
+    // require SFI0, PRIV, FSSM and RTS0 to agree before lowering.
     if (std::none_of(ranges.begin(),ranges.end(),[](const auto& v) {
             return v.type==D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
         })) {

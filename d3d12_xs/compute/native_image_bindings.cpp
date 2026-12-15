@@ -452,9 +452,8 @@ bool ReadImageBindings(const native_shader::Program& program, Bytes psv, Bytes r
         }
         if (declared.count()!=span.descriptors) return false;
     }
-    // A direct heap output has no static UAV record in PSV. The complete
-    // signature must independently prove heap indexing below, and Run
-    // must lower an actual direct store before accepting this program.
+    // No static UAV in PSV requires independent proof of heap indexing
+    // below. Run must lower either a direct store or a checked image read.
     if (!(out.flags & (kShaderTableAccessTextureUav|kShaderTableAccessBufferUav)) &&
         !(full.heapFlags&D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED)) return false;
     std::vector<NativeStaticSampler> compact;

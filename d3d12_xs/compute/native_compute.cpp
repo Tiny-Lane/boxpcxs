@@ -140,6 +140,15 @@ HRESULT CompileNativeCompute(NativeComputeOutput& out) noexcept
     if (!translated_shader_cache::ParseShaderPsv0Counts(*host, counts,
             out.plan ? out.plan->cs.featureMask : 0u) ||
         counts.threadGroupDimensions != out.group) return DXGI_ERROR_UNSUPPORTED;
+    // DXC may remove an unused texel value. A checked read-only kernel
+    // must retain both the live metadata SRV and the fault UAV in DXIL.
+    // The guest-memory helper owns a separate fault UAV when present.
+    namespace cache = translated_shader_cache;
+    if (out.plan && !(out.plan->featureMask & cache::kUavWriteKindBits)) {
+        const UINT faultUavs=1u+UINT((out.plan->featureMask & cache::kFeatSlotMemory)!=0);
+        if (out.plan->registerFaultParam==UINT_MAX || !counts.srvCount || counts.uavCount!=faultUavs)
+            return DXGI_ERROR_UNSUPPORTED;
+    }
     if (out.plan) out.plan->cs.psv0 = counts;
     out.psv0 = counts;
     out.code = {host, *host};

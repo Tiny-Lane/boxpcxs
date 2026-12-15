@@ -709,18 +709,24 @@ inline std::vector<uint8_t> DirectFormattedStore(UINT index=0,UINT wait=0xbf8cc0
     },9,1,0,0,5);
 }
 
+enum class SoleAccess { Store, DescriptorOnly, ImageRead };
+
 // One table pointer followed by one root DWORD. The direct variant
 // uses only the DWORD as a heap index, so the untouched t7 must still
 // match the creation root. The other variant writes to physical u6.
 inline std::vector<uint8_t> NativeSoleOutput(bool direct, uint8_t packed=0xc0,
-                                              bool store=true, bool feature=true)
+                                              SoleAccess access=SoleAccess::Store, bool feature=true)
 {
     constexpr UINT code=356;
     std::vector<UINT> words{0x7e000205,0x7e0202ff,direct ? 0x3f000000u : 0x3f400000u,0x7e040282,0x7e060283};
-    if (direct) words.insert(words.end(),{0xbe870380,0x8f148505,0xf4080503,0x28000000});
+    const bool image=access==SoleAccess::ImageRead;
+    if (direct) words.insert(words.end(),{0xbe870380,0x8f148505,image ? 0xf40c0503u : 0xf4080503u,0x28000000});
     else words.insert(words.end(),{0xbe850380,0xf4080502,0xfa000000});
     words.push_back(0xbf8cc07f);
-    if (store) words.insert(words.end(),{direct ? 0xe01c0000u : 0xe0740000u,0x80050000});
+    if (access==SoleAccess::Store) words.insert(words.end(),{direct ? 0xe01c0000u : 0xe0740000u,0x80050000});
+    // IMAGE_LOAD_D16 of (2,3) has no guest consumer. An integer SRV
+    // must still fault before the floating-point read can execute.
+    if (image) words.insert(words.end(),{0xf0001108,0x80050402,0xbf8c3f70});
     words.push_back(0xbf810000);
     std::vector<UINT> raw((16+code)/4+words.size());
     raw[0]=0x4d535346; raw[1]=0x101; raw[2]=code+UINT(words.size()*4);

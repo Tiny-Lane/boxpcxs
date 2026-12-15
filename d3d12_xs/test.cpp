@@ -7284,10 +7284,28 @@ bool RunWideTableGpuReadback(TestRunState& s)
         rootDesc.Desc_1_0.Flags=D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED;
         typed.Format=DXGI_FORMAT_R32G32_UINT;
         titleDevice->CreateUnorderedAccessView(outBuffer.Get(),nullptr,&typed,slotHandle(20));
-        if (!check(makeRoot() && rejectNative(NativeSoleOutput(true,0xe0,true,false)) &&
-                   rejectNative(NativeSoleOutput(true,0xc0)) && rejectNative(NativeSoleOutput(true,0xe0,false)) &&
+        if (!check(makeRoot() && rejectNative(NativeSoleOutput(true,0xe0,SoleAccess::Store,false)) &&
+                   rejectNative(NativeSoleOutput(true,0xc0)) &&
+                   rejectNative(NativeSoleOutput(true,0xe0,SoleAccess::DescriptorOnly)) &&
                    checkPair(NativeSoleOutput(true,0xe0),20,0x3f000000u),
                    "direct-only output requires SFI0, matching unused ordinal and actual store")) return false;
+        // Preserve the preceding write as a canary. Rebind a single heap
+        // slot under the same read-only PSO to exercise its live D16 check.
+        createSRV(titleDeviceVoid,input.Get(),&readView,slotHandle(20));
+        if (!check(rejectNative(NativeSoleOutput(true,0xc0,SoleAccess::ImageRead)) &&
+                   rejectNative(NativeSoleOutput(true,0xe0,SoleAccess::ImageRead,false)) &&
+                   checkPair(NativeSoleOutput(true,0xe0,SoleAccess::ImageRead),20,0x3f000000u),
+                   "checked read-only image retains the root contract and leaves the output intact")) return false;
+        ComPtr<ID3D12Resource> integerInput;
+        const auto integerDesc=Texture2DDesc(4,4,DXGI_FORMAT_R32_UINT);
+        if (FAILED(desktop->CreateCommittedResource(&props,D3D12_HEAP_FLAG_NONE,&integerDesc,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,nullptr,IID_PPV_ARGS(&integerInput)))) return false;
+        auto integerView=readView;
+        integerView.Format=integerDesc.Format;
+        integerView.Texture2D.MipLevels=1;
+        createSRV(titleDeviceVoid,integerInput.Get(),&integerView,slotHandle(20));
+        if (!check(expectFault(20,20,0x3f000000u),"read-only image rejects an integer SRV for D16")) return false;
+        titleDevice->CreateUnorderedAccessView(outBuffer.Get(),nullptr,&typed,slotHandle(20));
         D3D12_DESCRIPTOR_RANGE projected[]{{D3D12_DESCRIPTOR_RANGE_TYPE_SRV,1,8,3,0},
                                           {D3D12_DESCRIPTOR_RANGE_TYPE_SRV,2,6,0,0}};
         params[0].DescriptorTable={1,projected};
