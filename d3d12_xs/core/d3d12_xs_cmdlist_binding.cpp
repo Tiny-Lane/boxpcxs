@@ -3925,6 +3925,7 @@ HRESULT ResolveDemandedComputePipeline(ScarlettCommandList& list, bool* attempte
         return E_NOTIMPL;
     }
     if (active && !active->pendingTranslation && active->pipeline) {
+        active->NoteDispatch();
         return S_OK;
     }
     const void* const titlePso = recording.ActiveTitlePso();
@@ -3941,6 +3942,7 @@ HRESULT ResolveDemandedComputePipeline(ScarlettCommandList& list, bool* attempte
         const HRESULT hr = pending->Wait();
         if (FAILED(hr)) return hr;
         if (!pending->ready || !pending->ready->pipeline) return E_FAIL;
+        pending->ready->NoteDispatch();
         recording.BindComputePipeline(pending->ready, titlePso);
         return S_OK;
     }
@@ -3948,6 +3950,7 @@ HRESULT ResolveDemandedComputePipeline(ScarlettCommandList& list, bool* attempte
     auto latest = registry->Find(titlePso);
     if (!latest || latest->pendingTranslation || !latest->pipeline ||
         latest->dropOnly || latest->unavailableTranslation) return S_FALSE;
+    latest->NoteDispatch();
     recording.BindComputePipeline(std::move(latest), titlePso);
     return S_OK;
 }

@@ -518,8 +518,12 @@ int RunIndirectGpuProducerAndCpuUmaRecords()
     native->ResourceBarrier(1u, &seed);
 
     const UINT64 generation = translated->recordingGeneration;
+    unsigned dispatchesObserved = 0;
+    fx.psoEntry->firstDispatch = std::make_shared<pc_compat::scarlett_compute::ComputePipelineRegistry::FirstDispatch>();
+    fx.psoEntry->firstDispatch->note = [&dispatchesObserved]() noexcept { ++dispatchesObserved; };
     translated->computeRecording.BindComputeRootSignature(fx.rootSig.Get(), fx.rootEntry);
     translated->computeRecording.BindComputePipeline(fx.psoEntry, snapshotPso.Get());
+    if (dispatchesObserved) return kTestRcFail;
     translated->computeRecording.StageRootUav(0u, outputVa);
     if (!translated->TryRecordTranslatedExecuteIndirect(fx.dispSig.Get(), 2u, cpuArgs.Get(), argOffset, nullptr, 0ull) ||
         !translated->indirectClampScratch || FAILED(translated->recordingStatus)) {
@@ -527,6 +531,8 @@ int RunIndirectGpuProducerAndCpuUmaRecords()
         return kTestRcFail;
     }
 
+    if (dispatchesObserved != 1u || ResolveDemandedComputePipeline(*translated) != S_OK ||
+        dispatchesObserved != 1u) return kTestRcFail;
     toCopy.Transition.pResource = translatedOut.Get();
     native->ResourceBarrier(1u, &toCopy);
     constexpr UINT64 outputBytes = (oldZSlot + 1u) * sizeof(UINT);

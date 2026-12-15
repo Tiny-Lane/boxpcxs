@@ -250,7 +250,10 @@ of the root-specific PSO key. Large kernels can borrow
 idle capacity after the short and lookup queues drain. This leaves one
 worker for demand and stops under memory pressure. A consumer promoting
 a background job records its submission-key digest in `pipeline-demand.keys`
-beside the library. The next launch gives those submissions earlier turns
+beside the library. The first direct or indirect dispatch also records
+the digest if the pipeline finished before a consumer had to wait.
+Binding a ready pipeline alone does not count as use.
+The next launch gives those submissions earlier turns
 within background work. They remain cancellable until demanded again.
 For speculative native compilations in the same queue, a worker compares
 uncompressed source lengths in the first 32 positions. The oldest eligible

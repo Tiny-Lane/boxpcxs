@@ -445,6 +445,7 @@ struct ComputeBuild {
 
 HRESULT QueueComputePipeline(
     const std::shared_ptr<translated_shader_cache::AsyncPsoCompiler>& compiler,
+    const std::shared_ptr<translated_shader_cache::TranslatedPipelineLibrary>& history,
     const std::shared_ptr<ComputeBuild>& build,
     const std::shared_ptr<ComputeRegistry::Entry>& entry,
     ComPtr<ID3D12Device> device, ComputeTranslationResult tr)
@@ -469,6 +470,14 @@ HRESULT QueueComputePipeline(
     // This snapshot is independent of the proxy and never points back at
     // pending. Each follower retains its own guest root and binding layout.
     auto ready = std::make_shared<ComputeRegistry::Entry>(*entry);
+    // A driver hit may finish before recording even starts. Record its
+    // first dispatch too, without retaining the library or the source.
+    if (history && history->CanPersistToDisk()) {
+        ready->firstDispatch = std::make_shared<ComputeRegistry::FirstDispatch>();
+        ready->firstDispatch->note = [owner = std::weak_ptr(history), key]() noexcept {
+            if (auto library = owner.lock()) library->NoteDemand(key);
+        };
+    }
     entry->pending = pending;
     entry->pendingTranslation = true;
     PsoBuildPhaseCallbacks phases;
@@ -530,7 +539,8 @@ HRESULT WrapComputePipeline(
     const D3D12_COMPUTE_PIPELINE_STATE_DESC* original, const ComputeShaderInspection& inspection,
     UINT slot, compute_detail::NativeComputeOutput* translated = nullptr,
     const std::shared_ptr<translated_shader_cache::AsyncPsoCompiler>& compiler = {},
-    const std::shared_ptr<ComputeBuild>& build = {}, bool synthesizedRoot = false) noexcept
+    const std::shared_ptr<ComputeBuild>& build = {}, bool synthesizedRoot = false,
+    const std::shared_ptr<translated_shader_cache::TranslatedPipelineLibrary>& history = {}) noexcept
 try {
     if (!out) return E_POINTER;
     *out = nullptr;
@@ -558,7 +568,7 @@ try {
     if (FAILED(query)) return query;
     if (build) {
         entry->translatedRoot = build->output.root;
-        const HRESULT queued = QueueComputePipeline(compiler, build, entry, self->desktop,
+        const HRESULT queued = QueueComputePipeline(compiler, history, build, entry, self->desktop,
                                                     {inspection, synthesizedRoot});
         if (FAILED(queued)) return queued;
         proxy->SetPending(entry->pending);
@@ -633,7 +643,7 @@ HRESULT TryCreateNativeComputeX(
                     outTr.synthesizedRootSignature = bool(translated.root);
                     auto build = std::make_shared<ComputeBuild>(std::move(translated), *compiler);
                     return WrapComputePipeline(self, nullptr, iid, out, &desc, outTr.inspection,
-                        sourceSlot, nullptr, compiler, build, outTr.synthesizedRootSignature);
+                        sourceSlot, nullptr, compiler, build, outTr.synthesizedRootSignature, library);
                 }
             }
             status = compute_detail::CompileNativeCompute(translated);

@@ -358,6 +358,12 @@ private:
 class ComputePipelineRegistry {
 public:
     struct Pending;
+    // A completed prewarm can be bound without ever waiting on its job.
+    // Copies of one published entry share the first dispatch observation.
+    struct FirstDispatch {
+        std::atomic_flag recorded{};
+        std::function<void()> note;
+    };
     struct Entry {
         Microsoft::WRL::ComPtr<ID3D12PipelineState> pipeline;
         Microsoft::WRL::ComPtr<ID3D12RootSignature> root;
@@ -379,6 +385,14 @@ public:
         // Original shader geometry, not the translated host plan's geometry.
         std::array<UINT, 3> guestThreadGroupDimensions{};
         ComputePsv0Counts psv0{};
+        std::shared_ptr<FirstDispatch> firstDispatch;
+
+        void NoteDispatch() const noexcept
+        {
+            if (firstDispatch && !firstDispatch->recorded.test(std::memory_order_relaxed) &&
+                !firstDispatch->recorded.test_and_set(std::memory_order_relaxed))
+                firstDispatch->note();
+        }
     };
 
     HRESULT Register(
