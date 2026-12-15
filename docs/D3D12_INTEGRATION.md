@@ -1348,6 +1348,13 @@ incoming targets and the original GETPC addresses. An inner selected
 counter can run within a scalar loop only when its complete parent EXEC
 is restored before the enclosing latch. Wave64 exit masks require both
 words. A scalar READFIRSTLANE result leaves a same-numbered VGPR intact.
+An ordinary shrinking-mask loop can carry a pending scalar load only
+when its destination is disjoint from the saved masks and loop writes.
+The exit retains the incoming wait requirement for the zero-trip path.
+Selected Wave32 BCNT reads a ballot of a proven EXEC subset before
+overwriting a source SGPR. It updates SCC with the count and excludes
+raster helpers outside whole-quad mode. Neither the count nor its SCC
+proof authorizes a fixed-lane read on another path.
 GET_LOD in partial EXEC requires a static resource and sampler and
 defined spatial coordinates at all four corners. The query runs before
 the lane guard and only active lanes receive the result.

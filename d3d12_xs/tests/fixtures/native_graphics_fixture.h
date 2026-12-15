@@ -559,6 +559,7 @@ enum class NativeLinkCase {
     SelectedVoteAlias32, SelectedVoteClobber32, SelectedVoteHalf64,
     SelectedDrainPair64, SelectedDrainHalf64, SelectedDrainReversed64,
     SelectedDrainRestoreFirst64, SelectedDrainLostRestore64,
+    SelectedDrainPending64, SelectedDrainPendingOverwrite64, SelectedDrainPendingExit64,
     FlatHalfVop3, FlatHalfHigh, LiveTopTest, LiveTopEnd, FlatHalfHeapClobber,
     LiveMaskNot, LiveMaskClobber, SurvivorLiteral, SurvivorStale, SelectedMux, SelectedMuxMissing,
     FixedScalarRaw, ReleasedMask, ReleasedMaskStale, LiveChild, LiveChildStale,
@@ -569,6 +570,7 @@ enum class NativeLinkCase {
     AlternateAfterExit, AlternateAfterMissing,
     AlternateBypass, AlternateLoaded, AlternateEscape,
     OuterLoopCounter, OuterLoopStalled, OuterLoopWrongRestore,
+    CountMask32, CountEmptyQuad32, CountOutside32, CountEscaped32,
     SentinelLoad, SentinelBypass, SentinelBadBypass, SentinelEscape,
     SentinelMoves, SentinelStaleVote, SentinelNumericLoad, SentinelNumericBypass, SentinelNumericFall,
     InterleavedFirst, InterleavedSecond, InterleavedUndefined,
@@ -761,6 +763,7 @@ inline bool UsesPixelSampler(NativeLinkCase link)
            link==Case::CrossLoop || link==Case::CrossLoopEntry ||
            link==Case::LoopMissingHeaderWait || link==Case::LoopMissingExitWait || UsesMaskRead(link) ||
            UsesLoopCarry(link) ||
+           (link>=Case::SelectedDrainPending64 && link<=Case::SelectedDrainPendingExit64) ||
            link==Case::MaskedImage || link==Case::PendingImage ||
            UsesSplitGradient(link) ||
            link==Case::ScalarMask32 || link==Case::ScalarMask64 || link==Case::MissingElseWord ||
@@ -1363,6 +1366,20 @@ inline std::vector<uint8_t> NativeGraphicsShader(bool vertex, bool green, bool c
                     link==Case::ScalarBits ? 0xbe940f14u : 0xbe940f7eu,
                     0xbe951388,0xbf850001,mov(7,128),
                     0xbf061514,0xbf850001,mov(7,128)});
+            }
+            if (link>=Case::CountMask32 && link<=Case::CountEscaped32) {
+                // Only the right half participates. Count the selected
+                // set or its XOR with itself. CSELECT checks SCC and the
+                // following compare checks the self-aliased numeric word.
+                const bool empty=link==Case::CountEmptyQuad32;
+                if (empty) ps.insert(ps.begin(),{0xbe98037e,0xbefe097e});
+                ps.insert(ps.end()-3,{0xbe94037e,0x7c2208f0,0xbf880009,
+                    0x870a7e7e,0x870b7e0a,
+                    link==Case::CountOutside32 ? 0x890ac10au : empty ? 0x890a0b0au : 0x880a0b0au,
+                    0xbe8a0f0a,empty ? 0x850cf280u : 0x850c80f2u,mov(6,12),
+                    empty ? 0xbf06800au : 0xbf07800au,0xbf850001,mov(7,128),0xbefe0314});
+                if (empty) ps.insert(ps.end()-3,0x877e187e);
+                if (link==Case::CountEscaped32) ps.insert(ps.end()-3,mov(7,10));
             }
             if (link==Case::PixelVccWord || link==Case::PixelVccStale) {
                 // Overwriting VCC_LO replaces the comparison. It must
@@ -2404,6 +2421,17 @@ inline std::vector<uint8_t> NativeGraphicsShader(bool vertex, bool green, bool c
                 0x4a242481,0x81148114,0xbf068214,0xbf84fffb,0xbefe031e,
                 link==Case::RepeatMissingExit32 ? 0xbf800000u : 0xbf8cc07fu,
                 0xf0800f08,0x00c00400,0xbf8c3f70,0x7d842482,0x02080880,0x020a0a80});
+        } else if (link>=Case::SelectedDrainPending64 && link<=Case::SelectedDrainPendingExit64) {
+            // Carry a sampler load in s32:35 across the draining loop.
+            // Its last word cannot be recycled and LGKM(1) cannot make
+            // the sampler ready. The color also checks all three trips.
+            ps.insert(ps.end()-3,{mov(18,128),0xf4080806,0x1c000000,
+                0xbe98047e,0xbe9a047e,0xbe960380,0xbf820003,
+                0x87fe181c,0x81168116,
+                link==Case::SelectedDrainPendingOverwrite64 ? 0xbea30380u : 0xbf800000u,
+                mov(18,22),0xbf0b1683,0x8594807e,0xbe9c2414,0x8a987e18,0xbf85fff7,
+                0xbefe041a,link==Case::SelectedDrainPendingExit64 ? 0xbf8cc17fu : 0xbf8cc07fu,
+                0xf0800f08,0x01000400,0xbf8c3f70,0x7d842483,0x02080880,0x020a0a80});
         } else if (UsesLoopCarry(link)) {
             // Keep an unrelated sampler pending in s24:27. Clear one
             // bit of 41 per trip. The feedback sample needs a VM wait
@@ -2597,6 +2625,7 @@ inline std::vector<uint8_t> NativeGraphicsShader(bool vertex, bool green, bool c
     }
     if (!vertex) {
         if (link==Case::Loop32 || link==Case::ScalarMask32 || UsesLoopCarry(link) || reduce32 || selectedDrain ||
+            (link>=Case::CountMask32 && link<=Case::CountEscaped32) ||
             link==Case::FirstQuad32 || link==Case::FirstCovered32 || link==Case::FirstGuard32 ||
             link==Case::FirstGuardWrong32 || link==Case::FirstParent32 ||
             link==Case::PixelPrefix32 || link==Case::PixelPrefixMask32 || link==Case::ScalarTable32 ||
@@ -3216,6 +3245,7 @@ inline bool CheckNativeColor(ID3D12PipelineState* pipeline, ID3D12RootSignature*
                         link==NativeLinkCase::SentinelMoves || link==NativeLinkCase::SentinelNumericLoad ||
                         link==NativeLinkCase::InterleavedSecond ? 255 :
                         link==NativeLinkCase::OuterLoopCounter && x>=4 ? unit(6) :
+                        (link==NativeLinkCase::CountMask32 || link==NativeLinkCase::CountEmptyQuad32) && x>=4 ? 255 :
                         link==NativeLinkCase::LivePrivateBypass ? 0 :
                         (link==NativeLinkCase::ReleasedMask ||
                          (link==NativeLinkCase::LiveChild && x==2)) && y>=4 ? 255 :
@@ -3483,6 +3513,8 @@ inline bool CheckNativeVaryings(void* device, auto create, ID3D12RootSignature* 
                       Case::SelectedVoteAlias32, Case::SelectedVoteClobber32, Case::SelectedVoteHalf64,
                       Case::SelectedDrainPair64, Case::SelectedDrainHalf64, Case::SelectedDrainReversed64,
                       Case::SelectedDrainRestoreFirst64, Case::SelectedDrainLostRestore64,
+                      Case::SelectedDrainPending64, Case::SelectedDrainPendingOverwrite64,
+                      Case::SelectedDrainPendingExit64,
                       Case::ScalarTable32, Case::ScalarTable64, Case::ScalarTableWrap, Case::ScalarTableClobber,
                       Case::LiveTopTest, Case::LiveTopEnd,
                       Case::LiveMaskNot, Case::LiveMaskClobber, Case::SurvivorLiteral,
@@ -3494,6 +3526,7 @@ inline bool CheckNativeVaryings(void* device, auto create, ID3D12RootSignature* 
                       Case::AlternateAfterExit, Case::AlternateAfterMissing,
                       Case::AlternateBypass, Case::AlternateLoaded, Case::AlternateEscape,
                       Case::OuterLoopCounter, Case::OuterLoopStalled, Case::OuterLoopWrongRestore,
+                      Case::CountMask32, Case::CountEmptyQuad32, Case::CountOutside32, Case::CountEscaped32,
                       Case::SentinelLoad, Case::SentinelBypass, Case::SentinelBadBypass, Case::SentinelEscape,
                       Case::SentinelMoves, Case::SentinelStaleVote, Case::SentinelNumericLoad,
                       Case::SentinelNumericBypass, Case::SentinelNumericFall,
@@ -3661,7 +3694,7 @@ inline bool CheckNativeVaryings(void* device, auto create, ID3D12RootSignature* 
                            link==Case::SelectedDrain32 || link==Case::LiveTopTest ||
                            link==Case::SelectedBitDrain64 || link==Case::SelectedBitZero64 ||
                            link==Case::SelectedVoteAlias32 || link==Case::SelectedDrainPair64 ||
-                           link==Case::SelectedDrainRestoreFirst64 ||
+                           link==Case::SelectedDrainRestoreFirst64 || link==Case::SelectedDrainPending64 ||
                            link==Case::ScalarTable32 || link==Case::ScalarTable64 ||
                            link==Case::LiveMaskNot || link==Case::SurvivorLiteral || link==Case::SelectedMux ||
                            link==Case::ReleasedMask || link==Case::LiveChild ||
@@ -3671,6 +3704,8 @@ inline bool CheckNativeVaryings(void* device, auto create, ID3D12RootSignature* 
                            link==Case::AlternateAfterExit ||
                            link==Case::AlternateBypass || link==Case::AlternateLoaded ||
                            link==Case::OuterLoopCounter ||
+                           link==Case::CountMask32 ||
+                           (link==Case::CountEmptyQuad32 && native_shader::SupportsPixelHelperWaves(adapter.Get())) ||
                            link==Case::SentinelLoad || link==Case::SentinelBypass ||
                            link==Case::SentinelMoves || link==Case::SentinelNumericLoad ||
                            link==Case::SentinelNumericBypass ||

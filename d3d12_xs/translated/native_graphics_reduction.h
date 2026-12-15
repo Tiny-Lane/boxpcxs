@@ -799,8 +799,11 @@ inline std::optional<bool> PixelLaneStep(PixelExecution::Emitter& e,PixelExecuti
     const bool countBits=(op&0xff80ff00)==(wide ? 0xbe801000u : 0xbe800f00u);
     const bool intersect=tag==0x10eu+wide;
     if (!facts.end && !intersect && !first && !countBits) return {};
-    if (ps.flow.Open() || ps.join || ps.discarded || !ps.WholeQuads() ||
-        (ps.scope!=Scope::Quad && ps.scope!=Scope::LiveQuad)) {
+    const bool selected=e.waveSize==32 && e.masked && ps.scope==Scope::Selected &&
+        ps.join && !ps.drain && !ps.repeat;
+    if (ps.discarded || (selected ? first :
+        (ps.flow.Open() || ps.join || !ps.WholeQuads() ||
+         (ps.scope!=Scope::Quad && ps.scope!=Scope::LiveQuad)))) {
         facts={};
         return {};
     }
@@ -862,6 +865,29 @@ inline std::optional<bool> PixelLaneStep(PixelExecution::Emitter& e,PixelExecuti
         if (a!=126 && !e.IsPredicate(a)) return {};
         if (!ready || !writable(dst) || (a<106 && (e.state.pendingScalar[a] ||
             (wide && e.state.pendingScalar[a+1])))) return false;
+        if (selected) {
+            // BCNT observes all 32 predicate bits, not just this lane.
+            // A proven subset of the current EXEC is zero everywhere
+            // else. Require the same nested scope as a direct VCC vote.
+            const bool quad=ps.beforeSelect==Scope::Quad || ps.beforeSelect==Scope::LiveQuad;
+            if (!countBits || a>=106 || !ps.selectedPredicates[a] ||
+                (!quad && ps.beforeSelect!=Scope::Covered && ps.beforeSelect!=Scope::Surviving) ||
+                !PixelCollectiveRegion(e,ps,quad,true) || !ps.TemporaryWord(e,dst)) return false;
+            if (quad) ps.profile=PixelProfile::HelperWaves;
+            else ps.coveredCollective=true;
+            // Read the mask before the numeric write, including BCNT sN,sN.
+            // On a wide host each guest Wave32 owns one ballot DWORD.
+            const auto vote=(quad ? "active&&" : "rasterLane&&active&&")+e.Mask(a);
+            e.body+="{uint votes=WaveActiveBallot("+vote+")[WaveGetLaneIndex()>>5u];"
+                    "if(active){"+e.S(dst)+"=countbits(votes);scc="+e.S(dst)+"!=0u;}"
+                    "else{scc=false;}}\n";
+            publish(dst);
+            ps.selectedPredicates.reset(dst);
+            ps.localCompare=e.state.scc=e.state.uniformScc=true;
+            e.state.knownScc=-1;
+            ps.uniformEnd=e.pc;
+            return true;
+        }
         // Like LARP's MaskData::Host, a computed index belongs to this
         // raster wave. A host narrower than the logical group has no
         // participating lanes in the missing DWORD. On wider hosts keep

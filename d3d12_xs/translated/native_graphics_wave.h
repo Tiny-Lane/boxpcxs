@@ -3606,7 +3606,7 @@ struct PixelExecution {
         if ((selected && (!bypass || !CanNest() || survivors!=UINT_MAX || firstArm.any())) ||
             (flow.Open() && !arm) || (drain && bool(drain->armEnd)!=arm) ||
             (!counted && !parents.empty()) || outstanding.any() ||
-            e.state.pendingScalar.any() || e.state.spills || mask>=106 ||
+            ((selected || arm) && e.state.pendingScalar.any()) || e.state.spills || mask>=106 ||
             mask!=((op>>16)&127) || ((op>>8)&255)!=126 || mask==survivors ||
             (beforeSelect!=Scope::Quad && beforeSelect!=Scope::LiveQuad &&
              beforeSelect!=Scope::Covered && beforeSelect!=Scope::Surviving)) return false;
@@ -3617,6 +3617,13 @@ struct PixelExecution {
         const auto start=selected ? narrowedAt : savedAt;
         if (parent>=106 || !start || start>=e.pc || (selected && !selectedPredicates[parent]))
             return false;
+        // A pending SMEM result can span a drain when none of its words
+        // alias loop state. Check the implicit EXEC operands here. The
+        // ordinary decoder still checks each explicit read against LGKM.
+        const auto pendingMask=[&](UINT reg) {
+            return reg<106 && (e.state.pendingScalar[reg] || (wide && e.state.pendingScalar[reg+1]));
+        };
+        if (pendingMask(mask) || pendingMask(parent) || pendingMask(survivors)) return false;
         for (size_t i=start;i+1<e.pc;++i) {
             UINT gap=0;
             if (!compute_detail::ReadPod(e.code,i*4,gap) || gap>>16!=0xbf80) return false;
@@ -3638,8 +3645,7 @@ struct PixelExecution {
             // The loop mask and the unconditional exit restore must both
             // copy this selection, including lanes that skip the body.
             const auto owns=[&](UINT i) {
-                if (i>=106 || e.state.pendingScalar[i] || (wide && e.state.pendingScalar[i+1]))
-                    return false;
+                if (i>=106 || pendingMask(i)) return false;
                 return selected ? restCopies[i] && selectedPredicates[i] && e.IsPredicate(i) :
                                   Mask(e,i)==beforeSelect && (!live || liveParents[i]);
             };
@@ -3699,7 +3705,8 @@ struct PixelExecution {
             drain->restore=resume;
             drain->entry=e.state;
             drain->laneCounter=counted;
-            if (!(counted ? CountedBody(e,*drain) : DrainBody(e,*drain))) return false;
+            if (!(counted ? CountedBody(e,*drain) : DrainBody(e,*drain)) ||
+                (drain->entry.pendingScalar & drain->writes).any()) return false;
             // CountedBody invalidated every written scalar pair. Only
             // untouched parent predicates remain uniform on all subsets.
             if (!counted) flow.uniform.reset();
@@ -3711,7 +3718,10 @@ struct PixelExecution {
             e.ResetVectorFacts();
             return true;
         }
-        if (counted!=drain->laneCounter || join!=drain->outerJoin || e.pc!=drain->edge ||
+        // No new outstanding load may cross the latch. Merge(entry)
+        // below retains the original waits even if the loop never runs.
+        if ((e.state.pendingScalar & ~drain->entry.pendingScalar).any() || pendingMask(drain->restore) ||
+            counted!=drain->laneCounter || join!=drain->outerJoin || e.pc!=drain->edge ||
             mask!=drain->remaining || parent!=drain->parent ||
             !e.Instruction(op) || !e.IsPredicate(mask)) return false;
         for (UINT i=0;i<106;++i) if (drain->induction[i] &&
