@@ -4,9 +4,96 @@
 
 namespace pc_compat::test_fixtures {
 
+// The first insertion leaves bits 2 and 4 undefined. Root value 20
+// supplies both, but value 4 must fault before publishing either word.
+inline std::vector<uint8_t> CheckedBitfield()
+{
+    return TwoTableProgram({
+        0xf4200506,0xfa000000,0xbf8cc07f,0x7e0402ff,0x12345678,0x7e0602ff,0x87654321,
+        0xd54a0004,255u|(258u<<9)|(260u<<18),0xffffffeb,
+        0xd54a0004,6u|(259u<<9)|(260u<<18),0x7da40080,
+        0x7e000214,0x7e020304,0xe0740000,0x80040000
+    },9,32,0,0,0,1,6,true);
+}
+
 template<class Reject, class CheckPair>
 bool CheckNativeHalfAlu(const Reject& reject, const CheckPair& checkPair, UINT canary)
 {
+    // Compact unary forms write the low half in place. The extended
+    // CEIL selects and rewrites the high half independently.
+    const auto unary=[](UINT op, UINT bits, UINT extra=0xbf800000) {
+        return TwoTableProgram({
+            0xf4200506,0xfa000000,0xbf8cc07f,0x7e0202ff,bits,
+            op,extra,0x7e000214,0xe0740000,0x80040000
+        });
+    };
+    if (!checkPair(unary(0x7e02b701,0xace0bf00),canary,0xace0c000u) || // floor(-1.75)
+        !checkPair(unary(0xd5dc4801,0x3f00ace0,257),canary,0x4000ace0u) ||
+        !checkPair(unary(0x7e02bb01,0xace0bf00),canary,0xace0bc00u) ||
+        !checkPair(unary(0x7e02bd01,0xace04100),canary,0xace04000u) || // round-even(2.5)
+        !checkPair(unary(0x7e02bd01,0xace0c300),canary,0xace0c400u) || // round-even(-3.5)
+        !checkPair(unary(0x7e02bd01,0xace0b800),canary,0xace08000u) || // round-even(-0.5)
+        !checkPair(unary(0x7e02bf01,0xace08001),canary,0xace03bffu) ||
+        !checkPair(unary(0x7e02c101,0xace0b800),canary,0xace00000u) ||
+        !checkPair(unary(0x7e02c101,0xace0b400),canary,0xace0bc00u) ||
+        !checkPair(unary(0x7e02c301,0xace03400),canary,0xace00000u) ||
+        !checkPair(unary(0x7e02c301,0xace07bff),canary,0xace03c00u) ||
+        !reject(unary(0xd5dc5801,0x3f00ace0,257)) ||
+        !reject(unary(0x7e02bb04,0xace0bf00))) return false;
+
+    // XOR changes the low sign. PACK consumes only the two selected
+    // halves and overwrites its aliased input. The missing high half
+    // cannot be used as the source of a generic DWORD arithmetic op.
+    const auto partial=[](UINT op, UINT arg) {
+        return TwoTableProgram({
+            0xf4200506,0xfa000000,0xbf8cc07f,0x7e0402ff,0x40003c00,
+            0xd54a0004,255u|(258u<<9)|(260u<<18),0xffff,
+            0x3a0208ff,0x8000,op,arg,0x7da40080,
+            0x7e000214,0xe0740000,0x80040000
+        },9,64);
+    };
+    if (!checkPair(partial(0xd7110001,257u|(260u<<9)),canary,0x3c00bc00u) ||
+        !reject(partial(0xd5250001,257u|(260u<<9)))) return false;
+
+    // Wave 1 parks at END. Wave 0 re-enters the barrier and packs the
+    // second iteration's low word twice. A checked field read may park
+    // a faulting wave, but cannot justify a live exit past the barrier.
+    const auto fieldLoop=[](bool liveExit, bool nested=false) {
+        std::vector<UINT> code{
+            0xf4200506,0xfa000000,0xbf8cc07f,0xbe880380,
+            0xbf8a0000,0x80088108,0x7da40080,0xbf88000a,
+            0xd54a0004,255u|(8u<<9)|(260u<<18),0xffff,
+            0xd7110003,260u|(260u<<9),0x7e040214,0xe0740000,0x80040200,
+            0xbf0a8208,0xbf85fff2
+        };
+        if (nested) {
+            // Repeat the checked PACK in a child loop. The outer
+            // rendezvous is still owed after the child finishes.
+            code.insert(code.begin()+8,0xbe890380);
+            code.insert(code.begin()+14,{0x80098109,0xbf0a8209,0xbf85fff8});
+            code[7]=0xbf88000e;
+            code.back()=0xbf85ffee;
+        }
+        if (liveExit) code.push_back(0x80088108);
+        return TwoTableProgram(code,9,64,0,0,0,1,6,true);
+    };
+    for (bool nested:{false,true})
+        if (!checkPair(fieldLoop(false,nested),canary,0x00020002u) ||
+            !reject(fieldLoop(true,nested))) return false;
+
+    // An empty scalar-selected mask preserves the undefined v1. A
+    // subsequent full mask must replace it before any store observes it.
+    const auto selectedWord=[](UINT compare) {
+        return TwoTableProgram({
+            0xf4200506,0xfa000000,0xbf8cc07f,0x7e060214,
+            0xbf068180,0x858a807e,0xd5010001,257u|(259u<<9)|(10u<<18),
+            compare,0x858a807e,0xd5010001,257u|(259u<<9)|(10u<<18),
+            0x7da40080,0x7e000214,0xe0740000,0x80040000
+        },9,64);
+    };
+    if (!checkPair(selectedWord(0xbf068080),canary,canary) ||
+        !reject(selectedWord(0xbf068180)) || !reject(selectedWord(0xbf068014))) return false;
+
     // Shuffle a half-precision source while preserving the destination's
     // high bits. Lane zero reads lane one via DPP8 and 15 via ROW_MIRROR.
     const auto shuffled=[](UINT op,UINT control) {
@@ -653,16 +740,17 @@ bool CheckNativeWaveOps(const Reject& reject, const CheckPair& checkPair, UINT c
 
     // Flip five low lane bits in place under a scalar branch. Read the
     // last 32-lane domain of each guest wave. Wave64 must keep bit 5.
-    const auto swizzle=[](bool w32, UINT arg=0x02000002) {
+    const auto swizzle=[](bool w32, UINT arg=0x02000002, UINT wait=0xbf8cc07f) {
         return TwoTableProgram({
             0xf4200506,0xfa000000,0xbf8cc07f,0x7e040300,
-            0xbf069406,0xbf840002,0xd8d47c1f,arg,
+            0xbf069406,0xbf840002,0xd8d47c1f,arg,wait,
             0xd7600017,258u|((w32 ? 128u : 160u)<<9),0x7e080217,0x4a080814,
             0x360a00ff,w32 ? 31u : 63u,0x7da40a80,0x2c0a0080u|(w32 ? 3u : 4u),
             0xe0701000,0x80040405
         },9,w32 ? 64 : 128,0,0,0,1,6,w32);
     };
     if (!reject(swizzle(true,0x02000102)) || !reject(swizzle(false,0x02000003)) ||
+        !reject(swizzle(true,0x02000002,0xbf8cc17f)) ||
         !checkPair(swizzle(true),canary+31,canary+63) ||
         !checkPair(swizzle(false),canary+63,canary+127)) return false;
 
@@ -670,10 +758,39 @@ bool CheckNativeWaveOps(const Reject& reject, const CheckPair& checkPair, UINT c
     // still contains the original 21. READLANE ignores the new EXEC mask.
     if (!checkPair(TwoTableProgram({
             0xf4200506,0xfa000000,0xbf8cc07f,0x4a040006,0x7da40080,
-            0xd8d48001,0x02000002,0xd7600017,258u|(129u<<9),
+            0xd8d48001,0x02000002,0xbf8cc07f,0xd7600017,258u|(129u<<9),
             0x4a000414,0x7e020217,0xe0740000,0x80040000
         },9,32,0,0,0,1,6,true),canary,21)) return false;
 
+    // Only lane zero replaces the opaque words in v8/v9. The first
+    // LGKM(1) retires v8, while v9 must still wait. Swizzling inactive
+    // lane one yields zero. BPERMUTE then reads v8 under the same EXEC.
+    const auto imageExchange=[](UINT older=0xbf8cc17f, UINT younger=0xbf8cc07f,
+                                 UINT finalWait=0xbf8cc07f, UINT change=0xbf800000,
+                                 UINT initial=0x7da40080) {
+        std::vector<UINT> words{
+            0xf4200706,0xfa000000,0xbe880307,0x8f148506,0xf40c0504,0x28000000,0xbf8cc07f
+        };
+        for (UINT i=0;i<8;++i) words.push_back(0x7e000200u|((8u+i)<<17)|(20u+i));
+        words.insert(words.end(),{
+            0x4a040006,initial,0xd8d48000,0x08000002,0xd8d48055,0x09000002,
+            // A self-select preserves lane zero's v8. Then insert bit
+            // zero into the existing local value, changing 20 to 21.
+            older,0x7d840080,0x02101080,0xd54a0008,129u|(129u<<9)|(264u<<18),
+            0x4a06101c,younger,0x4a081302,change,0xdacc0000,0x09000800,
+            finalWait,0x4a021304,0x7e000303,0xe0740000,0x80040000
+        });
+        return TwoTableProgram(words,9,32,0,0,5,1,6,true,16);
+    };
+    if (!reject(imageExchange(0xbf8cc27f)) ||
+        !reject(imageExchange(0xbf8cc17f,0xbf8cc17f)) ||
+        !reject(imageExchange(0xbf8cc17f,0xbf8cc07f,0xbf800000)) ||
+        !reject(imageExchange(0xbf8cc17f,0xbf8cc07f,0xbf8cc07f,0xbefe03c1)) ||
+        // Start with lanes 0 and 1, then retain only lane 0. The early
+        // read of lane 1 contributes 21 before the narrowing CMPX.
+        !checkPair(imageExchange(0xbf8cc17f,0xbf8cc07f,0xbf8cc07f,0x7da40080,0x7da80082),
+                   canary+21,62) ||
+        !checkPair(imageExchange(),canary+21,41)) return false;
     // Compare the raw float bits, including the signed major coordinate.
     // The third component aliases the second result. Z wins a three-way
     // tie, Y wins an X/Y tie. ABS and NEG apply before selecting the face.
@@ -766,7 +883,7 @@ bool CheckNativeWaveOps(const Reject& reject, const CheckPair& checkPair, UINT c
         return TwoTableProgram({
             0xf4200506,0xfa000000,0xbf8cc07f,0x7e040d00,
             op,0xde54c102,0x7e0802fa,control,0x7e080f04,
-            0xdacc0004,perm,0xd7600016,260u|(160u<<9),
+            0xdacc0004,perm,0xbf8cc07f,0xd7600016,260u|(160u<<9),
             0xd7600017,261u|(160u<<9),0x7da40080,0x7e000216,0x4a000014,
             0x7e020217,0xe0740000,0x80040000
         },9,64);

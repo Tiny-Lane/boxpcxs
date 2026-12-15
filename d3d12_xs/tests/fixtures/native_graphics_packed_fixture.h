@@ -13,6 +13,7 @@ enum class PackedCase { Gradient, Clipped, WidthMismatch, ReadPadding, BadClipMa
                         LocalMask, CrossedJoin, InnerRestore, ProducerClip, ProducerClipNegative,
                         NestedKill, NestedBypass, BadNestedRestore, BadNestedExit,
                         DelayedVote, DelayedInverseVote, ReplacedVote, SavedVote, SavedVoteOverwrite, SavedVoteBypass,
+                        SurvivingVote, SurvivingEmpty, SurvivingOutside,
                         ConditionalKill, LostCoverage, LiveParent, StaleParent,
                         KillAgain, KillBypass, KillWrongSave, KillWrongExit,
                         SharedTail, SharedForward, SharedUndefined, SharedLiteral,
@@ -20,6 +21,7 @@ enum class PackedCase { Gradient, Clipped, WidthMismatch, ReadPadding, BadClipMa
                         QuadVote, QuadRemove, QuadVarying, QuadClobber, NarrowBypass, DifferentBypass,
                         NarrowComplement, PartialComplement,
                         SelectedSkip, SelectedRun, SelectedMissing, SelectedVarying,
+                        MaskCopy, MaskCopyZero, MaskCopyOdd, MaskCopyEscape,
                         SccSkip, SccRun, SccMissing, SccEscaped,
                         SelectWord32, SelectWord64, SelectWordMissing, SelectWordSave, SelectWordEscape,
                         SelectLaneVarying, SelectLaneEscape,
@@ -46,7 +48,7 @@ enum class PackedCase { Gradient, Clipped, WidthMismatch, ReadPadding, BadClipMa
                         RetiredInlineClobber, RetiredLocal, RetiredLocalSave, RetiredLocalBypass,
                         RetiredLocalWrong, RetiredLocalClobber, RetiredLocalEscape,
                         ArmSharedExit, ArmSharedWrong, LiveLoop, LiveLoopSplit,
-                        LiveLoopLocal, LiveLoopWrongSave, LiveHalf, LiveHalfVarying, LiveHalfKeep,
+                        LiveLoopLocal, LiveLoopVote, LiveLoopWrongSave, LiveHalf, LiveHalfVarying, LiveHalfKeep,
                         InlineNarrow, InlineNarrowArm, InlineNarrowGuard, InlineNarrowClobber,
                         InlineNarrowWrongSave, InlineNarrowMissing,
                         DrainLoop, DrainWrongMask, DrainEscape, DrainStalled, RepeatStalled,
@@ -71,7 +73,9 @@ enum class PackedCase { Gradient, Clipped, WidthMismatch, ReadPadding, BadClipMa
                         DiamondVoteFirst, DiamondVoteSecond, DiamondVoteVarying, DiamondVoteOther,
                         FirstBit64, FirstBitAlias64, FirstBitReplaced64, FirstBitWrongWidth64,
                         BallotNz64, BallotZ64, BallotEmpty64, BallotOutside64,
-                        NestedFirst64, NestedFirstHighAlias64 };
+                        NestedFirst64, NestedFirstHighAlias64,
+                        ReducePair64, ReduceHalf64, ReduceTransient64, ReduceSaveAlias64,
+                        MixedCull, NegativeCull, CullAsClip, SplitParam, OverlapParam, SplitTypeMismatch };
 
 // One PARAM carries a half3 and a half1. The third component ends a
 // dword early, so the following element starts in dword two. The same
@@ -79,6 +83,10 @@ enum class PackedCase { Gradient, Clipped, WidthMismatch, ReadPadding, BadClipMa
 inline std::vector<uint8_t> PackedVaryingShader(bool vertex,PackedCase mode)
 {
     constexpr UINT record=112, code=4096;
+    const bool cull=mode==PackedCase::MixedCull || mode==PackedCase::NegativeCull ||
+                    mode==PackedCase::CullAsClip;
+    const bool split=mode==PackedCase::SplitParam || mode==PackedCase::OverlapParam ||
+                     mode==PackedCase::SplitTypeMismatch;
     std::vector<UINT> vs{
         0x34020081,0x36020282,0x36000082,0x7e020d01,0x7e000d00,
         0xd54b0008,257u|(244u<<9)|(243u<<18),0xd54b0009,256u|(245u<<9)|(242u<<18),
@@ -86,7 +94,11 @@ inline std::vector<uint8_t> PackedVaryingShader(bool vertex,PackedCase mode)
         // Both 0.0 and 2.0 have the same upper 16 bits in f32 as in
         // f16. Keep X in the high half, shift Y to the low half.
         0x2c180090,0x7e1a02ff,0x3c000000,
-        mode==PackedCase::Clipped || mode==PackedCase::ProducerClipNegative ? 0x7e1c02f3u : 0x7e1c02f2u,
+        // X has both signs. A cull plane must keep the entire triangle,
+        // whereas a clip plane here would remove half the visible area.
+        mode==PackedCase::MixedCull ? 0x7e1c0308u :
+        mode==PackedCase::Clipped || mode==PackedCase::ProducerClipNegative ||
+        mode==PackedCase::NegativeCull ? 0x7e1c02f3u : 0x7e1c02f2u,
         0xf80000cf,0x0b0a0908,0xf80008d1,14, // POS1 controls clipping
         0xf8000227,0x000c0d01,0xf8000211,11, // PARAM1 stays positive
         0xf8000231,10, // same width as the clip parameter, different semantic
@@ -223,8 +235,9 @@ inline std::vector<uint8_t> PackedVaryingShader(bool vertex,PackedCase mode)
     const bool nested=simple || mode==PackedCase::NestedKill || mode==PackedCase::NestedBypass ||
                       mode==PackedCase::BadNestedRestore || mode==PackedCase::BadNestedExit;
     const bool savedVote=mode>=PackedCase::SavedVote && mode<=PackedCase::SavedVoteBypass;
+    const bool survivingVote=mode>=PackedCase::SurvivingVote && mode<=PackedCase::SurvivingOutside;
     const bool vote=mode==PackedCase::DelayedVote || mode==PackedCase::DelayedInverseVote ||
-                    mode==PackedCase::ReplacedVote || savedVote;
+                    mode==PackedCase::ReplacedVote || savedVote || survivingVote;
     const bool again=mode>=PackedCase::KillAgain && mode<=PackedCase::KillWrongExit;
     const bool parent=mode==PackedCase::LiveParent || mode==PackedCase::StaleParent;
     const bool deep=mode==PackedCase::DeepSelection || mode==PackedCase::DeepMissing ||
@@ -448,7 +461,16 @@ inline std::vector<uint8_t> PackedVaryingShader(bool vertex,PackedCase mode)
                                   0xbe8e047e,0x7c2208ff,0x3e800000,0x7e185504,0x0e08090c,0xbefe040e});
         }
     }
-    if (!vertex && savedVote) {
+    if (!vertex && survivingVote) {
+        // Only the surviving columns (0, 1/8 and 1/4) may vote. The
+        // first lane must see its partner's bit when testing > 1/16.
+        // Voting before the kill would also see red > 1/4. Inverting
+        // VCC without masking it again invalidates both arguments.
+        const bool empty=mode==PackedCase::SurvivingEmpty;
+        ps.insert(ps.end()-3,{0x7c0208ff,empty ? 0x3e800000u : 0x3d800000u,
+                              mode==PackedCase::SurvivingOutside ? 0x89ea6ac1u : 0xbf800000u,
+                              empty ? 0xbf860001u : 0xbf870001u,0x7e0e0280});
+    } else if (!vertex && savedVote) {
         // Only the reaching, EXEC-qualified predicate can supply a
         // delayed VCC vote. OR and a scalar bypass both lose that proof.
         ps.insert(ps.end()-3,{0xbf068080,0x8580807e});
@@ -560,6 +582,18 @@ inline std::vector<uint8_t> PackedVaryingShader(bool vertex,PackedCase mode)
                               0x87ea6a7e,run ? 0xbf860001u : 0xbf870001u,
                               run ? 0xbe820380u : 0xbe8203f2u,0x06081802,0xbefe040a});
     }
+    if (!vertex && mode>=PackedCase::MaskCopy && mode<=PackedCase::MaskCopyEscape) {
+        // Copy a live Wave64 mask or an empty mask into s[2:3].
+        // Clear the original VCC before using the copy. Neither an
+        // unaligned pair nor a read after the EXECZ join is valid.
+        const bool zero=mode==PackedCase::MaskCopyZero;
+        ps.insert(ps.end()-3,{0xbe8a047e,0x7c2208ff,0x3e800000,0xbf880006,
+                              0x7d840ef2,zero ? 0xbe820480u :
+                              mode==PackedCase::MaskCopyOdd ? 0xbe83046au : 0xbe82046au,
+                              0x7d840e80,0x87ea027e,zero ? 0xbf860001u : 0xbf870001u,
+                              0x7e0e0280,0xbefe040a});
+        if (mode==PackedCase::MaskCopyEscape) ps.insert(ps.end()-3,0x87ea027eu);
+    }
     if (!vertex && mode>=PackedCase::PixelSpill && mode<=PackedCase::PixelSpillClobbered) {
         // ASHR of a negative word replicates its sign. ANDN2 clears
         // those bits and XOR reconstructs the exact bits of 1.0.
@@ -618,6 +652,21 @@ inline std::vector<uint8_t> PackedVaryingShader(bool vertex,PackedCase mode)
             restore || empty ? 0xbf860001u : 0xbf870001u,
             restore ? 0x7e08030cu : 0x7e080280u,0xbf800000,
             wide ? 0xbefe040au : 0xbefe030au,wide ? 0x87fe107eu : 0x877e107eu});
+    }
+    if (!vertex && mode>=PackedCase::ReducePair64 && mode<=PackedCase::ReduceSaveAlias64) {
+        // Lane 32 broadcasts the high half through s4 before lane 0
+        // exports the complete OR to s21. Reusing the low half twice,
+        // escaping s4 or aliasing the saved EXEC pair cannot prove it.
+        std::vector<UINT> body{
+            0xbe8225c1,0x8784020a,0xd5010008,0x00120e80, // v8 = gate ? alpha : 0
+            0x381010e9,0xde54c108,0x381010e9,0x93601208,0x381010e9,0x00092408,
+            0x381010fa,0xff094008,0xd7780009,0x02010108,0x38101109,
+            0xd7600004,mode==PackedCase::ReduceHalf64 ? 0x00010108u : 0x00014108u,
+            0x38101004,mode==PackedCase::ReduceSaveAlias64 ? 0xd7600003u : 0xd7600015u,
+            0x00010108,0xbefe0402,mode==PackedCase::ReduceTransient64 ? 0x7e0e0204u : 0x7e0e0215u};
+        ps.insert(ps.end()-3,{0xbe8a047e,0x7c2208ff,0x3e800000,0xbf880000u|UINT(body.size())});
+        ps.insert(ps.end()-3,body.begin(),body.end());
+        ps.insert(ps.end()-3,0xbefe040a);
     }
     if (!vertex && (mode==PackedCase::SpillExec64 || mode==PackedCase::SpillWrongHalf64)) {
         // Preserve both halves of a Wave64 predicate in separate lanes.
@@ -930,13 +979,18 @@ inline std::vector<uint8_t> PackedVaryingShader(bool vertex,PackedCase mode)
                               keep ? 0x7e2a0504u : 0x7e2a050cu,keep ? 0x7e0e1615u : 0x7e0e0215u});
         if (mode==PackedCase::LiveHalfVarying) ps.insert(ps.end()-3,0x060e0ef2u);
     }
-    if (!vertex && (mode==PackedCase::LiveLoopLocal || mode==PackedCase::LiveLoopWrongSave)) {
+    if (!vertex && liveLoop && mode>=PackedCase::LiveLoopLocal) {
         // Every surviving column adds one three times inside a fresh
         // selection. The pre-kill coverage save must not close the arm.
+        const bool voted=mode==PackedCase::LiveLoopVote;
         ps.insert(ps.end()-3,{0x7e180280,0xbe940383,0x8114c114,0xbe8e047e,
-                              0x7c2208ff,0xbf800000,0xbf880001,0x061818f2,
-                              mode==PackedCase::LiveLoopLocal ? 0xbefe040eu : 0xbefe040cu,
-                              0xbf068014,0xbf84fff7,0x7d8418ff,0x40400000,
+                              0x7c2208ff,0xbf800000,voted ? 0xbf880004u : 0xbf880001u});
+        // Test VCC inside the local EXECZ interval on every iteration.
+        // A per-lane test would skip the increment in the first column.
+        if (voted) ps.insert(ps.end()-3,{0x7c0208ff,0x3d800000,0xbf860001});
+        ps.insert(ps.end()-3,{0x061818f2,
+                              mode==PackedCase::LiveLoopWrongSave ? 0xbefe040cu : 0xbefe040eu,
+                              0xbf068014,voted ? 0xbf84fff4u : 0xbf84fff7u,0x7d8418ff,0x40400000,
                               0xd5010007,128u|(242u<<9)|(106u<<18)});
     } else if (!vertex && liveLoop) {
         // Three complete trips write alpha one on every surviving
@@ -1120,6 +1174,14 @@ inline std::vector<uint8_t> PackedVaryingShader(bool vertex,PackedCase mode)
         ps.insert(ps.end(),{0x7e1a02ff,0xbf82fff8,bypass ? 0x7e080280u : 0x7e08030cu,
                             0xbf82fff8,0xbf810000,0xbf9f0000});
     }
+    if (split) {
+        // PARAM3 owns X=0 and PARAM4 owns Y=1. Both also export the
+        // wrong value into the other's column. Read X as blue and Y
+        // as alpha, so either a missing or an overwritten lane fails.
+        vs.erase(vs.end()-3,vs.end());
+        vs.insert(vs.end(),{0xf800023f,0x0a0a0a0a,0xf800024f,0x0b0b0b0b,0xbf810000});
+        ps.insert(ps.end()-3,{0xc81a1802,0xc81e1d02});
+    }
     const auto& words=vertex ? vs : ps;
     const UINT bytes=static_cast<UINT>(words.size()*sizeof(UINT));
     std::vector<UINT> raw((16+code+bytes)/4);
@@ -1133,10 +1195,14 @@ inline std::vector<uint8_t> PackedVaryingShader(bool vertex,PackedCase mode)
     r[0]=code; r[2]=bytes; r[20]=12;
     auto* io=r+21;
     if (vertex) {
-        const uint8_t entries[]{6,1,2,1,0,3, 7,3,1,0,0,0, 6,4,3,0,0,0};
+        const uint8_t entries[]{6,1,2,1,0,3, uint8_t(cull ? 8 : 7),3,1,0,0,0, 6,4,3,0,0,0};
         std::memcpy(io+0xc8/4,entries,sizeof(entries));
-        io[0x188/4]=3;
-        io[0x1a0/4]=mode==PackedCase::BadClipMask ? 0x400003 : 0x400001;
+        io[0x188/4]=split ? 4 : 3;
+        if (split) {
+            const uint8_t second[]{6,4,4,0,0,0};
+            std::memcpy(reinterpret_cast<uint8_t*>(io)+0xc8+sizeof(entries),second,sizeof(second));
+        }
+        io[0x1a0/4]=cull ? 0x400100 : mode==PackedCase::BadClipMask ? 0x400003 : 0x400001;
     } else {
         r[5]=8u<<16;
         if (mode==PackedCase::SelectWord32 ||
@@ -1144,6 +1210,11 @@ inline std::vector<uint8_t> PackedVaryingShader(bool vertex,PackedCase mode)
         const uint8_t entry[]{6,1,3,5,0,2,0,0x1a};
         std::memcpy(io+0x24/4,entry,sizeof(entry));
         io[0x124/4]=1; io[0x134/4]=2; io[0x13c/4]=15; io[0x148/4]=2;
+        if (split) {
+            const uint8_t reads[]{6,4,1,6,0,0,4,1, 6,4,uint8_t(mode==PackedCase::OverlapParam ? 1 : 2),7,0,0,5,1};
+            std::memcpy(io+0x2c/4,reads,sizeof(reads));
+            io[0x124/4]=3;
+        }
         auto* patch=io+0x14c/4;
         for (UINT i=1;i<8;++i) patch[101*i]=UINT_MAX;
         patch[0]=bytes/4-(mode==PackedCase::LiveMode ? 8 : live ? 7 : cold ? 9 : 3);
@@ -1158,8 +1229,8 @@ inline std::vector<uint8_t> PackedVaryingShader(bool vertex,PackedCase mode)
         }
     }
     std::memcpy(p+code/4,words.data(),bytes);
-    constexpr char names[]="SV_Position\0TEXCOORD\0SV_ClipDistance";
-    constexpr UINT first=8+5*32, length=first+((sizeof(names)+3)&~3u);
+    constexpr char names[]="SV_Position\0TEXCOORD\0SV_ClipDistance\0SV_CullDistance";
+    constexpr UINT first=8+6*32, length=first+((sizeof(names)+3)&~3u);
     const UINT width=!vertex && mode==PackedCase::WidthMismatch ? 3u : 1u;
     UINT chunk[2+length/4]{
         vertex ? 0x3147534fu : 0x31475349u,length,5,8,
@@ -1167,15 +1238,22 @@ inline std::vector<uint8_t> PackedVaryingShader(bool vertex,PackedCase mode)
         0,first+12,0,0,6,1,7,0,
         0,first+12,1,0,6,2,width,0,
         0,first+21,0,2,3,3,1,0,
-        0,first+12,2,0,3,4,1,0
+        0,first+12,2,0,3,4,1,0,
+        0,first+12,3,0,mode==PackedCase::SplitTypeMismatch ? 3u : 1u,4,2,0
     };
+    if (split) chunk[2]=6;
+    if (cull && (vertex || mode!=PackedCase::CullAsClip)) {
+        chunk[4+3*8+1]=first+37;
+        chunk[4+3*8+3]=3;
+    }
     // Keep both physical row masks valid. Only cross-stage matching
     // can distinguish the interpolated clip value from TEXCOORD2.
     if (!vertex && mode==PackedCase::SwappedClipRow)
         std::swap(chunk[4+3*8+5],chunk[4+4*8+5]);
     // The PS declares only position and the packed rows. The producer's
     // POS1 still controls clipping even without a PS clip interpolator.
-    if (!vertex && (mode==PackedCase::ProducerClip || mode==PackedCase::ProducerClipNegative))
+    if (!vertex && (mode==PackedCase::ProducerClip || mode==PackedCase::ProducerClipNegative ||
+                    mode==PackedCase::NegativeCull))
         chunk[2]=3;
     std::memcpy(chunk+2+first/4,names,sizeof(names));
     return AttachComputePsv(PackNativeShader(raw,vertex ? 1 : 0),chunk);
@@ -1271,8 +1349,11 @@ inline bool CheckPackedVaryings(void* device,auto create,ID3D12RootSignature* ro
                    Case::NullColor,Case::NullDepth,Case::Complement,Case::MissingComplement,
                    Case::EscapedScalar,Case::DirectArm,Case::BadRestore,
                    Case::LocalMask,Case::CrossedJoin,Case::InnerRestore,Case::ProducerClip,Case::ProducerClipNegative,
+                   Case::MixedCull,Case::NegativeCull,Case::CullAsClip,
+                   Case::SplitParam,Case::OverlapParam,Case::SplitTypeMismatch,
                    Case::NestedKill,Case::NestedBypass,Case::BadNestedRestore,Case::BadNestedExit,
                    Case::DelayedVote,Case::DelayedInverseVote,Case::ReplacedVote,
+                   Case::SurvivingVote,Case::SurvivingEmpty,Case::SurvivingOutside,
                    Case::SavedVote,Case::SavedVoteOverwrite,Case::SavedVoteBypass,
                    Case::ConditionalKill,Case::LostCoverage,Case::LiveParent,Case::StaleParent,
                    Case::KillAgain,Case::KillBypass,Case::KillWrongSave,Case::KillWrongExit,
@@ -1282,6 +1363,7 @@ inline bool CheckPackedVaryings(void* device,auto create,ID3D12RootSignature* ro
                    Case::NarrowComplement,Case::PartialComplement,Case::CrossingTaken,Case::CrossingFallthrough,Case::CrossingMissing,
                    Case::SelectedSkip,Case::SelectedRun,
                    Case::SelectedMissing,Case::SelectedVarying,
+                   Case::MaskCopy,Case::MaskCopyZero,Case::MaskCopyOdd,Case::MaskCopyEscape,
                    Case::SccSkip,Case::SccRun,Case::SccMissing,Case::SccEscaped,
                    Case::SelectWord32,Case::SelectWord64,Case::SelectWordMissing,
                    Case::SelectWordSave,Case::SelectWordEscape,
@@ -1310,7 +1392,7 @@ inline bool CheckPackedVaryings(void* device,auto create,ID3D12RootSignature* ro
                    Case::RetiredLocal,Case::RetiredLocalSave,Case::RetiredLocalBypass,
                    Case::RetiredLocalWrong,Case::RetiredLocalClobber,Case::RetiredLocalEscape,
                    Case::ArmSharedExit,Case::ArmSharedWrong,
-                   Case::LiveLoop,Case::LiveLoopSplit,Case::LiveLoopLocal,Case::LiveLoopWrongSave,
+                   Case::LiveLoop,Case::LiveLoopSplit,Case::LiveLoopLocal,Case::LiveLoopVote,Case::LiveLoopWrongSave,
                    Case::LiveHalf,Case::LiveHalfVarying,Case::LiveHalfKeep,
                    Case::InlineNarrow,Case::InlineNarrowArm,Case::InlineNarrowWrongSave,Case::InlineNarrowMissing,
                    Case::InlineNarrowGuard,Case::InlineNarrowClobber,
@@ -1333,6 +1415,7 @@ inline bool CheckPackedVaryings(void* device,auto create,ID3D12RootSignature* ro
                    Case::BallotNz32,Case::BallotZ32,Case::BallotEmpty32,Case::BallotOutside32,
                    Case::BallotNz64,Case::BallotZ64,Case::BallotEmpty64,Case::BallotOutside64,
                    Case::NestedFirst64,Case::NestedFirstHighAlias64,
+                   Case::ReducePair64,Case::ReduceHalf64,Case::ReduceTransient64,Case::ReduceSaveAlias64,
                    Case::FirstBit32,Case::StaleFirstBit32,
                    Case::FirstBit64,Case::FirstBitAlias64,Case::FirstBitReplaced64,Case::FirstBitWrongWidth64,
                    Case::CoveredBallot32,Case::CoveredElse32,Case::CoveredElseGap32,
@@ -1354,11 +1437,12 @@ inline bool CheckPackedVaryings(void* device,auto create,ID3D12RootSignature* ro
                         mode==Case::DiamondFirst || mode==Case::DiamondSecond || mode==Case::DeepSelection ||
                         mode==Case::ConditionalKill || mode==Case::QuadVote ||
                         mode==Case::DelayedVote || mode==Case::DelayedInverseVote || mode==Case::SavedVote ||
+                        mode==Case::SurvivingVote || mode==Case::SurvivingEmpty ||
                         mode==Case::ReacquireCoverage || mode==Case::ReacquireMove ||
                         mode==Case::RetiredArm || mode==Case::RetiredArmBypass || mode==Case::RetiredArmMask ||
                         mode==Case::RetiredLocal || mode==Case::RetiredLocalSave || mode==Case::RetiredLocalBypass ||
                         mode==Case::RetiredInline || mode==Case::RetiredCoverage ||
-                        mode==Case::LiveLoop || mode==Case::LiveLoopLocal ||
+                        mode==Case::LiveLoop || mode==Case::LiveLoopLocal || mode==Case::LiveLoopVote ||
                         mode==Case::LiveHalf ||
                         ((mode==Case::LiveHalfVarying || mode==Case::LiveHalfKeep) &&
                          native_shader::SupportsPixelHelperWaves(desktop.Get()));
@@ -1382,15 +1466,18 @@ inline bool CheckPackedVaryings(void* device,auto create,ID3D12RootSignature* ro
                          mode==Case::SelectedMode || mode==Case::ResetMode || mode==Case::ParentVote ||
                          mode==Case::Coverage || mode==Case::Complement || mode==Case::DirectArm ||
                          mode==Case::LocalMask || mode==Case::ProducerClip || mode==Case::ProducerClipNegative ||
+                         mode==Case::MixedCull || mode==Case::NegativeCull ||
+                         mode==Case::SplitParam ||
                          mode==Case::NestedBypass || mode==Case::SharedTail || mode==Case::SharedForward ||
                          mode==Case::RestoreFirst || mode==Case::RestoreSecond ||
                          mode==Case::QuadRemove || mode==Case::NarrowBypass || mode==Case::NarrowComplement ||
                          mode==Case::CrossingTaken || mode==Case::CrossingFallthrough ||
                          mode==Case::SelectedSkip || mode==Case::SelectedRun || mode==Case::ScalarPair ||
+                         mode==Case::MaskCopy || mode==Case::MaskCopyZero ||
                          mode==Case::SccSkip || mode==Case::SccRun ||
                          mode==Case::SelectWord32 || mode==Case::SelectWord64 || mode==Case::CounterFirst32 ||
                          mode==Case::NestedFirst32 || mode==Case::PartitionWait || mode==Case::DrainBits32 ||
-                         mode==Case::NestedFirst64 || mode==Case::SelectLaneVarying ||
+                         mode==Case::NestedFirst64 || mode==Case::ReducePair64 || mode==Case::SelectLaneVarying ||
                          mode==Case::SelectedVarying || mode==Case::ParentVarying ||
                          mode==Case::DiamondVoteVarying || mode==Case::DiamondVoteOther ||
                          mode==Case::DiamondVoteFirst || mode==Case::DiamondVoteSecond ||
@@ -1411,6 +1498,7 @@ inline bool CheckPackedVaryings(void* device,auto create,ID3D12RootSignature* ro
         if (valid ? (FAILED(hr) || !pipeline || !(mode==Case::Coverage ?
                      CheckPackedCoverage(desktop.Get(),pipeline.Get(),root) :
                      CheckNativeColor(pipeline.Get(),root,mode==Case::Clipped || mode==Case::ProducerClipNegative ||
+                         mode==Case::NegativeCull ||
                          mode==Case::QuadRemove || mode==Case::QuadVarying ?
                          0xffff0000u : 0u,
                          mode==Case::KillAgain ? NativeLinkCase::SecondDiscard64 :

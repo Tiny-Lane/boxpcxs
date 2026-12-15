@@ -19,6 +19,9 @@ struct GraphicsLinkage {
 
     using Emitter=compute_detail::rdna::Emitter;
     UINT slots=0, halfSlots=0, packedSlots=0, halfRows=0, clipMask=0, clipRows=0;
+    // POS1 can carry either one clip plane vector or one cull plane
+    // vector. Their PARAM copies must retain the same row identity.
+    UINT cullRows=0;
     bool barycentrics=false;
     enum class HalfMode { NearestEven, TowardZero, Ambiguous };
     HalfMode halfMode=HalfMode::NearestEven;
@@ -48,6 +51,7 @@ struct GraphicsLinkage {
         }
         if (count>=rowCount) return false;
         std::array<UINT,rowCount> byRow{}, partner{};
+        UINT splitRows=0;
         partner.fill(rowCount);
         for (UINT i=0;i<count;++i) {
             const auto e=io.subspan(outputs ? 0xc8+6*i : 0x24+8*i,outputs ? 6 : 8);
@@ -55,11 +59,24 @@ struct GraphicsLinkage {
             const UINT flags=e[outputs ? 5 : 7];
             const bool half=(flags&(outputs ? 1u : 8u))!=0;
             const bool packed=(flags&(outputs ? 2u : 16u))!=0;
-            if ((e[0]!=6 && e[0]!=7) || row>=rowCount || slot>=rowCount || !mask || mask>15 ||
+            if ((e[0]!=6 && e[0]!=7 && e[0]!=8) || row>=rowCount || slot>=rowCount || !mask || mask>15 ||
                 (outputs ? flags>3 : (flags&~27u) || (flags&3)==3) ||
-                (packed && !half) || (half && e[0]!=6) || (rows&(1u<<row)) ||
+                (packed && !half) || (half && e[0]!=6) ||
                 (slots&(1u<<slot))) return false;
+            const UINT bit=1u<<row;
+            if (rows&bit) {
+                // A float element and a flat integer element can share
+                // one signature register but use separate PARAM slots.
+                // Only the signature below can prove which columns each
+                // slot owns. Do not allow a second copy of an element.
+                if (stage==Stage::Mesh || e[0]!=6 || half || ((splitRows|clipRows|cullRows)&bit) ||
+                    (halfSlots&(1u<<byRow[row])) ||
+                    (!outputs && (!(flat&bit) || !(flags&1) || (mask&maskBySlot[byRow[row]]))))
+                    return false;
+                splitRows|=bit;
+            } else byRow[row]=slot;
             if (e[0]==7) clipRows|=1u<<row;
+            if (e[0]==8) cullRows|=1u<<row;
             if (half) halfSlots|=1u<<slot;
             if (packed) {
                 packedSlots|=1u<<slot;
@@ -75,7 +92,6 @@ struct GraphicsLinkage {
             }
             rows|=1u<<row;
             slots|=1u<<slot;
-            byRow[row]=slot;
             rowBySlot[slot]=row;
             maskBySlot[slot]=mask;
             channels[row]=15;
@@ -83,13 +99,14 @@ struct GraphicsLinkage {
 
         Bytes table;
         if (!translated_shader_cache::detail::FindDxbcChunk(container,outputs ? "OSG1" : "ISG1",table))
-            return !halfSlots && !clipRows && !control;
+            return !halfSlots && !clipRows && !cullRows && !splitRows && !control;
         UINT n=0, first=0, declared=0, distances=0, integer=0;
         if (!ReadPod(table,0,n) || !ReadPod(table,4,first) || first!=8 || n>4*rowCount ||
             !compute_detail::ContainsRange(table.size(),first,n*32ull)) return false;
         channels.fill(0);
         std::array<UINT,rowCount> starts{}, occupied{};
-        bool position=false, front=false;
+        std::array<uint8_t,rowCount> integerChannels{};
+        bool position=false, front=false, cull=false;
         for (UINT i=0;i<n;++i) {
             std::array<UINT,8> entry{};
             if (!ReadPod(table,first+i*32,entry)) return false;
@@ -110,30 +127,38 @@ struct GraphicsLinkage {
                 front=true;
                 continue;
             }
-            if ((system && system!=2) || (type!=6 && (type<1 || type>3)) ||
+            if ((system && system!=2 && system!=3) || (type!=6 && (type<1 || type>3)) ||
                 (channels[row] && bool(halfRows&(1u<<row))!=(type==6)))
                 return false;
             const UINT low=std::countr_zero(mask);
             if ((mask>>low)!=(1u<<std::popcount(mask))-1) return false;
-            if (system==2) {
+            if (system==2 || system==3) {
                 if (distances || index || type!=3 || low) return false;
                 distances=1u<<row;
+                cull=system==3;
                 clipMask=mask;
             }
             if (type==6) halfRows|=1u<<row;
-            if (type==1 || type==2) integer|=1u<<row;
+            if (type==1 || type==2) {
+                integer|=1u<<row;
+                integerChannels[row]|=static_cast<uint8_t>(mask);
+            }
             channels[row]|=static_cast<uint8_t>(mask);
             starts[row]|=1u<<low;
             declared|=1u<<row;
         }
-        // Clip distances have two outputs. POS1 drives the clipper and
-        // PARAM carries the independently exported interpolator for PS.
-        if ((rows&~declared) || clipRows!=(distances&rows) || (outputs && clipRows!=distances) ||
+        // POS1 drives clipping or primitive culling. PARAM carries the
+        // independently exported interpolator for PS. Its FSSM kind must
+        // agree with the system value even when both have equal widths.
+        if ((rows&~declared) || (clipRows|cullRows)!=(distances&rows) ||
+            (cull ? clipRows : cullRows) || (outputs && (clipRows|cullRows)!=distances) ||
             (distances && channels[std::countr_zero(distances)]!=clipMask)) return false;
         // Unread PS declarations still participate in the stage link.
-        clipRows=distances;
+        if (cull) cullRows=distances;
+        else clipRows=distances;
         if (outputs) {
-            if (!position || control!=(clipMask ? 0x400000u|clipMask : 0u)) return false;
+            const UINT planes=cull ? clipMask<<8 : clipMask;
+            if (!position || control!=(planes ? 0x400000u|planes : 0u)) return false;
         } else {
             if (((address&0xf00) && !position) || ((address&0x1000) && !front)) return false;
             if ((integer&rows)&~flat) return false;
@@ -151,7 +176,20 @@ struct GraphicsLinkage {
             const UINT slot=std::countr_zero(set), row=rowBySlot[slot];
             if (bool(halfRows&(1u<<row))!=bool(halfSlots&(1u<<slot))) return false;
             if (!(packedSlots&(1u<<slot))) {
-                if (outputs) maskBySlot[slot]=channels[row];
+                if (splitRows&(1u<<row)) {
+                    // FSSM lists the ordinary float parameter first and
+                    // the integer tail separately. The PS has explicit
+                    // masks for both slots. EXP may enable all four
+                    // channels, including padding belonging to neither
+                    // element in this slot.
+                    const UINT upper=integerChannels[row], lower=channels[row]&~upper;
+                    if (!lower || !upper || (lower&(lower+1)) ||
+                        starts[row]!=(1u|(lower+1))) return false;
+                    const UINT part=slot==byRow[row] ? lower : upper;
+                    if (!outputs && maskBySlot[slot]!=part) return false;
+                    maskBySlot[slot]=part;
+                }
+                else if (outputs) maskBySlot[slot]=channels[row];
                 else if (maskBySlot[slot]&~channels[row]) return false;
             }
             if (partner[slot]==rowCount) continue;
@@ -348,7 +386,8 @@ struct GraphicsLinkage {
 
     std::string ClipDeclaration() const
     {
-        return "float"+std::to_string(std::popcount(clipMask))+" clipValue:SV_ClipDistance0";
+        return "float"+std::to_string(std::popcount(clipMask))+
+               (cullRows ? " clipValue:SV_CullDistance0" : " clipValue:SV_ClipDistance0");
     }
 
     // The override is local to pixel interpolation. An f32 operation
@@ -363,6 +402,7 @@ struct GraphicsLinkage {
         const UINT kind=family==0x35 ? (op>>16)&1023 : tag==63 ? 384+((op>>9)&255) :
                         tag==62 ? (op>>17)&255 : 256+tag;
         return kind!=0x18a && kind!=0x34b && (kind<0x1d4 || kind>0x1d8) &&
+               (kind<0x1db || kind>0x1e1) &&
                (kind<0x132 || kind>0x136) && kind!=0x139 && kind!=0x13a;
     }
 

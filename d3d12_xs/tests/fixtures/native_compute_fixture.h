@@ -827,12 +827,27 @@ inline std::vector<uint8_t> BitScanLoop(UINT first, UINT second, UINT step=0x910
 // field and as an IMAGE_GET_RESINFO result. Read (1,2) using separate
 // address registers and overwrite the address only after issuing the load.
 inline std::vector<uint8_t> DirectImageLoad(UINT wait=0xbf8cc07f, UINT slotShift=0x8f148506,
-                                             bool spill=false, bool mix=false, bool relocate=false)
+                                             bool spill=false, bool mix=false, bool relocate=false,
+                                             UINT duringRestore=0, UINT reuseWait=0)
 {
     std::vector<UINT> words{
         0xf4200706,0xfa000000,0xbe880307,slotShift,0xf40c0504,0x28000000,wait
     };
-    if (relocate) {
+    if (duringRestore) {
+        // Carry the image in v8:15, overwrite its source, and recover
+        // s20:27 from the first active lane. No copied DWORD can be
+        // substituted with one from a later load of a different image.
+        for (UINT i=8;i--;) {
+            if (mix && i==3)
+                words.insert(words.end(),{0x8f149406,0xf40c0504,0x28000000,0xbf8cc07f});
+            words.push_back(0x7e000200u|((8u+i)<<17)|(20u+i));
+        }
+        words.insert(words.end(),{0x8f149406,0xf40c0504,0x28000000,0xbf8cc07f});
+        for (UINT i=0;i<8;++i) {
+            if (i==6) words.push_back(duringRestore);
+            words.push_back(0x7e000500u|((20u+i)<<17)|(8u+i));
+        }
+    } else if (relocate) {
         // Save the UAV table and direct heap in separate pairs. Reuse
         // s8:9 before issuing either load so a register alias would fail.
         words={0xbea40408,0xbe880307,0xbea60408,0xbe880480,
@@ -862,7 +877,20 @@ inline std::vector<uint8_t> DirectImageLoad(UINT wait=0xbf8cc07f, UINT slotShift
         0xf004110a,0x00050101,0x00000002,0xbf8c3f70,
         0x4a000800,relocate ? 0x4a000020u : 0x4a00001cu,0xe0740000,0x80040000
     });
-    return TwoTableProgram(words,9,spill ? 32 : 1,0,0,5,1,6,spill);
+    // Both the early comparison and the final pair must match for the
+    // loaded texel to survive both conditional moves.
+    if (duringRestore) words.insert(words.end()-2,{0x02020280,0x7dc41c1a,0x02020280});
+    if (reuseWait) {
+        // Reuse v8 after the descriptor comparison. Two scalar arms
+        // issue the same masked load. A packed add of zero copies the
+        // full texel only after both incoming VM dependencies retire.
+        // v0 already holds the first output, so the NSA mip operand
+        // must explicitly name v4 (zero) in both arms.
+        words.insert(words.end()-2,{0x7e080280,0x7da40880,0x7e040281,0x7e060282,
+            0xbf860004,0xf004110a,0x00050802,0x00000403,0xbf820003,
+            0xf004110a,0x00050802,0x00000403,reuseWait,0xcc020001,0x18010108});
+    }
+    return TwoTableProgram(words,9,spill ? 32 : 1,0,0,5,1,6,spill,duringRestore ? 16u : 7u);
 }
 
 // S20:23 is one guest root argument. Pair the two outer and the two

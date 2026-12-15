@@ -91,6 +91,7 @@ class ComputeSchedule {
         Index n=words.size();
         std::map<Index,Index> starts{{0,0}};
         std::vector<Index> ends(n);
+        std::bitset<256> laneWrites;
         decoded.resize(n);
         PcValue value;
         for (Index i=0;i<n;) {
@@ -99,6 +100,11 @@ class ComputeSchedule {
             if (!length || length>n-i) return false;
             const Index end=i+length;
             decoded[i]=true;
+            // Only a VGPR used by both WRITELANE and an indexed READLANE
+            // can need per-lane initialization checks. Ignore literal words.
+            if (op>>16==0xd761) laneWrites.set(op&255);
+            if (op>>16==0xd760 && ((words[i+1]>>9)&511)<106)
+                indexedLanes.set(words[i+1]&255);
             // A short group can explicitly enable the unused lanes of
             // its last wave before a shuffle. Inspect decoded opcodes
             // only, never a literal or a counted table entry.
@@ -150,6 +156,7 @@ class ComputeSchedule {
             if ((Branch(op) || SetPc(op) || op==0xbf810000) && end<n) starts.emplace(end,0);
             i=end;
         }
+        indexedLanes&=laneWrites;
         if (starts.size()>16384) return false;
         for (auto& [i,id]:starts) {
             if (!ends[i]) return false;
@@ -397,6 +404,7 @@ class ComputeSchedule {
     struct LiveIn { Scalars inputs; bool backedge=false; };
     std::map<Index,LiveIn> liveInputs;
 
+public:
     // Report scalar definitions first, then uses, so a backward walk
     // sees an aliased source before the instruction replaces its value.
     // VCC is implicit in many encodings and is never a candidate here.
@@ -468,8 +476,8 @@ class ComputeSchedule {
         } else if (tag==0x38 || tag==0x3a) read(stream[i+1]>>24);
     }
 
-public:
     std::map<Index,Index> loops, scalarEdges;
+    std::bitset<256> indexedLanes;
     Index tableStart=0;
     // Include nested loops and every backedge. Skip operands and literals.
     Scalars WrittenScalars(Index header,UINT waveSize) const

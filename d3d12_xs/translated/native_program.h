@@ -64,12 +64,17 @@ inline constexpr char registerHelpers[] =
 struct GraphicsSignature {
     translated_shader_cache::NativeGraphicsLayout layout;
     // Only needed while matching each physical view to the original root.
-    std::vector<std::array<UINT,2>> registers;
+    struct ResourceRegister {
+        UINT reg, space;
+        D3D12_DESCRIPTOR_RANGE_TYPE type;
+        bool declarationOnly=false;
+    };
+    std::vector<ResourceRegister> registers;
     std::vector<compute_detail::NativeStaticSampler> staticSamplers;
     std::array<uint8_t,32> varyingMasks{};
     // varyingMasks already retains the component count. Keep the row
     // identity as well, since an ordinary parameter can be just as wide.
-    UINT clipRows=0, halfRows=0;
+    UINT clipRows=0, halfRows=0, cullRows=0;
     // Flat float inputs affect DXC register packing even if the producer
     // and consumer have identical logical row masks.
     UINT flatRows=0;

@@ -988,6 +988,12 @@ struct MeshExports {
 
     bool Finish(Emitter& e,const GraphicsLinkage& link)
     {
+        // A bad lane cannot leave ahead of a group barrier. Keep its
+        // failure private until all lanes have converged. Only read-only
+        // work may run between the indexed read and this output gate.
+        if (e.meshRelativeFaults && e.hasStore) return false;
+        const bool exportCoverage=checkExports;
+        checkExports|=e.meshRelativeFaults;
         if (primitiveEnd || !allocated || !position || !indices || written!=link.slots || e.guarded ||
             std::any_of(e.state.pendingLocal.begin(),e.state.pendingLocal.end(),[](auto age){return age!=0;}) ||
             !exchangeSources.empty() ||
@@ -1012,12 +1018,19 @@ struct MeshExports {
         if (usesReductionLoop) e.body.insert(0,
             "bool meshRun,meshMore;uint meshLoopDepth=0u,meshResumeDepth;\n");
         if (meshNextWords) e.body.insert(0,"uint meshNext["+std::to_string(meshNextWords)+"];\n");
-        if (checkExports)
+        if (exportCoverage)
             e.body.insert(0,"bool meshPosReady=false,meshPrimReady=false,meshAttrMissing=false;\n");
-        if (broadcast) e.body+="GroupMemoryBarrierWithGroupSync();\n";
+        if (e.meshRelativeFaults) {
+            e.body.insert(0,"uint meshBadWord=0u;\n");
+            if (!exportCoverage) e.body+="if(lane==0u)meshInvalid=0u;\n";
+        }
+        if (broadcast || e.meshRelativeFaults) e.body+="GroupMemoryBarrierWithGroupSync();\n";
         e.body+="uint meshV=meshRequest&2047u,meshP=(meshRequest>>12)&2047u;\n";
         if (broadcast) e.body+="if(meshRequest>>31){meshV=0u;meshP=0u;}\n";
-        if (checkExports) {
+        if (e.meshRelativeFaults)
+            e.body+="if(meshBadWord!=0u){uint old;InterlockedOr(meshInvalid,1u);"
+                    "meshFaults.InterlockedCompareExchange(0u,0u,meshBadWord,old);}\n";
+        if (exportCoverage) {
             // All vertex exports above have the same verified lane prefix
             // and filter as POS0. Evaluate the actual guest EXEC in each
             // wave. A larger prefix is harmless; an uncovered requested
@@ -1025,10 +1038,11 @@ struct MeshExports {
             // No thread may leave the group ahead of this rendezvous.
             e.body+="if((lane<meshV&&(!meshPosReady||meshAttrMissing))||(lane<meshP&&!meshPrimReady)){"
                     "uint old;InterlockedOr(meshInvalid,1u);"
-                    "meshFaults.InterlockedCompareExchange(0u,0u,0xf1000000u|lane,old);}\n"
-                    "GroupMemoryBarrierWithGroupSync();\n"
-                    "if(meshInvalid!=0u){meshV=0u;meshP=0u;}\n";
+                    "meshFaults.InterlockedCompareExchange(0u,0u,0xf1000000u|lane,old);}\n";
         }
+        if (checkExports)
+            e.body+="GroupMemoryBarrierWithGroupSync();\n"
+                    "if(meshInvalid!=0u){meshV=0u;meshP=0u;}\n";
         e.body+="SetMeshOutputCounts(meshV,meshP);\nif(lane<meshV){\n";
         link.PackOutputs(e.body,true);
         e.body+="result[lane]=meshVertex;}\n"

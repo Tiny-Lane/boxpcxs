@@ -9,10 +9,12 @@ namespace pc_compat::test_fixtures {
 // v2/v4 are statically defined. Root 20 selects the dynamic write to
 // v6, root 3 selects the unwritten v5 between valid registers. A later
 // definition on the backedge must never authorize the first read.
-inline std::vector<uint8_t> CheckedRelativeGap(UINT after=0xbf800000,UINT laneSource=UINT_MAX)
+inline std::vector<uint8_t> CheckedRelativeGap(UINT after=0xbf800000,UINT laneSource=UINT_MAX,
+                                               UINT seed=0xbf800000)
 {
     std::vector<UINT> words{0xf4200506,0xfa000000,0xbf8cc07f,0x87168706,0xbe950380,
                             0x7e040285,0x7e08028d};
+    if (seed!=0xbf800000) words.push_back(seed);
     if (laneSource==UINT_MAX) {
         words.insert(words.end(),{0x7e020281,0x7e000214,0x87178416,0xbefc0317,0x7e048500});
     } else {
@@ -28,8 +30,9 @@ inline std::vector<uint8_t> CheckedRelativeGap(UINT after=0xbf800000,UINT laneSo
     return TwoTableProgram(words,9,laneSource==UINT_MAX ? 1u : 32u,0,0,0,1,6,true,9);
 }
 
-template<class Reject, class CheckPair>
-bool CheckNativeBranchSoppGap(const Reject& reject, const CheckPair& checkPair, UINT canary)
+template<class Reject, class CheckPair, class ExpectFault>
+bool CheckNativeBranchSoppGap(const Reject& reject, const CheckPair& checkPair, UINT canary,
+                              const ExpectFault& expectFault)
 {
     // S_NOT sets SCC before the hint. CSELECT observes it afterward
     // as the root constant 20, next to the unmodified table canary.
@@ -104,6 +107,50 @@ bool CheckNativeBranchSoppGap(const Reject& reject, const CheckPair& checkPair, 
         !reject(sparseAccumulator(0xbefe03c1)) ||
         !reject(sparseAccumulator(0xd7600015,0x00011b02)) ||
         !reject(sparseAccumulator(0xd7610002,0x0001000c))) return false;
+    // Only lane 0 executes the MOV. WRITELANE still reaches lane 52 in
+    // the other host wave. Both READLANEs alias their scalar index.
+    const auto indexedLane=[](UINT write, UINT wait=0xbf8cc07f) {
+        return TwoTableProgram({
+            0xf4200506,0xfa000000,wait,0x7da40080,0x8015a006,0xbe960380,
+            0xd7610002,write,0x7e040206,
+            0xd7600016,0x00002d02,0xd7600015,0x00002b02,
+            0x7e000216,0x7e020215,0xe0740000,0x80040000
+        },9,64);
+    };
+    if (!reject(indexedLane(0x00002a0c)) || !reject(indexedLane(0x00002e14)) ||
+        !reject(indexedLane(0x00002a14,0xbf800000)) ||
+        !checkPair(indexedLane(0x00002a14),20u,canary) ||
+        !checkPair(indexedLane(0x00016814),20u,canary) ||
+        !expectFault(21u,20u,canary)) return false;
+    // An opaque SRV word in v6 can be overwritten by MOVRELD. Placing
+    // that word in v5 instead must fault on the first read of offset 3,
+    // and an ordinary numeric use before a write is never supported.
+    if (!reject(CheckedRelativeGap(0x7e020305,UINT_MAX,0x7e0a020f)) ||
+        !checkPair(CheckedRelativeGap(0xbf800000,UINT_MAX,0x7e0c020f),canary,1u+2u*canary) ||
+        !checkPair(CheckedRelativeGap(0xbf800000,UINT_MAX,0x7e0a020f),canary,1u+2u*canary) ||
+        !expectFault(3u,canary,1u+2u*canary)) return false;
+    // Address and DATA0 are both sparse. Only lane zero owns the
+    // current ALU results and can publish the pair into shared memory.
+    const auto sparseStore=[](UINT before) {
+        return TwoTableProgram({
+            0xf4200506,0xfa000000,0xbf8cc07f,0x7da40080,
+            0xd7610002,0x00011880,0xd7610003,0x00011880,
+            0x7e040280,0x7e060214,0x7e080206,0x7e0a0280,before,
+            0xd8380100,0x00040302,0xbf8cc07f,0xd8dc0100,0x00000005,0xbf8cc07f,
+            0xe0740000,0x80040000
+        },9,32,512,1,0,1,6,true);
+    };
+    if (!reject(sparseStore(0xbefe03c1)) || !checkPair(sparseStore(0xbf800000),canary,20u)) return false;
+    // A first-wave EXECZ cannot bypass s21, but the join still separates
+    // the two host halves of a guest wave with local memory. A prior CMPX
+    // makes the bypass feasible again and the scalar read must fail.
+    const auto localJoin=[](UINT before) {
+        return TwoTableProgram({
+            0xf4200506,0xfa000000,0xbf8cc07f,before,0xbf880001,0xbe9503a5,
+            0x7da40080,0x7e000214,0x7e020215,0xe0740000,0x80040000
+        },9,64,512,1,0,1,6,true);
+    };
+    if (!checkPair(localJoin(0xbf800000),canary,37u) || !reject(localJoin(0x7da40080))) return false;
     // The first backedge depends on VCC, the second on a constant
     // induction variable. Each MOVRELD initializes just one VGPR.
     const auto indexedLoop=[](UINT first) {
@@ -115,6 +162,20 @@ bool CheckNativeBranchSoppGap(const Reject& reject, const CheckPair& checkPair, 
         });
     };
     if (!checkPair(indexedLoop(0),canary,canary+1u) || !reject(indexedLoop(1))) return false;
+    // The second pass selects 1.0; later passes preserve it. A one-pass
+    // root count must fault before the first MUL publishes a value.
+    // A missing predicate or a clobbered selection is rejected statically.
+    const auto selectedLoop=[](UINT predicate=0x858a807e, UINT after=0xbf800000) {
+        return TwoTableProgram({
+            0xf4200506,0xfa000000,0xbf8cc07f,0xbe880380,
+            0xbf068108,predicate,0xd5010004,260u|(242u<<9)|(10u<<18),
+            0x81088108,0xbf060608,0xbf850001,0xbf82fff8,
+            after,0x0e0208f4,0x560208f2,0x7da40080,0x7e000214,0xe0740000,0x80040000
+        },9,64);
+    };
+    if (!reject(selectedLoop(0xbf800000)) || !reject(selectedLoop(0x858a807e,0x7e080280)) ||
+        !checkPair(selectedLoop(),canary,0x40400000u) ||
+        !expectFault(1u,canary,0x40400000u)) return false;
     // The same fallthrough inside a scheduled backward loop:
     // WaveLoopShader with s_wakeup and s_sleep inserted before the
     // latch and its s_cbranch_scc1 delta widened by the two words.

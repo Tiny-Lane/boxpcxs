@@ -150,23 +150,42 @@ bool Emitter::Swizzle(UINT op)
 {
     const UINT arg=Next(), dst=arg>>24;
     const bool permute=op>>16==0xdacc;
-    if ((arg&(permute ? 0xff0000 : 0xffff00)) || !program.resources || threads%32) return false;
+    if (!valid || (arg&(permute ? 0xff0000 : 0xffff00)) || !program.resources ||
+        threads%32 || state.PendingVector(dst)) return false;
     // GFX10 SWIZZLE and BPERMUTE never cross a 32-lane boundary, even in wave64.
     // Read every host lane before applying the destination EXEC mask.
     // A masked source supplies zero and an inactive destination survives.
     const UINT reg=(permute ? arg>>8 : arg)&255;
-    const auto source=Read(256+reg,0);
+    // A previous masked write over an image spill supplies every active
+    // source lane. Inactive lanes supply ISA zero before the exchange,
+    // so neither the data nor BPERMUTE's address can expose a selector.
+    const auto operand=[&](UINT r) {
+        if (masked && HasLocalImageWord(256+r)) return V(r);
+        return Read(256+r,0);
+    };
+    const auto source=operand(reg);
     std::string location;
     if (permute) {
-        location="(("+Read(256+(arg&255),0)+"+"+Bits(op&65535)+")>>2)&31u";
+        auto address=operand(arg&255);
+        if (masked && HasLocalImageWord(256+(arg&255))) address="(active?"+address+":0u)";
+        location="(("+address+"+"+Bits(op&65535)+")>>2)&31u";
     } else if (op&0x8000) {
         location="(l&~3u)|(("+Bits(op&255)+">>((l&3u)*2u))&3u)";
     } else {
         location="((l&"+Bits(op&31)+")|"+Bits((op>>5)&31)+")^"+Bits((op>>10)&31);
     }
+    if (!valid) return false;
+    // A direct-register program has no WaveSize(32) attribute.
+    if (out.directRegister!=UINT_MAX) location="(l&~31u)|("+location+")";
     body+="{uint l=WaveGetLaneIndex(),k="+location+";uint value=WaveReadLaneAt("+
           (masked ? "active?"+source+":0u" : source)+",k);";
     Put(dst,"value",state.packed[reg]);
+    // A DS exchange has an LGKM dependency even though it touches no
+    // LDS bytes. An opaque destination gains only a same-EXEC numeric
+    // definition. Every consumer still has to wait for this issue.
+    if (state.opaque[dst] && state.tailMask==UINT_MAX && !state.HasSpill(dst))
+        state.sparseLocal.set(dst);
+    state.IssueLocal(dst,1);
     body+="}\n";
     return valid;
 }
@@ -233,8 +252,15 @@ bool Emitter::LocalMemory(UINT op)
     // The ST64 variants scale each by 64 dwords, not 64 bytes.
     const UINT scale=(kind==15 || kind==56) ? 256 : 4;
     const UINT offsets[]{pair ? (op&255)*scale : op&65535, ((op>>8)&255)*scale};
+    // DS_WRITE and DS_WRITE2 consume each participating lane's own
+    // address and data. A preceding full ALU result under this very
+    // EXEC covers those words, even if inactive lanes remain sparse.
+    const auto storeOperand=[&](UINT reg) {
+        return !load && !atomic && state.sparseLocal[reg] && !state.PendingVector(reg)
+            ? V(reg) : Read(256+reg,0);
+    };
     const auto base="ldsBase"+to_string(temp++);
-    body+="uint "+base+"="+Read(256+addr,0)+";\n";
+    body+="uint "+base+"="+storeOperand(addr)+";\n";
     for (UINT i=0;i<(pair ? 2u : 1u);++i) {
         const UINT off=offsets[i];
         if (off%4 || off>=localWords*4) return false;
@@ -285,7 +311,7 @@ bool Emitter::LocalMemory(UINT op)
             if (state.codeFacts) state.codeFacts->runtimeIndex.set(dst+i);
         } else {
             body+="if("+std::string(masked ? "active&&" : "")+ok+") "+at+"="+
-                  Read(256+(i ? second : first),0)+";\n";
+                  storeOperand(i ? second : first)+";\n";
         }
     }
     state.IssueLocal(dst,load ? (pair ? 2u : 1u) : (returns ? 1u : 0u));
@@ -479,6 +505,15 @@ bool HalfAlu(Emitter& e, UINT op, UINT arg, UINT kind, UINT dst, UINT count, boo
             return false;
     }
     if (keep && (e.state.PendingVector(dst) || e.state.HasSpill(dst))) return false;
+    // A half-width unary write preserves the opposite word. Do not
+    // promote an uninitialized half to a fully readable register.
+    if (keep && kind>=0x1db && kind<=0x1e1 &&
+        !e.state.v[dst] && !(e.masked && e.state.conditional[dst])) return false;
+    for (UINT i=0;i<count;++i) {
+        const UINT field=integer || !(absolute&(1u<<i)) ? 65535u : 32767u;
+        e.RequireBits(src[i],narrow ? UINT_MAX : field<<((high&(1u<<i)) ? 16 : 0));
+    }
+    if (!e.valid) return false;
     // As with full-width VALU, agreement on a stable live pixel
     // domain is sufficient. A retained half must also agree.
     bool uniform=(!e.masked || e.pixelUniformScope) && (!keep || e.state.uniform[dst]);
@@ -489,7 +524,8 @@ bool HalfAlu(Emitter& e, UINT op, UINT arg, UINT kind, UINT dst, UINT count, boo
         if (reg==255 && !literal) literal=e.Next();
         if (reg>=256 && !e.state.uniform[reg-256]) uniform=false;
         // Integer operations take raw f32 inline bits, unlike f16 ALU.
-        auto value=integer || narrow ? e.NumericWord(reg,literal.value_or(0)) :
+        auto value=e.PartialSource(reg) ? e.V(reg-256) :
+                                      integer || narrow ? e.NumericWord(reg,literal.value_or(0)) :
                                       HalfOperand(e,reg,literal.value_or(0));
         if (!narrow) value="("+value+((high&bit) ? ">>16)" : "&65535u)");
         if (!integer) {
@@ -514,6 +550,40 @@ bool HalfAlu(Emitter& e, UINT op, UINT arg, UINT kind, UINT dst, UINT count, boo
     case 0x1d6: result="rsqrt("+x+")"; break;
     case 0x1d7: result="log2("+x+")"; break;
     case 0x1d8: result="exp2("+x+")"; break;
+    case 0x1db: result="floor("+x+")"; break;
+    case 0x1dc: result="ceil("+x+")"; break;
+    case 0x1dd: result="trunc("+x+")"; break;
+    case 0x1df: {
+        // Binary16 cannot represent a fraction in [1-2^-12, 1).
+        // Correct a rounded one before applying output modifiers.
+        // The ordered test preserves NaNs, unlike minNum.
+        const auto part="halfFraction"+to_string(e.temp++);
+        e.body+="precise float "+part+"=("+x+")-floor("+x+");\n";
+        result="("+part+">=0.999755859375f?0.99951171875f:"+part+")";
+        break;
+    }
+    case 0x1de: case 0x1e0: case 0x1e1: {
+        // HLSL round() can fold a constant tie away from zero. Round
+        // the widened magnitude with the retained integer LSB, just
+        // like halfNearestEven. Reattach the sign even for -0.5 -> -0.
+        const auto whole="halfWhole"+to_string(e.temp++);
+        e.body+="float "+whole+";{uint w=asuint("+x+"),a=w&0x7fffffffu;"
+                "if(a<0x3f800000u)a=a>0x3f000000u?0x3f800000u:0u;"
+                "else if(a<0x4b000000u){uint n=150u-(a>>23);"
+                "a=(a+(1u<<(n-1u))-1u+((a>>n)&1u))&~((1u<<n)-1u);}"
+                +whole+"=asfloat(a|(w&0x80000000u));}\n";
+        if (kind==0x1de) { result=whole; break; }
+        // SIN and COS take turns. Reduce while the binary16 argument
+        // is exact in binary32 and explicitly restore the hardware's
+        // zero at a half turn (sine) or quarter turn (cosine).
+        const auto part="halfTurns"+to_string(e.temp++);
+        e.body+="precise float "+part+"=("+x+")-"+whole+";\n";
+        if (kind==0x1e0)
+            result="("+x+"==0.0f?"+x+":abs("+part+")==0.5f?0.0f:sin(6.283185307179586f*"+part+"))";
+        else
+            result="(abs("+part+")==0.25f?0.0f:cos(6.283185307179586f*"+part+"))";
+        break;
+    }
     // Shift counts wrap modulo 16. Sign-extend the selected half only.
     case 0x307: result=y+">>("+x+"&15u)"; break;
     case 0x308: result="asuint((asint("+y+"<<16)>>16)>>("+x+"&15u))"; break;
@@ -554,6 +624,12 @@ bool PackedAlu(Emitter& e, UINT op)
     for (UINT i=0;i<count;++i) {
         const UINT reg=(fields>>(9*i))&511;
         if (reg==255 && !literal) literal=e.Next();
+        // Packed operands are read only from this invocation. Never
+        // extend the local definition to lane exchange or READFIRSTLANE.
+        if (e.HasLocalImageWord(reg)) {
+            words[i]=e.V(reg-256);
+            continue;
+        }
         words[i]=mixed && !(high&(1u<<i)) ? e.NumericWord(reg,literal.value_or(0)) :
                                              HalfOperand(e,reg,literal.value_or(0));
     }
@@ -619,9 +695,100 @@ bool PackedAlu(Emitter& e, UINT op)
                               "("+result+"<<16)|("+e.V(dst)+"&65535u)";
     }
     e.Put(dst,result,kind!=0xcc20);
+    if (e.state.opaque[dst] && e.state.tailMask==UINT_MAX && !e.state.PendingVector(dst) &&
+        (!mixed || kind==0xcc20)) e.state.sparseLocal.set(dst);
     return e.valid;
 }
 } // namespace
+
+// A dynamic texture has no portable numeric representation. Snapshot
+// the selector plus the fields used by DimensionWord, but only after a
+// complete same-issue copy under one EXEC. Inactive lanes are excluded.
+static bool SaveImageWord(Emitter& e, UINT dst, UINT src)
+{
+    auto& st=e.state;
+    const bool tail=st.s[src]==int(HeapTextureTail+src);
+    if (tail && src<4) return false;
+    const UINT from=(src&~3u)-(tail ? 4u : 0u), part=src-from;
+    if (dst<part || dst-part>248 || !e.HeapImage(from) || e.expandedWords ||
+        st.PendingVector(dst) || st.HasSpill(dst) || st.tailMask!=UINT_MAX ||
+        e.schedule.indexedLanes[dst] || e.relativeDestinations[dst]) return false;
+    const UINT first=dst-part;
+    auto move=st.imageMove;
+    const auto issue=st.descriptorDefined[src];
+    if (!issue) return false;
+    for (UINT i=0;i<8;++i)
+        if (st.descriptorDefined[from+i]!=issue) return false;
+    if (!move.parts || move.parts==255) {
+        move={first,from,0,0,issue,e.blockStart};
+    } else if (move.first!=first || move.from!=from || move.issue!=issue ||
+               move.block!=e.blockStart || (move.parts&(1u<<part))) return false;
+    e.DefineVector(dst,false);
+    st.v.reset(dst);
+    st.opaque.set(dst);
+    move.parts|=1u<<part;
+    if (move.parts==255) {
+        move.snapshot=++e.imageSnapshots;
+        const auto id=to_string(move.snapshot);
+        // SMEM populated every invocation's scalar copy. A later
+        // READFIRSTLANE broadcasts to inactive invocations too, while
+        // savedExec still gates which lanes can supply the descriptor.
+        e.body+="savedExec"+id+"=active;savedImage"+id+"=uint4(heapOffset["+
+            to_string(from/4)+"],"+e.S(from+1)+","+e.S(from+2)+","+e.S(from+3)+");\n";
+    }
+    st.imageMove=move;
+    return e.valid;
+}
+
+static bool RestoreImageWord(Emitter& e, UINT dst, UINT reg)
+{
+    auto& st=e.state;
+    auto& move=st.imageMove;
+    const UINT part=reg-move.first;
+    if (!move.snapshot || part>=8 || dst<part || dst-part>98 || ((dst-part)&3) ||
+        st.pendingScalar[dst] || st.PendingVector(reg) || !st.opaque[reg] ||
+        st.tailMask!=UINT_MAX || e.pc>=0xf00000u) return false;
+    const UINT base=dst-part;
+    const auto id=to_string(move.snapshot);
+    if (!move.restored || move.restored==255) {
+        // Every active lane must carry this wave-uniform SMEM result.
+        // If EXEC has widened past its producer, no equality or descriptor
+        // use may observe an unknown lane. All parked waves rendezvous.
+        e.out.registerFaults=e.earlyExit=e.reduces=true;
+        e.EndBlock();
+        const auto name="imageLane"+to_string(e.temp++);
+        const auto live="jump<="+e.Bits(UINT(e.pc-1));
+        e.body+="bool "+name+"=anyLane(active&&"+live+",lane);\n"
+            "if(anyLane("+live+"&&(!"+name+"||(active&&!savedExec"+id+")),lane)){"
+            "uint prev;registerFaults.InterlockedCompareExchange(0u,0u,"+
+            e.Bits((UINT(e.pc)<<8)|reg)+",prev);jump=~0u;}\n";
+        e.BeginBlock(e.pc-1);
+        move.to=base;
+        move.restored=0;
+        move.block=e.blockStart;
+        move.stamp=e.pc;
+    }
+    if (move.to!=base || move.block!=e.blockStart || (move.restored&(1u<<part))) return false;
+    // Do not expose an individual component as either an SGPR or a
+    // descriptor until all eight READFIRSTLANEs have reached the tuple.
+    st.s[dst]=PartialImage-int(part);
+    st.literals[dst]=UINT_MAX;
+    st.descriptorDefined[dst]=move.stamp;
+    move.restored|=1u<<part;
+    if (move.restored==255) {
+        for (UINT i=0;i<8;++i)
+            if (st.s[base+i]!=PartialImage-int(i) || st.literals[base+i]!=UINT_MAX ||
+                st.pendingScalar[base+i] || st.descriptorDefined[base+i]!=move.stamp) return false;
+        e.body+="heapOffset["+to_string(base/4)+"]=savedImage"+id+".x;\n";
+        move.stamp=e.pc;
+        for (UINT i=0;i<8;++i) {
+            if (i && i<4) e.body+=e.S(base+i)+"=savedImage"+id+"["+to_string(i)+"];\n";
+            st.s[base+i]=e.HeapWord(base,i,true);
+            st.descriptorDefined[base+i]=e.pc;
+        }
+    }
+    return e.valid;
+}
 
 bool Emitter::Vector(UINT op, RelativeIndex relative)
 {
@@ -685,13 +852,18 @@ bool Emitter::Vector(UINT op, RelativeIndex relative)
         // in the inactive half of a guest wave. Like LARP's general lane
         // write, select by guest lane and preserve every other word.
         UINT lane=0;
-        if ((op&0xff00) || a>=256 || (arg>>18) || !native_shader::InlineBits(b,lane) ||
-            lane>=waveSize || threads%waveSize || state.PendingVector(dst)) return false;
+        const bool dynamic=b<106, tracked=!graphicsStage && schedule.indexedLanes[dst];
+        if ((op&0xff00) || a>=256 || (arg>>18) || threads%waveSize || state.PendingVector(dst) ||
+            (dynamic ? !tracked || (masked && state.v[dst]) :
+                       !native_shader::InlineBits(b,lane) || lane>=waveSize)) return false;
+        const auto target=dynamic ? "("+Read(b,0)+"&"+Bits(waveSize-1)+")" : Bits(lane);
+        if (!valid) return false;
+        const auto selected="if((lane&"+Bits(waveSize-1)+")=="+target+")";
         const UINT key=dst*64+lane;
         if (a<106 && symbolic(state.s[a])) {
             // Save the table component identity, not its SGPR number.
             // A reload of the same SGPR must not change a saved word.
-            if (state.pendingScalar[a]) return false;
+            if (dynamic || state.pendingScalar[a]) return false;
             RequireIdentity(a,1);
             auto& words=state.EditSpills();
             // Splitting a known numeric vector preserves its other words.
@@ -699,6 +871,7 @@ bool Emitter::Vector(UINT op, RelativeIndex relative)
             if (state.v[dst] && !masked)
                 for (UINT i=0;i<waveSize;++i) words[dst*64+i]=Data;
             words[key]=state.s[a];
+            if (tracked) body+=selected+MarkLane(dst,false)+"\n";
             DefineVector(dst,false,true);
             return true;
         }
@@ -755,7 +928,19 @@ bool Emitter::Vector(UINT op, RelativeIndex relative)
             if (low>blockStart && high>blockStart && issue<=size_t((INT_MAX-codeSpill-1)/2))
                 saved=codeSpill+int(issue)*2+int(a&1);
         }
-        if (saved!=Unknown) {
+        if (dynamic) {
+            // A runtime target cannot identify a saved descriptor or
+            // promote an unwritten lane to a static numeric definition.
+            if (saved!=Unknown) return false;
+            if (!state.v[dst]) {
+                auto& words=state.EditSpills();
+                words.try_emplace(dst*64,Unknown);
+                for (auto it=words.lower_bound(dst*64);it!=words.end() && it->first/64==dst;++it) {
+                    if (it->second==Zero) it->second=Data;
+                    if (it->second!=Data && it->second!=Unknown) return false;
+                }
+            }
+        } else if (saved!=Unknown) {
             auto& words=state.EditSpills();
             if (state.v[dst] && !masked)
                 for (UINT i=0;i<waveSize;++i) words[dst*64+i]=Data;
@@ -767,7 +952,8 @@ bool Emitter::Vector(UINT op, RelativeIndex relative)
             if (tableHigh) RequireIdentity(a-1,2);
             state.EditSpills()[key]=tableHigh ? Zero : Data;
         }
-        body+="if((lane&"+Bits(waveSize-1)+")=="+Bits(lane)+")"+V(dst)+"="+value+";\n";
+        const auto write=V(dst)+"="+value+";";
+        body+=selected+(tracked ? "{"+write+MarkLane(dst,saved==Unknown)+"}" : write)+"\n";
         DefineVector(dst,false,true);
         return valid;
     }
@@ -777,13 +963,41 @@ bool Emitter::Vector(UINT op, RelativeIndex relative)
         if ((op&0xff00) || dst>=106 || state.pendingScalar[dst] || a<256 || (arg>>18) ||
             (!dynamic && (!native_shader::InlineBits(b,lane) || lane>=waveSize))) return false;
         const bool sparse=state.HasSpill(a-256);
+        if (sparse && dynamic) {
+            const UINT reg=a-256;
+            if (graphicsStage || !program.resources || out.directRegister!=UINT_MAX ||
+                !schedule.indexedLanes[reg] || threads%waveSize || state.PendingVector(reg) ||
+                relativeDestinations[reg]) return false;
+            for (auto it=state.spills->lower_bound(reg*64);it!=state.spills->end() && it->first/64==reg;++it)
+                if (it->second!=Data && it->second!=Zero && it->second!=Unknown) return false;
+            const auto index=Read(b,0);
+            if (!valid) return false;
+            // READLANE ignores EXEC and may overwrite its own index SGPR.
+            // Gather the selected lane's validity with the same wave-wide
+            // rendezvous as its value, including both halves of wave64.
+            const auto name="laneRead"+to_string(temp++), k=name+"Index";
+            const auto start=pc-2;
+            EndBlock();
+            tracksLaneWrites=exchange=earlyExit=out.registerFaults=true;
+            body+="uint "+k+"=lane&"+Bits(waveSize-1)+";if(jump<="+Bits(UINT(start))+")"+
+                  k+"="+index+"&"+Bits(waveSize-1)+";\nuint "+name+
+                  "Mask=pickWord(laneWritten["+to_string(reg/32)+"],lane,"+k+");\nuint "+
+                  name+"=pickWord("+V(reg)+",lane,"+k+");\n";
+            BeginBlock(start);
+            body+="if(("+name+"Mask&"+Bits(1u<<(reg&31))+")!=0u)"+S(dst)+"="+name+
+                  ";else{uint prev;registerFaults.InterlockedCompareExchange(0u,0u,"+
+                  Bits(0xfb000000u|(reg<<8))+"|"+k+",prev);jump=~0u;}\n";
+            EndBlock();
+            state.s[dst]=Data;
+            return true;
+        }
         bool knownZero=false;
         int imageWord=Unknown;
         int codeWord=Unknown;
         if (sparse) {
             // A dynamic selection could mix views or even data and
             // descriptors. Only restore an unambiguous static word.
-            if (dynamic || state.PendingVector(a-256)) return false;
+            if (state.PendingVector(a-256)) return false;
             const auto it=state.spills->find((a-256)*64+lane);
             if (it==state.spills->end()) return false;
             knownZero=it->second==Zero;
@@ -928,13 +1142,21 @@ bool Emitter::Vector(UINT op, RelativeIndex relative)
         // the half sign bit before NEG toggles it. Do not round the bits.
         if ((op&0xe400) || c || (arg&0x98000000u)) return false;
         const UINT literal=a==255 || b==255 ? Next() : 0;
+        const auto field=[&](UINT bit) {
+            return (absMask&bit ? 32767u : 65535u)<<((op&(bit<<11)) ? 16 : 0);
+        };
+        if (a==b) RequireBits(a,field(1)|field(2));
+        else { RequireBits(a,field(1)); RequireBits(b,field(2)); }
+        if (!valid) return false;
         const auto half=[&](UINT reg, UINT bit) {
-            auto word=HalfOperand(*this,reg,literal);
+            auto word=PartialSource(reg) ? V(reg-256) : HalfOperand(*this,reg,literal);
             if (op&(bit<<11)) word="("+word+">>16)";
             word="("+word+(absMask&bit ? "&32767u)" : "&65535u)");
             return neg&bit ? "("+word+"^32768u)" : word;
         };
-        Put(dst,half(a,1)+"|("+half(b,2)+"<<16)",true);
+        const auto result=half(a,1)+"|("+half(b,2)+"<<16)";
+        bitTemps.reset(dst);
+        Put(dst,result,true);
         return valid;
     }
     if (kind>=0x2ff && kind<=0x301) {
@@ -1060,7 +1282,8 @@ bool Emitter::Vector(UINT op, RelativeIndex relative)
         body+="}\n";
         return valid;
     }
-    if (kind==0x18a || kind==0x18b || (kind>=0x1d4 && kind<=0x1d8))
+    if (kind==0x18a || kind==0x18b || (kind>=0x1d4 && kind<=0x1d8) ||
+        (kind>=0x1db && kind<=0x1e1))
         return HalfAlu(*this,op,arg,kind,dst,1);
     if ((kind>=0x132 && kind<=0x136) || kind==0x139 || kind==0x13a || kind==0x34b)
         return HalfAlu(*this,op,arg,kind,dst,kind==0x34b ? 3 : 2);
@@ -1144,7 +1367,13 @@ bool Emitter::Vector(UINT op, RelativeIndex relative)
         // An ordinary lane-local ALU use under the same EXEC may also
         // consume a partial result. A shuffle still requires all lanes.
         const bool local=src>=256 && state.tailMask!=UINT_MAX && state.tailLocal[src-256];
-        std::string word=localSparse(src) ? V(src-256) :
+        // Check the exact executing lane at consumption, not at a join
+        // where EXEC may include lanes that never use the selection.
+        // Cross-lane reads and untracked DWORDs still go through Read.
+        const bool checked=src>=256 && selectedWords[src-256] && !selected &&
+            ((kind>=0x103 && kind<=0x108) || kind==0x11f || kind==0x12b);
+        if (checked) RequireBits(src,UINT_MAX);
+        std::string word=checked || localSparse(src) ? V(src-256) :
             original || local ? Read(src,literal,UINT_MAX,true) : NumericWord(src,literal);
         if (absMask&bit) word = "("+word+"&0x7fffffffu)";
         if (neg&bit) word = "("+word+"^0x80000000u)";
@@ -1216,19 +1445,34 @@ bool Emitter::Vector(UINT op, RelativeIndex relative)
             std::string holes;
             const bool checked=!write && !loops.empty() && program.resources &&
                 out.directRegister==UINT_MAX && guarded && pc<0xf00000u;
-            // A VS without a containing branch/loop may select an
-            // initialized prefix of a larger physical file. Admit only
-            // an open-ended selector. A bounded table with an undefined
-            // leaf, an interior gap or a pending source still fails.
-            const bool checkVertex=!vertexFaultExit.empty() && !guarded && !write &&
+            const bool checkMesh=relative.meshPartition && relative.mask && !write &&
                 !relativeDestinations.any() && (~relative.mask|relative.bits)>=regs-base &&
                 pc<0xf00000u;
+            // Outside EXEC arms only an initialized prefix is admitted.
+            // Inside a proven single-class arm a selected invocation
+            // can also report an interior gap before its first use.
+            // A bounded table still requires all its reachable words.
+            const bool checkVertex=!vertexFaultExit.empty() && (!guarded || relative.vertexPartition) && !write &&
+                !relativeDestinations.any() && (~relative.mask|relative.bits)>=regs-base &&
+                pc<0xf00000u;
+            const bool sparseVertex=checkVertex && relative.vertexPartition;
             UINT vertexEnd=UINT_MAX;
             for (UINT i=base;i<regs;) {
                 // Only offsets matching every proven bit of M0 can
                 // select a register. Keep Read() and all wait checks
                 // for the remaining leaves, including VGPR0 on OOB.
                 if (((i-base)&relative.mask)!=relative.bits) { ++i; continue; }
+                // A mesh waterfall selects one leaf per active lane.
+                // Do not read an outstanding VMEM result or an undefined
+                // word even speculatively. Preserve the wait for later
+                // users. Spills and LDS dependencies still reject below.
+                if (((checkMesh || sparseVertex) && missing(i)) || (checkMesh && state.pendingBuffer[i])) {
+                    if (state.pendingLocal[i] || state.HasSpill(i) || state.opaque[i]) return false;
+                    if (!holes.empty()) holes+="||";
+                    holes+="m0=="+Bits(i-base);
+                    ++i;
+                    continue;
+                }
                 if (state.HasSpill(i)) {
                     // Numeric WRITELANE words are real VGPR data only at
                     // their individual guest lanes. No symbolic or merged
@@ -1296,8 +1540,18 @@ bool Emitter::Vector(UINT op, RelativeIndex relative)
                 auto left=self(self,lo,mid),right=self(self,mid,hi);
                 return "(m0<"+Bits(offsets[mid])+"?"+left+":"+right+")";
             };
-            input="(m0<"+Bits(regs-base)+"?"+select(select,0,count)+":"+Read(256,0)+")";
-            packed&=state.packed[0];
+            // An out-of-file index reads VGPR0. A mesh launch can put
+            // the lane index in any VGPR, leaving v0 undefined. Keep
+            // that dependency on the overflow edge only. Never invent
+            // a value for v0 or expose an opaque word as numeric data.
+            if (checkMesh && missing(0) && !state.opaque[0]) {
+                if (!holes.empty()) holes+="||";
+                holes+="m0>="+Bits(regs-base);
+                input=select(select,0,count);
+            } else {
+                input="(m0<"+Bits(regs-base)+"?"+select(select,0,count)+":"+Read(256,0)+")";
+                packed&=state.packed[0];
+            }
             if (vertexEnd!=UINT_MAX) {
                 if (!valid || state.PendingVector(dst)) return false;
                 // Out-of-file indices still read VGPR0. Only an
@@ -1307,6 +1561,24 @@ bool Emitter::Vector(UINT op, RelativeIndex relative)
             }
             if (!holes.empty()) {
                 if (!valid || state.PendingVector(dst)) return false;
+                if (sparseVertex) {
+                    if (count<2 || offsets[0]!=relative.bits) return false;
+                    CheckVertexRead(holes,Bits(UINT(pc)<<8)+"|(m0+"+Bits(base)+")");
+                    Put(dst,input,packed);
+                    return valid;
+                }
+                if (checkMesh) {
+                    // Only a ready source is in the select tree. If the
+                    // guest instead selects a hole, the entire group's
+                    // exports are suppressed at its common rendezvous.
+                    // Save the first offending PC and physical VGPR.
+                    if (count<2 || offsets[0]!=0) return false;
+                    meshRelativeFaults=true;
+                    body+="if(active&&meshBadWord==0u&&("+holes+"))meshBadWord="+
+                          Bits(UINT(pc)<<8)+"|(m0<"+Bits(regs-base)+"?m0+"+Bits(base)+":0u);\n";
+                    Put(dst,input,packed);
+                    return valid;
+                }
                 out.registerFaults=earlyExit=true;
                 // Vote outside jump guards so parked waves participate in
                 // all barriers. An empty EXEC never reads the source. A
@@ -1358,7 +1630,7 @@ bool Emitter::Vector(UINT op, RelativeIndex relative)
         }
         for (UINT i=dst;i<regs;++i) {
             for (const auto& loop:loops) if (loop.unavailable[i]) return false;
-            if (state.PendingVector(i) || state.HasSpill(i)) return false;
+            if (state.PendingVector(i) || state.HasSpill(i) || bitFields[i]) return false;
             snapshot[i]=0;
             state.uniform.reset(i);
             state.quadUniform.reset(i);
@@ -1386,6 +1658,13 @@ bool Emitter::Vector(UINT op, RelativeIndex relative)
         UINT target=extended ? dst : update ? 126 : 106;
         std::string left,right;
         WordPair lhs64,rhs64;
+        const auto& image=state.imageMove;
+        // A waterfall can compare an already restored pair before
+        // reading the remaining words. Only the matching VGPR pair
+        // under this EXEC has that identity. MIMG still needs all eight.
+        const bool sameImage=wide && !(a&1) && !graphicsStage && image.restored &&
+            ((kind&7)==2 || (kind&7)==5) && a>=image.to && a-image.to<=6 &&
+            rhs==256+image.first+(a-image.to);
         if (halfCompare) {
             UINT sources[]{a,rhs}, high=extended ? (op>>11)&3 : 0;
             UINT absolute=absMask, negate=neg;
@@ -1426,6 +1705,17 @@ bool Emitter::Vector(UINT op, RelativeIndex relative)
             else if (ext&0x7f00) return false;
             left=SelectedWord(Read(src0,0),ext>>16);
             right=SelectedWord(Read(src1,0),ext>>24);
+        } else if (sameImage) {
+            const UINT part=a-image.to;
+            if (((image.restored>>part)&3)!=3) return false;
+            for (UINT k=0;k<2;++k) {
+                if (state.descriptorDefined[a+k]!=image.stamp || state.pendingScalar[a+k] ||
+                    state.PendingVector(rhs-256+k) || !state.opaque[rhs-256+k]) return false;
+                if (image.restored==255) {
+                    if (state.s[a+k]!=HeapWord(image.to,part+k,true)) return false;
+                } else if (state.s[a+k]!=PartialImage-int(part+k) ||
+                           state.literals[a+k]!=UINT_MAX) return false;
+            }
         } else if (wide) {
             lhs64=ReadPair(*this,a,literal);
             rhs64=ReadPair(*this,rhs,literal);
@@ -1459,6 +1749,7 @@ bool Emitter::Vector(UINT op, RelativeIndex relative)
             expr="(("+right+">>"+index+")&1u)!=0u";
         } else if (!rel) expr="false";
         else if (integer && rel==7) expr="true";
+        else if (sameImage) expr=std::string(rel==5 ? "!" : "")+"savedExec"+to_string(image.snapshot);
         else if (wide) expr=ComparePair(lhs64,rhs64,rel,sign);
         else if (integer) expr=sign ? "asint("+left+")"+tests[rel]+"asint("+right+")" : left+tests[rel]+right;
         else {
@@ -1538,6 +1829,152 @@ bool Emitter::Vector(UINT op, RelativeIndex relative)
                 Read(source0,literal)+"<<((32u-"+shift+")&31u)))",true);
         }
         return valid;
+    }
+    // A whole DWORD defined for the current EXEC (image overwrite or
+    // sparse scratch) can supply either arm of a lane-local operation.
+    // Only genuinely missing words need the partial-write machinery.
+    const bool missingOld=!state.v[dst] && !state.conditional[dst] && !localSparse(256+dst);
+    if (kind==0x101 && !graphicsStage && !selected && !absMask && !neg &&
+        !clamp && !scale && missingOld &&
+        (source0==256+dst || source1==256+dst)) {
+        // A self-preserving select is a predicated write. In a proven
+        // constant iteration the old arm may still be undefined. Keep
+        // it unreadable until the first iteration selecting the new arm.
+        const UINT mask=extended ? c : 106;
+        if (mask>106 || !IsPredicate(mask) || state.PendingVector(dst) || state.HasSpill(dst) ||
+            state.opaque[dst] || (PartialSource(256+dst) && !selectedWords[dst]) ||
+            state.tailMask!=UINT_MAX ||
+            relativeDestinations[dst] || schedule.indexedLanes[dst]) return false;
+        const int known=state.wholeMask[mask];
+        const bool preserveFalse=source0==256+dst;
+        if (source0==source1) return false;
+        const auto input=value(preserveFalse ? source1 : source0,preserveFalse ? 2u : 1u);
+        const auto condition=PredicateSource(mask);
+        if (!valid) return false;
+        const auto write=std::string(preserveFalse ? "" : "!")+"("+condition+")";
+        if (masked) {
+            // A dynamic loop can fill different lanes on different
+            // passes. Preserve both the old value and its validity on
+            // the other arm. No register-wide proof survives this write.
+            if (loops.empty() || !program.resources || out.directRegister!=UINT_MAX) return false;
+            if (!selectedWords[dst]) {
+                if (vectorWrites[dst] ||
+                    known==(preserveFalse ? State::EmptyMask : State::FullMask)) return false;
+                DefineVector(dst,false);
+                state.v.reset(dst);
+                bitFields.set(dst);
+                bitMasks.set(dst);
+                selectedWords.set(dst);
+            }
+            body+="if(active&&"+write+"){"+V(dst)+"="+input+";"+DefinedBits(dst)+"=~0u;}\n";
+            return valid;
+        }
+        if (selectedWords[dst] || (known!=State::FullMask && known!=State::EmptyMask)) return false;
+        body+="if("+write+")"+V(dst)+"="+input+";\n";
+        if ((known==State::FullMask)==preserveFalse) DefineVector(dst,false);
+        return valid;
+    }
+    if (kind==0x14a && c==256+dst && missingOld) {
+        // The old destination contributes only the bits outside the
+        // mask. Accumulate the mask per invocation, including loop-carried
+        // writes under different EXEC values. Never publish it as a
+        // complete VGPR to generic reads or cross-lane operations.
+        if (graphicsStage || !program.resources || out.directRegister!=UINT_MAX ||
+            absMask || neg || scale || clamp || state.PendingVector(dst) ||
+            state.HasSpill(dst) || selectedWords[dst] || relativeDestinations[dst] || schedule.indexedLanes[dst] ||
+            state.tailMask!=UINT_MAX || (vectorWrites[dst] && !bitFields[dst])) return false;
+        const auto mask=value(source0,1), input=value(source1,2);
+        if (!valid) return false;
+        if (!bitFields[dst]) {
+            DefineVector(dst,false);
+            state.v.reset(dst);
+            bitFields.set(dst);
+            bitMasks.set(dst);
+        }
+        const auto word=V(dst), defined=DefinedBits(dst);
+        body+="if(active){uint m="+mask+";"+word+"=(m&"+input+")|(~m&"+word+");"+
+              defined+"|=m;}\n";
+        return valid;
+    }
+    if (!selected && kind>=0x11b && kind<=0x11e &&
+        (PartialSource(source0) || PartialSource(source1))) {
+        // Bitwise operations can pass undefined bits on without
+        // consuming them. A known zero for AND or one for OR defines
+        // the corresponding result bit independently of the other input.
+        if (absMask || neg || scale || clamp || (extended && c) ||
+            state.PendingVector(dst) || state.HasSpill(dst) || bitFields[dst] ||
+            relativeDestinations[dst] || schedule.indexedLanes[dst] ||
+            state.tailMask!=UINT_MAX) return false;
+        const auto bits=[&](UINT reg) {
+            return PartialSource(reg) ? DefinedBits(reg-256) : std::string("~0u");
+        };
+        const auto data=[&](UINT reg) {
+            return PartialSource(reg) ? V(reg-256) : NumericWord(reg,literal);
+        };
+        const auto aBits=bits(source0), bBits=bits(source1), lhs=data(source0), rhs=data(source1);
+        if (!valid) return false;
+        auto known="("+aBits+"&"+bBits+")";
+        if (kind==0x11b) known+="|("+aBits+"&~"+lhs+")|("+bBits+"&~"+rhs+")";
+        if (kind==0x11c) known+="|("+aBits+"&"+lhs+")|("+bBits+"&"+rhs+")";
+        const auto result=lhs+(kind==0x11b ? "&" : kind==0x11c ? "|" : "^")+rhs;
+        bitTemps.reset(dst);
+        DefineVector(dst,false);
+        state.v.reset(dst);
+        bitTemps.set(dst);
+        bitMasks.set(dst);
+        body+="if(active){"+DefinedBits(dst)+"="+known+";"+V(dst)+"="+
+              (kind==0x11e ? "~("+result+")" : result)+";}\n";
+        return valid;
+    }
+    if (kind==0x181 && PartialSource(source0)) {
+        const auto sel=select0&7;
+        const UINT needed=sel<4 ? 255u<<(8*sel) : sel<6 ? 65535u<<(16*(sel-4)) : UINT_MAX;
+        if (absMask || neg || scale || clamp) return false;
+        RequireBits(source0,needed);
+        if (!valid) return false;
+        bitTemps.reset(dst);
+        Put(dst,SelectedWord(V(source0-256),select0),true);
+        return valid;
+    }
+    if (!graphicsStage && program.resources && out.directRegister==UINT_MAX &&
+        !selected && !absMask && !neg && !scale && !clamp) {
+        if (kind==0x181 && source0<106 && (state.s[source0]==int(HeapTexture+source0) ||
+                                         state.s[source0]==int(HeapTextureTail+source0)))
+            return SaveImageWord(*this,dst,source0);
+        if (kind==0x182 && source0>=256 && source0-256-state.imageMove.first<8)
+            return RestoreImageWord(*this,dst,source0-256);
+    }
+    if (kind==0x181 && !graphicsStage && !selected && !absMask && !neg && !scale && !clamp &&
+        source0<106 && !state.pendingScalar[source0] && state.descriptorDefined[source0] &&
+        state.s[source0]>=0 && state.s[source0]<HeapBuffer) {
+        const UINT descriptor=UINT(state.s[source0]), index=descriptor/8, part=descriptor%8;
+        if (index>=out.views.size()) return false;
+        const auto type=out.views[index].kind;
+        const bool buffer=IsBufferDescriptor(type);
+        // A table descriptor may seed a scratch register later addressed
+        // through M0. The selector is not its DWORD. Keep this lane opaque
+        // until a real numeric write replaces it. Reads through M0 use
+        // the existing per-lane fault check, ordinary reads still fail.
+        // NUM_RECORDS and acceleration-structure addresses already have
+        // exact numeric projections and must stay on the normal Read path.
+        if (type!=Kind::Bvh && (!buffer || part!=2) && !vectorWrites[dst] &&
+            !state.v[dst] && !state.conditional[dst] && !state.PendingVector(dst) &&
+            !state.HasSpill(dst) && !schedule.indexedLanes[dst] && state.tailMask==UINT_MAX &&
+            program.resources && out.directRegister==UINT_MAX && loops.empty() &&
+            schedule.Active() && schedule.RelativeAccess(pc,code.size()/4)) {
+            const UINT width=buffer ? 4u : 8u;
+            if (part>=width || source0<part || state.TableChoices(source0-part,width).none())
+                return false;
+            for (UINT i=0;i<width;++i) if (state.pendingScalar[source0-part+i]) return false;
+            RequireIdentity(source0-part,width);
+            DefineVector(dst,false);
+            state.v.reset(dst);
+            // This move cannot be the first numeric producer in a
+            // relative range. Only invalidate an existing write proof.
+            if (relativeDestinations[dst])
+                body+="if(active)relativeWritten["+to_string(dst/32)+"]&=~"+Bits(1u<<(dst&31))+";\n";
+            return valid;
+        }
     }
     const auto first = SelectedWord(value(source0,1),select0);
     if (kind==0x1e5) {
@@ -1755,7 +2192,7 @@ bool Emitter::Vector(UINT op, RelativeIndex relative)
     if (kind==0x344 || kind==0x345 || kind==0x346 || kind==0x347 || kind==0x36d || kind==0x36f ||
         kind==0x371 || kind==0x372 || kind==0x148 || kind==0x14a) {
         if (clamp || absMask || neg || scale) return false;
-        const auto third=Read(c,literal);
+        const auto third=localSparse(c) ? V(c-256) : Read(c,literal);
         switch (kind) {
         case 0x148: expr="("+first+">>("+second+"&31u))&((1u<<("+third+"&31u))-1u)"; break;
         case 0x14a: expr="("+first+"&"+second+")|(~"+first+"&"+third+")"; break;
@@ -1803,7 +2240,7 @@ bool Emitter::Vector(UINT op, RelativeIndex relative)
                          state.Constant(input==a ? b : a,literal,mask) && mask && mask!=UINT_MAX;
             }
         }
-        Put(dst,expr,true);
+        putAlu(expr,true);
         if (codeFacts) {
             codeFacts->v[dst].bits=bits;
             codeFacts->range.SaveProduct(dst,term);
@@ -2054,8 +2491,10 @@ bool Emitter::Vector(UINT op, RelativeIndex relative)
                     ((kind==0x11b && field && field!=UINT_MAX) || codeFacts->origins.field[input-256]);
             }
         }
-        const bool vertexAdd=codeFacts && !vertexFaultExit.empty() && !selected &&
-            kind==0x125 && plainIndex(source0) && plainIndex(source1) &&
+        // ADD_NC, SUB_NC and SUBREV_NC retain DWORD provenance, never
+        // a table limit. The signed pair still needs a checked access.
+        const bool vertexArithmetic=codeFacts && !vertexFaultExit.empty() && !selected &&
+            kind>=0x125 && kind<=0x127 && plainIndex(source0) && plainIndex(source1) &&
             integerIndex(source0) && integerIndex(source1);
         if (!putInteger(expr,bits)) return false;
         if (codeFacts) {
@@ -2065,7 +2504,7 @@ bool Emitter::Vector(UINT op, RelativeIndex relative)
             codeFacts->v[dst].offset=pairedOffset;
             codeFacts->v[dst].lostPair=lostPair;
             codeFacts->origins.field.set(dst,integerField);
-            codeFacts->origins.integer.set(dst,shiftedInteger || vertexAdd);
+            codeFacts->origins.integer.set(dst,shiftedInteger || vertexArithmetic);
             codeFacts->runtimeIndex.set(dst,runtimeIndex);
         }
         if (aligned) state.aligned16.set(dst);
@@ -2135,19 +2574,30 @@ bool Emitter::Vector(UINT op, RelativeIndex relative)
         break;
     case 0x187: case 0x188: {
         if (clamp || scale) return false;
-        const UINT bits=codeFacts && !absMask && !neg && a>=256 &&
-            a-256==codeFacts->range.result ? codeFacts->range.mask : UINT_MAX;
+        const UINT maximum=codeFacts && !selected && !absMask && !neg && a>=256 &&
+            a-256==codeFacts->range.result ? codeFacts->range.resultMaximum : UINT_MAX;
         const bool runtimeIndex=codeFacts && !selected && !absMask && !neg && a>=256 &&
             codeFacts->runtimeIndex[a-256];
         Put(dst,kind==0x187 ? "uint("+x+")" : "asuint(int("+x+"))",true);
         if (codeFacts) {
-            codeFacts->v[dst].bits=bits;
+            codeFacts->v[dst].bits=CodeIndexRange::Cover(maximum);
+            codeFacts->v[dst].maximum=maximum;
             codeFacts->runtimeIndex.set(dst,runtimeIndex);
         }
         if (uniformInputs) state.uniform.set(dst);
         return valid;
     }
-    case 0x1a0: expr="frac("+x+")"; break;
+    case 0x1a0: {
+        // As in LARP fract(), x-floor(x) can round to one for tiny
+        // negative inputs. The guest returns the preceding binary32
+        // value. An ordered comparison leaves a NaN unchanged.
+        const auto part="fraction"+to_string(temp++);
+        // A host Frc intrinsic may wrap a rounded 1 back to zero.
+        // Keep the subtraction visible to the ordered correction.
+        body+="precise float "+part+"=("+x+")-floor("+x+");\n";
+        expr="("+part+">=1.0f?asfloat(0x3f7fffffu):"+part+")";
+        break;
+    }
     case 0x1a1: expr="trunc("+x+")"; break;
     case 0x1a2: expr="ceil("+x+")"; break;
     case 0x1a3: expr="round("+x+")"; break;
@@ -2172,9 +2622,17 @@ bool Emitter::Vector(UINT op, RelativeIndex relative)
             const float factor=std::bit_cast<float>(multiplier);
             if (kind==0x14b) {
                 if (codeFacts->range.scale.input==input-256 && state.Constant(c,literal,bias))
-                    conversion=codeFacts->range.ConvertedMask(multiplier,bias);
-            } else if (input-256!=dst && factor>0 && std::isnormal(factor)) {
-                product={input-256,dst,factor};
+                    conversion=codeFacts->range.ConvertedMaximum(multiplier,bias);
+            } else if (factor>0 && std::isnormal(factor)) {
+                if (input-256!=dst) product={input-256,dst,factor};
+                // Capture the old definition before an in-place multiply.
+                // The product is monotone for finite positive factors.
+                // D3D's signed and unsigned float casts convert NaN to
+                // zero. Only claim ranges representable by both casts.
+                if (!selected && factor<2147483648.0f && codeFacts->range.fractions[input-256]) {
+                    constexpr float belowOne=std::bit_cast<float>(0x3f7fffffu);
+                    conversion=static_cast<UINT>(belowOne*factor);
+                }
             }
         }
     }
@@ -2185,10 +2643,12 @@ bool Emitter::Vector(UINT op, RelativeIndex relative)
         expr=result;
     }
     putAlu(FloatOutput(std::move(expr),scale,clamp));
+    if (codeFacts && kind==0x1a0 && !selected && !scale && !clamp)
+        codeFacts->range.fractions.set(dst);
     if (product.factor>0) codeFacts->range.SetScale(product);
     if (conversion!=UINT_MAX) {
         codeFacts->range.result=dst;
-        codeFacts->range.mask=conversion;
+        codeFacts->range.resultMaximum=conversion;
     }
     if (uniformInputs) state.uniform.set(dst);
     return valid;

@@ -211,6 +211,11 @@ bool Emitter::ScalarBinary(UINT op)
         const bool intersect=(kind|1u)==15;
         const bool fullA=intersect && FullBallot(*this,a);
         const bool fullB=intersect && FullBallot(*this,b);
+        // A constant scalar comparison can select EXEC or zero while
+        // replaying an induction loop. Snapshot before overwriting dst.
+        const UINT chosen=(kind==10 || kind==11) && state.knownScc>=0 && !graphicsStage
+            ? (state.knownScc ? a : b) : UINT_MAX;
+        const bool selectsAll=chosen!=UINT_MAX && FullBallot(*this,chosen);
         const auto retained=fullA ? NonemptySource(b) : fullB ? NonemptySource(a) : State::Nonempty{};
         if (dst==126) {
             // ANDN2(saved EXEC, EXEC) selects exactly the lanes omitted
@@ -266,7 +271,8 @@ bool Emitter::ScalarBinary(UINT op)
                 bounds=state.codeFacts->range.Intersect(a,b);
             DefineMaskOperation(dst,kind,a,b);
             if (fullA || fullB) state.nonemptyMasks[dst]=retained;
-            if (fullA && fullB) state.wholeMask[dst]=State::FullMask;
+            if ((fullA && fullB) || selectsAll) state.wholeMask[dst]=State::FullMask;
+            else if (chosen==128) state.wholeMask[dst]=State::EmptyMask;
             if (state.codeFacts && bounds!=CodeIndexRange::Bounds{})
                 state.codeFacts->range.predicates[dst]=bounds;
         }

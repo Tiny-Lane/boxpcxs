@@ -172,6 +172,22 @@ struct State {
     // A branch can choose between several complete table views in
     // the same SGPR tuple. Track only actual joins, indexed by SGPR.
     std::map<UINT,ViewSet> images;
+    // A wave can spill a complete dynamic texture into consecutive
+    // VGPRs. Only an intact tuple may recover the selector and its
+    // projected dimensions. An individual word is never numeric.
+    struct ImageMove {
+        UINT first=256, from=0, parts=0, snapshot=0;
+        size_t issue=0, block=0;
+        UINT to=106, restored=0;
+        size_t stamp=0;
+        bool operator==(const ImageMove&) const = default;
+        void EndExec()
+        {
+            if (parts!=255) *this={};
+            else { to=106; restored=0; stamp=block=0; }
+        }
+    } imageMove;
+    std::bitset<256> opaque;
     // Fixed sampler-heap offsets can differ after a scalar branch.
     // Store candidate sets only for a proven join, keyed by the first SGPR.
     using SamplerSet=std::bitset<D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE>;
@@ -196,6 +212,9 @@ struct State {
     // A flat pixel input agrees within a primitive's quad, never across
     // the wave. Only whole-quad writes can establish this weaker fact.
     std::bitset<256> quadUniform;
+    // Per-quad VCMP agreement can select flat CNDMASK values. It is
+    // never sufficient to take a guest wave's scalar branch.
+    std::bitset<107> quadPredicates;
     // A byte offset may vary by lane yet still name an aligned sampler.
     std::bitset<256> aligned16;
     // A proven payload address in a VGPR is not ordinary numeric data.
@@ -224,7 +243,7 @@ struct State {
     std::array<int,108> wholeMask{}, wordWhen{};
     // Definition IDs are positive. A saved, complete entry wave is
     // unconditionally full and must never act as a branch identity.
-    static constexpr int FullMask=-1;
+    static constexpr int FullMask=-1, EmptyMask=-2;
     int vccVote=0, path=0;
     // Nonempty EXEC can be saved in an SGPR and restored later. Depth
     // zero is unconditional. A loop invariant cannot justify a read
@@ -489,7 +508,18 @@ struct State {
 
     void Merge(const State& other)
     {
-        sparseLocal.reset();
+        if (imageMove!=other.imageMove) {
+            // The selector survives joins of distinct restores of the
+            // same saved tuple. Neither SGPR restore dominates that join.
+            if (imageMove.snapshot && imageMove.snapshot==other.imageMove.snapshot)
+                imageMove.EndExec();
+            else imageMove={};
+        }
+        // Both arms may replace the same descriptor word with a
+        // numeric load. Only their active lanes are safe, even after
+        // reconvergence. WriteExec discards this proof on a mask change.
+        sparseLocal&=other.sparseLocal & opaque & other.opaque;
+        opaque|=other.opaque;
         edges={};
         integersWhenExecEmpty.reset();
         if (codeFacts && other.codeFacts) {
@@ -605,8 +635,10 @@ struct State {
         // separate from unconditional values and from never-written VGPRs.
         conditional |= other.conditional | (v ^ other.v);
         v &= other.v;
+        if (opaque.any()) { conditional &= ~opaque; v &= ~opaque; }
         uniform &= other.uniform;
         quadUniform &= other.quadUniform & v;
+        quadPredicates.reset();
         aligned16 &= other.aligned16;
         packed &= other.packed;
         zero &= other.zero;
@@ -641,7 +673,15 @@ void AppendHeapHelpers(const ImageProgram& out, std::string& source, UINT space)
 
 // Bits guaranteed by the scalar definition reaching a relative read.
 // An empty mask requires the complete physical source range.
-struct RelativeIndex { UINT mask=0, bits=0; };
+struct RelativeIndex {
+    UINT mask=0, bits=0;
+    // A proven read-only mesh partition can report a lane fault at
+    // the collective output barrier. Other stages cannot use this exit.
+    bool meshPartition=false;
+    // VS can leave a selected invocation before EXP. Only a proven
+    // single class permits an invocation-local check inside an EXEC arm.
+    bool vertexPartition=false;
+};
 
 struct Emitter {
     const native_shader::Program& program;
@@ -649,10 +689,66 @@ struct Emitter {
     Bytes code=program.code;
     ComputeSchedule schedule;
     State state;
-    std::map<size_t, State> targets;
+    // A provably untaken EXECZ can still delimit a guest LDS producer.
+    // Keep its rendezvous without making it an incoming register state.
+    struct Target : State {
+        bool barrierOnly=false;
+        explicit Target(const State& incoming) : State(incoming) {}
+    };
+    std::map<size_t, Target> targets;
     // The runtime mask is private to each lane. This set only controls
     // code generation: a possible M0 destination is never proof of a write.
     std::bitset<256> relativeDestinations;
+    UINT imageSnapshots=0;
+    bool meshRelativeFaults=false;
+    // A self-preserving BFI can build a word over several loop passes.
+    // Keep it out of State::v until a consumer proves every selected bit.
+    // Derived bitwise temporaries may only live within one EXEC domain.
+    // selectedWords is the subset of bitFields produced by whole-word
+    // CNDMASK writes. A lane's mask remains zero until its first write.
+    std::bitset<256> vectorWrites, bitFields, bitTemps, bitMasks, selectedWords;
+    static std::string DefinedBits(UINT reg) { return "definedBits"+to_string(reg); }
+    bool PartialSource(UINT src) const
+    {
+        return src>=256 && src<512 && (bitFields[src-256] || bitTemps[src-256]);
+    }
+    void RequireBits(UINT src, UINT needed)
+    {
+        if (!PartialSource(src)) return;
+        const UINT reg=src-256;
+        if (graphicsStage || !program.resources || out.directRegister!=UINT_MAX ||
+            state.tailMask!=UINT_MAX || state.PendingVector(reg) || state.HasSpill(reg) ||
+            pc>=0xf00000u) { valid=false; return; }
+        // A vote must include parked host waves, even inside a branch.
+        // Only an executing lane can fault. Park the whole guest wave
+        // before the consumer so its invalid bits never reach a store.
+        out.registerFaults=reduces=true;
+        // Inside a barrier loop the loop guard already protects every
+        // instruction and branch. This fault always parks a whole wave,
+        // so publish it as an early exit only after checking the latch.
+        // Lane-local faults continue to set earlyExit immediately.
+        // A nested loop's latch only returns to the guarded outer body.
+        // Retain the vote until the latch that owns the rendezvous. An
+        // inner latch must not turn it into a lane-local exit.
+        if (!loops.empty() && loops.front().terminalBarrier) loops.front().bitFaultExit=true;
+        else earlyExit=true;
+        EndBlock();
+        const auto bad="missingBits"+to_string(temp++);
+        body+="bool "+bad+"=anyLane(jump<="+Bits(UINT(pc-1))+"&&active&&(("+
+              DefinedBits(reg)+"&"+Bits(needed)+")!="+Bits(needed)+"),lane);\n"
+              "if("+bad+"){uint prev;registerFaults.InterlockedCompareExchange(0u,0u,"+
+              Bits((UINT(pc)<<8)|reg)+",prev);jump=~0u;}\n";
+        BeginBlock(pc-1);
+    }
+    // One bit per VGPR in each invocation. Only executed numeric writes
+    // can authorize an indexed read of that particular guest lane.
+    bool tracksLaneWrites=false;
+    std::string MarkLane(UINT reg,bool numeric)
+    {
+        tracksLaneWrites=true;
+        return "laneWritten["+to_string(reg/32)+"]"+(numeric ? "|=" : "&=~")+
+               Bits(1u<<(reg&31u))+";";
+    }
     std::bitset<ImageProgram::maxViews> accessed;
     // Views born as the unspecialized DwordSrv placeholder. Only these
     // may gain one opposite-kind twin sharing the same table slot.
@@ -764,8 +860,10 @@ struct Emitter {
         // A checked M0 read can reach a word written later in this
         // loop. A per-lane bit records whether the write actually ran.
         std::bitset<256> carriedReads;
+        UINT imageAtHeader=0;
+        std::bitset<256> numericAtHeader;
         // Parked waves may only bypass a UAV rendezvous by finishing.
-        bool terminalBarrier=false;
+        bool terminalBarrier=false, bitFaultExit=false;
         bool enteredNonempty=false, requiresNonempty=false;
         State::MaskCopies::Set execCopies;
         bool requiresCopies=false;
@@ -842,8 +940,20 @@ struct Emitter {
         valid = false;
         return {};
     }
+    // An ordinary VMEM or ALU write can replace the numeric value for
+    // active lanes only. Opaque lanes cannot supply broadcasts, implicit
+    // gradients or exchanges that observe data outside EXEC.
+    bool HasLocalImageWord(UINT src) const
+    {
+        return src>=256 && src<512 && state.opaque[src-256] &&
+               state.sparseLocal[src-256] && !state.PendingVector(src-256);
+    }
     void DefineVector(UINT dst, bool packed, bool laneWrite=false)
     {
+        if (dst-state.imageMove.first<8) state.imageMove={};
+        if (!masked && !laneWrite) state.opaque.reset(dst);
+        vectorWrites.set(dst);
+        if (bitFields[dst] || bitTemps[dst]) valid=false;
         state.sparseLocal.reset(dst);
         // Mesh DS exchanges retire at LGKM waits. Check each real
         // destination, including the second word of a pair and every
@@ -869,7 +979,7 @@ struct Emitter {
         state.payloadLow.reset(dst);
         state.payloadHigh.reset(dst);
         if (!laneWrite) state.OverwriteSpills(dst,masked);
-        state.v.set(dst,!state.HasSpill(dst));
+        state.v.set(dst,!state.HasSpill(dst) && !state.opaque[dst]);
         state.conditional.reset(dst);
         state.packed.set(dst,packed);
         state.zero.reset(dst);
@@ -885,6 +995,13 @@ struct Emitter {
         if (state.tailFull) state.tailDefined.set(dst);
         else if (state.tailMask!=UINT_MAX) state.tailLocal.set(dst);
         const auto word=V(dst);
+        if (!graphicsStage && !state.v[dst] && schedule.indexedLanes[dst]) {
+            // Keep the value and its proof inside the same write guard.
+            // An inactive lane retains both across a loop iteration.
+            if (relativeDestinations[dst] || state.PendingVector(dst)) { valid=false; return; }
+            body+="if(active){"+word+"="+rhs+";"+MarkLane(dst,true)+"}\n";
+            return;
+        }
         // Keep this update under the caller's predicate too (DPP bank
         // masks, branch guards). A parked lane cannot fill a hole.
         if (relativeDestinations[dst] && std::any_of(loops.begin(),loops.end(),
@@ -1006,7 +1123,10 @@ struct Emitter {
         for (auto& edge:state.edges) edge.savedWhenEmpty.reset(reg);
         state.coversUnmatched.reset(reg);
         state.matchedMasks.reset(reg);
-        if (pixelShader && reg<pixelParentPredicates.size()) pixelParentPredicates.reset(reg);
+        if (pixelShader) {
+            pixelParentPredicates.reset(reg);
+            state.quadPredicates.reset(reg);
+        }
         if (state.codeFacts) {
             state.copies.Forget(reg);
             auto& facts=state.EditCodeFacts();
@@ -1037,7 +1157,12 @@ struct Emitter {
     void WriteExec(bool subset=false, State::Nonempty proof=false,
                    UINT source=UINT_MAX, UINT intersect=UINT_MAX)
     {
-        state.sparseLocal.reset();
+        state.imageMove.EndExec();
+        // CMPX and AND_SAVEEXEC can only remove active lanes. Every
+        // survivor still holds its local numeric overwrite of an image
+        // spill. A restore or other widening must discard that proof.
+        if (subset) state.sparseLocal&=state.opaque;
+        else state.sparseLocal.reset();
         // Keep only the identity of unmodified extracted fields across
         // EXEC changes. A later access must still prove its complete
         // address and validate every active lane on the GPU.

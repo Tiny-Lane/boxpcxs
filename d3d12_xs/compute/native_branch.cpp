@@ -126,14 +126,23 @@ bool Emitter::CloseLoop(size_t target, UINT kind)
         schedule.loops.at(target)!=pc-1) return false;
     EndBlock();
     const auto& loop=loops.back();
+    // A saved image used at the top of the loop cannot silently become
+    // another tuple, or supply an ordinary numeric input next iteration.
+    if ((loop.imageAtHeader && state.imageMove.snapshot!=loop.imageAtHeader) ||
+        (loop.numericAtHeader&state.opaque).any()) return false;
     // Recheck exits introduced after the barrier. A parked wave must
     // not execute a live epilogue while its peers can still iterate.
     if (loop.terminalBarrier && !OnlyTerminalTargets()) return false;
+    // A checked field read votes across the entire guest wave. Faults
+    // set jump=~0u, so the latch cannot restart them. They still execute
+    // groupAny and every group rendezvous until all peers have finished.
+    earlyExit|=loop.bitFaultExit;
     // A per-lane write bit proves initialization, never completion.
     // A still pending VM/LGKM result cannot reach the next M0 read.
-    if (loop.carriedReads.any())
+    if (loop.carriedReads.any() || schedule.indexedLanes.any())
         for (UINT i=0;i<256;++i)
-            if (loop.carriedReads[i] && state.PendingVector(i)) return false;
+            if ((loop.carriedReads[i] || (schedule.indexedLanes[i] && state.HasSpill(i))) &&
+                state.PendingVector(i)) return false;
     for (UINT i=0;i<106;++i) {
         if (!loop.required[i]) continue;
         // A descriptor can already be pending on entry, then retire at
@@ -240,6 +249,7 @@ bool Emitter::FoldScalarLoop(size_t edge)
     trial.temp=temp;
     trial.indexSerial=indexSerial;
     trial.waveSize=waveSize;
+    trial.schedule.indexedLanes=schedule.indexedLanes;
     if (replay) {
         if (schedule.tableStart) trial.schedule=schedule;
         trial.masked=masked;
@@ -260,6 +270,9 @@ bool Emitter::FoldScalarLoop(size_t edge)
                     !trial.state.Constant((word>>8)&255,0,bits)) return true;
             }
             if (!trial.Instruction(word) || !trial.valid || !schedule.Consumed(start,trial.pc)) return true;
+            // Keep partial VGPRs on the normal scheduler path. Only it
+            // checks their lifetime at every join and EXEC transition.
+            if (trial.bitFields.any()) return true;
             if (!replay && (trial.masked || trial.ballots || trial.reduces || !trial.state.uniformScc))
                 return true;
         }
@@ -360,11 +373,17 @@ bool Emitter::OpenLoop(size_t target)
         const UINT reg=op&255;
         if (state.v[reg] || state.conditional[reg] || state.HasSpill(reg)) continue;
         UINT arg=0,lane=0;
-        if (!ReadPod(code,(i+1)*4,arg) || !native_shader::InlineBits((arg>>9)&511,lane) ||
-            lane>=waveSize) return false;
+        if (!ReadPod(code,(i+1)*4,arg)) return false;
+        const UINT index=(arg>>9)&511;
+        // An indexed write has no statically known target. An Unknown
+        // entry keeps the register sparse without authorizing lane zero.
+        if (!(index<106 && schedule.indexedLanes[reg]) &&
+            (!native_shader::InlineBits(index,lane) || lane>=waveSize)) return false;
         state.EditSpills().emplace(reg*64+lane,Unknown);
     }
     loops.push_back({target,state.s,state.literals,{},state.spills});
+    loops.back().imageAtHeader=state.imageMove.snapshot;
+    loops.back().numericAtHeader=state.v|state.conditional;
     loops.back().enteredNonempty=invariant.depth==loops.size();
     loops.back().execCopies=copies;
     state.uniformScc=false;
@@ -406,7 +425,8 @@ bool Emitter::Branch(UINT op)
     }
     // An impossible EXECZ edge cannot supply a descriptor-free
     // predecessor to a later join. Never fold a loop assumption.
-    if (kind==8 && !graphicsStage && state.nonemptyExec && !NeedsLdsJoin()) return true;
+    const bool untaken=kind==8 && !graphicsStage && state.nonemptyExec;
+    if (untaken && !NeedsLdsJoin()) return true;
     if (!schedule.Active() && kind==2 && (targets.empty() || targets.begin()->first>target)) {
         // In an unrolled M0 cycle the initial edge skips the induction
         // block. Decode has already validated it and every entry into it.
@@ -442,8 +462,14 @@ bool Emitter::Branch(UINT op)
     };
     const bool guardVote=!targets.empty() || !loops.empty() || earlyExit;
     auto [pending,fresh]=targets.try_emplace(target,state);
-    if (fresh) propagate(pending->second,state);
-    else if (kind==2) {
+    if (untaken) {
+        // The vote and the LDS join below remain on the host timeline.
+        // Never discard another, reachable edge to this same target.
+        if (fresh) pending->second.barrierOnly=true;
+    } else if (fresh || pending->second.barrierOnly) {
+        if (!fresh) pending->second=Target(state);
+        propagate(pending->second,state);
+    } else if (kind==2) {
         AlignMasks(pending->second,target);
         pending->second.Merge(state);
     } else {

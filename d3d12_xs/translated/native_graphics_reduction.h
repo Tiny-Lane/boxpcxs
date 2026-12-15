@@ -438,7 +438,7 @@ struct LaneReduction {
         return true;
     }
 
-    bool Read(UINT op, UINT ext)
+    bool Read(UINT op, UINT ext, bool transient=false)
     {
         UINT lane=0;
         if (finished || !kind || op>>8!=0xd76000 || (op&255)>=106 ||
@@ -447,7 +447,10 @@ struct LaneReduction {
         const auto it=values.find(ext&255);
         if (it==values.end()) return false;
         const UINT target=op&255;
-        if (scalar!=UINT_MAX && scalar!=target) return false;
+        // Pixel lowering explicitly retires an intermediate READLANE.
+        // Only the complete result may use a different destination.
+        if (scalar!=UINT_MAX && scalar!=target &&
+            (!transient || it->second[lane]!=~Bits{0})) return false;
         scalar=target;
         bits=it->second[lane];
         finished=bits==~Bits{0};
@@ -558,8 +561,18 @@ inline bool PixelCollectiveRegion(const PixelExecution::Emitter& e,const PixelEx
     if ((!direct && (quad || !ps.flow.loops.empty() || ps.repeat)) ||
         ps.armSaveEnd || ps.armPartition!=UINT_MAX || e.pc>ps.join ||
         e.pixelPaths.size()>ps.flow.arms.size()) return false;
+    bool enclosingLoop=false;
     for (const auto& loop:ps.flow.loops) {
-        if (!loop.selectedJoin || (!loop.scalar && e.waveSize!=32)) return false;
+        if (!loop.selectedJoin) {
+            // A scalar loop started outside EXECZ. All guest lanes take
+            // its latch together. The local mask must be restored inside
+            // this trip, before the latch and before any enclosing bypass.
+            if (!direct || !loop.scalar || e.pc<=loop.start || e.pc>=loop.end)
+                return false;
+            enclosingLoop=true;
+            continue;
+        }
+        if (enclosingLoop || (!loop.scalar && e.waveSize!=32)) return false;
         if (e.pc<=loop.end) continue;
         // SelectedBranch has already consumed VCCZ when it requests
         // the latch ballot. No subsequent instruction can use the loop.
@@ -588,10 +601,11 @@ inline bool PixelCollectiveRegion(const PixelExecution::Emitter& e,const PixelEx
     // Its local EXEC save must be live and restored before the bypass.
     // Only a suffix of selected arms can own path flags inside that save.
     const size_t enclosing=ps.flow.arms.size()-e.pixelPaths.size();
-    if (enclosing) {
+    if (enclosing || enclosingLoop) {
         UINT restore=0;
         const UINT saved=ps.localSave;
-        if (!direct || !ps.flow.loops.empty() || !ps.bypass || saved>=106 ||
+        if (!direct || (enclosingLoop ? outer>=ps.flow.loops.back().end : !ps.flow.loops.empty()) ||
+            !ps.bypass || saved>=106 ||
             ps.Mask(e,saved)!=ps.beforeSelect || e.state.pendingScalar[saved] ||
             (e.waveSize==64 && ((saved&1) || e.state.pendingScalar[saved+1])) ||
             !compute_detail::ReadPod(e.code,outer*4,restore) ||
@@ -604,7 +618,7 @@ inline bool PixelCollectiveRegion(const PixelExecution::Emitter& e,const PixelEx
                 return false;
         } else if (!arm.selected || e.pc>arm.end || arm.end>outer) return false;
     }
-    return !ps.flow.arms.empty();
+    return enclosingLoop || !ps.flow.arms.empty();
 }
 
 inline bool PixelExecution::SelectedBallot(Emitter& e,std::string& condition)
@@ -928,15 +942,24 @@ inline std::optional<bool> ParkPixelMask(PixelExecution::Emitter& e,PixelExecuti
 // Interpret the full-EXEC interval in lane space. Only a proven complete
 // reduction can escape via READLANE. The old EXEC remains the guard of
 // the surrounding selected region, including the EXECZ bypass.
-inline bool LowerPixelReduction(PixelExecution::Emitter& e,PixelExecution& ps,UINT save,
-                                const std::array<UINT,256>& partial)
+template<UINT Width>
+inline bool LowerPixelReductionBody(PixelExecution::Emitter& e,PixelExecution& ps,UINT save,
+                                    const std::array<UINT,256>& partial)
 {
     using Scope=PixelExecution::Scope;
     const bool quad=ps.beforeSelect==Scope::Quad || ps.beforeSelect==Scope::LiveQuad;
-    if (e.waveSize!=32 || !e.masked || ps.scope!=Scope::Selected || !ps.join ||
-        ps.drain || !ps.parents.empty() || !PixelCollectiveRegion(e,ps,quad) ||
+    constexpr bool wide=Width==64;
+    const auto temporaryMask=[&](UINT dst) {
+        return ps.CanSave(e,dst) && ps.TemporaryWord(e,dst) &&
+               (!wide || ps.TemporaryWord(e,dst+1));
+    };
+    // A closed full-EXEC reduction can use the same participating
+    // helper set as a ballot. Inside a branch or loop this requires
+    // SM 6.7, never a quad read from a non-participating corner.
+    if (e.waveSize!=Width || !e.masked || ps.scope!=Scope::Selected || !ps.join ||
+        ps.drain || !ps.parents.empty() || !PixelCollectiveRegion(e,ps,quad,true) ||
         (!quad && ps.beforeSelect!=Scope::Covered && ps.beforeSelect!=Scope::Surviving) ||
-        !ps.CanSave(e,save) || !ps.TemporaryWord(e,save)) return false;
+        !temporaryMask(save)) return false;
     const auto start=e.pc;
     e.DefinePredicate(save);
     ps.selectedPredicates.set(save);
@@ -944,16 +967,17 @@ inline bool LowerPixelReduction(PixelExecution::Emitter& e,PixelExecution& ps,UI
     e.state.scc=e.state.uniformScc=ps.localCompare=true;
     e.state.knownScc=1;
     UINT gate=save;
-    LaneReduction<32> r;
+    LaneReduction<Width> r;
     bool read=false;
     // Static SCC loops replay each trip through the ordinary decoder.
     // Their latch must stay outside this straight-line region.
     auto end=ps.repeat ? (std::min)(ps.join,ps.repeat->edge) : ps.join;
     // The matching restore must execute on this same scalar edge.
     if (ps.flow.Selected()) end=(std::min)(end,ps.flow.arms.back().end);
+    if (!ps.flow.loops.empty()) end=(std::min)(end,ps.flow.loops.back().end);
     while (e.pc<end && e.pc<e.code.size()/4) {
         const UINT op=e.Next();
-        if (op==(0xbefe0300u|save)) {
+        if (op==((wide ? 0xbefe0400u : 0xbefe0300u)|save)) {
             if (!read) return false;
             for (const auto target:ps.flow.destinations)
                 if (target>=start && target<e.pc) return false;
@@ -970,10 +994,10 @@ inline bool LowerPixelReduction(PixelExecution::Emitter& e,PixelExecution& ps,UI
             continue;
         }
         if (read) return false;
-        if (op>>23==0x10e && r.written.none()) {
+        if (op>>23==(wide ? 0x10fu : 0x10eu) && r.written.none()) {
             const UINT dst=(op>>16)&127,a=op&255,b=(op>>8)&255;
             if ((a!=gate && b!=gate) || dst==save || !e.IsPredicate(a) || !e.IsPredicate(b) ||
-                !ps.CanSave(e,dst) || !ps.TemporaryWord(e,dst)) return false;
+                !temporaryMask(dst)) return false;
             e.body+=e.Mask(dst)+"="+e.Mask(a)+"&&"+e.Mask(b)+";\n";
             e.DefinePredicate(dst);
             ps.selectedPredicates.set(dst);
@@ -994,14 +1018,22 @@ inline bool LowerPixelReduction(PixelExecution::Emitter& e,PixelExecution& ps,UI
             if (!r.Seed(op,arg) || r.predicate!=gate || !e.state.v[r.source] ||
                 e.state.PendingVector(r.source) || ps.outstanding[r.source]) return false;
         } else if (op>>8==0xd76000) {
-            if (!r.Read(op,arg) || r.dest==save || !ps.CanSave(e,r.dest) ||
-                !ps.TemporaryWord(e,r.dest)) return false;
+            const UINT target=op&255, pair=wide ? target&~1u : target;
+            if (!r.Read(op,arg,true) || pair==save || !ps.CanSave(e,pair) ||
+                !ps.TemporaryWord(e,target)) return false;
+            ps.selectedPredicates.reset(pair);
+            e.pixelParentPredicates.reset(pair);
+            if (r.dest==UINT_MAX) {
+                // Wave64 often broadcasts the high half through an SGPR.
+                // Its only consumer can be the reduction itself. Never
+                // expose a host half-wave total as that intermediate.
+                e.state.s[target]=compute_detail::rdna::Unknown;
+                continue;
+            }
             const auto kind=r.kind==19 ? PixelCollective::Minimum : r.kind==20 ?
                 PixelCollective::Maximum : PixelCollective::BitOr;
             EmitPixelCollective(e,ps,kind,quad,r.source,r.dest,e.Mask(r.predicate));
             e.state.s[r.dest]=compute_detail::rdna::Data;
-            ps.selectedPredicates.reset(r.dest);
-            e.pixelParentPredicates.reset(r.dest);
             // The intermediate values vary across lanes. Invalidate
             // old parent facts too, since EXEC was temporarily full.
             for (UINT i=0;i<256;++i) if (r.written[i]) {
@@ -1020,6 +1052,13 @@ inline bool LowerPixelReduction(PixelExecution::Emitter& e,PixelExecution& ps,UI
         } else if (!r.Step(op,arg)) return false;
     }
     return false;
+}
+
+inline bool LowerPixelReduction(PixelExecution::Emitter& e,PixelExecution& ps,UINT save,
+                                const std::array<UINT,256>& partial)
+{
+    return e.waveSize==64 ? LowerPixelReductionBody<64>(e,ps,save,partial) :
+                            LowerPixelReductionBody<32>(e,ps,save,partial);
 }
 
 } // namespace pc_compat::native_shader

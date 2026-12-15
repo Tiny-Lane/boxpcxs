@@ -1659,6 +1659,27 @@ bool TestScarlettPipelineStream(void* device, const FARPROC* vtable, ID3DBlob* r
         std::memcpy(meshBytes.data()+0x10,&tag,sizeof(tag));
         const D3D12_SHADER_BYTECODE ps{greenPs.data(),greenPs.size()};
         const auto positionPS=NativeGraphicsShader(false,false,false,1,NativeLinkCase::PositionOnly);
+        // An unloaded SRV must match the creation root, but drawing
+        // the triangle does not bind or touch a descriptor heap.
+        D3D12_DESCRIPTOR_RANGE meshRange{D3D12_DESCRIPTOR_RANGE_TYPE_SRV,1,3,0,0};
+        D3D12_ROOT_PARAMETER meshTable{};
+        meshTable.ParameterType=D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        meshTable.DescriptorTable={1,&meshRange};
+        D3D12_VERSIONED_ROOT_SIGNATURE_DESC meshDesc{};
+        meshDesc.Version=D3D_ROOT_SIGNATURE_VERSION_1_0;
+        D3D12_STATIC_SAMPLER_DESC meshSampler{};
+        meshSampler.AddressU=meshSampler.AddressV=meshSampler.AddressW=D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+        meshSampler.ComparisonFunc=D3D12_COMPARISON_FUNC_NEVER;
+        meshSampler.MaxAnisotropy=1;
+        meshSampler.MaxLOD=1.f;
+        meshSampler.ShaderRegister=3;
+        meshSampler.RegisterSpace=1;
+        meshDesc.Desc_1_0={1,&meshTable,1,&meshSampler};
+        ComPtr<ID3DBlob> meshBlob;
+        ComPtr<ID3D12RootSignature> meshTableRoot;
+        if (FAILED(serialize(&meshDesc,&meshBlob,nullptr)) ||
+            FAILED(createRoot(device,0,meshBlob->GetBufferPointer(),meshBlob->GetBufferSize(),
+                              IID_PPV_ARGS(&meshTableRoot)))) return false;
         for (auto mode:{MeshCase::Static,MeshCase::Dynamic,MeshCase::Duplicate,MeshCase::NoM0,
                        MeshCase::NoIndices,MeshCase::NoPosition,MeshCase::NullOnly,MeshCase::Unbounded,
                        MeshCase::GuardedCounts,MeshCase::EarlyOverwrite,MeshCase::MaskOutsideExec,MeshCase::VoteOutsideExec,
@@ -1670,13 +1691,24 @@ bool TestScarlettPipelineStream(void* device, const FARPROC* vtable, ID3DBlob* r
                        MeshCase::WaveMinLoop,MeshCase::WaveMinBadLatch,MeshCase::WaveMinForward,MeshCase::WaveMinCrossing,
                        MeshCase::RetiredValue,MeshCase::RetiredWrongEdge,MeshCase::RetiredOverwrite,MeshCase::RetiredEscape,
                        MeshCase::RelativeKey,MeshCase::RelativeMismatch,MeshCase::RelativeStale,MeshCase::RelativeDrain,
+                       MeshCase::RelativeSparse,MeshCase::RelativeFault,
+                       MeshCase::RelativeNoV0,MeshCase::RelativeNoV0Fault,MeshCase::RelativeOverflow,
+                       MeshCase::SharedFirst,MeshCase::SharedSecond,MeshCase::SharedMissing,
                        MeshCase::ScalarPark,MeshCase::ScalarParkStale,MeshCase::ScalarAlias,MeshCase::ScalarAliasSingle,
+                       MeshCase::ComplementValue,MeshCase::ComplementWrongFlag,
+                       MeshCase::ComplementWrongEdge,MeshCase::ComplementStale,
+                       MeshCase::UnloadedSrv,MeshCase::UnloadedWrongRoot,
+                       MeshCase::UnloadedSampler,MeshCase::UnloadedWrongSampler,
+                       MeshCase::UnloadedWrongPriv,MeshCase::UnloadedWrongUsers,MeshCase::LoadedWithoutUse,
                        MeshCase::LooseCounts,MeshCase::VaryingCounts,
                        MeshCase::ExtraGuard,MeshCase::LooseExtraGuard,MeshCase::StaleGuard,
                        MeshCase::WaveTailCounts,MeshCase::WaveTailMismatch,MeshCase::PositionOnlyPS,
                        MeshCase::CheckedTail,MeshCase::MissingTail,MeshCase::Bitset,MeshCase::BitsetMask,
                        MeshCase::GuardedPrimitive,MeshCase::WrongPrimitiveGuard,MeshCase::EscapedPrimitive}) {
             const bool gradient=mode==MeshCase::PositionOnlyPS;
+            auto* meshRoot=mode>=MeshCase::UnloadedSrv && mode<=MeshCase::LoadedWithoutUse ?
+                meshTableRoot.Get() : root.Get();
+            std::memcpy(meshBytes.data()+8,&meshRoot,sizeof(meshRoot));
             const D3D12_SHADER_BYTECODE selected=gradient ?
                 D3D12_SHADER_BYTECODE{positionPS.data(),positionPS.size()} : ps;
             std::memcpy(meshBytes.data()+0x30,&selected,sizeof(selected));
@@ -1688,14 +1720,18 @@ bool TestScarlettPipelineStream(void* device, const FARPROC* vtable, ID3DBlob* r
                 packed.insert(packed.end(),meshBytes.begin()+begin,meshBytes.begin()+end);
             const D3D12_PIPELINE_STATE_STREAM_DESC meshStream{packed.size(),packed.data()};
             const auto status=create(device,&meshStream,IID_PPV_ARGS(&pipeline));
-            const bool fault=mode==MeshCase::MissingTail;
+            const bool fault=mode==MeshCase::MissingTail || mode==MeshCase::RelativeFault ||
+                             mode==MeshCase::RelativeNoV0Fault;
             const bool valid=mode==MeshCase::Static || mode==MeshCase::Dynamic || fault || mode==MeshCase::CheckedTail ||
                              mode==MeshCase::GuardedCounts || mode==MeshCase::ExtraGuard || mode==MeshCase::WaveTailCounts ||
                              mode==MeshCase::Bitset || mode==MeshCase::WaveMin || mode==MeshCase::WaveMinLoop || mode==MeshCase::WaveMinForward ||
                              mode==MeshCase::GuardedPrimitive || mode==MeshCase::RetiredValue ||
-                             mode==MeshCase::RelativeKey || mode==MeshCase::ScalarPark ||
-                             mode==MeshCase::ScalarAlias || gradient;
-            if (valid ? (FAILED(status) || !pipeline || !CheckNativeColor(pipeline.Get(),root.Get(),
+                             mode==MeshCase::RelativeKey || mode==MeshCase::RelativeSparse || mode==MeshCase::ScalarPark ||
+                             mode==MeshCase::SharedFirst || mode==MeshCase::SharedSecond ||
+                             mode==MeshCase::RelativeNoV0 || mode==MeshCase::RelativeOverflow ||
+                             mode==MeshCase::ScalarAlias || mode==MeshCase::ComplementValue || gradient;
+            if ((valid || mode==MeshCase::UnloadedSrv || mode==MeshCase::UnloadedSampler) ?
+                        (FAILED(status) || !pipeline || !CheckNativeColor(pipeline.Get(),meshRoot,
                            gradient ? 0u : fault ? 0xffff0000u : 0xff00ff00u,
                            NativeLinkCase::Single,device,true,0,fault)) :
                         (status!=DXGI_ERROR_UNSUPPORTED || pipeline)) {
@@ -6901,6 +6937,9 @@ bool RunWideTableGpuReadback(TestRunState& s)
                checkPair(CheckedRelativeGap(0xbf800000,20),canaries[0],2u+2u*canaries[0]) &&
                expectFault(4,canaries[0],2u+2u*canaries[0]),"M0 numeric lane and sparse fault")) return false;
     std::puts("PASS: dynamic M0, disjoint source ranges and GPU faults before undefined reads");
+    if (!check(checkPair(CheckedBitfield(),canaries[0],0x12345668u) &&
+               expectFault(4,canaries[0],0x12345668u),
+               "masked BFI writes and GPU fault before an incomplete DWORD read")) return false;
     if (!check(rejectNative(CheckedLdsCodeTable(0x01a81680)) &&
                rejectNative(CheckedLdsCodeTable(0x01a81680,0xbf8cc07f,false,true)) &&
                rejectNative(CheckedLdsCodeTable(0x01aa060b,0xbf800000)) &&
@@ -6954,7 +6993,7 @@ bool RunWideTableGpuReadback(TestRunState& s)
                "i24 high products and PKRTZ")) return false;
     if (!check(CheckNativeDppExtra(rejectNative,checkPair,canaries[0]),
                "DPP i24/FMAC/PKRTZ/FMAC_F16 forms")) return false;
-    if (!check(CheckNativeBranchSoppGap(rejectNative,checkPair,canaries[0]),
+    if (!check(CheckNativeBranchSoppGap(rejectNative,checkPair,canaries[0],expectFault),
                "SOPP fallthrough forms, canonical immediates and rejected kinds")) return false;
     if (!check(rejectNative(Wave32Predicates(false)) && rejectNative(Wave32Predicates(true,true)) &&
                checkPair(Wave32Predicates(),canaries[0],20),
@@ -7043,6 +7082,12 @@ bool RunWideTableGpuReadback(TestRunState& s)
         titleDevice->CreateUnorderedAccessView(outBuffer.Get(),nullptr,&scalarOut,slotHandle(kRewriteSlot+1));
         if (!check(checkPair(NativeUavPrefixRead(),0x3f000000u,0x3f800000u+(canaries[0]&0xffffu)),
                    "FORMAT_X followed by XY and a bit-preserving store to one float UAV")) return false;
+        scalarOut.Format=DXGI_FORMAT_R32_UINT;
+        scalarOut.Buffer.NumElements=2;
+        titleDevice->CreateUnorderedAccessView(outBuffer.Get(),nullptr,&scalarOut,slotHandle(kRewriteSlot+1));
+        if (!check(rejectNative(NativeMaskedTypedStore(true)) &&
+                   checkPair(NativeMaskedTypedStore(),canaries[0],2u),
+                   "masked FORMAT store verifies all source words")) return false;
         titleDevice->CreateUnorderedAccessView(outBuffer.Get(),nullptr,&uav,slotHandle(kRewriteSlot+1));
     }
     inputDesc.Format=DXGI_FORMAT_R16G16B16A16_FLOAT;
@@ -7287,6 +7332,16 @@ bool RunWideTableGpuReadback(TestRunState& s)
     if (!check(createStore(DirectImageLoad(0xbf8cc07f,0x8f148506,true,true))==DXGI_ERROR_UNSUPPORTED && !pso &&
                rejectNative(DirectImageLoad(0xbf800000,0x8f148506,false,false,true)) &&
                rejectNative(DirectImageLoad(0xbf8cc07f,0x8f148506,false,true,true)) &&
+               rejectNative(DirectImageLoad(0xbf800000,0x8f148506,false,false,false,0x7dc41014)) &&
+               rejectNative(DirectImageLoad(0xbf8cc07f,0x8f148506,false,true,false,0x7dc41014)) &&
+               rejectNative(DirectImageLoad(0xbf8cc07f,0x8f148506,false,false,false,0x7dc41c1a)) &&
+               rejectNative(DirectImageLoad(0xbf8cc07f,0x8f148506,false,false,false,0xbe940380)) &&
+               rejectNative(DirectImageLoad(0xbf8cc07f,0x8f148506,false,false,false,0x7dc41215)) &&
+               rejectNative(DirectImageLoad(0xbf8cc07f,0x8f148506,false,false,false,0x7dc41014,0xbf8c3f71)) &&
+               checkPair(DirectImageLoad(0xbf8cc07f,0x8f148506,false,false,false,0x7dc41014,0xbf8c3f70),
+                         canaries[0]+8,canaries[132]) &&
+               checkPair(DirectImageLoad(0xbf8cc07f,0x8f148506,false,false,false,0x7dc41014),
+                         canaries[0]+8,canaries[132]) &&
                checkPair(DirectImageLoad(0xbf8cc07f,0x8f148506,false,false,true),canaries[0]+8,canaries[132]) &&
                checkPair(DirectImageLoad(0xbf8cc07f,0x8f148506,true),canaries[0]+8,canaries[132]) &&
                checkPair(DirectImageLoad(),canaries[0]+8,canaries[132]) &&
@@ -7335,6 +7390,10 @@ bool RunWideTableGpuReadback(TestRunState& s)
                checkPair(ChainedCodeTable(),13u-signedIndex,canaries[0]) &&
                checkPair(ChainedCodeTable(2,128,130,false),13u-unsignedIndex,canaries[0]),
                "MED3 table lookup, underflow, upper bound, pending index and restored EXEC")) return false;
+    if (!check(rejectNative(FractionCodeTable(0x40800000)) &&
+               rejectNative(FractionCodeTable(0x40400000,0x7e040218)) &&
+               checkPair(FractionCodeTable(),43u,canaries[0]),
+               "bounded fractional index, stale definition and overrun")) return false;
     if (!check(rejectNative(RemainderCodeTable(0xaaaaaaaau)) &&
                rejectNative(RemainderCodeTable(0xaaaaaaacu)) &&
                rejectNative(RemainderCodeTable(0xaaaaaaabu,0x7e020280)) &&

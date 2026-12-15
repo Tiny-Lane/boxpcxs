@@ -269,18 +269,31 @@ bool Emitter::Run(UINT config, UINT wave)
     out.rejection={"control-flow"};
     while (pc<code.size()/4) {
         const auto start = pc;
+        // A transient bitwise result has no validity information for
+        // other paths. It must be fully overwritten before a join,
+        // EXEC change or nonlocal use. Permit straight-line VOP3 ALU.
+        if (bitTemps.any()) {
+            UINT nextOp=0;
+            if (targets.contains(pc) || schedule.loops.contains(pc) ||
+                !ReadPod(code,pc*4,nextOp) || nextOp>>26!=0x35) return false;
+            const UINT kind=(nextOp>>16)&1023u;
+            if (kind<0x100 || (kind>=0x180 && kind<0x300) || (kind>=0x360 && kind<=0x361))
+                return false;
+        }
         if (!targets.empty() && targets.begin()->first<pc) return false;
         const auto next = targets.find(pc);
         if (next!=targets.end()) {
-            if (reachable) AlignMasks(next->second);
+            const bool join=!next->second.barrierOnly;
+            if (!join && !reachable) return false;
+            if (reachable && join) AlignMasks(next->second);
             EndBlock();
             // A single guest wave can span two host waves. At a join,
             // complete the LDS writes of either predecessor before a
             // peer in the other half of the wave consumes those words.
             if (NeedsLdsJoin())
                 body+="GroupMemoryBarrierWithGroupSync();\n";
-            if (reachable) state.Merge(next->second);
-            else state=next->second;
+            if (!reachable) state=next->second;
+            else if (join) state.Merge(next->second);
             targets.erase(next);
             reachable=true;
             blockStart=pc;
@@ -677,7 +690,13 @@ bool Emitter::AppendComputeSource(UINT x, UINT y, UINT z)
         "void main(uint3 group:SV_GroupID,uint3 local:SV_GroupThreadID,uint lane:SV_GroupIndex){\n"
         "uint s[106],v[256]=(uint[256])0,jump=0,m0;bool mask[108],scc=false,active=true;mask[106]=false;\n";
     if (heapRead) out.source+="uint heapOffset[26];\n";
+    for (UINT i=1;i<=imageSnapshots;++i)
+        out.source+="uint4 savedImage"+to_string(i)+";bool savedExec"+to_string(i)+"=false;\n";
     if (relativeDestinations.any()) out.source+="uint relativeWritten[8]=(uint[8])0;\n";
+    if (bitMasks.any())
+        for (UINT reg=0;reg<256;++reg)
+            if (bitMasks[reg]) out.source+="uint "+DefinedBits(reg)+"=0u;\n";
+    if (tracksLaneWrites) out.source+="uint laneWritten[8]=(uint[8])0;\n";
     if (quadLanes || out.hostGroup!=out.group) {
         // As in LARP thread_id, assign guest coordinates in physical
         // lane order. A 2D host quad need not contain four consecutive

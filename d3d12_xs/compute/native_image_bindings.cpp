@@ -143,16 +143,17 @@ bool ResolveCompactSamplers(Bytes container, UINT params, Bytes declarations,
 // Build an independent physical contract before considering a different
 // logical root. A partial declaration still supports the ordinary matching
 // path, but cannot establish a remap for an unseen register or sampler.
-static NativeRootLayout CompleteRootLayout(const native_shader::Program& program,
-    size_t layout, UINT ranges, const std::array<UINT,2>& heaps) noexcept
+NativeRootLayout CompleteRootLayout(Bytes declarations, Bytes container,
+                                    UINT limit, const std::array<UINT,2>& heaps) noexcept
 {
     NativeRootLayout result;
+    if (!limit || limit>32 || declarations.size()%20) return {};
     std::array<std::bitset<NativeRootLayout::maxDescriptors>,32> offsets{};
     std::bitset<256> samplerSlots;
     UINT samplerCount=0;
-    for (UINT j=0;j<ranges;++j) {
+    for (size_t at=0;at<declarations.size();at+=20) {
         Words declaration{};
-        if (!ReadPod(program.payload,layout+j*20ull,declaration)) return {};
+        if (!ReadPod(declarations,at,declaration)) return {};
         const auto [kind,offset,count,reg,user]=declaration;
         const UINT slot=user>>8, first=user&255;
         if (kind==5 || kind==6) continue; // Validated independently below.
@@ -183,12 +184,9 @@ static NativeRootLayout CompleteRootLayout(const native_shader::Program& program
     }
     if (!result.count || samplerSlots.count()!=samplerCount) return {};
 
-    // COMPUTE_PGM_RSRC2.USER_SGPR bounds all arguments. The first user
-    // register is shader-specific. Require an uninterrupted sequence of
+    // Each stage supplies its own user SGPR limit and heap offsets within
+    // that window. Require an uninterrupted sequence of
     // table pointers and constant blocks followed by the implicit heaps.
-    UINT config=0;
-    if (!ReadPod(program.io,36,config)) return {};
-    const UINT limit=(config>>1)&31;
     UINT cursor=result.params[0].firstUser;
     for (UINT slot=0;slot<result.count;++slot) {
         const auto& param=result.params[slot];
@@ -202,6 +200,8 @@ static NativeRootLayout CompleteRootLayout(const native_shader::Program& program
                             : D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED;
     }
     if (cursor!=limit) return {};
+    result.declarations=declarations;
+    result.container=container;
     return result;
 }
 
@@ -432,12 +432,9 @@ bool ReadImageBindings(const native_shader::Program& program, Bytes psv, Bytes r
         out.heapRegisters[range[0]-5]=reg;
     }
 
-    auto full=psv.empty() ? NativeRootLayout{} :
-        CompleteRootLayout(program,layout,ranges,out.heapRegisters);
-    if (full.count) {
-        full.declarations=p.subspan(layout,ranges*20ull);
-        full.container=container;
-    }
+    UINT config=0;
+    const auto full=psv.empty() || !ReadPod(program.io,36,config) ? NativeRootLayout{} :
+        CompleteRootLayout(p.subspan(layout,ranges*20ull),container,(config>>1)&31,out.heapRegisters);
     // A complete table already proves every offset in the accessed prefix.
     // For partial layouts prove just the prefix before ordinary matching.
     if (!full.count) for (const auto& span : out.spans) {

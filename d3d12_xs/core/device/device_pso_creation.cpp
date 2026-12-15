@@ -1086,7 +1086,11 @@ struct GraphicsStages {
             // paired with a different guest root on a later PSO request.
             const auto matches=[&](const auto& bindings,D3D12_SHADER_VISIBILITY visibility) {
                 for (const auto& use:bindings) {
-                    if (!use.referenced || use.inlineState) return false;
+                    // A complete mesh dictionary can contain unconsumed
+                    // static declarations. Verify them against the actual
+                    // creation root too, including every sampler field.
+                    if (use.inlineState || (!use.referenced && visibility!=D3D12_SHADER_VISIBILITY_MESH))
+                        return false;
                     const auto& spec=use.spec;
                     bool found=false;
                     for (UINT i=0;i<original.NumStaticSamplers;++i) {
@@ -1099,7 +1103,8 @@ struct GraphicsStages {
                             UINT(s.AddressV)!=spec.address[1] || UINT(s.AddressW)!=spec.address[2] ||
                             s.MipLODBias!=spec.mipLodBias || s.MaxAnisotropy!=spec.maxAnisotropy ||
                             UINT(s.BorderColor)!=spec.border || s.MinLOD!=spec.minLod || s.MaxLOD!=spec.maxLod ||
-                            ((spec.filter&0x180u)==0x80u && UINT(s.ComparisonFunc)!=spec.comparison)) return false;
+                            ((!use.referenced || (spec.filter&0x180u)==0x80u) &&
+                             UINT(s.ComparisonFunc)!=spec.comparison)) return false;
                         found=true;
                     }
                     if (!found) return false;
@@ -1260,7 +1265,7 @@ struct GraphicsStages {
             if (src.views.size()!=io.registers.size()) return false;
             for (size_t i=0;i<src.views.size();++i) {
                 const auto& v=src.views[i];
-                const auto [reg,space]=io.registers[i];
+                const auto [reg,space,declaredType,declarationOnly]=io.registers[i];
                 if (!binding_detail::ValidNativeAtomicView(v)) return false;
                 needsAtomic64|=v.atomic64;
                 if (v.kind==cache::NativeView::Kind::RootSrv) {
@@ -1285,7 +1290,7 @@ struct GraphicsStages {
                 // Original graphics roots have no compute-only view selector.
                 // Every physical ordinal must match its single declared type.
                 const auto [type,access]=binding_detail::ClassifyNativeTableView(v.kind);
-                if (!access || v.alternateUav) return false;
+                if (!access || v.alternateUav || type!=declaredType) return false;
                 const bool cbv=type==D3D12_DESCRIPTOR_RANGE_TYPE_CBV;
                 hasTableUav|=type==D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
                 UINT64 end=0;
@@ -1300,6 +1305,12 @@ struct GraphicsStages {
                     found=true;
                 }
                 if (!found) return false;
+                // Keep the original slot, visibility, range and register
+                // checks above even for an SRV proven absent from SMEM.
+                if (declarationOnly) {
+                    if (kind!=cache::Stage::Mesh || type!=D3D12_DESCRIPTOR_RANGE_TYPE_SRV) return false;
+                    continue;
+                }
                 layout->views.push_back(v);
                 auto& spans=stage.tableSpans;
                 auto it=std::find_if(spans.begin(),spans.end(),[&](auto& span){return span.slot==v.table;});
@@ -1381,7 +1392,7 @@ struct GraphicsStages {
             if (!psRows || vsRows==UINT_MAX) return false;
             if (pixelIO.clipRows && vertexIO.compactClip!=pixelIO.compactClip) return false;
             const UINT changed=(vsRows^psRows) | (vertexIO.halfRows^pixelIO.halfRows) |
-                               (vertexIO.clipRows^pixelIO.clipRows);
+                               (vertexIO.clipRows^pixelIO.clipRows) | (vertexIO.cullRows^pixelIO.cullRows);
             UINT remaining=psRows;
             for (UINT row=0;remaining;++row,remaining>>=1)
                 if ((changed&(1u<<row)) || vertexIO.varyingMasks[row]!=pixelIO.varyingMasks[row])

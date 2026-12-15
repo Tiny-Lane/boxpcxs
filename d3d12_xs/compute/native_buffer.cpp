@@ -258,7 +258,7 @@ bool Emitter::ScalarLoad(UINT op)
         if (width != (IsBufferDescriptor(type) ? 4u : 8u)) return false;
         // Track the physical load across every branch, including descriptors
         // overwritten before UseView or replaced by a specialized twin.
-        if (!graphicsStage) out.tableLoads.set(index);
+        out.tableLoads.set(index);
         // Preserve the selected compact view along the executed edge.
         // The descriptor tag still prevents scalar reads of guest VA
         // fields. DXC can discard the selector when there is no join.
@@ -496,6 +496,10 @@ void Emitter::PublishLoad(UINT data, UINT width, const std::string& value, bool 
     for (auto& age:state.pendingBuffer) if (age && age<64) ++age;
     for (UINT i=0;i<width;++i) {
         Put(data+i,value+(width==1 ? "" : "["+to_string(i)+"]"),packed);
+        // A masked VMEM load can reuse the active lanes of an opaque
+        // image spill. The ordinary VM wait still gates the consumer.
+        if (state.opaque[data+i] && state.tailMask==UINT_MAX && !state.HasSpill(data+i))
+            state.sparseLocal.set(data+i);
         state.pendingBuffer[data+i]=1;
     }
 }
@@ -736,14 +740,19 @@ bool Emitter::BufferAccess(UINT op, UINT arg, UINT selected)
         // Format stores use the bound channel count. R32_UINT consumes
         // only X, even for an XYZW instruction. Validate the whole source.
         view.bytes=4;
+        std::string storeWord;
         if (!read) {
-            for (UINT i=0;i<channels;++i)
-                if (!state.v[data+i] || state.PendingVector(data+i)) return false;
+            // As with the float path, a masked store may consume values
+            // defined on the active arm of a join. Read also checks waits
+            // and rejects never-defined words, including unused YZW.
+            storeWord=Read(256+data,0);
+            for (UINT i=1;i<channels;++i) Read(256+data+i,0);
+            if (!valid) return false;
             if (!indexEnabled) {
                 // Both validated views start at logical DWORD zero. The
                 // final helper selects a handle only after all uses are known.
                 if (masked) body+="if(active) ";
-                body+="writeView"+to_string(index)+"("+V(data)+");\n";
+                body+="writeView"+to_string(index)+"("+storeWord+");\n";
                 hasStore=true;
                 return valid;
             }
@@ -763,7 +772,7 @@ bool Emitter::BufferAccess(UINT op, UINT arg, UINT selected)
             PublishLoad(data,1,word);
             return valid;
         }
-        body+=guard+r+"["+element+"]="+V(data)+";\n";
+        body+=guard+r+"["+element+"]="+storeWord+";\n";
         hasStore=true;
         return valid;
     }

@@ -204,7 +204,9 @@ inline bool GraphicsBindings(compute_detail::rdna::Emitter& emitter, Bytes psv, 
             if (pointer!=Unknown && pointer!=tableId) return false;
             pointer=tableId;
         }
-        signature.registers.push_back({reg,space});
+        const auto rangeType=type==0x303 ? D3D12_DESCRIPTOR_RANGE_TYPE_UAV :
+            type==0x302 ? D3D12_DESCRIPTOR_RANGE_TYPE_CBV : D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+        signature.registers.push_back({reg,space,rangeType});
         emitter.out.views.push_back(view);
     }
     if (samplers.empty()) return true;
@@ -214,16 +216,76 @@ inline bool GraphicsBindings(compute_detail::rdna::Emitter& emitter, Bytes psv, 
                                                   {samplerOrdinals.data(),samplers.size()},samplers,stage);
 }
 
+// A mesh material can reflect a superset of its actual descriptor reads.
+// Prove the complete physical dictionary first. A fetched descriptor with
+// no verified consumer still signals a gap in tracking, even after an
+// overwrite. The PSO checks every declaration against the original root.
+inline bool ProveUnloadedMeshSrvs(const compute_detail::rdna::Emitter& e, Bytes container,
+                                  UINT userLimit, GraphicsSignature& signature)
+{
+    using namespace compute_detail;
+    const auto& image=e.out;
+    if (image.directBufferRead || image.directTextureRead || image.dynamicSampler ||
+        image.views.size()!=signature.registers.size() || (image.tableLoads & ~e.accessed).any())
+        return false;
+    uint64_t start=0;
+    UINT count=0;
+    const auto& program=e.program;
+    // Even without an AS payload the PRS and shared program record
+    // must agree on the extent of the mesh user-data window.
+    uint8_t users=0;
+    if (!ReadPod(program.io,0x44e,users) || users!=userLimit ||
+        !ReadPod(program.payload,program.record+40,start) ||
+        !ReadPod(program.payload,program.record+56,count) ||
+        !ContainsRange(program.payload.size(),start,20ull*count)) return false;
+    auto heaps=image.heapRegisters;
+    for (auto& reg:heaps) if (reg!=UINT_MAX) {
+        if (reg<kMeshUserBase) return false;
+        reg-=kMeshUserBase;
+    }
+    const auto layout=CompleteRootLayout(program.payload.subspan(start,20ull*count),container,userLimit,heaps);
+    // The first eight user words are dispatch arguments, independent
+    // of the eight system SGPRs preceding the user-data window.
+    if (!layout.count || layout.params[0].firstUser<8 ||
+        image.views.size()+signature.layout.constants.size()>ImageProgram::maxViews)
+        return false;
+    std::array<NativeTableRange,ImageProgram::maxViews> required{};
+    size_t n=0;
+    for (const auto& c:signature.layout.constants)
+        required[n++]={D3D12_DESCRIPTOR_RANGE_TYPE_CBV,c.space,UINT_MAX,c.slot,c.reg,c.count,UINT_MAX,c.reg};
+    for (size_t i=0;i<image.views.size();++i) {
+        const auto& view=image.views[i];
+        const auto& binding=signature.registers[i];
+        const bool root=view.kind==translated_shader_cache::NativeView::Kind::RootSrv;
+        if (!e.accessed[i] && (root || binding.type!=D3D12_DESCRIPTOR_RANGE_TYPE_SRV ||
+            e.measured[i] || view.variableAddress || view.bytes)) return false;
+        required[n++]={binding.type,binding.space,UINT_MAX,view.table,UINT_MAX,0,
+                       root ? UINT_MAX : UINT(view.ordinal),binding.reg,root};
+    }
+    // ResolveCompactSamplers has already decoded all PRIV states and
+    // matched their PSV keys. Unlike compute, graphics retains the guest
+    // root. Require its exact sampler states separately at PSO creation.
+    if (!HasEmbeddedImageDictionary(layout,{required.data(),n})) return false;
+    for (size_t i=0;i<image.views.size();++i) signature.registers[i].declarationOnly=!e.accessed[i];
+    return true;
+}
+
 // A host sampler is a distinct four-word state in first-use order. The
 // graphics root keeps the original logical registers. Bind the state to
-// one matching declaration and retain every referenced alias for the PSO.
+// one referenced declaration. Keep the entire set for the PSO even if
+// the only sampled state came from a heap rather than a static slot.
 inline bool FinishStaticSamplers(const compute_detail::ImageProgram& resources,
                                  std::string& source, GraphicsSignature& signature)
 {
     const auto& bindings=resources.samplerBindings;
     if (bindings.empty()) return resources.samplers.empty();
-    if (resources.samplers.empty() || resources.samplers.size()!=resources.samplerWords.size() ||
-        std::any_of(bindings.begin(),bindings.end(),[](const auto& b){return b.inlineState || !b.referenced;}))
+    // Only ProveUnloadedMeshSrvs can publish a declaration-only view.
+    const bool complete=std::any_of(signature.registers.begin(),signature.registers.end(),
+                                   [](const auto& r){return r.declarationOnly;});
+    if (resources.samplers.size()!=resources.samplerWords.size() ||
+        std::any_of(bindings.begin(),bindings.end(),[&](const auto& b){
+            return b.inlineState || (!b.referenced && !complete) || (b.referenced && resources.samplers.empty());
+        }))
         return false;
     std::bitset<compute_detail::ImageProgram::maxViews> claimed;
     for (size_t i=0;i<resources.samplers.size();++i) {
@@ -231,7 +293,7 @@ inline bool FinishStaticSamplers(const compute_detail::ImageProgram& resources,
         size_t j=0;
         for (;j<bindings.size();++j) {
             const auto& other=bindings[j].spec;
-            if (!claimed[j] && spec.filter==other.filter && spec.mipLodBias==other.mipLodBias &&
+            if (bindings[j].referenced && !claimed[j] && spec.filter==other.filter && spec.mipLodBias==other.mipLodBias &&
                 spec.maxAnisotropy==other.maxAnisotropy && spec.comparison==other.comparison &&
                 spec.border==other.border && spec.minLod==other.minLod && spec.maxLod==other.maxLod &&
                 std::equal(std::begin(spec.address),std::end(spec.address),other.address)) break;
@@ -261,7 +323,10 @@ inline bool FinishGraphicsBindings(compute_detail::rdna::Emitter& emitter,
         return false;
     for (size_t id=0;id<resources.views.size();++id) {
         auto& view=resources.views[id];
-        const auto [reg,space]=signature.registers[id];
+        const auto& binding=signature.registers[id];
+        // Avoid even a synthetic GetDimensions on an untouched SRV.
+        if (binding.declarationOnly) continue;
+        const auto reg=binding.reg, space=binding.space;
         const auto name="r"+to_string(id);
         char prefix='t';
         bool imageUav=false;

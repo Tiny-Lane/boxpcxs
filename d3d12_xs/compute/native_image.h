@@ -79,6 +79,11 @@ bool ReadCompactSampler(const uint8_t* record, translated_shader_cache::StaticSa
 bool ResolveCompactSamplers(native_shader::Bytes container, UINT params, native_shader::Bytes declarations,
                             std::span<const UINT> slots, std::span<NativeStaticSampler> bindings,
                             native_shader::Stage stage);
+NativeRootLayout CompleteRootLayout(native_shader::Bytes declarations, native_shader::Bytes container,
+                                    UINT userLimit, const std::array<UINT,2>& heaps) noexcept;
+// Physical names only. Graphics checks the original static samplers at
+// PSO creation. Compute must additionally prove its registered root.
+bool HasEmbeddedImageDictionary(const NativeRootLayout& layout, std::span<const NativeTableRange> ranges) noexcept;
 bool HasCompleteImageDictionary(native_shader::Bytes root, const NativeRootLayout& layout,
                                 std::span<const NativeTableRange> ranges,
                                 std::span<const NativeStaticSampler> measured,

@@ -219,6 +219,23 @@ inline std::vector<uint8_t> ChainedCodeTable(UINT middle=2, UINT lower=128, UINT
     return TwoTableProgram(words,9,restore ? 64u : 1u);
 }
 
+// -2^-30 rounds to a fraction of one on an uncorrected host. Exercise
+// in-place scaling, conversion and sign extension with a non-power-of-two
+// table. An intervening MOV must invalidate the fraction's definition.
+inline std::vector<uint8_t> FractionCodeTable(UINT factor=0x40400000, UINT update=0xbf800000)
+{
+    std::vector<UINT> words{
+        0xf4200606,0xfa000000,0xbf8cc07f,0xbe8a1f00,0x800aff0a,0,0x820b800b,
+        0x7e020218,0x7e0440ff,0xb0800000,update,0x100404ff,factor,
+        0x7e040f02,0x3006049f,0xd6ff0002,0x00020482,
+        0xd70f6a02,0x00001502,0xd5286a03,0x01aa060b,
+        0xdc308000,0x007d0002,0xbf8c3f70,0xe0740000,0x80040000
+    };
+    words[5]=4u*(UINT(words.size())+3-4);
+    words.insert(words.end(),{0xbf810000,0xbf810000,3,41,42,43});
+    return TwoTableProgram(words);
+}
+
 // Compute x % 3 via q=mulhi(x,m)>>1, then x-(2*q+q). The
 // multiplier and dividend definition both matter to the bound.
 inline std::vector<uint8_t> RemainderCodeTable(UINT multiplier=0xaaaaaaab, UINT update=0xbf800000)
@@ -731,6 +748,21 @@ inline std::vector<uint8_t> NativePrefixFloatRead(bool wide=false)
         0xe0740000,wide ? 0x80040100u : 0x80040000u,0xbf810000
     };
     return PackNativeBufferPair(words,4,3,10);
+}
+
+// Only an empty EXEC skips the definitions of X and W. The indexed
+// store after the join keeps EXEC, so both are available on every
+// writing lane. W is checked even though R32_UINT consumes only X.
+inline std::vector<uint8_t> NativeMaskedTypedStore(bool missingW=false)
+{
+    const UINT words[]{
+        0xbe880305,0xbe890380,0xbe850380,
+        0xf4080302,0xfa000000,0xf4080404,0xfa000000,0xbf8cc07f,
+        0xe0000000,0x80030300,0x7e0a0281,0x7e0c0282,0xbf8c3f70,
+        0x7da40080,0xbf880002,0x7e080303,missingW ? 0xbf800000u : 0x7e0e0283u,
+        0xe01c2000,0x80040400,0xe0102000,0x80040605,0xbf810000
+    };
+    return PackNativeBufferPair(words,4,3,10,false,true);
 }
 
 // Read X and then XY from a single typed UAV. Swap Y into X and

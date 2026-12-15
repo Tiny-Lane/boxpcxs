@@ -560,7 +560,11 @@ bool Emitter::SampleImage(UINT op, UINT arg, const ImageShape& shape,
     // Joined reads supply the receiver separately in each arm.
     const auto texture=direct ? std::string("directImage") : joined ? "" : "r"+to_string(index);
     const ImageAddress address{*this,op,coord};
-    const auto operand=[&](UINT i) { return Read(address.Source(i),0); };
+    const auto operand=[&](UINT i) {
+        const UINT src=address.Source(i);
+        if (!graphicsStage && !quadSample && HasLocalImageWord(src)) return V(src-256);
+        return Read(src,0);
+    };
     // Offset or depth reference come before the coordinates as a full
     // word. A16 packs both coordinates and the optional trailing LOD.
     const bool offset=gather && (op&0x400000);
@@ -616,22 +620,26 @@ bool Emitter::SampleImage(UINT op, UINT arg, const ImageShape& shape,
         }
         return true;
     };
-    if (quadQuery && !defined(*quadInputs)) return false;
+    // GET_LOD and implicit samples read the same spatial footprint.
+    // With a split, all inactive corners must retain definitions for
+    // those words. An EXEC-local overwrite affects only its own lanes.
+    bool split=false;
+    if (pixelGrad || quadQuery) {
+        const bool local=quadInputs && defined(*quadInputs);
+        split=!local && quadSplit!=std::string::npos;
+        if (split ? pixelPaths.empty() || !defined(quadSources) : quadInputs && !local) return false;
+    }
     std::string computeGradients;
     if (pixelGrad) {
         // A narrowed EXEC still sees the other lanes' retained VGPR bits
         // for implicit derivatives. Read only proven whole-quad inputs
         // before the active branch. No helper forms an inactive handle.
-        const bool local=quadInputs && defined(*quadInputs);
-        const bool split=!local && quadSplit!=std::string::npos;
-        if (split ? !defined(quadSources) : (quadInputs && !local)) return false;
         const auto type=components==1 ? std::string("float") : "float"+to_string(components);
         const auto spatial=array ? "float2("+component(0)+","+component(1)+")" : coords;
         if (split) {
             // Reconverge after the selected ALU writes. Inactive
             // corners contribute their retained VGPRs. Resume only
             // the taken paths before accessing any descriptors.
-            if (pixelPaths.empty()) return false;
             const auto vars=type+" "+name+"UV="+spatial+","+name+"X=ddx_coarse("+name+
                 "UV),"+name+"Y=ddy_coarse("+name+"UV);\n";
             body.insert(accessStart,AcrossPixelPaths(vars));
@@ -686,6 +694,13 @@ bool Emitter::SampleImage(UINT op, UINT arg, const ImageShape& shape,
         const auto args="("+sampler+","+coords+")";
         sample="float4("+texture+".CalculateLevelOfDetail"+args+","+
                texture+".CalculateLevelOfDetailUnclamped"+args+",0.0f,0.0f)";
+        if (quadQuery && split) {
+            // CalculateLOD has no explicit-gradient variant. Only the
+            // statically bound query may run outside the scalar arms.
+            // Restore the taken edges before publishing any VGPRs.
+            body.insert(accessStart,AcrossPixelPaths("float4 "+name+"Lod="+sample+";\n"));
+            sample=name+"Lod";
+        }
     } else if (gradient) {
         const auto derivative=[&](UINT src) {
             std::string value="asfloat("+operand(src)+")";

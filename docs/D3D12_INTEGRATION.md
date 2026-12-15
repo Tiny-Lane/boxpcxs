@@ -432,6 +432,17 @@ reduction loops. V_BFREV reverses all bits, FFBH counts from the high
 end and FFBL counts from the low end. Empty scans return all ones.
 WRITELANE can save an SGPR in an inactive lane. READLANE reads the
 updated value even if an earlier read cached a snapshot of the VGPR.
+For sparse registers with a dynamically selected lane, the translator
+tracks numeric writes per invocation. The same guest lane supplies both
+the value and its validity bit. A read from an unwritten lane faults
+before the wave can publish a result. LDS stores may use a local ALU
+definition only under the EXEC that produced it.
+An intact eight-word heap texture can also travel through consecutive
+VGPRs. Its snapshot records the original selector, dimension fields and
+participating lanes. READFIRSTLANE can restore the tuple only within
+that lane set. Equality of a restored pair requires matching source and
+destination components from the same snapshot. Individual descriptor
+words never become numeric data through this transfer.
 Mask pairs saved this way are reconstructed from the two membership
 words before a join with a path that retained the predicate. On complete
 waves, incoming jump and fallthrough edges can also ballot a predicate
@@ -700,7 +711,10 @@ allocating LDS. The rendezvous must be common to all continuing waves.
 Waves branching directly to END can park at the host barrier. A single
 loop level can also park finished waves when both the barrier and latch
 prove all pending exits are terminal. A bypass to any live instruction
-remains unsupported. An initially undefined WRITELANE destination in a
+remains unsupported. When EXEC is provably nonempty, an EXECZ edge
+can still carry a group rendezvous. It contributes no register state,
+and other reachable edges into the same block still participate in the
+merge. An initially undefined WRITELANE destination in a
 loop starts as unreadable scratch. Only a dominating definition in the
 current iteration permits a read of that lane. Scalar
 and vector loads still require their own waits.
@@ -825,6 +839,25 @@ prior iteration only after the current lane has executed the write and
 the required waits have retired. A masked arithmetic write over lane
 scratch supplies a local operand under unchanged EXEC. It cannot prove
 that a different lane has a readable word.
+DS_SWIZZLE and DS_BPERMUTE exchange words within each 32-lane half.
+An inactive source supplies zero and an inactive destination retains
+its word. The result retires through LGKM. A numeric overwrite of an
+opaque image word stays readable under a narrowing EXEC, but expanding
+the mask requires a fresh proof.
+Self-preserving BFI writes accumulate defined bits separately per lane.
+Loop-carried CNDMASK writes can mark an entire word defined for each
+lane that selected a new value. A later floating-point read checks that
+word before use. A lane that only preserved an undefined word faults.
+Half and packed readers check only the bits selected by their operands.
+An observable read of missing bits faults. A transient bitwise result
+cannot carry its proof across a branch or an EXEC change.
+For an FP32 fraction, the emitter subtracts the floor explicitly and
+maps a rounded one to the preceding float. An in-place scale followed by
+integer conversion can then bound a GETPC table access.
+Half-precision floor, ceiling, truncation, nearest-even rounding, fraction,
+sine and cosine preserve the unselected half when requested. Half ties
+use the retained integer bit, including a negative zero result. Sine and
+cosine reduce whole turns before evaluating the remainder.
 
 Paired READFIRSTLANE broadcasts of a compute code address require a
 nonempty EXEC on both reads. A proof inherited from a loop must survive
@@ -945,6 +978,18 @@ Vertex M0 indexing can address a contiguous defined prefix. An undefined
 in-file index faults before publication. A dynamic GETPC table load checks
 both words of the signed offset and carry chain, alignment and the entire
 read range. These checks require a vertex-visible fault UAV.
+
+Mesh shaders can declare read-only table entries that no instruction
+loads. Omitting one from the access plan requires the complete physical
+dictionary, matching reflection and a matching root range at creation.
+The translator still rejects a loaded descriptor with no verified use.
+An unused static mesh sampler still has to match the guest root, including
+its visibility and sampler state, even when all samples use the heap.
+An outstanding VMEM read may cross a scalar loop only if the same writer
+and issue age reach the latch unchanged. Consumers still require a wait.
+An aligned dynamic relative read can select among sparse mesh registers.
+If the selected register is unavailable, the group suppresses its exports
+and reports the invalid selection. This path excludes observable stores.
 
 [Vertex and mesh control flow](../d3d12_xs/translated/native_graphics_flow.h)
 tracks saved EXEC scopes across forward branches. At a scalar loop header
@@ -1103,6 +1148,10 @@ result ends the proof. Flat pixel inputs can also prove agreement within
 one quad through register arithmetic and a fixed structured SRV read.
 This allows implicit gradients in a descriptor partition selected by
 complete quads. It cannot justify a wave-wide vote or first-lane read.
+Branch joins retain quad agreement when one incoming value is uniform
+across the wave and the other is uniform within the quad. Nested implicit
+samples require every enclosing selection to preserve complete quads
+or a proven coordinate snapshot at the split.
 Wave32 and Wave64 descriptor partitions require matching mask widths
 through WREXEC and the final restore. Resource and sampler keys may be
 captured in either order. A key SGPR may be reused only after the SMEM
@@ -1148,11 +1197,15 @@ after the last control-flow edit. Each other statement ends the group.
 A saved EXEC followed by CMPX can restore its direct parent without
 an EXECZ bypass. A shrinking EXEC loop can exit when a unit counter
 reaches an inclusive unsigned bound and the selected mask covers EXEC.
-Within a selected Wave32 pixel region, [lane analysis](../d3d12_xs/translated/native_graphics_reduction.h)
+Bounded repetitions can remove individual lanes from the remaining
+mask. Each exit contributes its own register state to the restore.
+A word defined only on one exit cannot be read after reconvergence.
+Within a selected Wave32 or Wave64 pixel region, [lane analysis](../d3d12_xs/translated/native_graphics_reduction.h)
 tracks the input set of each DPP and PERMLANEX16 result. READLANE can
 consume a complete unsigned minimum, maximum or bitwise OR with the
 correct identity and a matching EXEC restore. Intermediate VGPRs cannot
-escape. READFIRSTLANE selects the lowest participating lane in each
+escape. A Wave64 reduction must combine both halves before exposing its
+scalar result. READFIRSTLANE selects the lowest participating lane in each
 raster wave partition. Quad operations carry helper contributions into and
 out of the host wave reduction during whole-quad execution. A non-helper
 reduction may also run inside a scalar arm when the vote is uniform for
@@ -1968,9 +2021,8 @@ subsets of submission preparation time.
 ## Unified Runtime Subsystems
 
 - **UMA texture transfers and RDNA2 layout** — `common/rdna2/` defines the shared mip planner, address equations and bounded SIMD tile transfers. Allocation rounds the resulting title payload size to the requested placement alignment. The upload and readback walks address only the physical payload. Ninja builds the single GPU detile shader into SM 6.6 Wave32 and SM 5.1 bytecode. Device warmup builds one PSO for all supported addressing modes.
-  is the single authoritative layout, validation, GF(2) XOR equation/inverse,
-  linear/tiled mip-chain planner, and zero-allocation CPU tile/detile core
-  shared by `xg_xs` and `d3d12_xs`. `uma_upload/uma_texture_transfer_plan.h`
+  `xg_xs` and `d3d12_xs` share the GF(2) XOR equations and their inverse.
+  `uma_upload/uma_texture_transfer_plan.h`
   plans initial upload, incremental refresh, deferred materialization, mip
   upgrade, and GPU detile spans across CPU upload, GPU detile, and async upload
   backends.

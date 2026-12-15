@@ -177,7 +177,10 @@ struct CodeIndexRange {
     UINT savedExec=UINT_MAX;
     Bounds selected;
     std::map<UINT,Bounds> predicates;
-    UINT result=UINT_MAX, mask=UINT_MAX;
+    UINT result=UINT_MAX, resultMaximum=UINT_MAX;
+    // V_FRACT_F32 produces [0,1) or NaN. The conversion proof is
+    // for the integer result, never the bits of the float itself.
+    std::bitset<256> fractions;
 
     // A table value can be a one-based index into a second table.
     // The unsigned upper bound alone cannot rule out subtraction
@@ -250,6 +253,7 @@ struct CodeIndexRange {
     }
     void WriteVector(UINT dst, bool laneWrite)
     {
+        fractions.reset(dst);
         if (!minimums.empty()) minimums.erase(dst);
         if (!products.empty())
             std::erase_if(products,[&](const auto& p){ return p.first==dst || p.second.input==dst; });
@@ -265,6 +269,7 @@ struct CodeIndexRange {
     }
     void Merge(const CodeIndexRange& other)
     {
+        fractions&=other.fractions;
         // Both incoming definitions must exclude zero. Take their
         // union, independently of the upper-bound and bit-mask join.
         for (auto it=minimums.begin();it!=minimums.end();) {
@@ -280,7 +285,7 @@ struct CodeIndexRange {
         if (selected!=other.selected) selected={};
         if (predicates!=other.predicates) predicates.clear();
         if (savedExec!=other.savedExec || inactive!=other.inactive) savedExec=UINT_MAX;
-        if (result!=other.result || mask!=other.mask) result=UINT_MAX;
+        if (result!=other.result || resultMaximum!=other.resultMaximum) result=UINT_MAX;
     }
 
     // Only ordered comparisons qualify. Strict endpoints can be widened
@@ -309,7 +314,7 @@ struct CodeIndexRange {
     // including flush-to-zero. Budget both a rounded product and a
     // rounded sum so that fused and unfused MAD are covered. Decline
     // overflow, non-finite constants and signed negative indices.
-    UINT ConvertedMask(UINT multiplier, UINT bias) const
+    UINT ConvertedMaximum(UINT multiplier, UINT bias) const
     {
         const float m=std::bit_cast<float>(multiplier), b=std::bit_cast<float>(bias);
         if (!(scale.factor>0) || !(m>0) || !std::isnormal(m) ||
@@ -327,8 +332,7 @@ struct CodeIndexRange {
         };
         const double lo=endpoint(selected.lo,-1), hi=endpoint(selected.hi,1);
         if (lo<=-1 || hi>=2147483648.0 || hi<lo) return UINT_MAX;
-        const UINT maximum=static_cast<UINT>((std::max)(hi,0.0));
-        return (1u<<std::bit_width(maximum))-1u;
+        return static_cast<UINT>((std::max)(hi,0.0));
     }
 };
 

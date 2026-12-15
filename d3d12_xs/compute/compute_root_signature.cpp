@@ -1019,6 +1019,11 @@ static bool MatchEmbeddedTable(const NativeRootLayout& layout,
     return true;
 }
 
+bool HasEmbeddedImageDictionary(const NativeRootLayout& layout, std::span<const NativeTableRange> ranges) noexcept
+{
+    return layout.count && MatchEmbeddedTable(layout,{},ranges,EmbeddedMatch::Dictionary);
+}
+
 // The original and reduced binding sets must each pass HasComputeTableRanges.
 // This additional check proves every physical declaration, including unused
 // entries omitted by the second pass. It never establishes a public remap.
@@ -1027,8 +1032,8 @@ bool HasCompleteImageDictionary(std::span<const uint8_t> root, const NativeRootL
                                 std::span<const NativeStaticSampler> measured,
                                 std::span<const NativeStaticSampler> compact) noexcept
 {
-    if (!layout.count || measured.size()!=compact.size() || measured.size()>ImageProgram::maxViews ||
-        !MatchEmbeddedTable(layout,{},ranges,EmbeddedMatch::Dictionary)) return false;
+    if (measured.size()!=compact.size() || measured.size()>ImageProgram::maxViews ||
+        !HasEmbeddedImageDictionary(layout,ranges)) return false;
     if (std::all_of(measured.begin(),measured.end(),[](const auto& s){return s.referenced;}))
         return true;
 

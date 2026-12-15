@@ -249,7 +249,7 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps,
     if (ps && op==0xbf820000) return true;
     // Scheduling hints preserve both pending wait ages and EXEC.
     if (ps && compute_detail::FallthroughSopp(op)) return e.Instruction(op);
-    if (ps && (op&0xff80ffffu)==0xbe803dc1u)
+    if (ps && (op&0xff80ffffu)==(e.waveSize==64 ? 0xbe8025c1u : 0xbe803dc1u))
         return LowerPixelReduction(e,*ps,(op>>16)&127,partial);
     // A child EXECZ target still belongs to its enclosing selection.
     // Its ANDN2 selects sibling lanes and must never discard coverage.
@@ -396,6 +396,7 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps,
         // An explicit predicate destination can clobber a saved EXEC.
         const bool predicate=kind<256 || kind==0x30f || kind==0x310 || kind==0x319 ||
                              (kind>=0x128 && kind<=0x12a);
+        UINT quadPredicate=UINT_MAX;
         if (ps && predicate) {
             const bool sdwa=family!=0x35 && (op&511)==249;
             UINT dst=family!=0x35 ? 106 : kind<256 ? op&255 : (op>>8)&127;
@@ -406,6 +407,12 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps,
             }
             if (dst>106 || e.state.pendingScalar[dst] ||
                 (e.waveSize==64 && e.state.pendingScalar[dst+1])) return false;
+            if (ps->repeat) {
+                // Includes implicit VCC and the explicit SDWA selector.
+                // A bare CMPX was handled above and has no SGPR result.
+                ps->repeat->writes.set(dst);
+                if (e.waveSize==64) ps->repeat->writes.set(dst+1);
+            }
             if (!ps->flow.loops.empty() && dst!=106 &&
                 (dst==ps->localSave || dst==ps->survivors || dst==ps->expanded ||
                  ps->Mask(e,dst)!=PixelExecution::Scope::Unknown)) return false;
@@ -454,6 +461,15 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps,
             if (selected) e.state.uniform|=ps->selectedUniform;
             ps->flow.Compare(e,op,kind,dst);
             e.state.uniform=parentUniform;
+            // Only a comparison on the whole WQM domain can establish
+            // agreement for a later quad selector. Capture both operands
+            // before the destination overwrites an aliased predicate.
+            if (!e.masked && ps->WholeQuads() && !ps->flow.uniform[dst] &&
+                PixelFlow::CompareAgrees(e,op,kind,[&](UINT src) {
+                    if (src<256) return numeric(src);
+                    return e.state.v[src-256] &&
+                           (e.state.uniform[src-256] || e.state.quadUniform[src-256]);
+                })) quadPredicate=dst;
             ps->saved[dst]=PixelExecution::Scope::Unknown;
             ps->liveParents.reset(dst);
             ps->selectedCopies.reset(dst);
@@ -474,13 +490,18 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps,
         // still limits the result to the quad, including when a numeric
         // SGPR supplies one of the factors of a MAD or a bit-field mask.
         bool flatInput=false;
-        const bool quad=ps && kind>=256 && ps->WholeQuads() && e.state.quadUniform.any() &&
+        const bool quad=ps && kind>=256 && ps->WholeQuads() &&
+            (e.state.quadUniform.any() || e.state.quadPredicates.any()) &&
             GraphicsWaveFlow::UniformAlu(e,op,[&](UINT src) {
                 if (src<256) return numeric(src);
                 if (e.state.uniform[src-256]) return true;
                 flatInput=true;
                 return e.state.quadUniform.test(src-256);
-            },[&](UINT pred){return ps->flow.uniform.test(pred);}) && flatInput;
+            },[&](UINT pred) {
+                if (ps->flow.uniform[pred]) return true;
+                flatInput=true;
+                return e.state.quadPredicates.test(pred);
+            }) && flatInput;
         // Three-input integer operations (including MED3 and BFE) and
         // CNDMASK can feed CMPX before a gradient. Account for every
         // input, including the selector, before overwriting an alias.
@@ -492,6 +513,7 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps,
                 return src>=256 ? e.state.uniform.test(src-256) : numeric(src);
             },[&](UINT pred){return ps->flow.uniform[pred];});
         if (!e.Vector(op) || e.exchange || e.firstActive || e.snapshots) return false;
+        if (quadPredicate!=UINT_MAX) e.state.quadPredicates.set(quadPredicate);
         if (quad) e.state.quadUniform.set(family==0x35 ? op&255 : (op>>17)&255);
         if (uniformAlu) e.state.uniform.set(family==0x35 ? op&255 : (op>>17)&255);
         if (tracked) {
@@ -726,6 +748,9 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps,
             // result. Keep descriptor identities and mask words out of
             // this path, including the high half of a Wave64 predicate.
             if ((op&0xff80ff00)==0xbe800300 && numeric(op&255)) return ps->SelectedWord(e,op);
+            if (wide && (op&0xff80ff00u)==0xbe800400u) return ps->SelectedMaskCopy(e,op);
+            if ((op&0xff80ff00u)==(wide ? 0xbe800800u : 0xbe800700u) && e.IsPredicate(op&255))
+                return ps->SelectedMaskNot(e,op);
             const auto effect=ScalarWordEffect(op);
             if (effect==ScalarEffect::None) return ps->SelectedLoad(e,op);
             return ps->SelectedWord(e,op,effect==ScalarEffect::WordAndScc);
@@ -1007,6 +1032,9 @@ bool Lower(Program& program, Stage stage, Bytes container, Bytes psv, std::strin
         e.vertexFaultExit+="return;";
         e.Put(0,"id");
         e.Put(3,"instance");
+        // Both system values are integer DWORDs. Their ranges still
+        // depend on the draw, so they provide no static address bound.
+        if (e.state.codeFacts) e.state.EditCodeFacts().origins.integer.set(0).set(3);
     } else if (mesh) {
         if (!geometry.Prepare(e,psv) || !payload.Prepare(e,psv,source,signature.payloadBytes)) return false;
     } else {
@@ -1227,8 +1255,9 @@ bool Lower(Program& program, Stage stage, Bytes container, Bytes psv, std::strin
         // set. A write to any such register breaks the pair.
         for (UINT i=0;i<partial.size();++i) if (partial[i] && e.state.v[i]) return false;
     }
-    if (!ended || execution.flow.Open() || waveFlow.Open() || e.accessed.count()!=resources.views.size() ||
-        partialPair()) return false;
+    if (!ended || execution.flow.Open() || waveFlow.Open() || partialPair()) return false;
+    if (e.accessed.count()!=resources.views.size() &&
+        (!mesh || !ProveUnloadedMeshSrvs(e,container,flags>>16,signature))) return false;
     // Validate the capabilities actually required by the lowered operations.
     // A typed 64-bit atomic requires both Int64Ops and AtomicInt64OnTypedResource.
     const bool directResources=resources.directBufferRead || resources.directTextureRead;
@@ -1274,6 +1303,7 @@ bool Lower(Program& program, Stage stage, Bytes container, Bytes psv, std::strin
     varyingRows=link.Key();
     signature.varyingMasks=link.channels;
     signature.clipRows=link.clipRows;
+    signature.cullRows=link.cullRows;
     signature.compactClip=link.compactClip;
     signature.halfRows=link.halfRows;
     if (e.usesTruncation) source+=truncateHelper;
