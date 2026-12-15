@@ -232,6 +232,16 @@ struct State {
     Nonempty nonemptyExec=true;
     // Unknown EXEC is distinct from a zero mask proven by EXECZ/NZ.
     bool emptyExec=false;
+    // When the final wave needs dormant lane storage, widening EXEC
+    // must not let those lanes issue memory operations. A saved mask
+    // restores the original participants only until it is overwritten.
+    static constexpr UINT LostTailMask=UINT_MAX-1;
+    UINT tailMask=UINT_MAX;
+    // System inputs and earlier predicated writes are only defined for
+    // the original threads. Newly enabled lanes must initialize a word
+    // themselves before they can contribute it to a shuffle.
+    std::bitset<256> tailDefined, tailLocal;
+    bool tailFull=false;
     std::array<Nonempty,108> nonemptyMasks{};
     // Exact copies of EXEC can outlive further changes to EXEC. Track
     // equivalence classes only for code-table shaders. A mask result
@@ -322,6 +332,9 @@ struct State {
     // words are then available. No descriptor tags cross this proof.
     struct EdgeWords {
         std::bitset<256> zeros;
+        // If this edge was an empty EXEC bypass, the other edge
+        // supplied these integer words on every selected lane.
+        std::bitset<256> selectedIntegers;
         std::bitset<108> words;
         // On this predecessor, EXEC is empty and each marked
         // predicate has at least one bit set in the guest wave.
@@ -330,6 +343,7 @@ struct State {
     std::array<EdgeWords,2> edges{};
     std::bitset<256> activeZero;
     std::bitset<108> whenVccFull, whenVccEmpty, whenExecEmpty;
+    std::bitset<256> integersWhenExecEmpty;
     // A marked SGPR predicate contains every active lane that failed
     // the current VCC comparison. Its other bits can be arbitrary.
     std::bitset<108> coversUnmatched;
@@ -468,6 +482,14 @@ struct State {
 
     void Merge(const State& other)
     {
+        edges={};
+        integersWhenExecEmpty.reset();
+        if (codeFacts && other.codeFacts) {
+            if (emptyExec && other.nonemptyExec)
+                edges[0].selectedIntegers=other.codeFacts->origins.integer|other.codeFacts->origins.field;
+            if (other.emptyExec && nonemptyExec)
+                edges[1].selectedIntegers=codeFacts->origins.integer|codeFacts->origins.field;
+        }
         if (codeFacts) copies.Merge(other.copies);
         if (codeFacts!=other.codeFacts) {
             if (!other.codeFacts) codeFacts.reset();
@@ -480,7 +502,6 @@ struct State {
         // Rebuild at every join. Further predecessors may invalidate
         // either the zero on one path or the definition on the other.
         ResetVote();
-        edges={};
         whenExecEmpty.reset();
         if (nonemptyExec) edges[0].zeros=activeZero;
         if (other.nonemptyExec) edges[1].zeros=other.activeZero;
@@ -509,6 +530,10 @@ struct State {
         if (vccVote!=other.vccVote) vccVote=0;
         nonemptyExec.Merge(other.nonemptyExec);
         emptyExec&=other.emptyExec;
+        if (tailMask!=other.tailMask) tailMask=LostTailMask;
+        tailDefined&=other.tailDefined;
+        tailLocal.reset();
+        tailFull&=other.tailFull;
         for (size_t i=0; i<s.size(); ++i) {
             // Both edges must supply a whole sampler load. Preserve pending
             // flags until a common wait or matching waits on both paths.
@@ -678,6 +703,8 @@ struct Emitter {
         // A wider EXEC could expose an inactive lane's old contents.
         // Discard the current edge's facts without altering a sibling.
         if (!state.codeFacts) return;
+        for (auto& edge:state.edges) edge.selectedIntegers.reset();
+        state.integersWhenExecEmpty.reset();
         if (state.codeFacts.use_count()>1) state.codeFacts=std::make_shared<CodeFacts>();
         else *state.codeFacts=CodeFacts{};
     }
@@ -758,7 +785,7 @@ struct Emitter {
         return graphicsStage && usesVccWords && (src==106 || (waveSize==64 && src==107)) &&
                state.s[src]==Data && !state.pendingScalar[src];
     }
-    std::string Read(UINT src, UINT literal, UINT needed=UINT_MAX)
+    std::string Read(UINT src, UINT literal, UINT needed=UINT_MAX, bool provenLanes=false)
     {
         if (src==124 && state.hasM0) return "m0";
         if (GraphicsVccWord(src)) return S(src);
@@ -784,6 +811,8 @@ struct Emitter {
             auto value=DimensionWord(src,needed);
             if (!value.empty()) return value;
         }
+        if (src>=256 && src<512 && state.tailMask!=UINT_MAX &&
+            !provenLanes && !state.tailDefined[src-256]) { valid=false; return {}; }
         if (src >= 256 && src < 512 && !state.PendingVector(src-256) &&
             (state.v[src-256] || (masked && state.conditional[src-256]))) return V(src-256);
         if (src == 255) return Bits(literal);
@@ -809,6 +838,8 @@ struct Emitter {
             if (dst) facts.signExtended.reset(dst-1);
             facts.origins.Invalidate(dst);
             facts.deferredFields.Invalidate(dst);
+            for (auto& edge:state.edges) edge.selectedIntegers.reset(dst);
+            state.integersWhenExecEmpty.reset(dst);
             facts.range.WriteVector(dst,laneWrite);
             facts.indices.WriteVector(dst,laneWrite);
         }
@@ -828,6 +859,8 @@ struct Emitter {
     void Put(UINT dst, std::string rhs, bool packed=false, bool readsLds=false)
     {
         DefineVector(dst,packed);
+        if (state.tailFull) state.tailDefined.set(dst);
+        else if (state.tailMask!=UINT_MAX) state.tailLocal.set(dst);
         const auto word=V(dst);
         // Pure register updates preserve the old bits on inactive lanes.
         // One conditional block per ALU operation makes the DXC CFG grow
@@ -938,6 +971,7 @@ struct Emitter {
             return;
         }
         state.nonemptyMasks[reg]=proof;
+        if (state.tailMask==reg) state.tailMask=State::LostTailMask;
         for (auto& edge:state.edges) edge.savedWhenEmpty.reset(reg);
         state.coversUnmatched.reset(reg);
         state.matchedMasks.reset(reg);
@@ -1007,9 +1041,14 @@ struct Emitter {
             state.codeFacts->deferredFields=deferred;
         }
         masked=true;
+        state.tailFull=false;
+        state.tailLocal.reset();
+        if (source==state.tailMask && source<108 && IsPredicate(source) && intersect==UINT_MAX)
+            state.tailMask=UINT_MAX;
         state.nonemptyExec=proof;
         state.emptyExec=false;
         state.whenExecEmpty.reset();
+        state.integersWhenExecEmpty.reset();
         state.activeZero.reset();
         state.edges={};
         state.ResetVote();

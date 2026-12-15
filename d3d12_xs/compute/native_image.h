@@ -34,6 +34,9 @@ struct ImageProgram {
     NativeRejection rejection;
     std::string source;
     std::array<UINT, 3> group{};
+    // Preserve the guest dimensions for DispatchThreads and indirect
+    // arguments. Only DXIL reflection uses the physical launch shape.
+    std::array<UINT, 3> hostGroup{};
     UINT flags = 0;
     bool directBufferRead = false, directTextureRead = false;
     // Only instantiate typed loads for dimensions used by the shader.

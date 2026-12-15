@@ -240,6 +240,16 @@ bool Emitter::Run(UINT config, UINT wave)
     out.rejection={"schedule"};
     const bool waveLds=localWords && threads<=waveSize;
     if (!schedule.Arrange(code,waveLds)) return false;
+    out.hostGroup=out.group;
+    if (threads%waveSize && program.resources && out.directRegister==UINT_MAX &&
+        schedule.NeedsWaveStorage()) {
+        // The guest group count and IDs do not change. Additional host
+        // invocations own the dormant VGPRs of the final guest wave.
+        // They start outside EXEC, but still take part in rendezvous.
+        threads=(threads+waveSize-1)&~(waveSize-1);
+        out.hostGroup={threads,1,1};
+        masked=true;
+    }
     // The compiler can compute a bounded lane offset before GETPC.
     // Allocate the proof state only for programs with a counted trailer.
     if (schedule.tableStart) state.codeFacts=std::make_shared<CodeFacts>();
@@ -648,19 +658,22 @@ bool Emitter::AppendComputeSource(UINT x, UINT y, UINT z)
         if (type==Kind::Structured || type==Kind::BufferUav) DeclareRecordCount(UINT(i),declarations);
     }
     if (!direct && program.resources) out.source+="[WaveSize(32)]";
+    const auto [hx,hy,hz]=out.hostGroup;
     out.source +=
-        "[numthreads("+to_string(x)+","+to_string(y)+","+to_string(z)+")]"
+        "[numthreads("+to_string(hx)+","+to_string(hy)+","+to_string(hz)+")]"
         "void main(uint3 group:SV_GroupID,uint3 local:SV_GroupThreadID,uint lane:SV_GroupIndex){\n"
         "uint s[106],v[256]=(uint[256])0,jump=0,m0;bool mask[108],scc=false,active=true;mask[106]=false;\n";
     if (heapRead) out.source+="uint heapOffset[26];\n";
     if (relativeDestinations.any()) out.source+="uint relativeWritten[8]=(uint[8])0;\n";
-    if (quadLanes) {
+    if (quadLanes || out.hostGroup!=out.group) {
         // As in LARP thread_id, assign guest coordinates in physical
         // lane order. A 2D host quad need not contain four consecutive
         // SV_GroupIndex values. Keep the original PSV group dimensions.
         out.source+="lane=(WaveReadLaneFirst(lane)&~31u)+WaveGetLaneIndex();"
             "local=uint3(lane%"+Bits(x)+",(lane/"+Bits(x)+")%"+Bits(y)+",lane/"+Bits(x*y)+");\n";
     }
+    if (out.hostGroup!=out.group)
+        out.source+="active=lane<"+Bits(x*y*z)+";\n";
     // A later wider load on this same view requires a component
     // selector. An initially untyped X also needs a bit-preserving
     // conversion. Other views retain their original compiler input.

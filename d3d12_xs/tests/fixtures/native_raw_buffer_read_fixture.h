@@ -92,10 +92,25 @@ inline std::vector<uint8_t> CheckedLdsCodeTable(UINT high=0x01aa060b, UINT wait=
     return TwoTableProgram(words,9,1,512,1);
 }
 
+// The high half of a short Wave64 is real register storage once EXEC
+// is widened. Select the guest local ID for participating lanes and
+// seven for dormant lanes. Lane 32 distinguishes 1 and 36 threads.
+inline std::vector<uint8_t> ShortWaveExchange(UINT threads, bool restore=true, bool seed=true)
+{
+    return TwoTableProgram({
+        0xf4200506,0xfa000000,0xbf8cc07f,0xbe9625c1,
+        0xd5010002,(seed ? 135u : 256u)|(256u<<9)|(22u<<18),
+        0xd7600018,258u|(160u<<9),0xd7600019,258u|(191u<<9),
+        restore ? 0xbefe0416u : 0xbf800000u,
+        0x7da40080,0x7e000218,0x7e020219,0x4a020214,
+        0xe0740000,0x80040000
+    },9,threads);
+}
+
 // Sign extension must survive until the in-place B64 shift. A stale
 // high word cannot be paired with a newly written low word or vice versa.
 inline std::vector<uint8_t> SignedIndexCodeTable(UINT high=0x3006049f, UINT overwrite=0xbf800000,
-                                                bool loop=false, bool floating=false)
+                                                bool loop=false, bool floating=false, bool split=false)
 {
     std::vector<UINT> words{
         0xf4200606,0xfa000000,0xbf8cc07f,0xbe8a1f00,0x800aff0a,0,0x820b800b,
@@ -103,7 +118,17 @@ inline std::vector<uint8_t> SignedIndexCodeTable(UINT high=0x3006049f, UINT over
         0xd70f6a02,0x00001502,0xd5286a03,0x01aa060b,
         0xdc348000,0x007d0002,0xbf8c3f70,0xe0740000,0x80040000
     };
-    if (loop) {
+    if (split) {
+        // The stale floating value must be replaced on both sides of
+        // saved EXEC. Extract bits 2..3, then insert the low two bits.
+        // An unproved conversion in one arm invalidates the whole join.
+        words.insert(words.begin()+8,{
+            0x7e080206,0x7e040f04,0xbe9624c1,0xbf880006,
+            0xd5480002,260u|(130u<<9)|(130u<<18),0x34040482,
+            0xd7710002,260u|(131u<<9)|(258u<<18),floating ? 0x7e040f04u : 0xbf800000u,
+            0x8afe7e16,0xbf880001,0x7e040206,0xbefe0416
+        });
+    } else if (loop) {
         // Extract the top 31 bits, then conditionally replace that field
         // with a scalar on each iteration. The rejected variant selects
         // an unbounded float conversion on the very same backedge.

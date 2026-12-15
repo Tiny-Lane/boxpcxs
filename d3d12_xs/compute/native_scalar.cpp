@@ -223,9 +223,15 @@ bool Emitter::ScalarBinary(UINT op)
             // A proven nonzero saved mask excludes that predecessor
             // when a later branch observes an empty complement.
             std::bitset<108> whenEmpty;
+            std::bitset<256> integers;
             if (!graphicsStage && (kind|1u)==21 && b==126 && IsPredicate(a))
                 for (const auto& edge:state.edges)
-                    if (edge.savedWhenEmpty[a]) whenEmpty|=edge.words;
+                    if (edge.savedWhenEmpty[a]) {
+                        whenEmpty|=edge.words;
+                        // An empty saved & ~EXEC excludes the empty
+                        // bypass. Only numeric provenance survives.
+                        integers|=edge.selectedIntegers;
+                    }
             State::Nonempty proof=retained;
             if ((kind|1u)==17) proof=NonemptySource(a).Union(NonemptySource(b));
             const UINT child=state.copies.child;
@@ -245,6 +251,7 @@ bool Emitter::ScalarBinary(UINT op)
                 WriteExec(false,proof,a,(kind|1u)==15 ? b : 128u);
             else WriteExec(false,proof);
             state.whenExecEmpty=whenEmpty;
+            state.integersWhenExecEmpty=integers;
             if (exact) {
                 state.copies.Copy(126,child,headers);
                 // Copies freshly established in this iteration never
@@ -1014,6 +1021,13 @@ bool Emitter::Instruction(UINT op)
         DefinePredicate(dst,fn<10 ? oldExec : nextExec);
         if (fn==0) SaveExecIndexBounds(dst);
         WriteExec(fn==0,nextExec);
+        if (fn==1 && (op&255)==193 && out.hostGroup!=out.group && !graphicsStage) {
+            if (state.tailMask==UINT_MAX) {
+                state.tailMask=dst;
+                state.tailDefined.reset();
+            }
+            state.tailFull=true;
+        }
         if (fn==0 && state.codeFacts) {
             auto& range=state.codeFacts->range;
             range.inactive=range.scale;
@@ -1269,6 +1283,11 @@ bool Emitter::Instruction(UINT op)
     }
     if (op>>30==2 && op>>28!=11) return ScalarBinary(op);
     if (op>>26==0x3d) return ScalarLoad(op);
+    // A wave exchange can use dormant registers, but cannot publish
+    // extra writes. Reject memory until every predecessor restored EXEC.
+    if (state.tailMask!=UINT_MAX &&
+        ((op>>26)==0x36 || (op>>26)==0x37 || (op>>26)==0x38 ||
+         (op>>26)==0x3a || (op>>26)==0x3c)) return false;
     if (op>>26==0x38 || op>>26==0x3a) return Buffer(op);
     if (op>>16==0xd8d4 || op>>16==0xdacc) return Swizzle(op);
     if (op>>26==0x36) return LocalMemory(op);

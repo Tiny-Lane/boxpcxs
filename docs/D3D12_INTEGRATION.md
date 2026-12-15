@@ -711,6 +711,13 @@ For pinned Wave32 groups using all 32 KiB, a loop latch alone can borrow
 word zero. The first active lane of each host wave contributes its vote,
 including a partial final wave. Thread zero restores the word before the
 next guest instruction.
+When a short compute group explicitly widens EXEC for a lane exchange,
+the host launches complete waves. The entry mask excludes the extra
+threads. Local IDs and dispatch dimensions still use the guest group,
+while DXIL reflection checks the padded host dimensions. A dormant lane
+must have a definition before contributing a register. A CNDMASK using
+the saved entry mask can initialize those lanes independently. Memory
+access under expanded EXEC requires the original mask to be restored.
 Signed DWORD min and max retry an atomic compare-exchange on the raw
 bits. Returning forms preserve the old value even when it wins.
 Single,
@@ -832,7 +839,10 @@ compare its immutable source outside that lock, advancing to the next
 generation on a hash collision. Callers for the
 same key wait on that generation's completion flag. Up to eight request
 threads compile and validate different keys outside the cache lock.
-Each completion releases one compiler slot. Failure wakes that key's waiters
+At capacity, the completing owner hands its slot directly to a waiter.
+Synchronous calls, promoted jobs and joined keys take priority over
+speculative work. After three overtakes the oldest request goes first.
+Failure wakes that key's waiters
 and removes the failed generation, so a later request can retry. The compute
 PSO lookup uses the actual host root and DXIL. Encodable root signatures
 are interned per device. Deterministic static-sampler disk keys require an
@@ -909,10 +919,18 @@ and resume the exact nested guards. The branch reads the combined result
 while later vector instructions retain the original per-lane VCC.
 Inside a loop this vote may run at the converged preheader only when
 the entry EXEC is unchanged and no path writes either source word.
+Mesh reductions track the contributing lanes through DPP, row exchange
+and scalar broadcasts. An unsigned min, max or bitwise OR may use group
+memory only after all 64 inputs and the neutral value are proven. Inside
+a convergent loop, retired lanes stop writing and still reach every group
+barrier until all waves finish. Forward branches retain their pending PC
+when enclosing guards are suspended for the reduction.
 Complementary EXEC arms share the scalar memory scoreboard.
 An initial scalar bypass may skip the sibling block and a loop update.
 The actual back edge determines which update belongs to the loop.
-For relative vertex reads, known low bits of M0 exclude unreachable
+Vertex branches can reach cold blocks after ENDPGM. Reordering verifies
+instruction boundaries and preserves original GETPC addresses.
+For relative vertex reads, known bits of M0 exclude unreachable
 VGPRs. Every possible source still needs a definition and completed loads.
 An out-of-range relative read selects VGPR0. A read-only loop with an
 independent scalar limit may retire lanes individually when both exits
@@ -1095,7 +1113,7 @@ tracks the input set of each DPP and PERMLANEX16 result. READLANE can
 consume a complete unsigned minimum, maximum or bitwise OR with the
 correct identity and a matching EXEC restore. Intermediate VGPRs cannot
 escape. READFIRSTLANE selects the lowest participating lane in each
-32-lane partition. Quad operations carry helper contributions into and
+raster wave partition. Quad operations carry helper contributions into and
 out of the host wave reduction during whole-quad execution. A non-helper
 reduction may also run inside a scalar arm when the vote is uniform for
 the participating lanes and the arm restores EXEC before its own exit.
@@ -1110,8 +1128,10 @@ registers on an earlier empty-EXEC bypass to the same join.
 Uniform VGPRs remain usable across independent scalar loads and ALU
 writes inside a selected branch. A wave-uniform scalar branch restores
 the incoming facts on the alternate arm and intersects both sets at the
-join. It cannot justify a varying Wave64 vote on a Wave32 host.
-Wave32 ballots select the guest DWORD. Covered execution excludes
+join. Varying VCC branches vote on participating raster lanes within
+one host wave. Wave32 selects one ballot DWORD and Wave64 combines the
+aligned pair. Bits beyond the host width have no participants. This
+rule cannot supply an arbitrary fixed console lane. Covered execution excludes
 helpers, while whole-quad execution includes them. FF1 can select a
 READLANE source only while the nonempty mask and index proofs hold.
 VS and MS keep scalar edges into shared tails separate from EXECZ

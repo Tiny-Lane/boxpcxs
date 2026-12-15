@@ -121,6 +121,7 @@ static State::MaskCopies::Set ExecCopies(const Emitter& e)
 
 bool Emitter::CloseLoop(size_t target, UINT kind)
 {
+    if (state.tailMask!=UINT_MAX) return false;
     if (kind!=2 || loops.empty() || loops.back().header!=target ||
         schedule.loops.at(target)!=pc-1) return false;
     EndBlock();
@@ -289,6 +290,7 @@ bool Emitter::FoldScalarLoop(size_t edge)
 
 bool Emitter::OpenLoop(size_t target)
 {
+    if (state.tailMask!=UINT_MAX) return false;
     // The loop latch votes once per guest wave. Wave32 uses the host
     // ballot directly, wave64 joins both halves through group memory.
     // In either case groupAny keeps exited waves parked at barriers.
@@ -417,6 +419,8 @@ bool Emitter::Branch(UINT op)
             fall.emptyExec=kind==9;
             auto& empty=kind==8 ? taken : fall;
             empty.RecoverWords(empty.whenExecEmpty);
+            if (empty.codeFacts && empty.integersWhenExecEmpty.any())
+                empty.EditCodeFacts().origins.integer|=empty.integersWhenExecEmpty;
         } else if (kind==6 || kind==7) {
             const int condition=kind==7 ? fall.vccVote : -fall.vccVote;
             taken.Narrow(condition);

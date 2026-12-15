@@ -4,7 +4,9 @@
 
 ## 1. 实机渲染与流式视觉故障
 
-**当前首要阻塞**　[原生计算转译](../../d3d12_xs/compute/native_compute.cpp)覆盖受限缓冲区写入及[跨表索引读写、32 位缓冲区原子加、连续多 DWORD 根常量、静态采样、纹理聚集读取、整数打包、部分 EXEC 掩码、线程组共享内存读写、标量倒计数与掩码循环](../../d3d12_xs/compute/native_image.cpp)。[图形转译](../../d3d12_xs/translated/native_graphics.cpp)只接受不访问资源的受限顶点和像素程序。直接资源堆的四字结构化缓冲区读取及八字浮点 Texture2D 读取以实际可见范围为界。仍需处理比较采样器、更多类型化资源、访问资源的图形程序和网格阶段。[管线创建](../../d3d12_xs/core/device/device_pso_creation.cpp)对未覆盖指令返回 `DXGI_ERROR_UNSUPPORTED`。客机内联绑定会在调用命令列表前读取 PSO 的两个缓存块，空 PSO 可先于 Close 导致访问异常。先核对实际程序、绑定、提交和 GPU 输出，再验收以下画面问题。不要以仅清屏或空提交的 Present 计算 3D 帧率。
+**当前首要阻塞**　标题启动时，[图形管线创建](../../d3d12_xs/core/device/device_pso_creation.cpp)在调用线程执行 `GraphicsStages::Prepare`。当[图形转译](../../d3d12_xs/translated/native_graphics.cpp)未命中阶段缓存时，该线程会等待同键任务或直接进入 DXC。随后 `CreateHostPipeline` 同步调用驱动。后台 Compute 队列的剩余长度无法衡量这些图形请求的进度。核对启动耗时需分别检查同步创建栈、后台队列、实际库命中和首个有效 3D 提交。
+
+[像素控制流](../../d3d12_xs/translated/native_graphics_wave.h)仍会拒绝无法证明四角坐标有效的隐式采样、未匹配的 EXEC 恢复和无法证明进度的回边。计算程序还存在绑定、指令、写入及源码大小拒绝。离线阶段编译通过后，需继续验证链接、资源绑定和 GPU 输出。客机可能在调用命令列表前读取 PSO 缓存块，因此必须追踪创建失败到消费点。只清屏或仅提交 UI 的 Present 不计入 3D 帧率。
 
 ### 1.1 手机屏幕/离屏 UI 内容无法渲染（P0）
 - **实机现象与遥测证据**：`play_performance_20261211_015652_130`（`577.78s`，`rec_fail=0, close_fail=0, gfxSkip=0, rtv_mismatch=0`）反馈游戏内手机屏幕内容无法正常显示；`alias_pool_telemetry` 记录 `pl=367(rt=178, nrt=189)`、**`vaRej=31`、`late=3/2`、`fb=33/35.7MB`**，且 `translated_3d_diag` 记录 **`aliasTwinCreated=0, aliasTwinCopied=0`**。

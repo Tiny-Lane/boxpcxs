@@ -42,6 +42,7 @@ class ComputeSchedule {
     std::map<Index,Location> locations;
     Index blockBudget=0, wordBudget=0;
     bool getPc=false, relative=false, reverse=false, onlyScc=true;
+    bool widensExec=false, laneExchange=false;
 
     static bool Branch(UINT op)
     {
@@ -98,6 +99,12 @@ class ComputeSchedule {
             if (!length || length>n-i) return false;
             const Index end=i+length;
             decoded[i]=true;
+            // A short group can explicitly enable the unused lanes of
+            // its last wave before a shuffle. Inspect decoded opcodes
+            // only, never a literal or a counted table entry.
+            widensExec|=(op&0xff80ffffu)==0xbe8025c1u || (op&0xff80ffffu)==0xbe803dc1u;
+            laneExchange|=(!(op>>31) && ((op&511)==233 || (op&511)==234 || (op&511)==250)) ||
+                          (op>>16)==0xd760 || (op>>16)==0xd777 || (op>>16)==0xd778;
             getPc|=(op&0xff80ffffu)==0xbe801f00u;
             if (SetPc(op)) {
                 // Like gfx10::far_jump, allow either sign of the PC
@@ -588,6 +595,7 @@ public:
         return start+1+static_cast<int16_t>(op);
     }
     bool Active() const { return !output.empty(); }
+    bool NeedsWaveStorage() const { return widensExec && laneExchange; }
     bool RelativeAccess(Index first,Index edge) const
     {
         if (!relative) return false;

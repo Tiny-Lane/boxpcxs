@@ -51,10 +51,10 @@
 
 参考 LArp 的分层边界，按以下顺序复核，不共享两侧编译产物。
 
-- 输入阶段对照 LArp 的 larp-shader/src/native.rs 和 G/shader_cache.rs。BoxPCXS 的 compute/compute_shader_inspector.cpp 识别 XDAT，translated/native_program.cpp 校验 XBCH 压缩流、FSSM 记录和硬件阶段。compute/native_image_bindings.cpp 交叉检查 FSSM、PSV0 和实际根表，并把视图要求传到派发时校验。translated/native_graphics.cpp 按完整位宽处理颜色导出补丁，使用客机行号匹配顶点和像素阶段。暂不接受需要资源绑定的图形程序和网格阶段，见[运行时问题](../audit/D3D12_RUNTIME_REWORK_20261208.md)。
+- 输入阶段对照 LArp 的 larp-shader/src/native.rs 和 G/shader_cache.rs。BoxPCXS 的 compute/compute_shader_inspector.cpp 识别 XDAT，translated/native_program.cpp 校验 XBCH 压缩流、FSSM 记录和硬件阶段。compute/native_image_bindings.cpp 交叉检查 FSSM、PSV0 和实际根表，并把视图要求传到派发时校验。translated/native_graphics.cpp 按完整位宽处理颜色导出补丁，使用客机行号匹配顶点和像素阶段。资源访问需核对各阶段根布局、采样器和可见性。AS/MS 还需检查载荷大小、线程组同步、顶点和图元数量。当前限制见[运行时问题](../audit/D3D12_RUNTIME_REWORK_20261208.md)。
 - 指令语义直接对照 LArp 的 larp-shader/src/gfx10/fields.rs、ir.rs 中的 unspill 和 emit/lower.rs 中的 bfe、buffer_atomic、v_writelane_b32 与 image_sample_lz。BoxPCXS 的 compute/native_emitter.h 保存单个程序的寄存器状态，各类指令由独立编译单元处理。编译缓存只共享通过验证的主机字节码。
 - 创建阶段对照 G/pipeline.rs、P/make.rs 和 P/host.rs。LArp 根据转译产物及布局生成主机根。BoxPCXS 按资源表及根常量的各 DWORD 合成主机根，保留调用方根身份，派发时按租约核对物理槽位、客机步长和主机范围。无反射的写入仍须直接匹配注册根。主机 PSO 键覆盖主机签名和代码，描述符指纹另行核对。
-- 热库验收分别记录原生创建、写库和进程复开结果。缓存未命中时要用同一份有效代码创建，写库失败不得使已创建的 PSO 失效。只在同场景、相同提交工作量与实际输出一致时比较帧率。
+- 热库验收分别记录原生创建、写库和进程复开结果。缓存未命中时要用同一份有效代码创建，写库失败不得使已创建的 PSO 失效。复用同一路径时仍要确认模块内容哈希、适配器和驱动版本匹配。只在同场景、相同提交工作量与实际输出一致时比较帧率。
 
 ## 2. XMem、XG、纹理身份和预算
 

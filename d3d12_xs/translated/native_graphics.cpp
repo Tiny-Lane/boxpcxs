@@ -13,6 +13,85 @@
 #include <string_view>
 
 namespace pc_compat::native_shader {
+
+// A cold scalar arm or a branch island may follow the hot ENDPGM.
+// Decode instruction boundaries before following either. Keep the
+// original guest PC of every moved GETPC, including copies in a loop.
+bool GraphicsWaveFlow::OrderVertexBlocks(Emitter& e,std::vector<UINT>& words,size_t firstEnd)
+{
+    for (UINT pass=0;pass<24;++pass) {
+        PixelRegion::Edges edges;
+        std::vector<bool> boundary(words.size());
+        size_t furthest=0;
+        for (size_t i=0;i<words.size();) {
+            const auto n=compute_detail::InstructionLength(words,i);
+            if (!n || n>words.size()-i) return false;
+            boundary[i]=true;
+            const UINT op=words[i],head=op>>16;
+            if (op==0xbf810000) {
+                if (i==firstEnd && furthest<=i) return true;
+                if (i>firstEnd && furthest<=i) break;
+            }
+            if (head==0xbf82 || (head>=0xbf84 && head<=0xbf89)) {
+                const auto to=int64_t(i+n)+static_cast<int16_t>(op);
+                if (to<0 || size_t(to)>=words.size()) return false;
+                edges.emplace(i,size_t(to));
+                furthest=(std::max)(furthest,size_t(to));
+            }
+            i+=n;
+        }
+        for (const auto& [from,to]:edges) if (!boundary[to]) return false;
+        const auto previous=words.size();
+        if (PixelRegion::FoldColdArm(words,edges,boundary,firstEnd,e.schedule)) {
+            // The shared scalar transform inserts the cold payload
+            // and its optional edge before the original first exit.
+            firstEnd=0;
+            while (firstEnd<words.size() && words[firstEnd]!=0xbf810000) {
+                const auto n=compute_detail::InstructionLength(words,firstEnd);
+                if (!n || n>words.size()-firstEnd) return false;
+                firstEnd+=n;
+            }
+            if (firstEnd==words.size() || words.size()>previous) return false;
+            continue;
+        }
+        // A selected EXEC arm may be laid out after its complement.
+        // Rotate complete basic blocks when both ends have explicit
+        // jumps. The intervening branch island must have no effects.
+        bool changed=false;
+        for (const auto& [last,island]:edges) {
+            if (last>=firstEnd || island<=firstEnd || words[last]>>16!=0xbf82 ||
+                words[island]>>16!=0xbf82) continue;
+            const auto first=edges.at(island);
+            if (!first || first>=last || (words[first]>>8)!=0x8afe7e) continue;
+            const auto before=edges.lower_bound(first);
+            if (before==edges.begin()) continue;
+            const auto [jump,second]=*std::prev(before);
+            if (!jump || !boundary[jump-1] || words[jump-1]>>16!=0xbf88 ||
+                edges.at(jump-1)!=first || words[jump]>>16!=0xbf82 ||
+                second<=first || second>last || !boundary[second-1] ||
+                words[second-1]>>16!=0xbf82 || edges.at(second-1)!=last+1) continue;
+            const auto move=[&](size_t pc) {
+                if (pc<first || pc>last) return pc;
+                return pc<second ? pc+(last+1-second) : first+(pc-second);
+            };
+            for (const auto& [from,to]:edges) {
+                const size_t target=from==last ? first : to;
+                const auto delta=int64_t(move(target))-int64_t(move(from))-1;
+                if (delta<-32768 || delta>32767) return false;
+                words[from]=(words[from]&0xffff0000u)|static_cast<uint16_t>(delta);
+            }
+            const PixelRegion::Schedule::GraphicsCopy copies[]{
+                {second,last+1,0},{first,second,last+1-second}};
+            e.schedule.RelocateGraphics(first,last+1,last+1-first,copies);
+            std::rotate(words.begin()+first,words.begin()+second,words.begin()+last+1);
+            changed=true;
+            break;
+        }
+        if (!changed) return false;
+    }
+    return false;
+}
+
 namespace {
 
 using compute_detail::ReadPod;
@@ -164,7 +243,7 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps,
     // in WQM. Selected writes can never claim that wider fact.
     e.pixelUniformScope=ps && ps->Live();
     const bool vector=!(op>>31) || family==0x35;
-    if (ps && e.waveSize==32)
+    if (ps)
         if (const auto handled=PixelLaneStep(e,*ps,op,partial)) return *handled;
     // A relative zero S_BRANCH falls through, preserving VCC and EXEC.
     if (ps && op==0xbf820000) return true;
@@ -752,6 +831,27 @@ bool PixelPartition(Emitter& e, PixelExecution& ps, GraphicsWaveFlow& wave, size
             op=e.Next();
             continue;
         }
+        if (op>>16==0xd54e) {
+            // ALIGNBIT can consume the split extent without a subsequent
+            // MIMG. Both words must belong to this class's keyed SRV.
+            // Vector validates the shift and DimensionWord rejects reads
+            // of address, format or tiling bits. The VGPR may escape,
+            // but the next class still needs its original key.
+            const UINT base=group.descriptor,dst=op&255;
+            UINT arg=0;
+            if (!group.selected || group.read || group.drained || group.samplerKey!=UINT_MAX ||
+                dst==group.key || e.state.PendingVector(dst) || base>98 || !ReadPod(e.code,e.pc*4,arg) ||
+                (arg&511)-base>=8 || ((arg>>9)&511)-base>=8 ||
+                ((arg>>18)&511)-128u>64 || !e.HeapImage(base) || !e.Vector(op) ||
+                !e.valid || e.pc>edge) return false;
+            // SMEM has no image dimension. Include typed integer views in
+            // measureImage even if no texture instruction specializes it.
+            for (const auto& shape:compute_detail::imageShapes)
+                e.out.directTextureLoadMask|=1u<<shape.dim;
+            group.read=true;
+            op=e.Next();
+            continue;
+        }
         if (GraphicsWaveFlow::Partition::Drains(e,op)) {
             const UINT remaining=(op>>16)&127;
             if (innerEdge!=SIZE_MAX) {
@@ -958,6 +1058,11 @@ bool Lower(Program& program, Stage stage, Bytes container, Bytes psv, std::strin
         }
         if (!pixel) {
             bool handled=false;
+            if (mesh && (op&0xff80ffffu)==0xbe8025c1u) {
+                LaneReduction<64> reduction;
+                if (!geometry.Reduce(e,waveFlow,(op>>16)&127,reduction)) return false;
+                continue;
+            }
             if (!waveFlow.Instruction(e,op,handled) || !e.valid) return false;
             if (handled) continue;
             if (mesh && (!payload.Instruction(e,op,handled) || !e.valid)) return false;

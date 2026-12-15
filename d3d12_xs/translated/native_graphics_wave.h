@@ -736,7 +736,7 @@ struct PixelFlow {
         // A scalar latch is independent of guest lane packing. It may
         // iterate with the same post-kill EXEC, including a live quad,
         // but a lane vote or a selected subset requires a separate proof.
-        if (e.masked && (!stableLive || !scalar)) return false;
+        if (e.masked && (!stableLive || (!scalar && !selectedJoin))) return false;
         // Both kinds of latch can execute scalar instructions. Start
         // every pass without assumptions about a previous SCC or PC.
         e.state.scc=e.state.uniformScc=false;
@@ -931,7 +931,9 @@ struct PixelFlow {
         const bool nonzero=kind&1, scalar=kind==0xbf84 || kind==0xbf85;
         // After a kill the predicate must be restricted to the same
         // nonempty EXEC, either by the compare itself or by a mask ALU.
-        if (e.masked && (!live || (!scalar && kind!=0xbf82 &&
+        const bool votedLatch=kind==0xbf86 && (op&0x8000) && !ballot.empty() &&
+                              !loops.empty() && loops.back().selectedJoin;
+        if (e.masked && (!live || (!scalar && kind!=0xbf82 && !votedLatch &&
             (!execVote || (op&0x8000))))) return false;
         execVote=false;
         if (kind==0xbf82) return !(op&0x8000) && Alternate(e,e.pc+(op&65535));
@@ -993,6 +995,9 @@ struct PixelFlow {
         } else {
             if (scalar && e.state.knownScc==int(nonzero)) return false;
             if (scalar) e.body+=nonzero ? "}while(scc);\n" : "}while(!scc);\n";
+            // The ballot is local to the loop body. Consume it before
+            // closing the scope and preserve the lane predicate in VCC.
+            else if (!ballot.empty()) e.body+=(nonzero ? "if(!" : "if(")+ballot+")break;\n}while(true);\n";
             else e.body+=nonzero ? "}while(mask[106]);\n" : "}while(!mask[106]);\n";
             if (loop.selectedJoin) e.body+="}\n";
             if (loops.size()>1) e.pixelLoopPending=loops[loops.size()-2].vmGuard;
@@ -1139,19 +1144,32 @@ struct PixelExecution {
                !testSurvivors && !discarded && expanded==UINT_MAX && localSave==UINT_MAX;
     }
 
+    bool SurvivorParent(const Emitter& e, UINT src) const
+    {
+        return src<106 && src!=survivors && liveParents[src] &&
+               Mask(e,src)==Scope::Surviving && !e.state.pendingScalar[src] &&
+               (e.waveSize==32 || !e.state.pendingScalar[src+1]);
+    }
+
+    // After the original SGPR has been reused, the live EXEC can still
+    // be copied inside a uniform arm. Its bypass never defined that copy.
+    // Begin requires it to be consumed before the scalar join.
+    bool LocalSurvivorParent(const Emitter& e) const
+    {
+        return !flow.arms.empty() && !flow.Selected() && flow.loops.empty() &&
+               flow.arms.back().inheritedSave==UINT_MAX && e.pc<=flow.arms.back().end &&
+               SurvivorParent(e,localSave);
+    }
+
     // An EXECZ arm can recycle the old survivor slot if its outermost
     // join still restores the exact live EXEC from a different pair.
     // Recheck the reaching definition on every instruction: a descriptor
     // load or a child predication can clobber the restore mid-arm.
     bool HasSurvivorRestore(const Emitter& e) const
     {
-        if (scope!=Scope::Selected || beforeSelect!=Scope::Surviving || flow.Open() ||
+        if (scope!=Scope::Selected || beforeSelect!=Scope::Surviving ||
             excluded || discarded || savedSubset!=UINT_MAX || drain) return false;
-        const auto available=[&](UINT src) {
-            return src<106 && src!=survivors && liveParents[src] &&
-                   Mask(e,src)==Scope::Surviving && !e.state.pendingScalar[src] &&
-                   (e.waveSize==32 || !e.state.pendingScalar[src+1]);
-        };
+        if (flow.Open() && !LocalSurvivorParent(e)) return false;
         size_t end=parents.empty() ? join : parents.front().join;
         UINT op=0;
         if (!end) {
@@ -1160,7 +1178,8 @@ struct PixelExecution {
             // half. Begin checks it after every decoded instruction, and
             // Move still requires a fresh full parent before widening.
             // If an EXECZ follows, its join takes over the proof below.
-            if (parents.empty() && savedAt<=e.pc && available(savedParent)) return true;
+            if (flow.Open()) return parents.empty();
+            if (parents.empty() && savedAt<=e.pc && SurvivorParent(e,savedParent)) return true;
             // The first instruction after a new narrowing has not yet
             // registered its bypass. BranchEmpty will validate the edge.
             if (!compute_detail::ReadPod(e.code,e.pc*4,op) || op>>16!=0xbf88 ||
@@ -1169,7 +1188,10 @@ struct PixelExecution {
         }
         if (end<e.pc || end>=emptyPath || !compute_detail::ReadPod(e.code,end*4,op) ||
             op>>8!=(e.waveSize==64 ? 0xbefe04u : 0xbefe03u)) return false;
-        return available(op&255);
+        // A local save has only one valid consumer. The scalar bypass
+        // must not reach an EXECZ restore belonging to the taken arm.
+        if (flow.Open() && (end>=flow.arms.back().end || (op&255)!=localSave)) return false;
+        return SurvivorParent(e,op&255);
     }
 
     // The PS primitive mask follows the FSSM user-data SGPRs. VINTRP
@@ -1367,7 +1389,8 @@ struct PixelExecution {
                 // stand in for the dead SGPR. Never use a helper mask.
                 const bool stable=scope==Scope::Surviving && !join && parents.empty();
                 if (!emptyPath || testSurvivors || nullPath || expanded!=UINT_MAX ||
-                    localSave!=UINT_MAX || !flow.loops.empty() ||
+                    !flow.loops.empty() ||
+                    (localSave!=UINT_MAX && !LocalSurvivorParent(e)) ||
                     (!stable && !HasSurvivorRestore(e))) return false;
                 retiredSurvivors=true;
                 // A new selected copy in the same slot is strictly local.
@@ -1472,14 +1495,14 @@ struct PixelExecution {
             UINT latch=0;
             if (drain || !e.masked || it->second>=join ||
                 !compute_detail::ReadPod(e.code,it->second*4,latch) ||
-                (latch>>17)!=(0xbf84u>>1)) return false;
+                ((latch>>17)!=(0xbf84u>>1) && (!flow.Open() || latch>>16!=0xbf86))) return false;
             if (flow.Open()) {
                 // The outer static expansion owns its own latch. A
                 // contained scalar loop must close before that latch.
                 // The preheader and latch meet before each retry. The
                 // body must retire each pending load before its first use.
                 if ((repeat && it->second>=repeat->edge) || !flow.Selected() ||
-                    (!flow.loops.empty() && !SelectedLoop()) || latch>>16!=0xbf84 ||
+                    (!flow.loops.empty() && !SelectedLoop()) || (latch>>16!=0xbf84 && latch>>16!=0xbf86) ||
                     !flow.Contains(it->second+1) || !SelectedCounter(e,it->second)) return false;
                 selectedUniform.reset();
                 selectedVote=localCompare=false;
@@ -1677,7 +1700,14 @@ struct PixelExecution {
                                  e.state.Constant(word,0,bits)));
         };
         const UINT kind=op>>26==0x35 ? (op>>16)&1023 : (op>>17)&255;
-        selectedQuads=complete && !save && PixelFlow::CompareAgrees(e,op,kind,sameQuad);
+        // A VCMP followed by AND_SAVEEXEC can retain whole quads just
+        // like CMPX. Use the reaching wave vote before writing the saved
+        // parent, since the destination may alias the tested predicate.
+        // Only a vote in the original WQM domain covers all helpers.
+        const UINT predicate=op&255;
+        const bool vote=scope==Scope::Quad && !e.masked && predicate<flow.uniform.size() &&
+                        flow.uniform[predicate] && e.IsPredicate(predicate);
+        selectedQuads=complete && (save ? vote : PixelFlow::CompareAgrees(e,op,kind,sameQuad));
         if (scope==Scope::Selected && complete && !selectedQuads) {
             // All four corners in each still participating quad ran
             // these definitions. Do not make a new pending value a
@@ -1786,7 +1816,7 @@ struct PixelExecution {
             (flow.Open() && (save ? localSave!=UINT_MAX : localSave==UINT_MAX))) return false;
         if (save && flow.Open() && survivors!=UINT_MAX && scope==Scope::Surviving &&
             (flow.arms.empty() || !flow.loops.empty() || flow.Selected() || discarded ||
-             retiredSurvivors || Mask(e,survivors)!=Scope::Surviving ||
+             (!retiredSurvivors && Mask(e,survivors)!=Scope::Surviving) ||
              !CanSave(e,(op>>16)&127))) return false;
         // CMPX only clears bits in EXEC. Keep predicates that agreed
         // on the parent for subsequent EXEC-qualified scalar branches.
@@ -2145,8 +2175,8 @@ struct PixelExecution {
         if ((op&0xfffe8000u)==0xbf860000u && !flow.uniform[106]) {
             // The whole WQM wave, including surviving helper corners,
             // reaches a forward scalar branch. Leave VCC itself intact.
-            // Never infer a Wave64 vote from the two host halves.
-            if (e.waveSize!=32 || !WholeQuads() || join || !parents.empty() ||
+            // A raster vote never observes lanes of a separate host wave.
+            if (!WholeQuads() || join || !parents.empty() ||
                 (scope!=Scope::Quad && scope!=Scope::LiveQuad) ||
                 (e.masked && !flow.execVote) || !e.IsPredicate(106)) return false;
             EmitBallot(e,true,ballot);
@@ -2904,6 +2934,9 @@ struct PixelExecution {
             return DrainExec(e,op);
         selectedCoverage=false;
         const UINT dst=(op>>16)&127, src=op&255;
+        // The local parent can restore EXEC, but it cannot resurrect
+        // the old SCC0 source after that SGPR has become ordinary data.
+        if (retiredSurvivors) return false;
         if (flow.Open() && (survivors==UINT_MAX || beforeSelect==Scope::Surviving)) {
             // Both the first kill and a repeated conditional kill must
             // shrink the same coverage pair already defined on the bypass.
@@ -3179,9 +3212,12 @@ struct PixelExecution {
     {
         const auto distance=static_cast<int16_t>(op);
         const bool scalar=(op>>17)==(0xbf84u>>1);
-        if (scalar && distance<0 && flow.Selected() && SelectedLoop()) {
+        if (distance<0 && flow.Selected() && SelectedLoop()) {
             const auto& loop=flow.loops.back();
-            if (!SelectedScc(e) || e.pc-1!=loop.end || join!=loop.selectedJoin ||
+            std::string ballot;
+            if (scalar!=loop.scalar || (scalar ? !SelectedScc(e) :
+                !selectedVote || !e.IsPredicate(106) || !SelectedBallot(e,ballot)) ||
+                e.pc-1!=loop.end || join!=loop.selectedJoin ||
                 parents.size()!=loop.parentDepth || flow.arms.size()!=loop.armDepth ||
                 armSaveEnd || armPartition!=UINT_MAX || subset!=UINT_MAX ||
                 outstanding.any()) return false;
@@ -3189,7 +3225,7 @@ struct PixelExecution {
             // VM ages and enforces the scalar entry's pending set.
             for (const auto pending:e.state.pendingLocal) if (pending) return false;
             selectedUniform.reset();
-            return flow.Branch(e,op,true);
+            return flow.Branch(e,op,true,ballot);
         }
         if (repeat && scalar && distance<0) {
             // Use the same expansion and iteration limits as Compute.

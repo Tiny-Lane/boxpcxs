@@ -269,6 +269,10 @@ struct GraphicsWaveFlow {
         bool writesM0=false;
         std::optional<LoopVote> candidate;
         std::unique_ptr<Retired> retired;
+        // A group-wide rendezvous cannot execute behind a per-lane break.
+        // Continue loops retire lanes logically until the group is empty.
+        std::string rendezvous;
+        std::unique_ptr<Edge> waveExit;
     };
     std::map<size_t,size_t> latches;
     std::map<size_t,size_t> execExits;
@@ -356,18 +360,21 @@ struct GraphicsWaveFlow {
     };
     std::map<size_t,size_t> partitions;
     std::optional<Partition> partition;
-    // Straight-line VS scalar facts. A shift creates a stride and an
-    // inline OR selects a component. Never infer the array length from
-    // that stride or propagate a definition across a control-flow join.
+    // Straight-line VS scalar facts. Track both fixed zeroes and ones.
+    // Never infer an array length from a stride or carry a definition
+    // across a control-flow join.
     std::array<compute_detail::rdna::RelativeIndex,106> relativeIndices{};
     // A uniform PS diamond may share a single EXEC restore after
     // two independent descriptor waterfalls.
     std::optional<size_t> pixelRestore;
+    std::vector<UINT> ordered;
+    bool OrderVertexBlocks(Emitter& e,std::vector<UINT>& words,size_t firstEnd);
 
     // Detect natural SCC/VCC loops at instruction boundaries. An inline
     // literal or NSA extension can have the bit pattern of a back edge.
-    bool LocateLoops(Bytes& code)
+    bool LocateLoops(Emitter& e)
     {
+        auto& code=e.code;
         std::vector<UINT> words(code.size()/4);
         if (words.empty() || code.size()%4) return false;
         std::memcpy(words.data(),code.data(),code.size());
@@ -377,11 +384,19 @@ struct GraphicsWaveFlow {
             if (!length || length>words.size()-i) return false;
             // ENDPGM has no fallthrough. The record may include a data
             // section after it, which must never supply loop latches or
-            // instructions. A jump beyond this exit would instead be a
-            // reachable second region, unsupported by this linear walk.
-            // Keep program.code intact for PC-relative constant reads.
+            // instructions. Only visit a later block with a decoded
+            // incoming edge. Keep program.code intact for GETPC loads.
             if (words[i]==0xbf810000) {
-                if (lastTarget>i) return false;
+                if (lastTarget>i) {
+                    if (!vertex || !ordered.empty() || !OrderVertexBlocks(e,words,i)) return false;
+                    ordered=std::move(words);
+                    code={reinterpret_cast<const uint8_t*>(ordered.data()),ordered.size()*sizeof(UINT)};
+                    latches.clear();
+                    partitions.clear();
+                    execExits.clear();
+                    directJumps.clear();
+                    return LocateLoops(e);
+                }
                 code=code.first((i+length)*4);
                 return true;
             }
@@ -407,7 +422,7 @@ struct GraphicsWaveFlow {
 
     bool EnterLoop(Emitter& e)
     {
-        if (e.pc==0 && latches.empty() && partitions.empty() && !LocateLoops(e.code)) return false;
+        if (e.pc==0 && latches.empty() && partitions.empty() && !LocateLoops(e)) return false;
         if (!loops.empty() && e.pc>loops.back().edge) return false;
         if (const auto it=partitions.find(e.pc);it!=partitions.end()) {
             if (partition || (!Full() && !Selected()) || e.waveSize!=64 ||
@@ -490,7 +505,8 @@ struct GraphicsWaveFlow {
         // A lane that just finished skips the update. No cross-lane
         // operation or side effect is permitted by this loop lowering.
         // The shared SALU decoder still emits the actual mask and moves.
-        e.body+="if(!scc)break;\n";
+        if (loop.rendezvous.empty()) e.body+="if(!scc)break;\n";
+        else e.body+="meshRun=scc; if(meshRun){\n";
         const auto after=e.pc;
         e.pc=block.start;
         if (!e.Instruction(e.Next()) || !e.valid) return false;
@@ -510,6 +526,7 @@ struct GraphicsWaveFlow {
             if (!e.Instruction(update) || !e.valid) return false;
         }
         if (e.pc!=loop.header) return false;
+        if (!loop.rendezvous.empty()) e.body+="}\n";
         e.pc=after;
         e.masked=!Full();
         e.state.nonemptyExec=loop.incoming.nonemptyExec;
@@ -527,9 +544,15 @@ struct GraphicsWaveFlow {
         auto& loop=loops.back();
         const auto& arm=arms.back();
         const UINT remaining=op&255;
+        // A second CMPX can retire lanes within a guarded subset. The
+        // first EXECZ must land on exactly the same parent intersection.
+        const bool nested=!loop.rendezvous.empty() && arms.size()==loop.depth+2 &&
+            arms[loop.depth].branch==Branch::Subset && !arms[loop.depth].inverse &&
+            arms[loop.depth].parent==loop.domain && arm.parent.kind==Kind::Subset &&
+            arm.end==arms[loop.depth].end && !arms[loop.depth].sharedRestore;
         if (loops.size()!=1 || loop.retired || loop.exits ||
             e.waveSize!=64 || e.hasStore || arms.size()<=loop.depth ||
-            arm.inverse || arm.parent!=loop.domain ||
+            arm.inverse || (!nested && arm.parent!=loop.domain) ||
             (loop.domain.kind!=Kind::Subset && loop.domain.kind!=Kind::Prefix) ||
             arm.scalarWrites.any() || arm.writesM0 || remaining>=106 ||
             remaining!=((op>>16)&127) || !e.IsPredicate(remaining) ||
@@ -539,7 +562,7 @@ struct GraphicsWaveFlow {
         for (UINT i=0;i<256;++i) if (e.state.PendingVector(i)) return false;
         // A scalar bypass may skip the removal altogether, in which
         // case the remaining mask simply carries through from the header.
-        for (size_t i=loop.depth;i+1<arms.size();++i)
+        for (size_t i=loop.depth+size_t(nested);i+1<arms.size();++i)
             if (arms[i].branch!=Branch::Scalar || arms[i].parent!=loop.domain ||
                 arms[i].forward || arms[i].sharedRestore || arms[i].displaced) return false;
         const UINT branch=e.Next();
@@ -569,9 +592,15 @@ struct GraphicsWaveFlow {
         }
         const UINT a=update&255,b=(update>>8)&255;
         const UINT previous=a==remaining ? b : a;
-        if (e.pc>loop.edge || e.pc>arm.end || update>>16!=0x87fe ||
+        if (e.pc>loop.edge || (nested ? e.pc!=arm.end+1 : e.pc>arm.end) || update>>16!=0x87fe ||
             (a!=remaining && b!=remaining) || previous==remaining || previous>=106 ||
             !e.IsPredicate(previous) || masks[previous]!=loop.domain) return false;
+        if (nested) {
+            const auto& guard=arms[loop.depth];
+            if (guard.masks[previous]!=loop.domain || guard.masks[remaining]!=loop.domain ||
+                guard.scalarWrites[previous] || guard.scalarWrites[previous+1] ||
+                guard.scalarWrites[remaining] || guard.scalarWrites[remaining+1]) return false;
+        }
         // The retiring lanes see the predicated VGPR results. Continuing
         // lanes see exactly the input to that arm. The mask operation
         // itself executes outside the guard, including on an empty EXEC.
@@ -586,7 +615,24 @@ struct GraphicsWaveFlow {
         copied=std::move(arms.back().copies);
         arms.pop_back();
         conditional={};
-        e.body+=copy ? "if(!scc){active=false;break;}\n" : "if(!scc)break;\n";
+        if (nested) {
+            // The bypass never ran ANDN2. Its removal mask is empty,
+            // so the same pair still contains its remaining bit. No
+            // other scalar write can escape this EXECZ. Join also meets
+            // the outstanding waits and VGPRs before widening EXEC.
+            auto& guard=arms.back();
+            guard.scalarWrites.reset(remaining);
+            guard.scalarWrites.reset(remaining+1);
+            Join(guard,e);
+            arms.pop_back();
+            e.body+="}\n";
+            if (!e.IsPredicate(previous) || !e.IsPredicate(remaining) ||
+                masks[previous]!=loop.domain || masks[remaining]!=loop.domain) return false;
+        }
+        if (!loop.rendezvous.empty()) {
+            if (copy || jump || arms.size()!=loop.depth) return false;
+            e.body+="meshRun="+e.Mask(remaining)+"; if(meshRun){\n";
+        } else e.body+=copy ? "if(!scc){active=false;break;}\n" : "if(!scc)break;\n";
         if (!e.Instruction(update) || !e.valid) return false;
         exec=loop.domain;
         e.masked=true;
@@ -621,6 +667,16 @@ struct GraphicsWaveFlow {
     bool ExitLoop(Emitter& e,UINT kind,size_t target)
     {
         auto& loop=loops.back();
+        if (!loop.rendezvous.empty()) {
+            // A uniform decision may retire a complete guest wave. Its
+            // bypass contributes independent register and wait facts.
+            if (loop.retired || loop.waveExit || loop.depth!=arms.size() || exec!=loop.domain ||
+                target!=loop.edge+1 || !e.state.scc || !e.state.uniformScc ||
+                (kind!=0xbf84 && kind!=0xbf85)) return false;
+            loop.waveExit=std::make_unique<Edge>(Edge{e.state,masks,localUniform,copied});
+            e.body+=kind==0xbf85 ? "meshRun=!scc; if(meshRun){\n" : "meshRun=scc; if(meshRun){\n";
+            return true;
+        }
         if (loop.advance || loop.retired || loop.depth!=arms.size() || exec!=loop.domain ||
             (!arms.empty() && target>arms.back().end) ||
             (loops.size()>1 && target>loops[loops.size()-2].edge)) return false;
@@ -703,12 +759,43 @@ struct GraphicsWaveFlow {
         } else {
             const bool nonzero=(op>>16)&1;
             if (loop.advance || loop.retired) {
-                if (loop.advance) e.body+="}while(true);\n";
+                if (!loop.rendezvous.empty()) {
+                    if (!loop.advance || loop.exits) return false;
+                    if (loop.retired) e.body+="}\n";
+                    if (loop.waveExit) e.body+="}\n";
+                    // Retired lanes still execute both barriers. The
+                    // shared continuation word is distinct from the
+                    // per-wave reduction values used in the loop.
+                    const auto& word=loop.rendezvous;
+                    e.body+="}\nif(lane==0u)"+word+"=0u;\nGroupMemoryBarrierWithGroupSync();\n"
+                            "if(meshRun)InterlockedOr("+word+",1u);\nGroupMemoryBarrierWithGroupSync();\n"
+                            "meshMore="+word+"!=0u;\nGroupMemoryBarrierWithGroupSync();\n}while(meshMore);\n";
+                    e.body+="meshResumeDepth=meshLoopDepth;meshLoopDepth=0u;\n";
+                    for (size_t i=1;i<=loop.depth;++i) {
+                        // Reopen exactly the guards closed above this
+                        // loop, switching nested forward blocks to the
+                        // saved PC only after the last fixed-point pass.
+                        auto& arm=arms[i-1];
+                        if (i>1 && arm.branch==Branch::Scalar) {
+                            arm.suspended=true;
+                            if (arm.forward) arm.forward->name=MeshNext(i-1);
+                        }
+                        e.body+="if(meshResumeDepth>="+std::to_string(i)+"u){\n";
+                    }
+                } else if (loop.advance) e.body+="}while(true);\n";
                 else {
                     if (state.knownScc==int(nonzero)) return false;
                     e.body+=nonzero ? "}while(scc);\n" : "}while(!scc);\n";
                 }
                 if (loop.retired && !MergeRetired(e,loop)) return false;
+                if (loop.waveExit) {
+                    auto& exit=*loop.waveExit;
+                    exit.Merge(e.state,masks,localUniform,copied);
+                    e.state=std::move(exit.state);
+                    masks=exit.masks;
+                    localUniform=exit.uniform;
+                    copied=std::move(exit.copies);
+                }
                 // Different lanes may leave on different trips. Numeric
                 // SGPRs and predicates from the last guest trip cannot
                 // escape as per-lane data. Fixed descriptor tags retain
@@ -721,8 +808,8 @@ struct GraphicsWaveFlow {
                     e.state.wholeMask[i]=e.state.wordWhen[i]=0;
                     if (i<masks.size()) masks[i]={};
                 }
-                e.state.scc=e.state.uniformScc=loop.advance.has_value();
-                e.state.knownScc=loop.advance ? 0 : -1;
+                e.state.scc=e.state.uniformScc=loop.advance.has_value() && !loop.waveExit;
+                e.state.knownScc=e.state.scc ? 0 : -1;
                 e.state.vccVote=0;
                 // Even a perfectly uniform value on each trip can be
                 // different on the trips where individual lanes exit.
@@ -1045,8 +1132,13 @@ struct GraphicsWaveFlow {
             }
             if (arm.forward) {
                 conditional={};
-                if (restore || arm.parent!=exec) return false;
                 auto& flow=*arm.forward;
+                // A masked fallthrough and a scalar jump may meet on
+                // the MOV to EXEC itself. The jump still carries the
+                // parent domain. Merge its saved predicate below before
+                // Instruction validates the restore on every path.
+                if (restore ? (!flow.fallthrough || arm.parent!=*restore) :
+                              arm.parent!=exec) return false;
                 auto it=flow.pending.begin();
                 if (it==flow.pending.end() || it->first!=e.pc) return false;
                 auto& edge=it->second;
@@ -1135,7 +1227,8 @@ struct GraphicsWaveFlow {
                 // exact target. Join intersects both saved-mask identities
                 // before Instruction decodes the shared MOV to EXEC.
                 if (arm.branch!=Branch::Else || !restore || *restore!=arm.parent) return false;
-            } else if (restore) return false;
+            } else if (restore && ((arm.branch!=Branch::Scalar && arm.branch!=Branch::Else) ||
+                                  arm.parent!=*restore)) return false;
             if (arm.branch==Branch::Null) nullMask=UINT_MAX;
             Join(arm,e);
             e.body+="}\n";
@@ -2438,13 +2531,25 @@ struct GraphicsWaveFlow {
         const auto previousVote=conditional.vote;
         compute_detail::rdna::RelativeIndex index;
         if (vertex && dst<106 && loops.empty()) {
-            if (tag==0x11e && b>=128 && b<=192) index.mask=(1u<<(b&31u))-1u;
-            else if (tag==0x110) {
+            if ((op&0xff80ff00u)==0xbe800300u && a<106) index=relativeIndices[a];
+            else if (tag==0x11e && b>=128 && b<=192) {
+                if (a<106) index=relativeIndices[a];
+                const UINT shift=b&31u;
+                index.mask=(index.mask<<shift)|((1u<<shift)-1u);
+                index.bits<<=shift;
+            } else if (tag==0x10e || tag==0x110 || tag==0x112) {
                 const UINT reg=a<106 ? a : b, imm=a<106 ? b : a;
-                if (reg<106 && imm>=128 && imm<=192) {
+                if (reg<106 && ((imm>=128 && imm<=208) || imm==255)) {
+                    UINT bits=imm<=192 ? imm-128 : 192u-imm;
+                    if (imm==255 && !compute_detail::ReadPod(e.code,e.pc*4,bits)) return false;
                     index=relativeIndices[reg];
-                    index.mask|=imm-128;
-                    index.bits|=imm-128;
+                    if (tag==0x10e) {
+                        index.mask|=~bits;
+                        index.bits&=bits;
+                    } else if (tag==0x110) {
+                        index.mask|=bits;
+                        index.bits|=bits;
+                    } else index.bits^=bits&index.mask;
                 }
             }
         }

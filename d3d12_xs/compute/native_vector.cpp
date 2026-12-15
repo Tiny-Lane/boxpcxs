@@ -409,7 +409,8 @@ bool Emitter::PermutedBinary(UINT op, UINT dst, UINT src)
     if (!(rows&usedRows) || !banks) return valid;
     const bool maskRows=(rows&usedRows)!=usedRows;
     const bool partial=maskRows || banks!=15 || (!inside.empty() && !zero);
-    if (partial && (!state.v[dst] || state.PendingVector(dst))) return false;
+    if (partial && (!state.v[dst] || state.PendingVector(dst) ||
+                    (state.tailMask!=UINT_MAX && !state.tailDefined[dst]))) return false;
     body+="{uint l=WaveGetLaneIndex(),k="+pick+";uint value=WaveReadLaneAt("+a+",k);";
     if (!fetchInactive && masked) body+="if(!WaveReadLaneAt(active,k))value=0u;";
     if (!inside.empty() && zero) body+="if(!("+inside+"))value=0u;";
@@ -654,6 +655,8 @@ bool Emitter::Vector(UINT op, RelativeIndex relative)
         // Select an element from this row of 16 or its sibling.
         const auto source=Read(a,0), lo=Read(b,0), hi=Read(c,0);
         const bool fetchInactive=op&0x800, bound=op&0x4000;
+        if (state.tailMask!=UINT_MAX && !state.tailFull && !bound && !fetchInactive &&
+            !state.tailDefined[dst] && !state.tailLocal[dst]) return false;
         body+="{uint l=WaveGetLaneIndex(),sel=(l&8u)?"+hi+":"+lo+";"
               "uint k=((l&16u)^"+Bits(kind==0x378 ? 16 : 0)+")|((sel>>((l&7u)*4u))&15u);"
               "uint value=WaveReadLaneAt("+source+",k);";
@@ -819,6 +822,8 @@ bool Emitter::Vector(UINT op, RelativeIndex relative)
         if (graphicsStage) return false;
         // Only the selected lane has been proven numeric for a sparse
         // VGPR. Never expose the whole register through Read or Lanes.
+        if (!sparse && out.hostGroup!=out.group && !state.tailDefined[a-256] &&
+            (dynamic || lane>=(out.group[0]*out.group[1]*out.group[2])%waveSize)) return false;
         const auto source=sparse ? V(a-256) : Read(a,0);
         // The SGPR may be the result of FF1 and may alias the scalar
         // destination. Address the guest wave, including inactive lanes.
@@ -1124,7 +1129,15 @@ bool Emitter::Vector(UINT op, RelativeIndex relative)
     if (madLiteral && (extended || a==255)) return false;
     const UINT literal = (a==255 || (extended && (b==255 || c==255)) || madLiteral) ? Next() : 0;
     auto value = [&](UINT src, UINT bit) {
-        std::string word=NumericWord(src,literal);
+        // A CNDMASK guarded by the pre-expansion EXEC takes source 1
+        // exclusively from real invocations. Source 0 must be available
+        // in the dormant lanes, even if it aliases the destination.
+        const bool original=kind==0x101 && bit==2 && src>=256 &&
+                            (extended ? c : 106u)==state.tailMask && IsPredicate(state.tailMask);
+        // An ordinary lane-local ALU use under the same EXEC may also
+        // consume a partial result. A shuffle still requires all lanes.
+        const bool local=src>=256 && state.tailMask!=UINT_MAX && state.tailLocal[src-256];
+        std::string word=original || local ? Read(src,literal,UINT_MAX,true) : NumericWord(src,literal);
         if (absMask&bit) word = "("+word+"&0x7fffffffu)";
         if (neg&bit) word = "("+word+"^0x80000000u)";
         return word;
@@ -1539,6 +1552,12 @@ bool Emitter::Vector(UINT op, RelativeIndex relative)
         return src<106 && (state.s[src]==Data || state.s[src]==Immediate ||
                            state.s[src]==Zero || state.s[src]==LoopInput);
     };
+    const auto plainIndex=[&](UINT src) {
+        if (src<256) return integerIndex(src);
+        const auto& word=codeFacts->v[src-256];
+        return !word.lostPair && !word.offset && !word.address &&
+               word.base==UINT_MAX && word.checkedBase==UINT_MAX;
+    };
     if (kind==0x181) {
         if (clamp || scale || absMask || neg) return false;
         // A zero-filled word may be the other arm of a packed store.
@@ -1719,10 +1738,26 @@ bool Emitter::Vector(UINT op, RelativeIndex relative)
             const auto& range=codeFacts->range;
             term=range.Term(a).Shift(shift,false).Add(range.Term(c));
         }
+        // BFE and AND_OR extract the same numeric fields as a shift
+        // and mask. The inserted word must independently be an integer.
+        // Neither operation can turn half of an address into an index.
+        bool extracted=false, inserted=false;
+        if (codeFacts && !graphicsStage && !selected) {
+            UINT mask=0;
+            if (kind==0x148 && plainIndex(a) && state.Constant(c,literal,mask))
+                extracted=(mask&31u)!=0;
+            if (kind==0x371 && plainIndex(c) && integerIndex(c)) {
+                const UINT input=a>=256 ? a : b;
+                inserted=input>=256 && plainIndex(input) &&
+                         state.Constant(input==a ? b : a,literal,mask) && mask && mask!=UINT_MAX;
+            }
+        }
         Put(dst,expr,true);
         if (codeFacts) {
             codeFacts->v[dst].bits=bits;
             codeFacts->range.SaveProduct(dst,term);
+            codeFacts->origins.field.set(dst,extracted);
+            codeFacts->origins.integer.set(dst,inserted);
         }
         return valid;
     }
@@ -1936,6 +1971,11 @@ bool Emitter::Vector(UINT op, RelativeIndex relative)
         int pairedOffset=0;
         bool lostPair=false;
         bool integerField=false;
+        // Shifting a known integer retains its origin, not its old
+        // range. A later signed offset still requires paired ASHR.
+        const bool shiftedInteger=codeFacts && !graphicsStage && !selected &&
+            kind==0x11a && source1>=256 && plainIndex(source1) && integerIndex(source1) &&
+            state.Constant(source0,literal,shift);
         // A logical right shift extracts the upper bits just as AND
         // extracts the lower bits. An EXEC change loses the bound, but
         // the field can still feed a range-checked signed table offset.
@@ -1967,6 +2007,7 @@ bool Emitter::Vector(UINT op, RelativeIndex relative)
             codeFacts->v[dst].offset=pairedOffset;
             codeFacts->v[dst].lostPair=lostPair;
             codeFacts->origins.field.set(dst,integerField);
+            codeFacts->origins.integer.set(dst,shiftedInteger);
             codeFacts->runtimeIndex.set(dst,runtimeIndex);
         }
         if (aligned) state.aligned16.set(dst);

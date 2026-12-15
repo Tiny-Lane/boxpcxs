@@ -110,7 +110,7 @@ try {
         // Pin its serialized form for the worker's signature validation.
         out.rootBytes = std::make_shared<const std::vector<uint8_t>>(root.begin(), root.end());
     }
-    out.group = image.group;
+    out.group = image.hostGroup;
     out.source = std::move(image.source);
     inspection.guestThreadGroupDimensions = image.group;
     inspection.disposition = ComputeTranslationDisposition::TranslatedNativeCompute;

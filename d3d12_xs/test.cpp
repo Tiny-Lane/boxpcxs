@@ -1665,7 +1665,9 @@ bool TestScarlettPipelineStream(void* device, const FARPROC* vtable, ID3DBlob* r
                        MeshCase::VoteLoopClobber,MeshCase::MissingBypassWord,MeshCase::ChangedPredicateSave,
                        MeshCase::WrongVoteNz,MeshCase::WrongVoteZ,MeshCase::ChangedLaneShift,
                        MeshCase::ChangedNestedRestore,MeshCase::EarlyLdsPair,
-                       MeshCase::EscapedSiblingWord,
+                       MeshCase::EscapedSiblingWord,MeshCase::WaveMin,MeshCase::WaveMinMissingHalf,
+                       MeshCase::WaveMinWrongMask,MeshCase::WaveMinScratch,
+                       MeshCase::WaveMinLoop,MeshCase::WaveMinBadLatch,MeshCase::WaveMinForward,MeshCase::WaveMinCrossing,
                        MeshCase::LooseCounts,MeshCase::VaryingCounts,
                        MeshCase::ExtraGuard,MeshCase::LooseExtraGuard,MeshCase::StaleGuard,
                        MeshCase::WaveTailCounts,MeshCase::WaveTailMismatch,MeshCase::PositionOnlyPS,
@@ -1686,7 +1688,8 @@ bool TestScarlettPipelineStream(void* device, const FARPROC* vtable, ID3DBlob* r
             const bool fault=mode==MeshCase::MissingTail;
             const bool valid=mode==MeshCase::Static || mode==MeshCase::Dynamic || fault || mode==MeshCase::CheckedTail ||
                              mode==MeshCase::GuardedCounts || mode==MeshCase::ExtraGuard || mode==MeshCase::WaveTailCounts ||
-                             mode==MeshCase::Bitset || mode==MeshCase::GuardedPrimitive || gradient;
+                             mode==MeshCase::Bitset || mode==MeshCase::WaveMin || mode==MeshCase::WaveMinLoop || mode==MeshCase::WaveMinForward ||
+                             mode==MeshCase::GuardedPrimitive || gradient;
             if (valid ? (FAILED(status) || !pipeline || !CheckNativeColor(pipeline.Get(),root.Get(),
                            gradient ? 0u : fault ? 0xffff0000u : 0xff00ff00u,
                            NativeLinkCase::Single,device,true,0,fault)) :
@@ -6898,10 +6901,17 @@ bool RunWideTableGpuReadback(TestRunState& s)
                checkPair(CheckedLdsCodeTable(0x01a81680,0xbf8cc07f,true),canaries[0]+41u,42u) &&
                expectFault(21,canaries[0]+41u,42u),
                "DWORD LDS code offset, nonzero high addend and straddling tuple")) return false;
+    if (!check(rejectNative(ShortWaveExchange(1,false)) &&
+               rejectNative(ShortWaveExchange(1,true,false)) &&
+               checkPair(ShortWaveExchange(1),7u,canaries[0]+7u) &&
+               checkPair(ShortWaveExchange(36),32u,canaries[0]+7u),
+               "short Wave64 dormant lanes, guest local IDs and EXEC restore")) return false;
     if (!check(rejectNative(SignedIndexCodeTable(0x3006049e)) &&
                rejectNative(SignedIndexCodeTable(0x3006049f,0x7e040206)) &&
                rejectNative(SignedIndexCodeTable(0x3006049f,0x7e060206)) &&
                rejectNative(SignedIndexCodeTable(0x3006049f,0xbf800000,true,true)) &&
+               rejectNative(SignedIndexCodeTable(0x3006049f,0xbf800000,false,true,true)) &&
+               checkPair(SignedIndexCodeTable(0x3006049f,0xbf800000,false,false,true),9u,10u) &&
                checkPair(SignedIndexCodeTable(0x3006049f,0xbf800000,true),3u,4u) &&
                checkPair(SignedIndexCodeTable(),41u,42u) &&
                expectFault(UINT_MAX,41u,42u) && expectFault(1u<<29,41u,42u),

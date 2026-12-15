@@ -97,7 +97,7 @@ struct MeshExports {
     // The innermost mask remains in active throughout the rendezvous.
     bool nestedExchange=false;
     size_t meshNextWords=0;
-    bool usesVote=false;
+    bool usesVote=false, usesReductionLoop=false;
     template<class Park> void SuspendExchange(Emitter& e,size_t depth,Park park)
     {
         if (depth<=1) {
@@ -187,6 +187,138 @@ struct MeshExports {
         }
         usesVote=flow.meshVote=true;
         return true;
+    }
+
+    // Run the loop on the entire group. Remember which enclosing guards
+    // each lane actually entered, including inactive lanes in scalar arms.
+    // The fixed-point pass can discard this prefix along with the loop.
+    template<class Flow> bool EnterReductionLoop(Emitter& e,Flow& flow)
+    {
+        auto& loop=flow.loops.front();
+        if (flow.loops.size()!=1 || !loop.advance || loop.retired || loop.exits ||
+            loop.depth!=flow.arms.size() || loop.domain!=flow.exec ||
+            !loop.rendezvous.empty() || flow.hoistedVote || !loop.depth) return false;
+        for (const auto& arm:flow.arms)
+            if (arm.tail || arm.displaced || arm.branch==Flow::Branch::Predicated ||
+                (arm.forward && (arm.branch!=Flow::Branch::Scalar || !arm.forward->fallthrough ||
+                 arm.forward->pending.empty() || arm.forward->pending.begin()->first<=loop.edge)))
+                return false;
+        constexpr std::string_view start="[loop]do{\n";
+        if (e.body.compare(loop.body,start.size(),start)!=0) return false;
+        const auto prefix=e.body.substr(loop.body+start.size());
+        e.body.resize(loop.body);
+        for (size_t i=loop.depth;i;--i) {
+            e.body+="meshLoopDepth=max(meshLoopDepth,"+std::to_string(i)+"u);}\n";
+            // Both the fallthrough and the skipped block still own
+            // their pending PC here, before the parent closes. A retry
+            // discards this assignment, so keep the source name intact
+            // until Latch actually commits the converged loop.
+            const auto& arm=flow.arms[i-1];
+            if (i>1 && arm.forward && !arm.suspended)
+                e.body+=flow.MeshNext(i-1)+"="+arm.forward->name+";\n";
+        }
+        meshNextWords=flow.meshNextWords;
+        e.body+="meshRun=meshLoopDepth=="+std::to_string(loop.depth)+"u&&active;\n"
+                "[loop]do{\nif(meshRun){\n"+prefix;
+        usesReductionLoop=true;
+        loop.rendezvous="firstWords["+e.Bits(firstLaneWords++)+"]";
+        return true;
+    }
+
+    // Symbolically evaluate the guest's whole-wave section, including
+    // cross-row permutations and SGPR broadcasts between the two halves.
+    // Only a READLANE depending on all 64 inputs can become a group atomic.
+    template<class Flow,class Reduction> bool Reduce(Emitter& e,Flow& flow,UINT save,Reduction& r)
+    {
+        const auto depth=flow.arms.size();
+        const bool loop=!flow.loops.empty();
+        if (e.waveSize!=64 || lanes%64 || save>=106 || (save&1) || primitiveEnd ||
+            flow.narrowing || flow.restore || flow.alternate || flow.partition || flow.deferredBarrier ||
+            !flow.parked.empty() || e.state.pendingScalar[save] || e.state.pendingScalar[save+1] ||
+            (loop ? !flow.Selected() : !CanExchange(e,flow))) return false;
+        const auto domain=flow.exec;
+        const auto start=e.pc;
+        auto end=e.code.size()/4;
+        if (depth) end=(std::min)(end,flow.arms.back().end);
+        if (loop) end=(std::min)(end,flow.loops.front().edge);
+        flow.Invalidate(save,2,true);
+        flow.masks[save]=domain;
+        e.DefinePredicate(save);
+        e.body+=e.Mask(save)+"=active;scc=true;\n";
+        e.state.scc=e.state.uniformScc=true;
+        e.state.knownScc=1;
+        for (;;) {
+            if (e.pc>=end || !e.valid) return false;
+            const UINT op=e.Next();
+            if (op==(0xbefe0400u|save)) break;
+            if (compute_detail::FallthroughSopp(op) || op==0x7e000000 || op>>16==0xbf8c) {
+                if (!e.Instruction(op)) return false;
+                continue;
+            }
+            UINT words[2]{op,0};
+            const bool ext=e.pc<end && compute_detail::ReadPod(e.code,e.pc*4,words[1]);
+            const auto len=compute_detail::InstructionLength({words,ext ? 2u : 1u},0);
+            if (!len || len>1+size_t(ext)) return false;
+            const UINT arg=len==2 ? words[1] : 0;
+            if (len==2) ++e.pc;
+            if (r.written.none()) {
+                if (!r.Seed(op,arg) || r.predicate!=save || !e.state.v[r.source] ||
+                    e.state.PendingVector(r.source) || e.state.HasSpill(r.source)) return false;
+            } else if (op>>8==0xd76000) {
+                const UINT dst=op&255;
+                if (!r.Read(op,arg) || (dst&~1u)==save || e.state.pendingScalar[dst]) return false;
+            } else if (!r.Step(op,arg)) return false;
+            if (op>>8!=0xd76000) {
+                const UINT dst=op>>26==0x35 ? op&255 : (op>>17)&255;
+                if (e.state.PendingVector(dst) || e.state.HasSpill(dst)) return false;
+            }
+        }
+        if (r.dest>=106) return false;
+        for (const auto& [header,edge]:flow.latches)
+            if ((header>=start && header<e.pc) || (edge>=start && edge<e.pc)) return false;
+        // Scratch VGPRs have per-lane values, not the final scalar result.
+        // Invalidate them even in the bypass of a suspended EXEC region.
+        for (UINT i=0;i<256;++i) if (r.written[i]) {
+            flow.Invalidate(i,1,false);
+            for (auto& def:flow.definitions) def.words.reset(i);
+            e.DefineVector(i,false);
+            e.state.v.reset(i);
+            group.Vector(i,true);
+            vg[i]={};
+        }
+        const UINT dst=r.dest;
+        flow.Invalidate(dst,1,true);
+        if (domain!=flow.exec) return false;
+        flow.masks[dst&~1u]={};
+        zeroOutside.reset(dst&~1u);
+        group.Scalar(dst,true);
+        if (dst==3) merged=false;
+        const auto clobber=[&](Fact& x) {
+            if (x.v==dst || x.p==dst || x.mask==dst || x.limits.Uses(dst)) x={};
+        };
+        for (auto& x:sg) clobber(x);
+        for (auto& x:vg) clobber(x);
+        clobber(allocation);
+        sg[dst]={};
+        sccLimits={};
+        e.state.s[dst]=compute_detail::rdna::Data;
+        e.state.wordWhen[dst]=e.state.wholeMask[dst]=0;
+        if (loop) {
+            if (!EnterReductionLoop(e,flow)) return false;
+            e.body+="}\n";
+        } else SuspendExchange(e,depth);
+        std::string slot;
+        if (!ReserveWaveWord(e,slot)) return false;
+        const std::string atomic=r.kind==19 ? "InterlockedMin" :
+                                 r.kind==20 ? "InterlockedMax" : "InterlockedOr";
+        const auto run=loop ? "meshRun" : "active";
+        e.body+="if((lane&63u)==0u)"+slot+(r.kind==19 ? "=~0u;\n" : "=0u;\n")+
+                "GroupMemoryBarrierWithGroupSync();\nif("+run+")"+atomic+
+                "("+slot+","+e.V(r.source)+");\nGroupMemoryBarrierWithGroupSync();\n";
+        if (loop) e.body+="if(meshRun){\n";
+        else ResumeExchange(e,depth);
+        e.body+=e.S(dst)+"="+slot+";\n";
+        return e.valid;
     }
 
     // DS_SWIZZLE reads the VGPR of another guest invocation, not LDS.
@@ -468,7 +600,7 @@ struct MeshExports {
                  (tag==0x17d && b==4 && confined(a)));
             scalar(dst,result);
             if (tag==0x11f || tag==0x10b || tag==0x10f || tag==0x111 || tag==0x113 ||
-                tag==0x115 || (tag==0x17d && (b==4 || b==0x24))) {
+                tag==0x115 || (tag==0x17d && (b==4 || b==0x24 || b==0x25))) {
                 if (dst==127) return false;
                 scalar(dst+1);
             }
@@ -877,6 +1009,8 @@ struct MeshExports {
             (broadcast ? "\n" : "uint meshRequest;\n"));
         if (nestedExchange) e.body.insert(0,"uint meshDepth;\n");
         if (usesVote) e.body.insert(0,"bool meshAny;\n");
+        if (usesReductionLoop) e.body.insert(0,
+            "bool meshRun,meshMore;uint meshLoopDepth=0u,meshResumeDepth;\n");
         if (meshNextWords) e.body.insert(0,"uint meshNext["+std::to_string(meshNextWords)+"];\n");
         if (checkExports)
             e.body.insert(0,"bool meshPosReady=false,meshPrimReady=false,meshAttrMissing=false;\n");
