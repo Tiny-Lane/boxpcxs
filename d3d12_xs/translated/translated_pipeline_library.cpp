@@ -52,11 +52,6 @@ bool IsHostRamLimited() noexcept
 
 } // namespace pso_internal
 
-// Internal-only: synchronizes the runtime LRU threshold as a side effect.
-// Callers in this file are TrimIdleState (sync before eviction hooks) and
-// ColdTemplateIdleThresholdFrames (needs the synchronized value).
-uint64_t ColdPsoLruIdleThresholdFrames() noexcept;
-
 namespace {
 
 using Microsoft::WRL::ComPtr;
@@ -73,7 +68,6 @@ constexpr uint64_t kMaxColdPsoLruIdleMs = 300000ull;
 constexpr uint64_t kDefaultColdPsoLruIdleFrames = 30ull;
 constexpr uint64_t kMinColdPsoLruIdleFrames = 1ull;
 constexpr uint64_t kMaxColdPsoLruIdleFrames = 10000ull;
-constexpr uint64_t kDefaultColdTemplateIdleFrames = 20ull;
 constexpr size_t kDefaultColdPsoLruMinResident = 64u;
 constexpr size_t kMaxColdPsoLruMinResident = 4096u;
 
@@ -2116,7 +2110,12 @@ void TranslatedPipelineLibrary::TrimIdleState(bool force) noexcept
     // Sync 3D-frame LRU threshold before firing eviction hooks. The production
     // hook registered at Scarlett device creation calls
     // GraphicsPipelineRegistry::EvictColdOverlays with this runtime policy.
-    (void)ColdPsoLruIdleThresholdFrames();
+    [[maybe_unused]] static const auto frameThreshold = []() noexcept {
+        const auto frames = ReadClampedEnvU64(L"PC_COMPAT_D3D12_PSO_LRU_IDLE_FRAMES",
+            kDefaultColdPsoLruIdleFrames, kMinColdPsoLruIdleFrames, kMaxColdPsoLruIdleFrames);
+        scarlett_pipeline::SetPsoLruIdleThresholdFrames(frames);
+        return frames;
+    }();
     // Commit pending stores before running eviction hooks so every compiled PSO
     // is safely retained inside ID3D12PipelineLibrary1 / .psolib before any cold
     // slot releases its live ID3D12PipelineState reference.
@@ -2187,24 +2186,6 @@ uint64_t ColdPsoLruIdleThresholdMs() noexcept
         L"PC_COMPAT_D3D12_PSO_LRU_IDLE_MS",
         kDefaultColdPsoLruIdleMs, kMinColdPsoLruIdleMs, kMaxColdPsoLruIdleMs);
     return cached;
-}
-
-uint64_t ColdPsoLruIdleThresholdFrames() noexcept
-{
-    static const uint64_t cached = []() noexcept {
-        const uint64_t val = ReadClampedEnvU64(
-            L"PC_COMPAT_D3D12_PSO_LRU_IDLE_FRAMES",
-            kDefaultColdPsoLruIdleFrames, kMinColdPsoLruIdleFrames, kMaxColdPsoLruIdleFrames);
-        pc_compat::scarlett_pipeline::SetPsoLruIdleThresholdFrames(val);
-        return val;
-    }();
-    return cached;
-}
-
-uint64_t ColdTemplateIdleThresholdFrames() noexcept
-{
-    const uint64_t psoFrames = ColdPsoLruIdleThresholdFrames();
-    return (std::min)(kDefaultColdTemplateIdleFrames, psoFrames);
 }
 
 size_t ColdPsoLruMinResidentSlots() noexcept

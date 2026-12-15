@@ -517,7 +517,6 @@ void AdvancePsoLruClockMs(uint64_t nowMs) noexcept;
 // Runtime policy toggles for cold graphics ID3D12PipelineState LRU eviction.
 [[nodiscard]] bool ColdPsoLruEvictionEnabled() noexcept;
 [[nodiscard]] uint64_t ColdPsoLruIdleThresholdMs() noexcept;
-[[nodiscard]] uint64_t ColdTemplateIdleThresholdFrames() noexcept;
 [[nodiscard]] size_t ColdPsoLruMinResidentSlots() noexcept;
 
 } // namespace pc_compat::translated_shader_cache

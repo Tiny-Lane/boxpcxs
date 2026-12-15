@@ -131,7 +131,7 @@ private:
 };
 
 // Single source of truth for PipelineLibrary key construction and validation
-// shared by runtime compute/graphics, host prewarm, and offline precompile_shaders.
+// shared by the runtime compute and graphics pipeline creation paths.
 inline constexpr std::wstring_view kStaticSamplerPsoKeySuffix = L"_ss";
 inline constexpr std::wstring_view kLazyComputeJobKeyPrefix = L"lazy_compute_job_";
 inline constexpr std::wstring_view kGraphicsPrewarmJobKeyPrefix = L"gfx_prewarm_";
