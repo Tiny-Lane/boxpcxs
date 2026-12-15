@@ -1151,8 +1151,21 @@ struct GraphicsStages {
             table.ranges.push_back({key.type,1,key.reg,key.space,UINT(table.ranges.size())});
         }
         if (next!=2 || anchorCount+1!=root.params.size()) return {};
-        if (!table.stageLocal && (!anchorCount || next!=root.params[table.slot].ranges.size() ||
-            table.ranges.size()<=next)) return {};
+        if (!table.stageLocal && (!anchorCount || next!=root.params[table.slot].ranges.size())) return {};
+        if (!table.stageLocal && table.ranges.size()==next) {
+            // A non-expanded table can retain the texture name while
+            // relocating its single CBV. Require a second, independently
+            // consumed anchor in the root constants. The two stages must
+            // agree on the full dictionary, including both user SGPRs.
+            const auto& declared=root.params[table.slot].ranges;
+            if (table.ranges[0].rangeType!=D3D12_DESCRIPTOR_RANGE_TYPE_SRV ||
+                table.ranges[1].rangeType!=D3D12_DESCRIPTOR_RANGE_TYPE_CBV ||
+                table.ranges[0].baseShaderRegister!=declared[0].baseShaderRegister ||
+                table.ranges[1].baseShaderRegister==declared[1].baseShaderRegister ||
+                anchorCount!=1 || !dict.samplerRecords.empty() ||
+                (vertexIO.layout.constants.empty() && pixelIO.layout.constants.empty()) ||
+                vertexIO.layout.views.empty() || pixelIO.layout.views.empty()) return {};
+        }
         // Do not expand past the consumed span. Every physical descriptor
         // must also pass live validation during direct and indirect draws.
         for (const auto& range:table.ranges) {

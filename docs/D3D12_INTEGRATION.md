@@ -964,6 +964,10 @@ PS must independently agree on every PRIV key, physical ordinal, user SGPR,
 heap flag and sampler record. A single SRV/CBV table can expand from one
 public range per class with matching root constants, or from a sole CBV
 range when the pixel program supplies a complete static sampler dictionary.
+For an unchanged two-entry SRV/CBV table, a relocated CBV also requires
+the exact SRV register, a consumed and matching root constant block,
+views used by both stages and no static sampler records. Both original
+spaces, ordinal offsets, visibility and descriptor flags remain binding.
 Every physical slot must be consumed by at least one stage. The host root
 keeps the original parameter indices and visibility. Existing static states
 must match. The CBV-only form can supply missing pixel samplers from
