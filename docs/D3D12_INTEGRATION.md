@@ -49,6 +49,10 @@ rebuild the test executables before accepting the gate.
 switching, plane trace, studio range and PassProbe slot tests. `-Gate gpu`
 includes the headless PassProbe readback fixture. A selected graphics SHA (`PC_COMPAT_D3D12_PASS_PROBE_GRAPHICS_SHADER`, full 64 hex characters) and the configured scene list select a single-RTV before/after draw pair on direct and indirect translated paths. Both snapshots retain the exact native RTV and retire together on one fence. FSR external input/output readbacks now require the separate explicit `PC_COMPAT_D3D12_PASS_PROBE_EXTERNAL=1` opt-in; otherwise only the HDR close-probe identity is observed, without inserting diagnostic barriers or copies. `PC_COMPAT_D3D12_PASS_PROBE_COMPUTE_SHADER` (full SHA) restricts the bounded compute UAV probe slots to the actual selected producer. The sync stream also records its resolved texture views and the selected graphics shader's published table summaries (events 90–93; unresolved/direct tables and truncation are explicit). `PC_COMPAT_D3D12_CAPTURE_UI_TRACE=1` preserves sampled first-scene UI draw, target, title/native scissor, viewport, and published descriptor metadata in the independent `telemetry.txt.ui.bin` ring (events 91–97); later 3D traffic cannot overwrite it. These are recording identities, not proof of actual shader execution. Use the native submission/fence, screenshot and ETW timeline to correlate them. The fixture checks different raw texels before and after a real native write. It validates native mip and
 format footprints, exact texels and capture retirement on a real D3D12 fence.
+Present captures copy the native storage footprint and decode it with the
+actual composition SRV or direct-copy backbuffer format. The fixture also
+checks a typeless BGRA target through its typed view and rejects missing,
+typeless or incompatible views before allocating a readback.
 The fixture creates a private capture directory and removes it on success.
 For an inspectable capture, pass an empty output directory with `-TestArgs`
 when selecting `d3d12_xs_pass_probe_rtv_mip_gpu_test.exe`. [Present test sources](../d3d12_xs/tests/present)

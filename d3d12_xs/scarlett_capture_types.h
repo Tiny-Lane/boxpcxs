@@ -65,7 +65,7 @@ struct ScarlettPresentCapture {
 
     bool Record(ID3D12Device* device, ID3D12GraphicsCommandList& list,
                 ID3D12Resource* source, D3D12_RESOURCE_STATES state,
-                UINT frameIndex, UINT planeIndex,
+                UINT frameIndex, UINT planeIndex, DXGI_FORMAT viewFormat,
                 const wchar_t* selectedDir = nullptr,
                 present_capture_detail::SelectedPresentReadback identity = {},
                 UINT outputColorSpace = UINT_MAX, bool hdrRoute = false) noexcept;

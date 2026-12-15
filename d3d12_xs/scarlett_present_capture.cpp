@@ -1,4 +1,5 @@
 #include "scarlett_present_capture.h"
+#include "scarlett_render_binding.h"
 
 namespace pc_compat {
 
@@ -31,6 +32,8 @@ bool ScarlettPresentCapture::IsSupportedFormat(DXGI_FORMAT fmt) noexcept
            fmt == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB ||
            fmt == DXGI_FORMAT_B8G8R8A8_UNORM ||
            fmt == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB ||
+           fmt == DXGI_FORMAT_B8G8R8X8_UNORM ||
+           fmt == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB ||
            fmt == DXGI_FORMAT_R10G10B10A2_UNORM ||
            fmt == DXGI_FORMAT_R16G16B16A16_FLOAT ||
            fmt == DXGI_FORMAT_R11G11B10_FLOAT;
@@ -38,7 +41,7 @@ bool ScarlettPresentCapture::IsSupportedFormat(DXGI_FORMAT fmt) noexcept
 
 bool ScarlettPresentCapture::Record(ID3D12Device* device, ID3D12GraphicsCommandList& list,
     ID3D12Resource* source, D3D12_RESOURCE_STATES state,
-    UINT frameIndex, UINT planeIndex,
+    UINT frameIndex, UINT planeIndex, DXGI_FORMAT viewFormat,
     const wchar_t* selectedDir,
     present_capture_detail::SelectedPresentReadback identity,
     UINT outputColorSpace, bool hdrRoute) noexcept
@@ -55,8 +58,13 @@ bool ScarlettPresentCapture::Record(ID3D12Device* device, ID3D12GraphicsCommandL
         return false;
     };
     if (d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
-        !IsSupportedFormat(d.Format) || d.SampleDesc.Count != 1 ||
+        d.SampleDesc.Count != 1 ||
         d.Width > 8192 || d.Height > 8192) return reject("unsupported-resource", DXGI_ERROR_UNSUPPORTED);
+    // Copy the native storage layout, but decode its bytes through the actual
+    // typed view. A typeless resource alone cannot tell us how to read it.
+    if (!IsSupportedFormat(viewFormat) ||
+        !scarlett_attachment_detail::IsCompatibleRtvClearFormat(d.Format, viewFormat))
+        return reject("unsupported-view", DXGI_ERROR_UNSUPPORTED);
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
     UINT64 required = 0;
     device->GetCopyableFootprints(&d, 0, 1, 0, &fp, nullptr, nullptr, &required);
@@ -96,7 +104,7 @@ bool ScarlettPresentCapture::Record(ID3D12Device* device, ID3D12GraphicsCommandL
     list.CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
     transition(D3D12_RESOURCE_STATE_COPY_SOURCE, state);
     footprint = fp;
-    format = d.Format;
+    format = viewFormat;
     frame = frameIndex;
     plane = planeIndex;
     outputDir = selectedDir ? selectedDir : Directory();
@@ -142,7 +150,8 @@ void ScarlettPresentCapture::WriteReadback() noexcept
         bgrBuf.assign(static_cast<size_t>(rowStride) * oh, 0u);
     } catch (...) {
     }
-    const bool isBgra = (format == DXGI_FORMAT_B8G8R8A8_UNORM || format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB);
+    const bool isBgrx = format == DXGI_FORMAT_B8G8R8X8_UNORM || format == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB;
+    const bool isBgra = isBgrx || format == DXGI_FORMAT_B8G8R8A8_UNORM || format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
     const bool is10Bit = (format == DXGI_FORMAT_R10G10B10A2_UNORM);
     const bool isFp16 = (format == DXGI_FORMAT_R16G16B16A16_FLOAT);
     const bool is111110 = (format == DXGI_FORMAT_R11G11B10_FLOAT);
@@ -183,7 +192,7 @@ void ScarlettPresentCapture::WriteReadback() noexcept
                 b = static_cast<uint8_t>(((packed >> 20u) & 0x3FFu) >> 2u);
                 a = static_cast<uint8_t>(((packed >> 30u) & 0x3u) * 85u);
             } else if (isBgra) {
-                b = p[0]; g = p[1]; r = p[2]; a = p[3];
+                b = p[0]; g = p[1]; r = p[2]; a = isBgrx ? 255u : p[3];
             } else {
                 r = p[0]; g = p[1]; b = p[2]; a = p[3];
             }

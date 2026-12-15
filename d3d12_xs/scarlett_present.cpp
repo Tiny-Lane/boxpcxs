@@ -353,20 +353,21 @@ HRESULT ScarlettPresenter::Present(
         ? (gbufferSelected ? ScarlettGbufferCapture::OutputDir() : ScarlettPassProbeCapture::OutputDir())
         : nullptr;
     const present_capture_detail::SelectedPresentReadback selectedReadback{
-        selectedFrame.present, reinterpret_cast<uintptr_t>(queue), 0ull};
-    if (selectedDir) {
+        selectedDir ? selectedFrame.present : 0ull, reinterpret_cast<uintptr_t>(queue), 0ull};
+    const UINT captureIndex = selectedDir ? selectedFrame.scene : diagnostic3dCount_;
+    if (selectedDir || captureFrame) {
         // Readback P0 follows the actual composed order, not the input token order.
         auto selectedP0 = selectedReadback;
-        if (source0 && activePlanes) selectedP0.sceneToken = activePlanes[0].token;
-        slot.captures[0].Record(device_.Get(), commands, source0, desiredSrcState, selectedFrame.scene, 0u,
-                                selectedDir, selectedP0);
+        if (selectedDir && source0 && activePlanes) selectedP0.sceneToken = activePlanes[0].token;
+        // Composition reads through its SRV. Direct copies are interpreted by
+        // the validated backbuffer RTV, including copies from typeless storage.
+        const DXGI_FORMAT view0 = useCompose ? MapPresentSourceSrvFormat(desc0.Format) : format_;
+        slot.captures[0].Record(device_.Get(), commands, source0, desiredSrcState, captureIndex, 0u,
+                                view0, selectedDir, selectedP0);
         if (useCompose) {
-            slot.captures[1].Record(device_.Get(), commands, source1, desiredSrcState, selectedFrame.scene, 1u,
-                                    selectedDir, selectedReadback);
+            slot.captures[1].Record(device_.Get(), commands, source1, desiredSrcState, captureIndex, 1u,
+                                    MapPresentSourceSrvFormat(desc1.Format), selectedDir, selectedReadback);
         }
-    } else if (captureFrame) {
-        slot.captures[0].Record(device_.Get(), commands, source0, desiredSrcState, diagnostic3dCount_, 0);
-        if (useCompose) slot.captures[1].Record(device_.Get(), commands, source1, desiredSrcState, diagnostic3dCount_, 1);
     }
     D3D12_RESOURCE_STATES currentState = initialWrite;
     const auto rtv = BackbufferRtv(bufferIndex);
@@ -404,12 +405,10 @@ HRESULT ScarlettPresenter::Present(
         constexpr float black[4]{0, 0, 0, 1};
         commands.ClearRenderTargetView(rtv, black, 0, nullptr);
     }
-    if (selectedDir) {
-        slot.captures[2].Record(device_.Get(), commands, backbuffer.Get(), currentState, selectedFrame.scene, 2u,
-                                selectedDir, selectedReadback,
+    if (selectedDir || captureFrame) {
+        slot.captures[2].Record(device_.Get(), commands, backbuffer.Get(), currentState, captureIndex, 2u,
+                                format_, selectedDir, selectedReadback,
                                 static_cast<UINT>(swapchainColorSpace_), swapchainHdrActive_);
-    } else if (captureFrame) {
-        slot.captures[2].Record(device_.Get(), commands, backbuffer.Get(), currentState, diagnostic3dCount_, 2u);
     }
     RenderOverlayOrRefreshTiming(
         commands, backbuffer.Get(), currentState, rtv, waitTicks, presentEntryTicks);

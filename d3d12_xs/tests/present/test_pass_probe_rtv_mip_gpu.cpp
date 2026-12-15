@@ -80,10 +80,9 @@ void CheckRawReadback(ID3D12Device& device, const D3D12_RESOURCE_DESC& desc,
                 mip, pf.Width, pf.Height, pf.RowPitch, static_cast<unsigned long long>(total));
 }
 
-void CheckBitmap(const std::filesystem::path& output, UINT mip)
+void CheckBitmap(const std::filesystem::path& path, UINT mip)
 {
-    const auto name = std::wstring(L"pass_f0001_p1_s0") + std::to_wstring(mip) + L"_sdr_rt.bmp";
-    std::ifstream stream(output / name, std::ios::binary);
+    std::ifstream stream(path, std::ios::binary);
     BITMAPFILEHEADER file{};
     BITMAPINFOHEADER info{};
     Require(static_cast<bool>(stream.read(reinterpret_cast<char*>(&file), sizeof(file))) &&
@@ -279,10 +278,10 @@ int wmain(int argc, wchar_t** argv)
             "two-mip RGBA8 render-target texture");
     D3D12_DESCRIPTOR_HEAP_DESC dh{};
     dh.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
-    dh.NumDescriptors = 2u;
+    dh.NumDescriptors = 3u;
     ComPtr<ID3D12DescriptorHeap> rtvHeap;
     Require(SUCCEEDED(device->CreateDescriptorHeap(&dh, IID_PPV_ARGS(rtvHeap.GetAddressOf()))),
-            "two native RTV slots");
+            "native RTV slots for both mips and the typeless target");
 
     std::array<ComPtr<IUnknown>, 2> leases;
     const SIZE_T start = rtvHeap->GetCPUDescriptorHandleForHeapStart().ptr;
@@ -307,6 +306,29 @@ int wmain(int argc, wchar_t** argv)
                                       0u, 1u, color.Get(), view.Format, sub, nullptr, DXGI_FORMAT_UNKNOWN, UINT_MAX);
         Require(leases[mip] != nullptr, "production probe recorded a readback");
     }
+
+    // Red in BGRA storage catches an accidental RGBA decoder. The typeless
+    // texture and its view must survive through the same fence as the probes.
+    const auto bgraDesc = fixtures::Texture2DDesc(kWidth[0], kHeight[0], DXGI_FORMAT_B8G8R8A8_TYPELESS,
+        1u, 1u, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+    ComPtr<ID3D12Resource> bgra;
+    Require(SUCCEEDED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &bgraDesc,
+        D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, IID_PPV_ARGS(bgra.GetAddressOf()))), "typeless BGRA target");
+    D3D12_RENDER_TARGET_VIEW_DESC bgraView{};
+    bgraView.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    bgraView.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+    const D3D12_CPU_DESCRIPTOR_HANDLE bgraHandle{start + 2u * stride};
+    device->CreateRenderTargetView(bgra.Get(), &bgraView, bgraHandle);
+    commands->ClearRenderTargetView(bgraHandle, kClear[0], 0u, nullptr);
+    pc_compat::ScarlettPresentCapture capture;
+    const auto recordBgra = [&](DXGI_FORMAT viewFormat) {
+        return capture.Record(device, *commands.Get(), bgra.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET,
+            1u, 0u, viewFormat, output.c_str());
+    };
+    Require(!recordBgra(DXGI_FORMAT_UNKNOWN) && !recordBgra(bgraDesc.Format) && !recordBgra(kFormat) &&
+        !capture.pending && !capture.buffer, "reject missing, typeless or cross-family views before allocating");
+    Require(recordBgra(bgraView.Format) && capture.pending && capture.format == bgraView.Format,
+        "record the typed BGRA view of a typeless texture");
 
     const UINT rgbWord = (16u << 27u) | (256u << 18u) | (128u << 9u) | 64u;
     const UINT exposureWord = std::bit_cast<UINT>(1e-7f);
@@ -430,8 +452,11 @@ int wmain(int argc, wchar_t** argv)
     for (UINT mip = 0u; mip < 2u; ++mip) {
         CheckRawReadback(*device, color->GetDesc(), *leases[mip].Get(), mip);
         leases[mip].Reset();
-        CheckBitmap(output, mip);
+        const auto name = std::wstring(L"pass_f0001_p1_s0") + std::to_wstring(mip) + L"_sdr_rt.bmp";
+        CheckBitmap(output / name, mip);
     }
+    capture.Consume();
+    CheckBitmap(output / L"frame_000001_p0.bmp", 0u);
     CheckSidecar(output);
     std::puts("PASS: native red mip0 and green mip1 probe copied and retired on one real fence");
     for (auto& lease : numericLeases) lease.Reset();
