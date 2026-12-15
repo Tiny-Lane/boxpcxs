@@ -1013,6 +1013,11 @@ __declspec(noinline) void ResourceBarrierSlowPath(
             return;
         }
         if (status == BarrierTranslateStatus::SkipLazy) {
+            if (side && self->CheckpointTransferResources() > beforeItem) {
+                // The skipped item may have retained and cached one endpoint.
+                // Invalidate the raw resource metadata before releasing it.
+                side->ClearPerResetCaches();
+            }
             RollbackTransferResources(*self, beforeItem);
             continue;
         }
