@@ -41,6 +41,23 @@ bool CheckNativeHalfAlu(const Reject& reject, const CheckPair& checkPair, UINT c
         !reject(unary(0xd5dc5801,0x3f00ace0,257)) ||
         !reject(unary(0x7e02bb04,0xace0bf00))) return false;
 
+    // A NaN makes MED3 select the numeric minimum. Order signed zeros
+    // even if the host would ordinarily return either sign on a tie.
+    const auto order=[](UINT op,UINT x,UINT y,UINT z,UINT mods=0) {
+        return TwoTableProgram({
+            0xf4200506,0xfa000000,0xbf8cc07f,0x7e0202ff,x,0x7e0402ff,y,0x7e0602ff,z,
+            op,257u|(258u<<9)|(259u<<18)|mods,0x7e000214,0xe0740000,0x80040000
+        });
+    };
+    if (!checkPair(unary(0xd7570001,0xace04000,257u|(243u<<9)|(242u<<18)),canary,0xace03c00u) ||
+        !checkPair(order(0xd7570001,0xace04000,0x4200,0x7e00),canary,0xace04000u) ||
+        !checkPair(order(0xd7570001,0xace07e00,0x8000,0),canary,0xace08000u) ||
+        !checkPair(order(0xd7510001,0xace00000,0x8000,0x7e00),canary,0xace08000u) ||
+        !checkPair(order(0xd7540001,0xace08000,0x7e00,0),canary,0xace00000u) ||
+        !checkPair(order(0xd7577901,0xc2001234,0x40000000,0xbc000000,1u<<31),canary,0x40001234u) ||
+        !checkPair(order(0xd7570001,0xace03800,0x3a00,0x3400,1u<<27),canary,0xace03c00u) ||
+        !reject(unary(0xd7570001,0xace04000,257u|(243u<<9)|(261u<<18)))) return false;
+
     // XOR changes the low sign. PACK consumes only the two selected
     // halves and overwrites its aliased input. The missing high half
     // cannot be used as the source of a generic DWORD arithmetic op.

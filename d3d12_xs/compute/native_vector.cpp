@@ -463,12 +463,32 @@ std::string HalfOperand(Emitter& e, UINT source, UINT literal)
     return source>=240 && source<=248 ? "halfNearestEven("+word+")" : word;
 }
 
+// Sort binary16 in unsigned order, including -0 below +0. Put NaNs
+// beyond the requested extremum. With any NaN, MED3 returns the least
+// numeric input; all-NaN operands leave a quiet NaN. Keeping the raw
+// bits here avoids host min/max tie and NaN folding differences.
+std::string OrderedHalf3(Emitter& e,UINT kind,const std::array<std::string,3>& values)
+{
+    const auto result="orderedHalf"+to_string(e.temp++);
+    const bool maximum=kind==0x354;
+    e.body+="uint "+result+";{uint3 w=uint3("+values[0]+","+values[1]+","+values[2]+");"
+            "bool3 n=(w&0x7fffu)>0x7c00u;"
+            "uint3 k=w^(0x8000u|((0u-(w>>15u))&0x7fffu));"
+            "k=select(n,(uint3)"+std::string(maximum ? "0u" : "65535u")+",k);"
+            "uint r="+(maximum ? "max(max(k.x,k.y),k.z);" : "min(min(k.x,k.y),k.z);");
+    if (kind==0x357)
+        e.body+="if(!any(n))r=max(min(k.x,k.y),min(max(k.x,k.y),k.z));";
+    e.body+=result+"=all(n)?(w.x|0x200u):(r^((r&0x8000u)?0x8000u:0xffffu));}\n";
+    return result;
+}
+
 // GFX10 scalar-width VALU instructions address one half of a VGPR.
 // Resolve SDWA and VOP3 to the same word selections before interpreting
 // sign bits. In particular SDWA can select an SGPR for either input.
 bool HalfAlu(Emitter& e, UINT op, UINT arg, UINT kind, UINT dst, UINT count, bool integer=false)
 {
     const bool extended=(op>>26)==0x35, widen=kind==0x18b, narrow=kind==0x18a;
+    const bool ordered=kind==0x351 || kind==0x354 || kind==0x357;
     const bool sdwa=!extended && (arg&511)==249;
     UINT src[]{arg&511,extended ? (arg>>9)&511 : 256+((op>>9)&255),(arg>>18)&511};
     UINT high=0, absolute=0, negate=0, scale=0;
@@ -505,9 +525,9 @@ bool HalfAlu(Emitter& e, UINT op, UINT arg, UINT kind, UINT dst, UINT count, boo
             return false;
     }
     if (keep && (e.state.PendingVector(dst) || e.state.HasSpill(dst))) return false;
-    // A half-width unary write preserves the opposite word. Do not
+    // A half-width write preserves the opposite word. Do not
     // promote an uninitialized half to a fully readable register.
-    if (keep && kind>=0x1db && kind<=0x1e1 &&
+    if (keep && (ordered || (kind>=0x1db && kind<=0x1e1)) &&
         !e.state.v[dst] && !(e.masked && e.state.conditional[dst])) return false;
     for (UINT i=0;i<count;++i) {
         const UINT field=integer || !(absolute&(1u<<i)) ? 65535u : 32767u;
@@ -528,7 +548,10 @@ bool HalfAlu(Emitter& e, UINT op, UINT arg, UINT kind, UINT dst, UINT count, boo
                                       integer || narrow ? e.NumericWord(reg,literal.value_or(0)) :
                                       HalfOperand(e,reg,literal.value_or(0));
         if (!narrow) value="("+value+((high&bit) ? ">>16)" : "&65535u)");
-        if (!integer) {
+        if (ordered) {
+            if (absolute&bit) value="("+value+"&32767u)";
+            if (negate&bit) value="("+value+"^32768u)";
+        } else if (!integer) {
             value=(narrow ? "asfloat(" : "f16tof32(")+value+")";
             if (absolute&bit) value="abs("+value+")";
             if (negate&bit) value="(-"+value+")";
@@ -545,6 +568,10 @@ bool HalfAlu(Emitter& e, UINT op, UINT arg, UINT kind, UINT dst, UINT count, boo
         values[2]="f16tof32("+e.Read(256+dst,0)+(upper ? ">>16)" : "&65535u)");
         [[fallthrough]];
     case 0x34b: result="mad("+x+","+y+","+values[2]+")"; break;
+    case 0x351: case 0x354: case 0x357:
+        result=OrderedHalf3(e,kind,values);
+        if (scale || clamp) result="f16tof32("+result+")";
+        break;
     case 0x1d4: result="rcp("+x+")"; break;
     case 0x1d5: result="sqrt("+x+")"; break;
     case 0x1d6: result="rsqrt("+x+")"; break;
@@ -598,7 +625,7 @@ bool HalfAlu(Emitter& e, UINT op, UINT arg, UINT kind, UINT dst, UINT count, boo
         break;
     }
     if (integer) result="(("+result+")&65535u)";
-    else {
+    else if (!ordered || scale || clamp) {
         result=FloatOutput(std::move(result),scale,clamp);
         if (!widen) result="halfNearestEven("+result+")";
     }
@@ -1290,8 +1317,10 @@ bool Emitter::Vector(UINT op, RelativeIndex relative)
     if (kind==0x18a || kind==0x18b || (kind>=0x1d4 && kind<=0x1d8) ||
         (kind>=0x1db && kind<=0x1e1))
         return HalfAlu(*this,op,arg,kind,dst,1);
-    if ((kind>=0x132 && kind<=0x136) || kind==0x139 || kind==0x13a || kind==0x34b)
-        return HalfAlu(*this,op,arg,kind,dst,kind==0x34b ? 3 : 2);
+    if (kind==0x34b || kind==0x351 || kind==0x354 || kind==0x357)
+        return HalfAlu(*this,op,arg,kind,dst,3);
+    if ((kind>=0x132 && kind<=0x136) || kind==0x139 || kind==0x13a)
+        return HalfAlu(*this,op,arg,kind,dst,2);
     if ((kind>=0x303 && kind<=0x305) || (kind>=0x307 && kind<=0x30c) || kind==0x314)
         return HalfAlu(*this,op,arg,kind,dst,2,true);
     const UINT scale = extended ? (arg>>27)&3 : 0;
@@ -2106,9 +2135,9 @@ bool Emitter::Vector(UINT op, RelativeIndex relative)
             else {
                 EndBlock();
                 firstActive=true;
-                word="broadcast"+to_string(temp++);
+                word="broadcast"+LocalId();
                 body+="uint "+word+"=firstActiveWord("+first+",active&&jump<="+
-                      to_string(pc-1)+"u,lane);\n";
+                      PcValue(pc-1)+",lane);\n";
                 BeginBlock(pc-1);
             }
         }

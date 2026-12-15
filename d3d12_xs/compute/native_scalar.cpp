@@ -339,7 +339,7 @@ bool Emitter::ScalarBinary(UINT op)
     };
     const bool addressA=addressWord(a,neededA),addressB=addressWord(b,neededB);
     const auto left=addressA ? S(a) : NumericWord(a,literal,neededA);
-    const auto right=addressB ? S(b) : NumericWord(b,literal,neededB);
+    const auto right=addressB ? S(b) : b==255 ? BlockArgument(literal) : NumericWord(b,literal,neededB);
     if (kind>=6 && kind<=9) {
         if (dst>=106) return false;
         // MIN/MAX publish whether SRC0 strictly won. Ties clear SCC,
@@ -518,7 +518,7 @@ bool Emitter::ScalarBinary(UINT op)
         return valid;
     }
     const bool ballotWord=numericVcc && !graphicsWord;
-    const auto target=ballotWord ? "vccWord"+to_string(temp++) : dst==124 ? std::string("m0") : S(dst);
+    const auto target=ballotWord ? "vccWord"+LocalId() : dst==124 ? std::string("m0") : S(dst);
     if (ballotWord) body+="uint "+target+";\n";
     if (preservesScc) {
         if (dst==124) return false;
@@ -529,7 +529,7 @@ bool Emitter::ScalarBinary(UINT op)
         body+=target+"="+result+";\n";
     } else if (kind==2 || kind==3) {
         // Overflow is evaluated before an aliased input is overwritten.
-        const std::string sum="sum"+to_string(temp++);
+        const std::string sum="sum"+LocalId();
         body += "uint "+sum+"="+left+(kind==2 ? "+" : "-")+right+";scc=((("+left+"^"+sum+")&("+
                 right+"^"+(kind==2 ? sum : left)+"))>>31)!=0;"+target+"="+sum+";\n";
     } else {
@@ -648,7 +648,7 @@ bool Emitter::Instruction(UINT op)
         state.literals[dst]=offset;
         state.literals[dst+1]=0;
         state.descriptorDefined[dst]=state.descriptorDefined[dst+1]=pc;
-        body+=S(dst)+"="+Bits(offset)+";"+S(dst+1)+"=0u;\n";
+        body+=S(dst)+"="+BlockArgument(offset)+";"+S(dst+1)+"=0u;\n";
         return true;
     }
     const UINT sop1=op&0xff80ff00;

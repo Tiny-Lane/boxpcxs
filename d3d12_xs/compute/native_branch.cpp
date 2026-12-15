@@ -24,7 +24,7 @@ bool Emitter::UniformScc()
     // but parked waves must keep their own pending SCC definition.
     EndBlock();
     reduces=true;
-    const auto vote="vote"+to_string(temp++);
+    const auto vote="vote"+LocalId();
     body+="bool "+vote+"=anyLane(scc,lane);\n";
     BeginBlock(pc-1);
     body+="scc="+vote+";\n";
@@ -44,13 +44,13 @@ std::string Emitter::CountMask(UINT src)
     if (program.resources && out.directRegister==UINT_MAX && (waveSize==32 || threads<=32)) {
         // One host wave supplies exactly one guest mask, even at an
         // odd SGPR. No group scratch or cross-wave barrier is necessary.
-        const auto name="ballot"+to_string(temp++);
+        const auto name="ballot"+LocalId();
         body+="uint2 "+name+"=uint2(WaveActiveBallot("+predicate+").x,0u);\n";
         return name;
     }
     ballots=true;
     EndBlock();
-    const auto name="ballot"+to_string(temp++);
+    const auto name="ballot"+LocalId();
     body+="uint2 "+name+"=guestMask("+predicate+",lane);\n";
     BeginBlock(pc-1);
     return name;
@@ -501,7 +501,7 @@ bool Emitter::Branch(UINT op)
     } else if (kind!=2) return false;
     blockStart=pc;
     if (!test.empty()) body += "if ("+test+") ";
-    body += "jump="+PcValue(target)+";\n";
+    body += "jump="+(blockData.empty() ? PcValue(target) : BlockArgument(UINT(target)))+";\n";
     EndBlock();
     reachable = kind!=2;
     return true;

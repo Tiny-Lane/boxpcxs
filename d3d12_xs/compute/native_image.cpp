@@ -214,54 +214,37 @@ static std::string BufferStoreHelper(const View& view, size_t index, const std::
 struct ForwardBlocks {
     using Key=std::pair<std::string,std::vector<Emitter::TypedUse>>;
     std::map<Key,UINT> cases;
-    std::vector<UINT> order;
-    size_t first=SIZE_MAX, end=0, offset=0, uses=0, bytes=0;
+    std::vector<ComputeSchedule::ForwardRun> runs;
+    std::vector<UINT> order, offsets, data;
+    std::string tables;
+    size_t current=0, offset=0, uses=0, bytes=0;
 
     void Find(const Emitter& e)
     {
         // A packed entry is a 20-bit scheduled PC and a 12-bit case.
         // Avoid changing compiler input for ordinary register programs.
-        if (e.code.size()<256*1024 || e.code.size()/4>(1u<<20) ||
-            !e.program.resources || e.out.directRegister!=UINT_MAX ||
-            e.localWords || e.threads>e.waveSize) return;
-        std::vector<UINT> words(e.code.size()/4);
-        std::memcpy(words.data(),e.code.data(),e.code.size());
-        size_t begin=0, branches=0, best=2047;
-        for (size_t i=0;i<words.size();) {
-            const auto loop=e.schedule.loops.find(i);
-            const UINT op=words[i], tag=op>>26, kind=op>>16;
-            const size_t n=InstructionLength(words,i);
-            if (!n || n>words.size()-i) return;
-            const bool edge=kind==0xbf82 || (kind>=0xbf84 && kind<=0xbf89) ||
-                            (op&0xffffff00u)==0xbe802000u;
-            // An unscheduled SCC loop may replay the same PC, and a
-            // folded unconditional jump may advance past a boundary.
-            if (edge && !e.schedule.Active() && (kind==0xbf82 || e.schedule.BranchTarget(i,op)<=i))
-                return;
-            const UINT mem=(op>>18)&255;
-            // Exclude loop headers through their latches, barriers,
-            // program exits and stores. A jump can still leave the
-            // interval: its target remains an absolute scheduled PC.
-            const bool eligible=edge ? e.schedule.BranchTarget(i,op)>i :
-                op>>23==0x17f ? kind==0xbf8c || kind==0xbf80 :
-                tag<0x30 || tag==0x35 || (tag==0x38 && (mem<4 || (mem>=12 && mem<=15)));
-            if (loop==e.schedule.loops.end() && eligible) {
-                if (edge) ++branches;
-                i+=n;
-                continue;
-            }
-            if (branches>best) { first=begin; end=i; best=branches; }
-            if (op==0xbf810000) break;
-            i=loop==e.schedule.loops.end() ? i+n : loop->second+1;
-            begin=i;
-            branches=0;
-        }
+        if (e.code.size()>=256*1024 && e.code.size()/4<=(1u<<20) &&
+            e.program.resources && e.out.directRegister==UINT_MAX && e.threads<=e.waveSize)
+            runs=e.schedule.ForwardRuns();
+    }
+
+    void Table(const std::string& name, const std::vector<UINT>& values)
+    {
+        tables+="static const uint "+name+"["+to_string(values.size())+"]={";
+        for (const auto value:values) tables+=Emitter::Bits(value)+",";
+        tables.back()='}';
+        tables+=";\n";
     }
 
     bool Boundary(Emitter& e)
     {
-        if (e.pc<first || e.pc>end || (e.pc!=first && e.pc!=end && e.guarded)) return true;
-        if (!e.loops.empty() || e.bitTemps.any()) return false;
+        if (current==runs.size()) return true;
+        const auto [first,end,depth]=runs[current];
+        if (e.pc<first || (e.pc>first && e.pc<end && e.guarded)) return true;
+        if (e.pc>end || e.loops.size()!=depth || e.bitTemps.any() ||
+            (e.pc==first)!=(e.sharedPc==SIZE_MAX)) return false;
+        const auto suffix=current ? to_string(current) : std::string{};
+        if (depth && e.pc==first) e.blockData="blockData"+suffix;
         e.EndBlock();
         if (e.sharedPc!=SIZE_MAX) {
             Key key{e.body.substr(offset),std::vector<Emitter::TypedUse>(
@@ -276,6 +259,12 @@ struct ForwardBlocks {
             if (cases.size()>4096 || order.size()>=16384 ||
                 bytes+offset>kMaxNativeSourceBytes) return false;
             order.push_back((UINT(e.sharedPc)<<12)|it->second);
+            if (depth) {
+                if (data.size()+e.blockArgs.size()>16384) return false;
+                offsets.push_back(UINT(data.size()));
+                data.insert(data.end(),e.blockArgs.begin(),e.blockArgs.end());
+                e.blockArgs.clear();
+            }
             e.body.resize(offset);
             e.typedUses.resize(uses);
             e.sharedPc=SIZE_MAX;
@@ -288,11 +277,18 @@ struct ForwardBlocks {
             return true;
         }
         if (order.empty()) return false;
+        Table("blockOrder"+suffix,order);
+        if (!data.empty()) {
+            Table(e.blockData,data);
+            Table("blockOffsets"+suffix,offsets);
+        }
         // All invocations follow the same immutable schedule, even those
         // parked at a later jump. Each case retains its own jump guard,
         // so both halves of Wave64 still rendezvous at every vote.
         e.body+="[loop]for(uint stepId=0u;stepId<"+to_string(order.size())+
-                "u;++stepId){uint entry=blockOrder[stepId],blockPc=entry>>12;switch(entry&4095u){\n";
+                "u;++stepId){uint entry=blockOrder"+suffix+"[stepId],blockPc=entry>>12;";
+        if (!data.empty()) e.body+="uint blockBase=blockOffsets"+suffix+"[stepId];";
+        e.body+="switch(entry&4095u){\n";
         for (const auto& [key,id]:cases) {
             e.body+="case "+to_string(id)+"u:{\n";
             for (auto use:key.second) {
@@ -304,7 +300,14 @@ struct ForwardBlocks {
             e.body+="break;}\n";
         }
         e.body+="}}\n";
-        return e.body.size()<=kMaxNativeSourceBytes;
+        e.blockData.clear();
+        cases.clear();
+        order.clear();
+        offsets.clear();
+        data.clear();
+        ++current;
+        bytes=0;
+        return tables.size()+e.body.size()<=kMaxNativeSourceBytes;
     }
 };
 
@@ -483,13 +486,8 @@ bool Emitter::Run(UINT config, UINT wave)
                     [](const auto& binding){return !binding.referenced;})) return false;
     out.rejection={"group-memory"};
     if (!AppendGroupHelpers()) return false;
-    if (sharedPc!=SIZE_MAX) return false;
-    if (!shared.order.empty()) {
-        out.source+="static const uint blockOrder["+to_string(shared.order.size())+"]={";
-        for (const auto word:shared.order) out.source+=Bits(word)+",";
-        out.source.back()='}';
-        out.source+=";\n";
-    }
+    if (sharedPc!=SIZE_MAX || shared.current!=shared.runs.size()) return false;
+    out.source+=shared.tables;
     return AppendComputeSource(x,y,z);
 }
 

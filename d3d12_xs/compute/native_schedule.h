@@ -603,6 +603,46 @@ public:
         return start+1+static_cast<int16_t>(op);
     }
     bool Active() const { return !output.empty(); }
+    // Collect dense, forward-only runs in the validated schedule. Neither
+    // an enclosing loop nor a nested loop may cross a run boundary. Keep
+    // the header, latch and any LDS/barrier or write outside shared scopes.
+    struct ForwardRun { Index first, end, depth; };
+    std::vector<ForwardRun> ForwardRuns() const
+    {
+        const auto& stream=Active() ? output : words;
+        std::vector<ForwardRun> runs;
+        Index begin=SIZE_MAX, branches=0, depth=0;
+        for (Index i=0;i<stream.size();++i) {
+            if (!decoded[i]) continue;
+            const UINT op=stream[i], tag=op>>26, kind=op>>16;
+            const bool edge=Branch(op) || SetPc(op);
+            const bool latch=edge && BranchTarget(i,op)<=i;
+            // An unscheduled scalar loop can replay a PC, and a folded
+            // unconditional jump can advance past a region boundary.
+            if (!Active() && (latch || kind==0xbf82)) return {};
+            const UINT mem=(op>>18)&255;
+            const bool eligible=edge ? !latch :
+                op>>23==0x17f ? kind==0xbf8c || kind==0xbf80 :
+                tag<0x30 || tag==0x35 || (tag==0x38 && (mem<4 || (mem>=12 && mem<=15))) ||
+                (depth && tag==0x3d && mem<=12);
+            const bool header=loops.contains(i);
+            if (!header && eligible) {
+                if (begin==SIZE_MAX) begin=i;
+                if (edge) ++branches;
+                continue;
+            }
+            if (branches>=2048) runs.push_back({begin,i,depth});
+            if (op==0xbf810000) break;
+            if (header) ++depth;
+            if (latch) {
+                if (!depth) return {};
+                --depth;
+            }
+            begin=SIZE_MAX;
+            branches=0;
+        }
+        return runs;
+    }
     bool NeedsWaveStorage() const { return widensExec && laneExchange; }
     bool RelativeAccess(Index first,Index edge) const
     {

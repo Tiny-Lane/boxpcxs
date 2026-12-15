@@ -403,6 +403,7 @@ struct GraphicsLinkage {
                         tag==62 ? (op>>17)&255 : 256+tag;
         return kind!=0x18a && kind!=0x34b && (kind<0x1d4 || kind>0x1d8) &&
                (kind<0x1db || kind>0x1e1) &&
+               kind!=0x351 && kind!=0x354 && kind!=0x357 &&
                (kind<0x132 || kind>0x136) && kind!=0x139 && kind!=0x13a;
     }
 

@@ -834,6 +834,18 @@ struct Emitter {
     // counter monotonic and number only their local HLSL names relatively.
     size_t sharedPc=SIZE_MAX;
     UINT sharedTemp=0;
+    // In nested schedules, equal operations can jump to distinct exits
+    // or materialize distinct guest PC literals. Keep those operands in
+    // execution order. Their static proof still uses the original words.
+    std::string blockData;
+    std::vector<UINT> blockArgs;
+    std::string BlockArgument(UINT value)
+    {
+        if (blockData.empty()) return Bits(value);
+        const auto index=blockArgs.size();
+        blockArgs.push_back(value);
+        return blockData+"[blockBase+"+to_string(index)+"u]";
+    }
     std::string LocalId()
     {
         const auto id=temp++;

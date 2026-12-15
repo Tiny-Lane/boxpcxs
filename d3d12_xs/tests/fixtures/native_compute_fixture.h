@@ -604,12 +604,23 @@ inline std::vector<uint8_t> LocalSubwordShader(UINT low=0xd8d8003c, UINT high=0x
 inline std::vector<uint8_t> RepeatedForwardArms(bool invalid=false)
 {
     std::vector<UINT> words{0xf4200506,0xfa000000,0xbf8cc07f,0x7e020214,0x7e040206,0x7da800c0};
-    for (UINT i=0;i<2048;++i) {
-        words.insert(words.end(),{0x7d8400a0,0xbf860010});
-        words.insert(words.end(),16,0x4a020281);
-        words.insert(words.end(),{0x7d8400a0,0xbf870010});
-        words.insert(words.end(),16,0x4a040481);
-    }
+    const auto arms=[&](UINT steps) {
+        for (UINT i=0;i<1024;++i) {
+            words.insert(words.end(),{0x7d8400a0,0xbf860000u|steps});
+            words.insert(words.end(),steps,0x4a020281);
+            words.insert(words.end(),{0x7d8400a0,0xbf870000u|steps});
+            words.insert(words.end(),steps,0x4a040481);
+        }
+    };
+    // The first region runs twice inside a scalar loop, the second
+    // once outside it. No case may cross the loop header or latch.
+    words.push_back(0xbe950380);
+    const UINT header=UINT(words.size());
+    words.push_back(0x81158115);
+    arms(13);
+    words.push_back(0xbf0a8215);
+    words.push_back(0xbf850000u|(65536u+header-UINT(words.size())-1u));
+    arms(16);
     if (invalid) words.back()=0x4a0405fe;
     words.insert(words.end(),{0x7da40080,0xe0740000,0x80040100});
     return TwoTableProgram(words,9,64);
