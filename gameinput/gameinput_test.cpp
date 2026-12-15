@@ -13,6 +13,15 @@ namespace {
 
 int g_failures = 0;
 
+std::atomic<bool> g_startupHeld{false};
+std::atomic<ULONGLONG> g_pausedMs{0};
+
+BOOL WINAPI MockStartupHold(ULONGLONG* paused) noexcept {
+    const bool held = g_startupHeld.load();
+    *paused = g_pausedMs.load();
+    return held;
+}
+
 void Check(bool cond, const char* expr, int line) {
     if (!cond) {
         std::fprintf(stderr, "[FAIL] line %d: %s\n", line, expr);
@@ -136,7 +145,7 @@ void TestCombosAndAnalogTokens() {
 
 void TestLongUtf8ScriptFile(const std::wstring& tempDir) {
     using namespace pc_compat_gameinput;
-    const std::wstring scriptPath = tempDir + L"\\long_script.txt";
+    const std::wstring scriptPath = tempDir + L"\\long_script_" + std::to_wstring(GetCurrentProcessId()) + L".txt";
 
     // UTF-8 BOM + comments + >4 KB content (>2048 char old env buffer)
     std::string content("\xEF\xBB\xBF", 3);
@@ -206,7 +215,7 @@ void TestLiveCommandParsing() {
 
 void TestLiveInputController(const std::wstring& tempDir) {
     using namespace pc_compat_gameinput;
-    const std::wstring livePath = tempDir + L"\\live_input_test.txt";
+    const std::wstring livePath = tempDir + L"\\live_input_test_" + std::to_wstring(GetCurrentProcessId()) + L".txt";
     DeleteFileW(livePath.c_str());
 
     LiveInputController ctrl;
@@ -348,6 +357,19 @@ void TestLiveInputController(const std::wstring& tempDir) {
         EXPECT_TRUE(false);
     }
 
+    // An old active pulse and commands observed during the hold never replay.
+    g_startupHeld = true;
+    EXPECT_TRUE(WriteBytesFile(livePath, "SEQ 17\nHOLD 100 A\n", &syntheticFt));
+    ctrl.PollForTest();
+    g_pausedMs = 200;
+    g_startupHeld = false;
+    ctrl.Sample(6020, st, seq, active, ReadStartupInput());
+    EXPECT_TRUE(!active && seq == 17ull);
+    EXPECT_TRUE(WriteBytesFile(livePath, "SEQ 18\nHOLD 100 B\n", &syntheticFt));
+    ctrl.PollForTest();
+    ctrl.Sample(6030, st, seq, active, ReadStartupInput());
+    EXPECT_TRUE(active && st.buttons == GameInputGamepadB);
+    g_pausedMs = 0;
     DeleteFileW(livePath.c_str());
 }
 
@@ -547,6 +569,7 @@ public:
     GameInputReadingCallback readingCallback = nullptr;
     void* readingContext = nullptr;
     IGameInputDevice* physicalDevice = nullptr;
+    IGameInputReading* supplied = nullptr;
     HANDLE callbackReturned = nullptr;
     HANDLE providerReleased = nullptr;
     std::atomic<DWORD> emitterThread{0};
@@ -568,8 +591,11 @@ public:
         return 1u;
     }
     uint64_t STDMETHODCALLTYPE GetCurrentTimestamp() override { return clock_.fetch_add(100u); }
-    HRESULT STDMETHODCALLTYPE GetCurrentReading(GameInputKind, IGameInputDevice*, IGameInputReading**) override {
-        return GAMEINPUT_E_READING_NOT_FOUND;
+    HRESULT STDMETHODCALLTYPE GetCurrentReading(GameInputKind, IGameInputDevice*, IGameInputReading** out) override {
+        if (!supplied) return GAMEINPUT_E_READING_NOT_FOUND;
+        supplied->AddRef();
+        *out = supplied;
+        return S_OK;
     }
     HRESULT STDMETHODCALLTYPE GetNextReading(IGameInputReading*, GameInputKind, IGameInputDevice*, IGameInputReading**) override {
         return GAMEINPUT_E_READING_NOT_FOUND;
@@ -577,8 +603,8 @@ public:
     HRESULT STDMETHODCALLTYPE GetPreviousReading(IGameInputReading*, GameInputKind, IGameInputDevice*, IGameInputReading**) override {
         return GAMEINPUT_E_READING_NOT_FOUND;
     }
-    HRESULT STDMETHODCALLTYPE GetTemporalReading(uint64_t, IGameInputDevice*, IGameInputReading**) override {
-        return GAMEINPUT_E_READING_NOT_FOUND;
+    HRESULT STDMETHODCALLTYPE GetTemporalReading(uint64_t, IGameInputDevice*, IGameInputReading** out) override {
+        return GetCurrentReading(GameInputKindGamepad, nullptr, out);
     }
     HRESULT STDMETHODCALLTYPE RegisterReadingCallback(IGameInputDevice* device, GameInputKind, float, void* context,
         GameInputReadingCallback callback, GameInputCallbackToken* token) override {
@@ -684,7 +710,20 @@ void TestMixedReadingCallbacks() {
         return;
     }
     const auto release = [](auto* value) { value->Release(); };
-    const std::unique_ptr<IGameInput, decltype(release)> input(new GameInputProxy(&native), release);
+    // A timer can still own the proxy after UnregisterCallback has drained
+    // the user callback. Keep the stack provider alive through its Release.
+    const std::unique_ptr<void, decltype(&CloseHandle)> providerReleased(
+        CreateEventW(nullptr, TRUE, FALSE, nullptr), CloseHandle);
+    if (!providerReleased) {
+        EXPECT_TRUE(false);
+        return;
+    }
+    native.providerReleased = providerReleased.get();
+    const auto drain = [&](IGameInput* proxy) {
+        proxy->Release();
+        EXPECT_EQ(WaitForSingleObject(providerReleased.get(), 3000), WAIT_OBJECT_0);
+    };
+    const std::unique_ptr<IGameInput, decltype(drain)> input(new GameInputProxy(&native), drain);
     merged.input = input.get();
     IGameInputReading* seed = nullptr;
     EXPECT_EQ(input->GetCurrentReading(GameInputKindGamepad, nullptr, &seed), S_OK);
@@ -761,6 +800,85 @@ void TestMixedReadingCallbacks() {
     g_testScriptReleased.store(false);
 }
 
+void TestStartupHold() {
+    using namespace pc_compat_gameinput;
+    const auto release = [](auto* value) { value->Release(); };
+    const std::unique_ptr<VirtualGamepadDevice, decltype(release)> physical(new VirtualGamepadDevice(), release);
+    MockNativeInput native;
+    native.physicalDevice = physical.get();
+    ReadingNotification notice;
+    GameInputProxy input(&native);
+    IGameInputReading* initial = nullptr;
+    EXPECT_EQ(input.GetCurrentReading(GameInputKindGamepad, nullptr, &initial), S_OK);
+    if (!initial) return;
+    const std::unique_ptr<IGameInputReading, decltype(release)> before(initial, release);
+    IGameInputDevice* pad = nullptr;
+    before->GetDevice(&pad);
+    const std::unique_ptr<IGameInputDevice, decltype(release)> ownedPad(pad, release);
+
+    // Enter during the sampling cache interval with a script button down.
+    g_startupHeld = true;
+    IGameInputReading* held = nullptr;
+    EXPECT_EQ(input.GetCurrentReading(GameInputKindGamepad, nullptr, &held), S_OK);
+    GameInputGamepadState state{};
+    EXPECT_TRUE(held && held != initial && held->GetGamepadState(&state) && !IsStateActive(state));
+    const std::unique_ptr<IGameInputReading, decltype(release)> neutral(held, release);
+    IGameInputReading* out = nullptr;
+    EXPECT_EQ(input.GetNextReading(initial, GameInputKindGamepad, pad, &out), GAMEINPUT_E_READING_NOT_FOUND);
+    EXPECT_EQ(input.GetPreviousReading(initial, GameInputKindGamepad, pad, &out), GAMEINPUT_E_READING_NOT_FOUND);
+    EXPECT_EQ(input.GetTemporalReading(initial->GetTimestamp(), pad, &out), GAMEINPUT_E_TIMESTAMP_OUT_OF_RANGE);
+
+    GameInputCallbackToken token{};
+    EXPECT_EQ(input.RegisterReadingCallback(nullptr, GameInputKindGamepad, 0, &notice, OnVirtualReading, &token), S_OK);
+    const std::unique_ptr<IGameInputReading, decltype(release)> stale(
+        new VirtualGamepadReading(physical.get(), 1u, native.GetCurrentTimestamp(), {}), release);
+    native.supplied = stale.get();
+    native.EmitReading(stale.get());
+    EXPECT_EQ(input.GetCurrentReading(GameInputKindGamepad, physical.get(), &out), GAMEINPUT_E_READING_NOT_FOUND);
+    EXPECT_EQ(input.GetTemporalReading(stale->GetTimestamp(), physical.get(), &out), GAMEINPUT_E_TIMESTAMP_OUT_OF_RANGE);
+    EXPECT_TRUE(!out);
+    EXPECT_EQ(WaitForSingleObject(notice.arrived, 30), WAIT_TIMEOUT);
+    g_pausedMs = 30;
+    EXPECT_EQ(ReadStartupInput().ScriptTick(130), 100ull);
+    g_startupHeld = false;
+    EXPECT_EQ(WaitForSingleObject(notice.arrived, 2000), WAIT_OBJECT_0);
+    EXPECT_TRUE(notice.retained && notice.retained->GetGamepadState(&state) && state.buttons == GameInputGamepadA);
+    EXPECT_TRUE(!notice.overrun);
+    EXPECT_EQ(input.GetNextReading(initial, GameInputKindGamepad, pad, &out), GAMEINPUT_E_REFERENCE_READING_TOO_OLD);
+    EXPECT_EQ(input.GetTemporalReading(initial->GetTimestamp(), pad, &out), GAMEINPUT_E_TIMESTAMP_OUT_OF_RANGE);
+    EXPECT_EQ(input.GetCurrentReading(GameInputKindGamepad, physical.get(), &out), GAMEINPUT_E_READING_NOT_FOUND);
+    EXPECT_TRUE(input.UnregisterCallback(token, UINT64_MAX));
+    EXPECT_EQ(notice.calls.load(), 1u);
+    g_pausedMs = 0;
+}
+
+void TestNativeOnlyHold() {
+    using namespace pc_compat_gameinput;
+    MockNativeInput native;
+    ReadingNotification notice;
+    auto& config = GetVirtualConfig();
+    config.enabled = false;
+    GameInputProxy input(&native);
+    config.enabled = true;
+    GameInputCallbackToken token{};
+    EXPECT_EQ(input.RegisterReadingCallback(nullptr, GameInputKindGamepad, 0, &notice, OnVirtualReading, &token), S_OK);
+    g_startupHeld = true;
+    auto* stale = new VirtualGamepadReading(nullptr, 1, native.GetCurrentTimestamp(), {});
+    native.EmitReading(stale);
+    g_pausedMs = 10;
+    g_startupHeld = false;
+    native.EmitReading(stale);
+    stale->Release();
+    EXPECT_EQ(notice.calls.load(), 0u);
+    auto* fresh = new VirtualGamepadReading(nullptr, 2, native.GetCurrentTimestamp(), {});
+    native.EmitReading(fresh);
+    fresh->Release();
+    EXPECT_EQ(notice.calls.load(), 1u);
+    EXPECT_TRUE(input.UnregisterCallback(token, UINT64_MAX));
+    EXPECT_EQ(native.readingUnregisters.load(), 1u);
+    g_pausedMs = 0;
+}
+
 void CALLBACK ReleaseInputFromNativeReading(GameInputCallbackToken, void* context, IGameInputReading*, bool) {
     static_cast<IGameInput*>(context)->Release();
 }
@@ -814,6 +932,7 @@ int main() {
     if (!tempDir.empty() && tempDir.back() == L'\\') tempDir.pop_back();
 
     TestBackwardCompatScript();
+    pc_compat_gameinput::g_startupQuery.store(&MockStartupHold);
     TestCombosAndAnalogTokens();
     TestLongUtf8ScriptFile(tempDir);
     TestLiveCommandParsing();
@@ -830,6 +949,8 @@ int main() {
     TestVirtualReadingCallbacks();
     TestMixedReadingCallbacks();
     TestFinalReleaseFromNativeReading();
+    TestStartupHold();
+    TestNativeOnlyHold();
 
     if (g_failures == 0) {
         std::printf("[PASS] gameinput_test: all assertions passed.\n");

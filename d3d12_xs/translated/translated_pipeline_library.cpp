@@ -1894,14 +1894,24 @@ HRESULT TranslatedPipelineLibrary::CreateGraphicsStream(
 {
     out.Reset();
     if (!device || key.empty() || !fingerprint) return E_INVALIDARG;
-    if (TryLoadPipelineWithFingerprint(key.c_str(), desc, fingerprint, IID_PPV_ARGS(out.GetAddressOf())) == S_OK &&
-        out) return S_OK;
+    bool dedup = false;
+    if (TryLoadPipelineWithFingerprint(key.c_str(), desc, fingerprint,
+            IID_PPV_ARGS(out.GetAddressOf()), &dedup) == S_OK && out) {
+        if (auto* outcome = pso_internal::g_activeCompileOutcome) {
+            outcome->resolvedFromCache = true;
+            outcome->resolvedFromDedup = dedup;
+        }
+        return S_OK;
+    }
     const auto hr = device->CreatePipelineState(&desc, IID_PPV_ARGS(out.ReleaseAndGetAddressOf()));
     if (FAILED(hr) || !out) {
         out.Reset();
         return FAILED(hr) ? hr : E_FAIL;
     }
     (void)StorePipelineWithFingerprint(key.c_str(), out.Get(), fingerprint);
+    // A pending source key is only a scheduler identity. Never store
+    // a second copy under that key, including on optional store failure.
+    if (auto* outcome = pso_internal::g_activeCompileOutcome) outcome->storedLibrary = this;
     return hr;
 }
 

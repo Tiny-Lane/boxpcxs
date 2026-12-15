@@ -38,8 +38,9 @@ HRESULT UnwrapPageableIfMaterialized(ID3D12Pageable* object, ID3D12Pageable*& ou
     // A failed async compile must not turn into a successful empty residency request.
     const HRESULT compute = ScarlettDevice::TryUnwrapComputePageable(object, outItem);
     if (compute != S_FALSE) return compute;
-    if (pc_compat::scarlett_pipeline::GraphicsPipelineView::TryUnwrapPageable(object, outItem)) {
-        return outItem ? S_OK : S_FALSE;
+    HRESULT graphics=S_FALSE;
+    if (pc_compat::scarlett_pipeline::GraphicsPipelineView::TryUnwrapPageable(object, outItem, &graphics)) {
+        return graphics;
     }
     outItem = object;
     return S_OK;

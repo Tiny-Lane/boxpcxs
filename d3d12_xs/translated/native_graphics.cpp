@@ -1373,16 +1373,37 @@ bool Lower(Program& program, Stage stage, Bytes container, Bytes psv, std::strin
 
 } // namespace
 
-bool TranslateGraphics(const D3D12_SHADER_BYTECODE& bc, Stage stage, HostCode& out, UINT& varyingRows,
-                       GraphicsSignature* signature, UINT consumerFlatRows) noexcept
+HRESULT GraphicsStageBucket::Entry::Resolve(HostCode& out) const noexcept
 try {
     out.reset();
-    varyingRows=UINT_MAX;
-    if (signature) *signature={};
+    std::lock_guard lock(compileMutex);
+    if (!code) {
+        if (source.empty()) return DXGI_ERROR_UNSUPPORTED;
+        HostCode candidate;
+        // Retain the input until validation succeeds, including failures
+        // that a later request can retry after memory pressure subsides.
+        const HRESULT hr=Compile(source,stage,needs66,candidate,signature.pixelProfile);
+        if (FAILED(hr)) return hr;
+        if (!candidate || candidate->empty()) return E_FAIL;
+        code=std::move(candidate);
+        std::string{}.swap(source);
+        if (bucket) bucket->ReplaceSourceCost(*this,code->size());
+    }
+    out=code;
+    return S_OK;
+} catch (const std::bad_alloc&) {
+    return E_OUTOFMEMORY;
+} catch (...) {
+    return E_FAIL;
+}
+
+GraphicsStageBucket::Hit PrepareGraphics(const D3D12_SHADER_BYTECODE& bc, Stage stage,
+                                         UINT consumerFlatRows) noexcept
+try {
     if (!bc.pShaderBytecode || (stage!=Stage::Vertex && stage!=Stage::Pixel &&
                                stage!=Stage::Mesh && stage!=Stage::Amplification))
-        return false;
-    if (consumerFlatRows && stage!=Stage::Vertex && stage!=Stage::Mesh) return false;
+        return {};
+    if (consumerFlatRows && stage!=Stage::Vertex && stage!=Stage::Mesh) return {};
     // Different streams routinely share a stage. A hash chooses a bucket,
     // but reuse requires equal stage, consumer packing and guest bytes.
     // No caller pointer, root, PSO or device is retained by this cache.
@@ -1398,7 +1419,6 @@ try {
         if (FAILED(hr) && hr != DXGI_ERROR_UNSUPPORTED) return false;
         std::string source;
         auto& rows=entry.rows;
-        auto& code=entry.code;
         auto& io=entry.signature;
         const bool supported = SUCCEEDED(hr) && Lower(program,stage,container,chunks.psv0Chunk,source,rows,io,consumerFlatRows);
         // Cache deterministic rejections, never compiler or allocation failures.
@@ -1406,14 +1426,28 @@ try {
         // descriptor table. Keep root heap flags independent of the target.
         const bool needs66=io.dynamicSampler || !io.layout.samplers.empty() || io.directBufferRead || io.directTextureRead ||
             std::any_of(io.layout.views.begin(),io.layout.views.end(),[](const auto& v){return v.atomic64;});
-        if (supported && FAILED(Compile(std::move(source), stage, needs66, code,io.pixelProfile))) return false;
+        if (supported) {
+            entry.source=std::move(source);
+            entry.needs66=needs66;
+        }
         return true;
     });
-    if (!hit) return false;
+    return hit && hit->sourceBytes ? hit : nullptr;
+} catch (...) {
+    return {};
+}
+
+bool TranslateGraphics(const D3D12_SHADER_BYTECODE& bc, Stage stage, HostCode& out, UINT& varyingRows,
+                       GraphicsSignature* signature, UINT consumerFlatRows) noexcept
+try {
+    out.reset();
+    varyingRows=UINT_MAX;
+    if (signature) *signature={};
+    const auto hit=PrepareGraphics(bc,stage,consumerFlatRows);
+    if (!hit || FAILED(hit->Resolve(out))) return false;
     varyingRows=hit->rows;
     if (signature) *signature=hit->signature;
-    out=hit->code;
-    return out!=nullptr;
+    return true;
 } catch (...) {
     return false;
 }

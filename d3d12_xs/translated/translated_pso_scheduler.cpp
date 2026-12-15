@@ -1,4 +1,5 @@
 #include "translated_pipeline_library.h"
+#include "startup_prewarm.h"
 #include "translated_pso_internal.h"
 #include "translated_root_signature_cache.h"
 #include "../scarlett_sync_diagnostics.h"
@@ -703,6 +704,7 @@ struct AsyncPsoCompiler::Impl {
         bool heavyOrSlow = false;
         bool previouslyDemanded = false;
         size_t nativeSourceBytes = 0;
+        bool startupOwner = false;
         unsigned overtakes = 0;
         bool urgentDemand = false;
         // DXC admission observes promotions without taking the scheduler mutex.
@@ -1455,6 +1457,8 @@ struct AsyncPsoCompiler::Impl {
         for (const auto& completion : pendingCompletions) {
             CompletePhased(completion, hr, pso, fromCache, fromDedup);
         }
+        if (job->startupOwner)
+            startupPrewarm.Finish(GetTickCount64(), SUCCEEDED(hr) && pso, fromCache);
         {
             const std::lock_guard doneLock(job->doneMutex);
             job->resultHr = hr;
@@ -1960,6 +1964,9 @@ struct AsyncPsoCompiler::Impl {
                     EnqueueJobLocked(job, qId, /*toFront=*/isUrgent);
                     EnsureWorkersForQueuedTargetLocked(qId);
                     if (!job->inPhase1) EnsureSaverStartedLocked();
+                    // The worker cannot pop this owner until we release mutex.
+                    if (options.priority==PsoCompilePriority::BackgroundPrewarm && options.nativeSourceBytes)
+                        job->startupOwner=startupPrewarm.Admit(GetTickCount64());
                 } catch (...) {
                     if (job->queueId != QueueId::None) {
                         QueueForId(job->queueId).erase(job->position);
@@ -2395,6 +2402,7 @@ struct AsyncPsoCompiler::Impl {
                     bg->resultFromDedup = false;
                     bg->finished = true;
                 }
+                if (bg->startupOwner) startupPrewarm.Finish(GetTickCount64(), false, false);
                 bg->doneCv.notify_all();
             }
 

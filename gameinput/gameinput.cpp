@@ -72,6 +72,43 @@ PFN_DllCanUnloadNow g_realCanUnload = nullptr;
 PFN_DllGetClassObject g_realGetClass = nullptr;
 std::atomic<size_t> g_liveComObjects{0};
 
+// The GPU module is optional, and it may load after GameInput. Pin only a
+// verified provider. Subsequent reads then need no loader lock or DLL calls
+// other than the exported query itself.
+using StartupInputQuery = BOOL(WINAPI*)(ULONGLONG*) noexcept;
+std::atomic<StartupInputQuery> g_startupQuery{nullptr};
+
+struct StartupInput {
+    bool held = false;
+    ULONGLONG pausedMs = 0;
+
+    ULONGLONG ScriptTick(ULONGLONG now) const noexcept {
+        return now >= pausedMs ? now - pausedMs : 0;
+    }
+};
+
+StartupInput ReadStartupInput() noexcept {
+    auto query = g_startupQuery.load(std::memory_order_acquire);
+    if (!query) {
+        const DWORD saved = GetLastError();
+        HMODULE module = nullptr;
+        if (GetModuleHandleExW(0, L"d3d12_xs.dll", &module)) {
+            const auto proc = GetProcAddress(module, "BoxPcXsStartupInputHoldV1");
+            HMODULE pinned = nullptr;
+            if (proc && GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                                          reinterpret_cast<LPCWSTR>(proc), &pinned)) {
+                query = reinterpret_cast<StartupInputQuery>(proc);
+                g_startupQuery.store(query, std::memory_order_release);
+            }
+            FreeLibrary(module);
+        }
+        SetLastError(saved);
+    }
+    StartupInput state{};
+    if (query) state.held = query(&state.pausedMs) != FALSE;
+    return state;
+}
+
 std::once_flag g_xinputOnce;
 PFN_XInputGetState g_xinputGetState = nullptr;
 
@@ -549,13 +586,17 @@ public:
         timer_ = nullptr;
     }
 
-    void Sample(ULONGLONG nowTickMs, GameInputGamepadState& outState, uint64_t& outSeq, bool& outActive) noexcept {
+    void Sample(ULONGLONG nowTickMs, GameInputGamepadState& outState, uint64_t& outSeq, bool& outActive,
+                StartupInput startup = {}) noexcept {
         outState = {};
         outSeq = 0;
         outActive = false;
         if (!IsConfigured()) return;
 
         AcquireSRWLockExclusive(&stateLock_);
+        // Live commands are wall-clock actions, unlike the timed script.
+        // Consume input received before/during a pause without replaying it.
+        if (startup.held || commandPause_ != startup.pausedMs) pending_ = active_ = false;
         if (pending_) {
             // Start the pulse on its first eligible read.
             active_ = pendingCommand_.kind == LiveCommandKind::Hold && pendingCommand_.durationMs != 0;
@@ -612,6 +653,7 @@ private:
         // even when the next attempt has the same timestamp and byte length.
         hasFileMeta_ = true;
         lastMeta_ = meta;
+        const auto startup = ReadStartupInput();
         AcquireSRWLockExclusive(&stateLock_);
         if (!command.hasSeq || !hasSeq_ || command.seq > lastSeq_) {
             if (command.hasSeq) {
@@ -619,7 +661,9 @@ private:
                 lastSeq_ = command.seq;
             }
             pendingCommand_ = command;
-            pending_ = true;
+            commandPause_ = startup.pausedMs;
+            pending_ = !startup.held;
+            if (startup.held) active_ = false;
         }
         ReleaseSRWLockExclusive(&stateLock_);
     }
@@ -636,6 +680,7 @@ private:
     bool hasSeq_ = false;
     uint64_t lastSeq_ = 0;
     bool pending_ = false;
+    ULONGLONG commandPause_ = 0;
     LiveCommand pendingCommand_{};
     bool active_ = false;
     ULONGLONG expireTickMs_ = 0;
@@ -671,7 +716,9 @@ bool EnvCharEquals(const wchar_t* name, wchar_t ch) noexcept {
 }
 
 void LoadVirtualConfigInto(VirtualInputConfig& cfg) {
-    cfg.startTick = GetTickCount64();
+    // Both endpoints use the same adjusted clock, including when the
+    // first proxy is created partway through a startup hold.
+    cfg.startTick = ReadStartupInput().ScriptTick(GetTickCount64());
 
     if (EnvCharEquals(L"PC_COMPAT_GAMEINPUT_DISABLE", L'1')) {
         cfg.xinputEnabled = false;
@@ -876,6 +923,7 @@ std::atomic<bool> g_testScriptReleased{false};
 
 GameInputGamepadState SampleVirtualState(
     MouseLookTracker& mouseTracker,
+    StartupInput startup,
     uint64_t nowUs,
     bool& outXinputConnected,
     GameInputGamepadState& outScriptState,
@@ -885,7 +933,8 @@ GameInputGamepadState SampleVirtualState(
     GameInputGamepadState scriptSt{};
     auto& cfg = GetVirtualConfig();
     const ULONGLONG now = GetTickCount64();
-    ULONGLONG elapsed = now >= cfg.startTick ? now - cfg.startTick : 0ull;
+    const auto scriptTick = startup.ScriptTick(now);
+    ULONGLONG elapsed = scriptTick >= cfg.startTick ? scriptTick - cfg.startTick : 0ull;
 #ifdef PC_COMPAT_GAMEINPUT_UNIT_TEST
     if (g_testScriptReleased.load()) elapsed = 60000ull;
 #endif
@@ -908,7 +957,7 @@ GameInputGamepadState SampleVirtualState(
     GameInputGamepadState liveSt{};
     uint64_t liveSeq = 0;
     bool liveActive = false;
-    cfg.liveController.Sample(now, liveSt, liveSeq, liveActive);
+    cfg.liveController.Sample(now, liveSt, liveSeq, liveActive, startup);
     outLiveState = liveSt;
     outLiveSeq = liveSeq;
 
@@ -1269,25 +1318,24 @@ public:
         const bool allowVirtual = virtualDev_ && (!dev || virtualDeviceRequested) &&
             (kind & GameInputKindGamepad) != 0;
         auto* native = real_;
-        Snapshot snap{};
         if (allowVirtual) {
             std::lock_guard lock(sampleMutex_);
             const auto& current = SampleAndAdvanceLocked();
-            if (virtualDeviceRequested) return MakeReadingLocked(current, reading);
+            if (virtualDeviceRequested || startup_.held) return MakeReadingLocked(current, reading);
             const bool active = IsStateActive(current.state);
             const bool wasActive = wasVirtualActive_;
             wasVirtualActive_ = active;
             if (active || current.xinputConnected || wasActive || !native) {
                 return MakeReadingLocked(current, reading);
             }
-            snap = current;
         } else if (virtualDeviceRequested) {
             return GAMEINPUT_E_READING_NOT_FOUND;
         }
-        const HRESULT hr = native ? native->GetCurrentReading(kind, dev, reading) : GAMEINPUT_E_READING_NOT_FOUND;
+        const HRESULT hr = native ? FilterNative(native->GetCurrentReading(kind, dev, reading), reading)
+                                  : GAMEINPUT_E_READING_NOT_FOUND;
         if (allowVirtual && IsReadingUnavailable(hr)) {
             std::lock_guard lock(sampleMutex_);
-            return MakeReadingLocked(snap, reading);
+            return MakeReadingLocked(SampleAndAdvanceLocked(), reading);
         }
         return hr;
     }
@@ -1303,6 +1351,7 @@ public:
             const uint64_t seq = refReading->GetSequenceNumber(GameInputKindGamepad);
             std::lock_guard<std::mutex> lock(sampleMutex_);
             SampleAndAdvanceLocked();
+            if (startup_.held) return GAMEINPUT_E_READING_NOT_FOUND;
             if (seq < HistoryAt(0).seq) return GAMEINPUT_E_REFERENCE_READING_TOO_OLD;
             if (seq >= HistoryAt(historyCount_ - 1).seq) return GAMEINPUT_E_READING_NOT_FOUND;
             const auto& next = HistoryAt(static_cast<size_t>(seq - HistoryAt(0).seq + 1));
@@ -1311,8 +1360,9 @@ public:
         }
         auto* native = real_;
         if (!native) return GAMEINPUT_E_READING_NOT_FOUND;
+        if (!AcceptReading(refReading)) return GAMEINPUT_E_REFERENCE_READING_TOO_OLD;
         if (!virtualDev_ || dev || !(kind & GameInputKindGamepad)) {
-            return native->GetNextReading(refReading, kind, dev, reading);
+            return FilterNative(native->GetNextReading(refReading, kind, dev, reading), reading);
         }
 
         // A native reference cannot be used to fabricate a virtual successor.
@@ -1331,11 +1381,13 @@ public:
                 }
             }
         }
-        const HRESULT hr = native->GetNextReading(refReading, kind, dev, reading);
+        const HRESULT hr = FilterNative(native->GetNextReading(refReading, kind, dev, reading), reading);
         if (!candidate.seq || (FAILED(hr) && !IsReadingUnavailable(hr))) return hr;
         if (SUCCEEDED(hr) && *reading && (*reading)->GetTimestamp() <= candidate.ts) return hr;
         if (*reading) { (*reading)->Release(); *reading = nullptr; }
         std::lock_guard lock(sampleMutex_);
+        if (RefreshStartupLocked() || candidate.seq < firstVisibleSequence_)
+            return GAMEINPUT_E_READING_NOT_FOUND;
         return MakeReadingLocked(candidate, reading);
     }
 
@@ -1349,7 +1401,7 @@ public:
                 return GAMEINPUT_E_READING_NOT_FOUND;
             const uint64_t seq = refReading->GetSequenceNumber(GameInputKindGamepad);
             std::lock_guard<std::mutex> lock(sampleMutex_);
-            if (!historyCount_) return GAMEINPUT_E_READING_NOT_FOUND;
+            if (RefreshStartupLocked() || !historyCount_) return GAMEINPUT_E_READING_NOT_FOUND;
             const auto oldest = HistoryAt(0).seq;
             if (seq < oldest) return GAMEINPUT_E_REFERENCE_READING_TOO_OLD;
             if (seq == oldest || seq > HistoryAt(historyCount_ - 1).seq)
@@ -1357,7 +1409,9 @@ public:
             return MakeReadingLocked(HistoryAt(static_cast<size_t>(seq - oldest - 1)), reading);
         }
         auto* native = real_;
-        return native ? native->GetPreviousReading(refReading, kind, dev, reading) : GAMEINPUT_E_READING_NOT_FOUND;
+        if (!native) return GAMEINPUT_E_READING_NOT_FOUND;
+        if (!AcceptReading(refReading)) return GAMEINPUT_E_REFERENCE_READING_TOO_OLD;
+        return FilterNative(native->GetPreviousReading(refReading, kind, dev, reading), reading);
     }
 
     HRESULT STDMETHODCALLTYPE GetTemporalReading(uint64_t ts, IGameInputDevice* dev, IGameInputReading** reading) override {
@@ -1365,6 +1419,7 @@ public:
         *reading = nullptr;
         if (virtualDev_ && dev == virtualDev_) {
             std::lock_guard<std::mutex> lock(sampleMutex_);
+            if (RefreshStartupLocked()) return GAMEINPUT_E_TIMESTAMP_OUT_OF_RANGE;
             for (size_t i = 0; i < historyCount_; ++i) {
                 const auto& entry = HistoryAt(i);
                 if (entry.ts == ts) return MakeReadingLocked(entry, reading);
@@ -1373,12 +1428,14 @@ public:
             return GAMEINPUT_E_TIMESTAMP_OUT_OF_RANGE;
         }
         auto* native = real_;
-        return native ? native->GetTemporalReading(ts, dev, reading) : GAMEINPUT_E_TIMESTAMP_OUT_OF_RANGE;
+        if (!native) return GAMEINPUT_E_TIMESTAMP_OUT_OF_RANGE;
+        return FilterNative(native->GetTemporalReading(ts, dev, reading), reading, GAMEINPUT_E_TIMESTAMP_OUT_OF_RANGE);
     }
 
     HRESULT STDMETHODCALLTYPE RegisterReadingCallback(IGameInputDevice* dev, GameInputKind kind, float thresh, void* ctx, GameInputReadingCallback cb, GameInputCallbackToken* tok) override {
         auto* native = real_;
-        if (native && !virtualDev_) return native->RegisterReadingCallback(dev, kind, thresh, ctx, cb, tok);
+        // Keep one token namespace even for native-only input. Raw reading
+        // callbacks would bypass a hold beginning after registration.
         if (tok) *tok = GAMEINPUT_INVALID_CALLBACK_TOKEN_VALUE;
         if (!cb || !std::isfinite(thresh) || thresh < 0.0f) return E_INVALIDARG;
         const bool useNative = native && (!dev || dev != virtualDev_);
@@ -1400,7 +1457,6 @@ public:
         GameInputEnumerationKind enumKind, void* ctx, GameInputDeviceCallback cb,
         GameInputCallbackToken* tok) override {
         auto* native = real_;
-        if (native && !virtualDev_) return native->RegisterDeviceCallback(dev, kind, filter, enumKind, ctx, cb, tok);
         if (tok) *tok = GAMEINPUT_INVALID_CALLBACK_TOKEN_VALUE;
         if (!cb || enumKind < GameInputNoEnumeration || enumKind > GameInputBlockingEnumeration) return E_INVALIDARG;
         const bool useNative = native && (!dev || dev != virtualDev_);
@@ -1445,7 +1501,6 @@ public:
             if (tok) *tok = 0;
             return E_NOTIMPL;
         }
-        if (!virtualDev_) return native->RegisterKeyboardLayoutCallback(dev, ctx, cb, tok);
         if (tok) *tok = GAMEINPUT_INVALID_CALLBACK_TOKEN_VALUE;
         if (!cb) return E_INVALIDARG;
         std::shared_ptr<CallbackRegistration> registration;
@@ -1459,11 +1514,6 @@ public:
     }
 
     void STDMETHODCALLTYPE StopCallback(GameInputCallbackToken tok) override {
-        auto* native = real_;
-        if (native && !virtualDev_) {
-            native->StopCallback(tok);
-            return;
-        }
         std::vector<PendingNativeReading> discarded;
         std::unique_lock lock(callbacksMutex_);
         const auto it = FindCallbackLocked(ResolveLocalCallbackToken(tok));
@@ -1475,7 +1525,6 @@ public:
     }
     bool STDMETHODCALLTYPE UnregisterCallback(GameInputCallbackToken tok, uint64_t timeoutUs) override {
         auto* native = real_;
-        if (native && !virtualDev_) return native->UnregisterCallback(tok, timeoutUs);
         const auto token = ResolveLocalCallbackToken(tok);
         if (LocalCallbackScope::Invoking(this, token)) return false;
         using namespace std::chrono;
@@ -1756,6 +1805,7 @@ private:
         IGameInputReading* reading, bool overrun) {
         if (!reading) return;
         DispatchNative(token, context, [&](GameInputProxy& input, CallbackRegistration& registration) {
+            if (!input.AcceptReading(reading)) return;
             if (!registration.sampleVirtual) {
                 registration.reading(registration.token, registration.context, reading, overrun);
                 return;
@@ -1880,11 +1930,21 @@ private:
             {
                 std::lock_guard callbackLock(callbacksMutex_);
                 std::lock_guard sampleLock(sampleMutex_);
+                // A callback can re-enter GameInput or outlive an entire
+                // pause. Never walk a stale range or replay queued host input.
+                if (RefreshStartupLocked() || throughSequence < firstVisibleSequence_) break;
                 const uint64_t oldest = HistoryAt(0).seq;
                 const Snapshot* chosen = nullptr;
                 uint64_t timestamp = UINT64_MAX;
                 for (const auto& registration : callbacks_) {
                     if (!registration->sampleVirtual || registration->opening || registration->stopped) continue;
+                    if (registration->seenSequence < firstVisibleSequence_) {
+                        registration->seenSequence = firstVisibleSequence_ - 1;
+                        registration->reported = {};
+                        registration->overrun = false;
+                    }
+                    // Drain stale entries through the normal pop below, so
+                    // releasing a provider reading never runs under either lock.
                     if (!registration->pending.empty() &&
                         (!selected || registration->pending.front().timestamp < timestamp)) {
                         selected = registration;
@@ -1927,12 +1987,12 @@ private:
                     overrun = selected->pending.front().overrun;
                     selected->pending.erase(selected->pending.begin());
                 }
-                selected->lastTimestamp = timestamp;
+                if (timestamp >= nativeFloor_) selected->lastTimestamp = timestamp;
                 selected->invokingThread = GetCurrentThreadId();
                 overrun = overrun || selected->overrun;
                 selected->overrun = false;
             }
-            {
+            if (AcceptReading(reading.get())) {
                 LocalCallbackScope call(this, selected->token);
                 selected->reading(selected->token, selected->context, reading.get(), overrun);
             }
@@ -2002,7 +2062,48 @@ private:
         }
     }
 
+    // Only script time freezes. Public timestamps stay in the provider's
+    // clock domain, so delayed host callbacks and historical reads can be
+    // rejected even if no input polling took place during the hold.
+    bool RefreshStartupLocked() noexcept {
+        const auto next = ReadStartupInput();
+        if (next.held != startup_.held || (!next.held && next.pausedMs != startup_.pausedMs)) {
+            if (!next.held) nativeFloor_ = GetCurrentTimestamp();
+            if (!startup_.held) {
+                firstVisibleSequence_ = sequence_ + 1;
+                historyStart_ = historyCount_ = 0;
+            }
+            lastSampleUs_ = 0;
+            wasVirtualActive_ = false;
+            mouseTracker_ = {};
+        }
+        startup_ = next;
+        return next.held;
+    }
+
+    bool AcceptReading(IGameInputReading* reading) noexcept {
+        const auto timestamp = reading->GetTimestamp();
+        std::lock_guard lock(sampleMutex_);
+        return !RefreshStartupLocked() && timestamp >= nativeFloor_;
+    }
+
+    HRESULT FilterNative(HRESULT hr, IGameInputReading** reading,
+                         HRESULT unavailable = GAMEINPUT_E_READING_NOT_FOUND) noexcept {
+        if (SUCCEEDED(hr) && *reading && !AcceptReading(*reading)) {
+            (*reading)->Release();
+            *reading = nullptr;
+            return unavailable;
+        }
+        return hr;
+    }
+
     const Snapshot& SampleAndAdvanceLocked() noexcept {
+        // Check before the refresh cache. The very first held read must
+        // already be neutral, without querying the keyboard or moving the cursor.
+        if (RefreshStartupLocked()) {
+            if (!historyCount_) PushSnapshot(Snapshot{{}, ++sequence_, NextTimestamp(), false});
+            return HistoryAt(historyCount_ - 1);
+        }
         const uint64_t sampleUs = SteadyMicroseconds();
         const bool refreshDue = !historyCount_ || sampleUs - lastSampleUs_ >= kRefreshIntervalUs;
         if (!refreshDue) return HistoryAt(historyCount_ - 1);
@@ -2013,7 +2114,7 @@ private:
         uint64_t liveSeq = 0;
         ULONGLONG elapsedMs = 0;
         const GameInputGamepadState st = SampleVirtualState(
-            mouseTracker_, sampleUs, xinputConnected, scriptSt, liveSt, liveSeq, elapsedMs);
+            mouseTracker_, startup_, sampleUs, xinputConnected, scriptSt, liveSt, liveSeq, elapsedMs);
         auto traceState = [&](const char* kind, const GameInputGamepadState& cur,
                               const GameInputGamepadState& prev, bool hasSeq, uint64_t seq) noexcept {
             if (IsStateActive(cur)) {
@@ -2049,10 +2150,7 @@ private:
             lastLiveState_ = liveSt;
             lastLiveSeq_ = liveSeq;
         }
-        const Snapshot last = historyCount_ ? HistoryAt(historyCount_ - 1) : Snapshot{};
-        if (refreshDue || !AreStatesEqual(st, last.state) || xinputConnected != last.xinputConnected) {
-            PushSnapshot(Snapshot{st, last.seq + 1, NextTimestamp(), xinputConnected});
-        }
+        PushSnapshot(Snapshot{st, ++sequence_, NextTimestamp(), xinputConnected});
         return HistoryAt(historyCount_ - 1);
     }
 
@@ -2078,6 +2176,10 @@ private:
     bool readingTimerPending_ = false;
     std::atomic<uint64_t> lastTs_{0};
     std::mutex sampleMutex_;
+    StartupInput startup_{};
+    uint64_t nativeFloor_ = 0;
+    uint64_t sequence_ = 0;
+    uint64_t firstVisibleSequence_ = 0;
     bool wasVirtualActive_ = false;
     uint64_t lastSampleUs_ = 0;
     VirtualGamepadReading* currentReading_ = nullptr;

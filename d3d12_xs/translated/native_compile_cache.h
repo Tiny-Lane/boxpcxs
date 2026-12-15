@@ -32,7 +32,16 @@ public:
         Stage stage;
         UINT consumerFlatRows;
         std::string bytes;
-        HostCode code;
+        // The frontend publishes the signature before a worker needs
+        // DXIL. Only this stage's compiler holds compileMutex during DXC.
+        mutable std::mutex compileMutex;
+        mutable HostCode code;
+        mutable std::string source;
+        size_t sourceBytes = 0;
+        bool needs66 = false;
+        GraphicsStageBucket* bucket = nullptr;
+        mutable size_t weight = 0; // protected by the bucket mutex
+        HRESULT Resolve(HostCode& out) const noexcept;
         UINT rows;
         GraphicsSignature signature;
     };
@@ -67,10 +76,13 @@ public:
             entry->consumerFlatRows = consumerFlatRows;
             entry->rows = UINT_MAX;
             if (build(*entry)) {
-                const size_t host = entry->code ? entry->code->size() : 0;
+                entry->sourceBytes = entry->source.size();
+                const size_t host = entry->code ? entry->code->size() : entry->sourceBytes;
                 if (!bytes.empty() && bytes.size() <= budget && host <= budget - bytes.size()) {
                     entry->bytes = bytes;
                     weight = bytes.size() + host;
+                    entry->bucket = this;
+                    entry->weight = weight;
                 }
                 job->result = std::move(entry);
             }
@@ -87,6 +99,25 @@ public:
     }
 
 private:
+    void ReplaceSourceCost(const Entry& entry, size_t size) noexcept
+    {
+        std::lock_guard lock(mutex_);
+        for (size_t i=0; i<used_; ++i) {
+            if (entries_[i].get()!=&entry) continue;
+            retained_ -= entry.weight;
+            if (size <= budget - retained_ - entry.bytes.size()) {
+                entry.weight = entry.bytes.size() + size;
+                retained_ += entry.weight;
+            } else {
+                // The resolving caller holds a strong reference. Evicting
+                // this key cannot destroy it or invalidate an in-flight PSO.
+                std::move(entries_.begin()+i+1,entries_.begin()+used_,entries_.begin()+i);
+                entries_[--used_].reset();
+            }
+            return;
+        }
+    }
+
     struct Pending {
         Stage stage;
         UINT flat;
@@ -104,7 +135,7 @@ private:
     {
         while (used_ == slots || retained_ + weight > budget) {
             auto& old = entries_[--used_];
-            retained_ -= old->bytes.size() + (old->code ? old->code->size() : 0);
+            retained_ -= old->weight;
             retired[used_] = std::move(old); // release after unlocking
         }
         std::move_backward(entries_.begin(), entries_.begin() + used_, entries_.begin() + used_ + 1);
@@ -128,6 +159,9 @@ private:
         return {};
     }
 };
+
+GraphicsStageBucket::Hit PrepareGraphics(const D3D12_SHADER_BYTECODE& bc, Stage stage,
+                                         UINT consumerFlatRows) noexcept;
 
 // Admission runs under the cache mutex. Transfer a free slot to a specific
 // waiting owner before unlocking, so a stream of new misses cannot barge in.

@@ -885,6 +885,14 @@ checks the compressed length, stage directory, executable bounds and
 resource tables for compute, vertex, pixel, amplification and mesh shaders. Both frontends
 and DXC share a 2 MiB generated source limit including declarations.
 Compute reports `source-size` separately from instruction failures.
+Large single-wave Compute programs can share identical lowered blocks.
+The schedule records each occurrence, including its PC, branch operands
+and delayed typed reads. Every occurrence goes through the usual register,
+control-flow and resource checks. An interval stops at a loop boundary.
+Wave64 votes execute in order even for lanes waiting at a later target.
+Direct heap kernels without guest writes require a lowered image check,
+complete view coverage and reflected metadata and fault resources. A
+descriptor fetch alone cannot establish this contract.
 In the final eighth of the source budget, fixed constant-buffer loads
 emit the known row and component directly. Dynamic offsets retain their
 address computation and range checks.
@@ -939,12 +947,29 @@ the original graphics register declarations. The standard graphics descriptor
 [stage preparation and linkage checks](../d3d12_xs/core/device/device_pso_creation.cpp).
 Replacing any stage discards the caller's cached driver blob on the
 private copy. Desktop-only stages keep their original cache.
-On a single node the translated graphics stream queries the shared
-pipeline library after synchronous stage preparation and linkage.
-The key covers the serialized host root, stage bytecode, fixed state
-and pointed-to layout contents. Unprimed static samplers restrict reuse
-to the process. Guest views retain separate names and private data.
-A driver hit still requires the DXIL for the host stream.
+Single-node graphics streams validate guest code, resources, root layout
+and linkage before queueing. Self-contained streams submit DXC and driver
+creation to the same workers as Compute. Streams borrowing layout pointers,
+rectangle GS synthesis and table UAV reflection finish synchronously.
+The temporary queue identity covers the guest stages, host root and fixed
+state. Only the validated DXIL stream is eligible for the driver library.
+Unprimed static samplers restrict reuse to the process. Each guest view
+retains its own names and private data. Draw, ExecuteIndirect, residency
+and cached-blob requests wait for publication and propagate failures.
+
+The [startup counter](../d3d12_xs/translated/startup_prewarm.h) counts each
+accepted native background owner once through publication, including jobs
+already picked up by workers. The presenter shows completed, cached, compiled,
+pending and failed counts independently of the optional HUD. GameInput
+queries `BoxPcXsStartupInputHoldV1` and pauses script time during this batch.
+Three continuous seconds without pending work end the hold. Subsequent
+streaming jobs cannot freeze gameplay again. A failed job is terminal for
+progress and remains an error for its consumers.
+
+Pixel-frequency shaders with conservative depth output use screen-linear
+centroid position. Other interpolants retain their original qualifiers.
+Low-half quad agreement is tracked separately from whole-register agreement.
+Implicit texture gradients still require defined coordinates for the quad.
 
 The [internal DXBC helpers](../d3d12_xs/translated/translated_runtime_helpers.h)
 reuse at most 64 compiled passes per process, matching source bytes, source

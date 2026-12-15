@@ -6,3 +6,4 @@ EXPORTS
     D3D12XboxCreateDevice
     BoxPcXsHwRtQueryApiV1
     BoxPcXsTagUpscalerResourceV1
+    BoxPcXsStartupInputHoldV1

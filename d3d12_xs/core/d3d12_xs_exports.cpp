@@ -1,10 +1,20 @@
 #include "d3d12_xs_internal.h"
+#include "../translated/startup_prewarm.h"
 #include "cmdlist_telemetry.h"
 #include "../descriptors/stride_layout.h"
 #include "device/device_internal.h"
 #include "../../common/runtime_context.h"
 #include "translated_gfx/translated_gfx_internal.h"
 #include "uma/uma_buffer_refresh.h"
+
+// GameInput consumes this process-wide state without a hard DLL dependency.
+// A completed pause stays available for virtual input timeline adjustment.
+extern "C" BOOL WINAPI BoxPcXsStartupInputHoldV1(ULONGLONG* pausedMs) noexcept
+{
+    const auto state=pc_compat::translated_shader_cache::startupPrewarm.Read();
+    if (pausedMs) *pausedMs=state.pausedMs;
+    return state.held;
+}
 
 namespace pc_compat::d3d12_internal {
 namespace {

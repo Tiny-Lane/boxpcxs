@@ -2,6 +2,7 @@
 
 #include "scarlett_command_stream.h"
 #include "scarlett_translated_shader_cache.h"
+#include "translated/translated_pipeline_library.h"
 
 #include <d3d12.h>
 #include <wrl/client.h>
@@ -380,6 +381,19 @@ public:
             lazyCompileScheduled.store(false, std::memory_order_relaxed);
             lazyCompileReady.store(true, std::memory_order_release);
             return true;
+        }
+
+        // A one-shot native build is already queued by its creator. It
+        // has no lazy callback and cannot be evicted for later recreation.
+        uint64_t BeginPrewarm(std::function<void()> promote)
+        {
+            const std::lock_guard lock(mutex);
+            if (LoadRaw() || lazyCompileReady.load(std::memory_order_relaxed)) return 0;
+            pendingPromotion=std::move(promote);
+            lazyCompileHr.store(E_PENDING,std::memory_order_relaxed);
+            lazyCompileScheduled.store(true,std::memory_order_release);
+            lazyCompileReady.store(true,std::memory_order_release);
+            return ++lazyCompileAttempt;
         }
 
         void FinishLazyCompileFailure(uint64_t attempt, HRESULT hr, bool terminal = false) noexcept
@@ -1398,7 +1412,8 @@ public:
                                  const void* titleRoot, ID3D12RootSignature* nativeRoot,
                                  REFIID iid, void** out,
                                  uint8_t psoRenderFlags = 0u,
-                                 std::shared_ptr<const pc_compat::translated_shader_cache::TranslatedGraphicsPlan> translatedPlan = {})
+                                 std::shared_ptr<const pc_compat::translated_shader_cache::TranslatedGraphicsPlan> translatedPlan = {},
+                                 std::shared_ptr<GraphicsPipelineRegistry::TranslatedOverlaySlot>* prewarm = nullptr)
     {
         GraphicsPipelineView* view = nullptr;
         const HRESULT createHr = Allocate(nullptr, /*requireNativePipeline=*/false, iid, out, view);
@@ -1420,11 +1435,17 @@ public:
             view->Release();
             return hr;
         }
+        if (prewarm) {
+            const auto binding=registry.Find(identity);
+            if (!binding) { view->Release(); return E_FAIL; }
+            *prewarm=view->prewarm_=binding->translatedOverlay.Slot();
+        }
         *out = identity;
         return S_OK;
     }
 
-    static bool TryUnwrapPageable(ID3D12Pageable* object, ID3D12Pageable*& outNative) noexcept
+    static bool TryUnwrapPageable(ID3D12Pageable* object, ID3D12Pageable*& outNative,
+                                  HRESULT* status = nullptr) noexcept
     {
         outNative = nullptr;
         if (!object) {
@@ -1433,7 +1454,10 @@ public:
         void* rawView = nullptr;
         if (SUCCEEDED(object->QueryInterface(kProxyIid, &rawView)) && rawView) {
             auto* view = static_cast<GraphicsPipelineView*>(rawView);
-            outNative = view->desktop_.Get();
+            ID3D12PipelineState* native=nullptr;
+            const HRESULT hr=view->ResolveNative(native);
+            outNative=native;
+            if (status) *status=hr;
             view->Release();
             return true;
         }
@@ -1620,13 +1644,29 @@ public:
             return E_POINTER;
         }
         *out = nullptr;
-        if (desktop_) {
-            return desktop_->GetCachedBlob(out);
-        }
-        return E_NOTIMPL;
+        ID3D12PipelineState* pipeline=nullptr;
+        const HRESULT hr=ResolveNative(pipeline);
+        if (!pipeline) return FAILED(hr) ? hr : E_NOTIMPL;
+        return pipeline->GetCachedBlob(out);
     }
 
 private:
+    HRESULT ResolveNative(ID3D12PipelineState*& pipeline) const noexcept
+    {
+        pipeline=desktop_.Get();
+        if (!prewarm_) return pipeline ? S_OK : S_FALSE;
+        const HRESULT hr=prewarm_->ResolveDemandedOverlay(
+            translated_shader_cache::kCriticalPsoDemandTimeoutMs,
+            translated_shader_cache::kPsoDemandPollMs);
+        if (FAILED(hr)) return hr;
+        // A native prewarm never installs an eviction callback. Its
+        // overlay pins the returned pipeline for the proxy's lifetime.
+        const auto overlay=prewarm_->LoadShared();
+        if (!overlay || !overlay->pipeline) return E_FAIL;
+        pipeline=overlay->pipeline.Get();
+        return S_OK;
+    }
+
     struct PrivateDataEntry {
         GUID guid{};
         bool isInterface = false;
@@ -1681,6 +1721,7 @@ private:
     Microsoft::WRL::ComPtr<ID3D12PipelineState> desktop_;
     Microsoft::WRL::ComPtr<ID3D12Device> device_;
     GraphicsPipelineRegistry::Registration registration_;
+    std::shared_ptr<GraphicsPipelineRegistry::TranslatedOverlaySlot> prewarm_;
     bool localPrivateData_ = false;
     mutable std::mutex privateDataMutex_;
     std::vector<PrivateDataEntry> privateData_;

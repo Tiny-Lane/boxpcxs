@@ -2,6 +2,7 @@
 #include "../../compute/compute_internal.h"
 #include "../../translated/native_atomic.h"
 #include "../../translated/native_program.h"
+#include "../../translated/native_compile_cache.h"
 #include "../../translated/translated_rectlist.h"
 #include "../../translated/translated_root_signature_cache.h"
 #include "../binding/native_view_access.h"
@@ -982,7 +983,20 @@ static_assert(static_cast<UINT>(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER2)
 struct GraphicsStages {
     ComPtr<ID3D12RootSignature> hostRoot;
     std::shared_ptr<const std::vector<uint8_t>> hostRootBytes;
-    native_shader::HostCode vertex, pixel, amplification;
+    struct Stage {
+        native_shader::GraphicsStageBucket::Hit prepared;
+        native_shader::HostCode code;
+        size_t offset = SIZE_MAX;
+        explicit operator bool() const noexcept { return bool(prepared); }
+
+        HRESULT Resolve() noexcept {
+            return !prepared || code ? S_OK : prepared->Resolve(code);
+        }
+        D3D12_SHADER_BYTECODE Bytecode() const noexcept {
+            return {code->data(),code->size()};
+        }
+    };
+    Stage vertex, pixel, amplification;
     native_shader::GraphicsSignature vertexIO, pixelIO, amplificationIO;
     std::shared_ptr<const translated_shader_cache::TranslatedGraphicsPlan> plan;
     UINT samples=1, sampleMask=UINT_MAX;
@@ -999,6 +1013,21 @@ struct GraphicsStages {
 
     bool Translated() const noexcept { return vertex || pixel || amplification; }
 
+    HRESULT ResolveCode() noexcept
+    {
+        for (Stage* stage : {&pixel,&vertex,&amplification}) {
+            const HRESULT hr=stage->Resolve();
+            if (FAILED(hr)) return hr;
+        }
+        return S_OK;
+    }
+
+    void SetDigests(translated_shader_cache::TranslatedGraphicsPlan& p) const noexcept
+    {
+        p.primarySha256=ComputeSha256Array(vertex.code->data(),vertex.code->size());
+        if (pixel) p.psSha256=ComputeSha256Array(pixel.code->data(),pixel.code->size());
+    }
+
     HRESULT LowerTopology(D3D12_PRIMITIVE_TOPOLOGY_TYPE& topology) noexcept
     {
         using translated_shader_cache::PrimitiveExpansion;
@@ -1011,9 +1040,11 @@ struct GraphicsStages {
         if (raw != rectType && raw != quadType) return E_INVALIDARG;
         if (!vertex || mesh || amplification || desktop) return DXGI_ERROR_UNSUPPORTED;
         if (raw == rectType) {
-            const std::span<const uint8_t> ps = pixel ? std::span<const uint8_t>(*pixel) :
+            const HRESULT hr=ResolveCode();
+            if (FAILED(hr)) return hr;
+            const std::span<const uint8_t> ps = pixel ? std::span<const uint8_t>(*pixel.code) :
                                                       std::span<const uint8_t>{};
-            rectangle = translated_gfx::AcquireGlobalRectListGsCache().GetOrSynthesize(*vertex, ps);
+            rectangle = translated_gfx::AcquireGlobalRectListGsCache().GetOrSynthesize(*vertex.code, ps);
             if (!rectangle || !rectangle->Valid()) return DXGI_ERROR_UNSUPPORTED;
             expansion = PrimitiveExpansion::Rectangle;
         } else {
@@ -1023,7 +1054,7 @@ struct GraphicsStages {
         return S_OK;
     }
 
-    HRESULT Prepare(UINT tag, D3D12_SHADER_BYTECODE& bc) noexcept
+    HRESULT Prepare(UINT tag, D3D12_SHADER_BYTECODE& bc, size_t offset=SIZE_MAX) noexcept
     {
         if (!bc.BytecodeLength) return S_OK;
         if (!bc.pShaderBytecode) return E_INVALIDARG;
@@ -1049,13 +1080,21 @@ struct GraphicsStages {
         auto& host = task ? amplification : producer ? vertex : pixel;
         const auto stage = task ? native_shader::Stage::Amplification : ms ? native_shader::Stage::Mesh :
                            producer ? native_shader::Stage::Vertex : native_shader::Stage::Pixel;
-        UINT unused=0;
-        if (host || !native_shader::TranslateGraphics(bc, stage, host, task ? unused : producer ? vsRows : psRows,
-                                        task ? &amplificationIO : producer ? &vertexIO : &pixelIO,
-                                        producer ? pixelIO.flatRows : 0u))
-            return DXGI_ERROR_UNSUPPORTED;
+        if (host) return DXGI_ERROR_UNSUPPORTED;
+        host.prepared=native_shader::PrepareGraphics(bc,stage,producer ? pixelIO.flatRows : 0u);
+        if (!host) return DXGI_ERROR_UNSUPPORTED;
+        host.offset=offset;
+        try {
+            (task ? amplificationIO : producer ? vertexIO : pixelIO)=host.prepared->signature;
+        } catch (...) { return E_OUTOFMEMORY; }
+        if (!task) (producer ? vsRows : psRows)=host.prepared->rows;
         if (producer) mesh=ms;
-        bc = {host->data(), host->size()};
+        // Stream offsets remain valid across reallocations. The ordinary
+        // desktop descriptor path must have compiled bytes on return.
+        if (offset!=SIZE_MAX) return S_OK;
+        const HRESULT hr=host.Resolve();
+        if (FAILED(hr)) return hr;
+        bc=host.Bytecode();
         return S_OK;
     }
 
@@ -1243,8 +1282,6 @@ struct GraphicsStages {
         p->sampleMask=sampleMask;
         p->dsvFormat=depth;
         std::copy_n(targets,count,p->rtvFormats.begin());
-        p->primarySha256=ComputeSha256Array(vertex->data(),vertex->size());
-        if (pixel) p->psSha256=ComputeSha256Array(pixel->data(),pixel->size());
         for (UINT i=0;i<inputs.NumElements;++i) {
             const auto& v=inputs.pInputElementDescs[i];
             if (v.InputSlot>=D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT) return false;
@@ -1353,6 +1390,7 @@ struct GraphicsStages {
         if (pixel && pixelIO.pixelProfile==native_shader::PixelProfile::HelperWaves &&
             !native_shader::SupportsPixelHelperWaves(device->desktop.Get())) return false;
         if (hasTableUav) {
+            if (FAILED(ResolveCode())) return false;
             // Classify both stages from the validated host programs. A read-only
             // UAV declaration does not prove a write, and an unparsed companion
             // stage would make every writer opaque to the alias tracker.
@@ -1360,8 +1398,9 @@ struct GraphicsStages {
                 return cache::ParseShaderPsv0Counts(*code,stage.psv0) &&
                        stage.psv0.dxilOpsParsed && !stage.psv0.dxilOpsInvalid;
             };
-            if (!inspect(mesh ? p->ms : p->vs,vertex) || (pixel && !inspect(p->ps,pixel))) return false;
+            if (!inspect(mesh ? p->ms : p->vs,vertex.code) || (pixel && !inspect(p->ps,pixel.code))) return false;
         }
+        if (vertex.code) SetDigests(*p);
         if (!ExtendRoot(device,root,layout->rootSrvs,*p)) return false;
         p->nativeLayout=std::move(layout);
         plan=std::move(p);
@@ -1491,6 +1530,27 @@ struct TranslatedScarlettSubobjectStream {
     uint8_t renderFlags = 0u;
     bool hasComputeShader = false;
     bool hasAnyShader = false;
+    bool borrowsLayout = false;
+
+    HRESULT ResolveStages() noexcept
+    try {
+        if (!stages.Translated()) return S_OK;
+        const HRESULT hr=stages.ResolveCode();
+        if (FAILED(hr)) return hr;
+        for (auto* stage : {&stages.vertex,&stages.pixel,&stages.amplification}) {
+            if (!*stage) continue;
+            const auto code=stage->Bytecode();
+            if (stage->offset>desktopBytes.size() || desktopBytes.size()-stage->offset<sizeof(code))
+                return E_INVALIDARG;
+            std::memcpy(desktopBytes.data()+stage->offset,&code,sizeof(code));
+        }
+        // The plan visible at bind time is immutable. Only the overlay
+        // consumed by a draw owns the validated DXIL identities.
+        auto plan=std::make_shared<translated_shader_cache::TranslatedGraphicsPlan>(*stages.plan);
+        stages.SetDigests(*plan);
+        stages.plan=std::move(plan);
+        return S_OK;
+    } catch (...) { return E_OUTOFMEMORY; }
 };
 
 // GDKX 261000 gen9/d3d12_xs.h:12699-12711
@@ -1641,6 +1701,7 @@ HRESULT TranslateScarlettPipelineStateStream(
     size_t topologyOffset=SIZE_MAX, gsOffset=SIZE_MAX;
     size_t producerOffset=SIZE_MAX;
     UINT producerTag=0;
+    uint64_t seenSubobjects=0;
     D3D12_PRIMITIVE_TOPOLOGY_TYPE topology{};
     bool hasDepthStencilSubobject = false;
     bool hasDsOptions = false;
@@ -1663,13 +1724,17 @@ HRESULT TranslateScarlettPipelineStateStream(
         if (nextOff > srcBytes.size() && payloadOff + payloadSize != srcBytes.size()) return E_INVALIDARG;
 
         if (!layout.skip) {
+            // A duplicate is invalid even when one shader is empty. A
+            // queued stream must reject it before handing out a proxy.
+            if (desktopTag>=64 || (seenSubobjects&(1ull<<desktopTag))) return E_INVALIDARG;
+            seenSubobjects|=1ull<<desktopTag;
+            if (rawTag==D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_STREAM_OUTPUT ||
+                rawTag==D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VIEW_INSTANCING) out.borrowsLayout=true;
             if (rawTag == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE) {
-                if (rootOffset!=SIZE_MAX) return E_INVALIDARG;
                 rootOffset=out.desktopBytes.size()+alignUp(sizeof(UINT),payloadAlign);
                 std::memcpy(&out.rootSignature, payloadPtr, sizeof(out.rootSignature));
                 if (!appendDesktop(desktopTag, payloadPtr, payloadSize, payloadAlign)) return E_OUTOFMEMORY;
             } else if (rawTag == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY) {
-                if (topologyOffset!=SIZE_MAX) return E_INVALIDARG;
                 topologyOffset=out.desktopBytes.size()+alignUp(sizeof(UINT),payloadAlign);
                 std::memcpy(&topology,payloadPtr,sizeof(topology));
                 if (!appendDesktop(desktopTag,payloadPtr,payloadSize,payloadAlign)) return E_OUTOFMEMORY;
@@ -1686,7 +1751,6 @@ HRESULT TranslateScarlettPipelineStateStream(
                 // A zero-length GS placeholder can be filled after VS and PS
                 // have both been translated. A real guest GS fails Prepare.
                 if (rawTag == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS) {
-                    if (gsOffset!=SIZE_MAX) return E_INVALIDARG;
                     gsOffset=out.desktopBytes.size()+alignUp(sizeof(UINT),payloadAlign);
                 }
                 if (bc.BytecodeLength > 0u) {
@@ -1699,7 +1763,8 @@ HRESULT TranslateScarlettPipelineStateStream(
                         producerOffset=out.desktopBytes.size()+alignUp(sizeof(UINT),payloadAlign);
                         producerTag=desktopTag;
                     } else {
-                        const HRESULT prepareHr = out.stages.Prepare(desktopTag, bc);
+                        const HRESULT prepareHr = out.stages.Prepare(desktopTag, bc,
+                            out.desktopBytes.size()+alignUp(sizeof(UINT),payloadAlign));
                         if (FAILED(prepareHr)) return prepareHr;
                     }
                     out.hasAnyShader = true;
@@ -1710,6 +1775,7 @@ HRESULT TranslateScarlettPipelineStateStream(
                 if (!appendDesktop(desktopTag, &bc, sizeof(bc), payloadAlign)) return E_OUTOFMEMORY;
             } else if (rawTag == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT) {
                 std::memcpy(&inputs, payloadPtr, sizeof(inputs));
+                if (inputs.pInputElementDescs) out.borrowsLayout=true;
                 if (!appendDesktop(desktopTag, &inputs, sizeof(inputs), payloadAlign)) return E_OUTOFMEMORY;
             } else if (rawTag == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC ||
                        rawTag == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK) {
@@ -1718,7 +1784,6 @@ HRESULT TranslateScarlettPipelineStateStream(
                 std::memcpy(&field,payloadPtr,sizeof(field));
                 if (!appendDesktop(desktopTag,payloadPtr,payloadSize,payloadAlign)) return E_OUTOFMEMORY;
             } else if (rawTag == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO) {
-                if (hasCache) return E_INVALIDARG;
                 hasCache = true;
                 std::memcpy(&cache, payloadPtr, sizeof(cache));
             } else if (rawTag == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER ||
@@ -1805,7 +1870,6 @@ HRESULT TranslateScarlettPipelineStateStream(
             } else if (rawTag == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND) {
                 // Formats may follow the blend subobject. Keep the guest state
                 // until the complete target array is known, in either order.
-                if (hasBlend) return E_INVALIDARG;
                 hasBlend = true;
                 std::memcpy(&blend, payloadPtr, sizeof(blend));
             } else {
@@ -1841,7 +1905,7 @@ HRESULT TranslateScarlettPipelineStateStream(
     if (producerOffset!=SIZE_MAX) {
         D3D12_SHADER_BYTECODE producer{};
         std::memcpy(&producer,out.desktopBytes.data()+producerOffset,sizeof(producer));
-        const HRESULT prepareHr=out.stages.Prepare(producerTag,producer);
+        const HRESULT prepareHr=out.stages.Prepare(producerTag,producer,producerOffset);
         if (FAILED(prepareHr)) return prepareHr;
         std::memcpy(out.desktopBytes.data()+producerOffset,&producer,sizeof(producer));
     }
@@ -1971,8 +2035,20 @@ HRESULT CreateHostPipeline(ScarlettDevice* self, const char* method, void* calle
         stages.desktopMesh && stages.desktop && !stages.Translated());
 }
 
-std::wstring TranslatedStreamKey(ScarlettDevice* device, const TranslatedScarlettSubobjectStream& stream,
-    const D3D12_PIPELINE_STATE_STREAM_DESC& desc, uint64_t& fingerprint) noexcept
+struct GraphicsStreamIdentity {
+    ComPtr<ID3D12RootSignature> root;
+    std::shared_ptr<const std::vector<uint8_t>> bytes;
+    bool samplers = false;
+
+    std::wstring Key(const D3D12_PIPELINE_STATE_STREAM_DESC& desc, uint64_t& fingerprint) const noexcept
+    {
+        if (!bytes) return {};
+        return translated_shader_cache::TranslatedPipelineLibrary::GraphicsStreamKey(
+            desc,root.Get(),*bytes,samplers,fingerprint);
+    }
+};
+
+GraphicsStreamIdentity StreamIdentity(ScarlettDevice* device, const TranslatedScarlettSubobjectStream& stream) noexcept
 {
     // A root with unprimed static samplers is process-scoped even if no
     // translated stage references the sampler. Inspect the full host root.
@@ -1993,9 +2069,76 @@ std::wstring TranslatedStreamKey(ScarlettDevice* device, const TranslatedScarlet
     case D3D_ROOT_SIGNATURE_VERSION_1_2: samplers = layout->Desc_1_2.NumStaticSamplers; break;
     default: return {};
     }
-    return translated_shader_cache::TranslatedPipelineLibrary::GraphicsStreamKey(
-        desc, root, *bytes, samplers != 0, fingerprint);
+    return {root, stages.hostRoot ? stages.hostRootBytes :
+        std::shared_ptr<const std::vector<uint8_t>>(record,bytes), samplers!=0};
 }
+
+// Capture the validated stream and the two root identities, never a
+// ScarlettDevice pointer. The job may outlive the title-facing proxy.
+HRESULT QueueGraphicsStream(ScarlettDevice* self, ComPtr<ID3D12Device2> device,
+    const std::shared_ptr<translated_shader_cache::AsyncPsoCompiler>& compiler,
+    TranslatedScarlettSubobjectStream&& stream, GraphicsStreamIdentity identity,
+    std::wstring key, REFIID iid, void** out) noexcept
+try {
+    using namespace translated_shader_cache;
+    using Registry=pipeline_binding::GraphicsPipelineRegistry;
+    *out=nullptr;
+    auto build=std::make_shared<TranslatedScarlettSubobjectStream>(std::move(stream));
+    // The submission key contains the complete guest stage bytes, the
+    // serialized host root and canonical fixed state. Only the final
+    // descriptor assembled from validated DXIL can enter the disk library.
+    key.insert(0,L"native_graphics_");
+    PsoBuildExecutionOptions options{};
+    options.priority=PsoCompilePriority::BackgroundPrewarm;
+    for (auto* stage : {&build->stages.vertex,&build->stages.pixel,&build->stages.amplification}) {
+        if (!*stage) continue;
+        D3D12_SHADER_BYTECODE guest{};
+        std::memcpy(&guest,build->desktopBytes.data()+stage->offset,sizeof(guest));
+        options.shaderKeys.push_back(ComputeSha256Array(guest.pShaderBytecode,guest.BytecodeLength));
+        options.nativeSourceBytes+=stage->prepared->sourceBytes;
+        std::memset(build->desktopBytes.data()+stage->offset,0,sizeof(guest));
+    }
+    options.isHeavyOrSlow=options.nativeSourceBytes>=512u*1024u;
+    std::shared_ptr<Registry::TranslatedOverlaySlot> slot;
+    ComPtr<ID3D12PipelineState> proxy;
+    HRESULT hr=pipeline_binding::GraphicsPipelineView::CreatePending(*self->pipelineRegistry,
+        build->rootSignature,identity.root.Get(),iid,reinterpret_cast<void**>(proxy.GetAddressOf()),
+        build->renderFlags,build->stages.plan,&slot);
+    if (FAILED(hr)) return hr;
+    build->rootSignature=nullptr;
+    const auto attempt=slot->BeginPrewarm([owner=std::weak_ptr(compiler),key]() noexcept {
+        if (auto pool=owner.lock()) (void)pool->PriorityPromoteAtLeast(key,PsoCompilePriority::High);
+    });
+    if (!attempt) return E_FAIL;
+    PsoBuildPhaseCallbacks phases;
+    phases.compileAndStore=[device,build,identity](TranslatedPipelineLibrary* library,
+        ComPtr<ID3D12PipelineState>& pipeline) -> HRESULT {
+        const auto ready=build->ResolveStages();
+        if (FAILED(ready)) return ready;
+        D3D12_PIPELINE_STATE_STREAM_DESC desc{build->desktopBytes.size(),build->desktopBytes.data()};
+        uint64_t fingerprint=0;
+        const auto name=identity.Key(desc,fingerprint);
+        if (!library || name.empty()) return E_FAIL;
+        queue_sync_detail::ScopedNativePsoCompileActivity activity;
+        return library->CreateGraphicsStream(device.Get(),desc,name,fingerprint,pipeline);
+    };
+    phases.publish=[weak=std::weak_ptr(slot),attempt,build,root=identity.root](
+        HRESULT result, ComPtr<ID3D12PipelineState> pipeline,bool,bool) noexcept {
+        const auto target=weak.lock();
+        if (!target) return;
+        // Only the leader executed compileAndStore. Followers share the
+        // validated stages but keep their own guest layout and root.
+        if (SUCCEEDED(result) && !pipeline) result=E_FAIL;
+        if (SUCCEEDED(result) && !build->stages.vertex.code) result=build->ResolveStages();
+        if (FAILED(result)) target->FinishLazyCompileFailure(attempt,result,true);
+        else target->PublishLazyOverlay(attempt,{std::move(pipeline),root,build->stages.plan});
+    };
+    hr=compiler->SubmitPhased(std::move(key),std::move(phases),options);
+    if (FAILED(hr)) return hr;
+    *out=proxy.Detach();
+    return S_OK;
+} catch (const std::bad_alloc&) { return E_OUTOFMEMORY; }
+catch (...) { return E_FAIL; }
 
 HRESULT CreateNativeScarlettPipelineStream(
     ScarlettDevice* self,
@@ -2020,14 +2163,31 @@ HRESULT CreateNativeScarlettPipelineStream(
     // Only a translated title view can isolate private data from a shared
     // driver PSO. Every request still owns its validated plan and root.
     std::shared_ptr<translated_shader_cache::TranslatedPipelineLibrary> library;
-    std::wstring key;
+    GraphicsStreamIdentity identity;
     uint64_t fingerprint = 0;
     if (self->pipelineRegistry && translated.stages.Translated() && !translated.hasComputeShader &&
         dev2->GetNodeCount() == 1u) {
         const auto fast = device_detail::GetOrCreateDeviceFastStateShared(self);
-        if (fast && fast->psoState) library = fast->psoState->EnsureLibrary(dev2.Get());
-        if (library) key = TranslatedStreamKey(self, translated, desktopStream, fingerprint);
+        if (fast && fast->psoState) {
+            identity=StreamIdentity(self,translated);
+            // Stream output, IA semantics and view instancing can contain
+            // application pointers. Finish those within the caller's lifetime.
+            // Table UAV reflection and rectangle GS synthesis already need DXIL.
+            if (out && !translated.borrowsLayout && !translated.stages.vertex.code && identity.bytes) {
+                auto key=identity.Key(desktopStream,fingerprint);
+                if (!key.empty()) {
+                    auto compiler=fast->psoState->EnsureTranslatedCompiler(dev2.Get(),&library);
+                    if (compiler && library)
+                        return QueueGraphicsStream(self,dev2,compiler,std::move(translated),
+                            std::move(identity),std::move(key),iid,out);
+                }
+            }
+            library = fast->psoState->EnsureLibrary(dev2.Get());
+        }
     }
+    const auto resolved=translated.ResolveStages();
+    if (FAILED(resolved)) return resolved;
+    const auto key=library ? identity.Key(desktopStream,fingerprint) : std::wstring{};
     return CreateHostPipeline(self, "CreateGraphicsStreamX(translated_stream)", callerAddr,
         iid, out, !translated.hasComputeShader, translated.rootSignature, translated.renderFlags,translated.stages,
         [&](REFIID id, void** result) {

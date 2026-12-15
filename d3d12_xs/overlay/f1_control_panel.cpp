@@ -6,6 +6,7 @@
 #endif
 
 #include "f1_control_panel.h"
+#include "../translated/startup_prewarm.h"
 #include "../translated/translated_runtime_helpers.h"
 
 #include "../../third_party/imgui/imgui.h"
@@ -966,7 +967,8 @@ bool F1ControlPanel::PollHotkeysAndShouldRender(HWND hwnd) noexcept
                 PollHotkeysLocked();
             }
             hotkeysPolledForNextRender_ = true;
-            shouldRender = panelOpen_.load(std::memory_order_acquire) || config_.overlayEnabled;
+            shouldRender = panelOpen_.load(std::memory_order_acquire) || config_.overlayEnabled ||
+                translated_shader_cache::startupPrewarm.Read().held;
         }
         return shouldRender;
     } catch (...) {
@@ -2052,7 +2054,8 @@ HRESULT F1ControlPanel::Render(ID3D12Device* device,
 
     const bool isPanelOpen = panelOpen_.load(std::memory_order_acquire);
     const bool needOverlay = config_.overlayEnabled;
-    if (!isPanelOpen && !needOverlay) {
+    const auto warmup=translated_shader_cache::startupPrewarm.Read();
+    if (!isPanelOpen && !needOverlay && !warmup.held) {
         return S_OK;
     }
 
@@ -2145,6 +2148,29 @@ HRESULT F1ControlPanel::Render(ID3D12Device* device,
     try {
         if (needOverlay) {
             DrawCompactOverlayLocked(width, height, data);
+        }
+        // Keep the startup notice independent of the optional statistics HUD.
+        // Use the existing SDR/HDR render path and never consume window input.
+        if (warmup.held) {
+            const float w=(std::min)(440.0f*uiScale,0.9f*width);
+            ImGui::SetNextWindowPos({width*0.5f,height*0.055f},ImGuiCond_Always,{0.5f,0.0f});
+            ImGui::SetNextWindowSize({w,0.0f});
+            ImGui::SetNextWindowBgAlpha(0.94f);
+            if (ImGui::Begin("##startup_pso",nullptr,ImGuiWindowFlags_NoDecoration |
+                    ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoSavedSettings |
+                    ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav)) {
+                ImGui::TextUnformatted(warmup.finished==warmup.total ?
+                    "Finalizing shader warmup" : "Preparing shader pipelines");
+                ImGui::SameLine();
+                ImGui::TextDisabled("  %u / %u",warmup.finished,warmup.total);
+                ImGui::ProgressBar(float(warmup.finished)/float(warmup.total),{-1.0f,0.0f});
+                ImGui::TextDisabled("Cached %u   Compiled %u   Pending %u",warmup.hits,
+                    warmup.finished-warmup.hits-warmup.failed,warmup.total-warmup.finished);
+                if (warmup.failed)
+                    ImGui::TextColored({1.0f,0.58f,0.36f,1.0f},"%u failed",warmup.failed);
+                ImGui::TextWrapped("Game input is paused during warmup.");
+            }
+            ImGui::End();
         }
         if (isPanelOpen) {
             DrawControlPanelLocked(width, height, data);

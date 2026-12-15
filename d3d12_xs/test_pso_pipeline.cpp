@@ -17,6 +17,7 @@
 #include "tests/fixtures/guard_clock_fixture.h"
 #include "translated/translated_pipeline_library.h"
 #include "translated/translated_pso_internal.h"
+#include "translated/startup_prewarm.h"
 #include "translated/translated_root_signature_cache.h"
 
 #include <algorithm>
@@ -2647,10 +2648,46 @@ bool CheckGraphicsFourPhasePipeline(ID3D12Device* device)
 bool CheckSharedDemandOrder()
 {
     using namespace pc_compat::translated_shader_cache;
+    // A popped job is still outstanding, a cache hit counts exactly once,
+    // and a second burst during the quiet interval resets the deadline.
+    StartupPrewarm progress;
+    if (progress.Read(20).held || !progress.Admit(100) || !progress.Admit(101)) return false;
+    progress.Finish(150,true,true);
+    if (!progress.Read(4000).held) return false;
+    progress.Finish(4100,true,false);
+    if (!progress.Admit(7099)) return false;
+    progress.Finish(7200,false,false);
+    if (!progress.Read(10199).held) return false;
+    const auto done=progress.Read(10200);
+    if (done.held || done.total!=3 || done.finished!=3 || done.hits!=1 || done.failed!=1 ||
+        done.pausedMs!=10100 || progress.Admit(10300) || progress.Read(10400).pausedMs!=10100)
+        return false;
     pc_compat::scarlett_pipeline::GraphicsPipelineRegistry registry;
     ComPtr<ID3D12PipelineState> pipeline;
     if (FAILED(pc_compat::scarlett_pipeline::GraphicsPipelineView::CreatePending(
             registry, nullptr, nullptr, IID_PPV_ARGS(pipeline.GetAddressOf())))) return false;
+
+    // Native consumers must see the exact driver error, even after the
+    // worker retires. A failed build cannot become an empty pageable.
+    using View=pc_compat::scarlett_pipeline::GraphicsPipelineView;
+    using Slot=pc_compat::scarlett_pipeline::GraphicsPipelineRegistry::TranslatedOverlaySlot;
+    ComPtr<ID3D12PipelineState> proxy;
+    std::shared_ptr<Slot> slot;
+    if (FAILED(View::CreatePending(registry,nullptr,nullptr,IID_PPV_ARGS(&proxy),0,{},&slot)) ||
+        !slot) return false;
+    const auto attempt=slot->BeginPrewarm({});
+    if (!attempt || slot->BeginPrewarm({}) || slot->DemandStatus()!=E_PENDING) return false;
+    slot->FinishLazyCompileFailure(attempt,DXGI_ERROR_UNSUPPORTED,true);
+    ID3D12Pageable* native=nullptr;
+    HRESULT status=S_OK;
+    ComPtr<ID3DBlob> blob;
+    if (!View::TryUnwrapPageable(proxy.Get(),native,&status) || native ||
+        status!=DXGI_ERROR_UNSUPPORTED || proxy->GetCachedBlob(&blob)!=status || blob) return false;
+    proxy.Reset();
+    if (FAILED(View::CreatePending(registry,nullptr,nullptr,IID_PPV_ARGS(&proxy),0,{},&slot))) return false;
+    slot->PublishLazyOverlay(slot->BeginPrewarm({}),{pipeline,{},{}});
+    if (!View::TryUnwrapPageable(proxy.Get(),native,&status) || native!=pipeline.Get() || status!=S_OK)
+        return false;
 
     // Pin the sole shared worker in a real lookup while both queues fill.
     // Only that worker writes the order, read after Shutdown has joined it.
