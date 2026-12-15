@@ -462,6 +462,27 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps,
         const bool predicate=kind<256 || kind==0x30f || kind==0x310 || kind==0x319 ||
                              (kind>=0x128 && kind<=0x12a);
         UINT quadPredicate=UINT_MAX;
+        const bool quadAlu=ps && kind>=256 && ps->WholeQuads(true);
+        const auto quadWord=[&](UINT src) {
+            if (src<256) return numeric(src);
+            const UINT reg=src-256;
+            return e.state.v[reg] && !e.state.PendingVector(reg) &&
+                   (e.state.uniform[reg] || e.state.quadUniform[reg]);
+        };
+        // These instructions have two destinations and cannot enter
+        // UniformAlu's single-write walk. Snapshot all dependencies
+        // before Vector replaces an input pair or the carry predicate.
+        bool quadPair=false;
+        if (quadAlu && kind>=0x2ff && kind<=0x301) {
+            UINT arg=0;
+            if (!ReadPod(e.code,e.pc*4,arg)) return false;
+            const UINT src=(arg>>9)&511;
+            const bool pair=(src<105 && !(src&1)) || (src>=256 && src<511);
+            // ReadPair expands one inline constant or literal to both
+            // words. A register pair needs two independent proofs.
+            quadPair=quadWord(arg&511) && quadWord(src) &&
+                     (pair ? quadWord(src+1) : src>=128 && src<256);
+        }
         if (ps && predicate) {
             const bool sdwa=family!=0x35 && (op&511)==249;
             UINT dst=family!=0x35 ? 106 : kind<256 ? op&255 : (op>>8)&127;
@@ -522,6 +543,17 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps,
                 ps->selectedPredicates.set(dst);
                 if (dst==106) ps->selectedVote=true; // Both VCMP and carry-out include EXEC.
             }
+            if (quadAlu && !sdwa) {
+                UINT arg=op;
+                if (family==0x35 && !ReadPod(e.code,e.pc*4,arg)) return false;
+                const UINT rhs=family==0x35 ? (arg>>9)&511 : 256+((op>>9)&255);
+                const bool carryIn=kind>=0x128 && kind<=0x12a;
+                const UINT mask=family==0x35 ? (arg>>18)&511 : 106;
+                if (quadWord(arg&511) && quadWord(rhs) &&
+                    (!carryIn || (e.IsPredicate(mask) &&
+                        (ps->flow.uniform[mask] || e.state.quadPredicates[mask]))))
+                    quadPredicate=dst;
+            }
             // Agreement on a selected EXEC is sufficient for a local
             // comparison. The wider domain cannot inherit this fact.
             const auto parentUniform=e.state.uniform;
@@ -558,22 +590,6 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps,
             same&=ps->flow.uniform[pred];
             return true;
         });
-        // Wave-uniform inputs agree inside each quad too. A flat operand
-        // still limits the result to the quad, including when a numeric
-        // SGPR supplies one of the factors of a MAD or a bit-field mask.
-        bool flatInput=false;
-        const bool quad=ps && kind>=256 && ps->WholeQuads() &&
-            (e.state.quadUniform.any() || e.state.quadPredicates.any()) &&
-            GraphicsWaveFlow::UniformAlu(e,op,[&](UINT src) {
-                if (src<256) return numeric(src);
-                if (e.state.uniform[src-256]) return true;
-                flatInput=true;
-                return e.state.quadUniform.test(src-256);
-            },[&](UINT pred) {
-                if (ps->flow.uniform[pred]) return true;
-                flatInput=true;
-                return e.state.quadPredicates.test(pred);
-            }) && flatInput;
         // Three-input integer operations (including MED3 and BFE) and
         // CNDMASK can feed CMPX before a gradient. Account for every
         // input, including the selector, before overwriting an alias.
@@ -584,9 +600,20 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps,
             GraphicsWaveFlow::UniformAlu(e,op,[&](UINT src) {
                 return src>=256 ? e.state.uniform.test(src-256) : numeric(src);
             },[&](UINT pred){return ps->flow.uniform[pred];});
+        // A flat operand limits the result to the quad. Even a constant
+        // written under a quad-selective EXEC can differ from the word
+        // retained by another quad, so it cannot supply a wave vote.
+        const bool quad=quadAlu && !uniformAlu && (quadPair || quadPredicate!=UINT_MAX ||
+            GraphicsWaveFlow::UniformAlu(e,op,quadWord,[&](UINT pred) {
+                return ps->flow.uniform[pred] || e.state.quadPredicates[pred];
+            }));
         if (!e.Vector(op) || e.exchange || e.firstActive || e.snapshots) return false;
         if (quadPredicate!=UINT_MAX) e.state.quadPredicates.set(quadPredicate);
-        if (quad) e.state.quadUniform.set(family==0x35 ? op&255 : (op>>17)&255);
+        if (quad) {
+            const UINT result=family==0x35 ? op&255 : (op>>17)&255;
+            e.state.quadUniform.set(result);
+            if (quadPair) e.state.quadUniform.set(result+1);
+        }
         if (uniformAlu) e.state.uniform.set(family==0x35 ? op&255 : (op>>17)&255);
         if (tracked) {
             const UINT result=family==0x35 ? op&255 : (op>>17)&255;

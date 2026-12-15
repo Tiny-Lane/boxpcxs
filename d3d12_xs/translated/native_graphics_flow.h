@@ -2513,7 +2513,9 @@ struct GraphicsWaveFlow {
             (kind>=0x151 && kind<=0x159) || (kind>=0x344 && kind<=0x347) ||
             kind==0x36d || kind==0x36f || kind==0x371 || kind==0x372)
             return ext && same((arg>>18)&511);
-        return (kind>=0x103 && kind<=0x105) || (kind>=0x107 && kind<=0x10c) ||
+        // BCNT adds a population count to its second input. MBCNT
+        // also depends on the lane index and cannot use this proof.
+        return kind==0x364 || (kind>=0x103 && kind<=0x105) || (kind>=0x107 && kind<=0x10c) ||
                (kind>=0x10f && kind<=0x11e) || (kind>=0x125 && kind<=0x127) ||
                (kind>=0x169 && kind<=0x16c);
     }

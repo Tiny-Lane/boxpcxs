@@ -47,6 +47,10 @@ static bool SelectedProgress(const compute_detail::rdna::Emitter& e,size_t edge)
         !compute_detail::ReadPod(e.code,(edge-1)*4,compare)) return false;
     const bool vote=latch>>16==0xbf86;
     const bool strict=!vote && compare>>16==0xbf08;
+    // The DWORD bit-set proof is independent of a Wave64 ballot.
+    // A scalar obtained from a reduction or READFIRSTLANE need not
+    // agree across two physical waves. Keep the VCCZ proof Wave32 only.
+    if (e.waveSize==64 && (vote || compare>>16!=0xbf06)) return false;
     const UINT counter=compare&511,limit=(compare>>9)&255;
     if (vote && ((compare&0xfffe0000u)!=0x7d840000u || counter>=106)) return false;
     const auto aliases=[&](UINT dst,UINT width) {
@@ -64,6 +68,15 @@ static bool SelectedProgress(const compute_detail::rdna::Emitter& e,size_t edge)
         const UINT op=encoded[0], head=op>>16, family=op>>26, tag=op>>23;
         const bool unconditional=pc>=guard;
         pc+=n;
+        // Use the scheduler's write ranges for explicit predicates,
+        // carries and mask operations. Both words of a Wave64 result
+        // kill earlier numeric facts, even in a bypassable child arm.
+        const auto forgetWrites=[&] {
+            compute_detail::ComputeSchedule::ScalarOperands({encoded,n},0,e.waveSize,
+                [&](UINT dst,UINT width) {
+                    for (UINT i=dst;i<dst+width && i<words.size();++i) words[i]={};
+                },[](UINT){});
+        };
         if (vote && pc==edge)
             return unconditional && n==1 && words[counter].kind==Value::Next &&
                    words[counter].source==counter;
@@ -97,19 +110,18 @@ static bool SelectedProgress(const compute_detail::rdna::Emitter& e,size_t edge)
             const UINT kind=ext ? (op>>16)&1023 : op>>25==62 ? (op>>17)&255 :
                             op>>25==63 ? 384+((op>>9)&255) : 256+(op>>25);
             const UINT dst=ext ? op&255 : (op>>17)&255;
-            if (kind>=256 && aliases(dst,2)) return false;
+            // Lane reads write an SGPR, never the same-numbered VGPR.
+            // SWAP has a second vector result and relative moves can
+            // select a different destination, so neither proves a
+            // fixed vote target from its encoded destination alone.
+            if (vote && (kind==0x1e5 || compute_detail::RelativeVector(op))) return false;
             if (kind==0x182 || kind==0x360) {
                 if (dst>=words.size()) return false;
                 words[dst]=unconditional && !ext && kind==0x182 && vector<256 &&
                            (op&511)==256+vector ? copy : Word{};
-            } else if (kind<256) {
-                UINT pred=ext ? dst : 106;
-                if (!ext && (op&511)==249 && (encoded[1]&0x8000)) pred=(encoded[1]>>8)&127;
-                if (pred<words.size()) words[pred]={};
-            } else if (ext && ((kind>=0x128 && kind<=0x12a) ||
-                       kind==0x30f || kind==0x310 || kind==0x319)) {
-                const UINT pred=(op>>8)&127;
-                if (pred<words.size()) words[pred]={};
+            } else {
+                if (kind>=256 && aliases(dst,2)) return false;
+                forgetWrites();
             }
             // The ordinary VGPR and READFIRSTLANE decoders also check
             // EXEC, source validity and agreement on the selected set.
@@ -135,8 +147,16 @@ static bool SelectedProgress(const compute_detail::rdna::Emitter& e,size_t edge)
         // SOPK comparisons consume their SGPR, only replacing SCC.
         // The closing SOPC or VOPC below must still define the latch.
         if (tag>=0x163 && tag<=0x16e) continue;
-        // Only scalar DWORD results are modelled here. In particular
-        // a B64 write must not silently retain the upper word's facts.
+        // Saving EXEC does not invalidate a pending VGPR snapshot.
+        // Restoring it or narrowing via SAVEEXEC changes the set of
+        // lanes that READFIRSTLANE may observe. PixelExecution owns
+        // the actual save/restore pairing, including the EXECZ bypass.
+        if (e.waveSize==64 && ((tag==0x17d && (b==4 || b==0x24)) ||
+            tag==0x10b || (tag>=0x10f && tag<=0x115 && (tag&1)))) {
+            if (dst==126 || (tag==0x17d && b==0x24)) vector=UINT_MAX;
+            forgetWrites();
+            continue;
+        }
         if (tag==0x17d) {
             if (b!=3 && b!=7 && b!=0x0b && b!=0x13 && b!=0x3c && b!=0x3d) return false;
             if (b==0x3c || b==0x3d || dst==126) vector=UINT_MAX;
@@ -259,8 +279,19 @@ inline bool PixelExecution::SelectedCounter(Emitter& e,size_t edge) const
 {
     const bool narrow=e.waveSize==32;
     if ((!narrow && e.waveSize!=64) || armPartition!=UINT_MAX ||
-        armSaveEnd || e.state.spills || e.pixelPaths.size()!=flow.arms.size()) return false;
-    for (const auto& arm:flow.arms) if (!arm.selected) return false;
+        armSaveEnd || e.state.spills || e.pixelPaths.empty() ||
+        e.pixelPaths.size()>flow.arms.size()) return false;
+    // Only selected arms have a per-invocation path flag. A full-EXEC
+    // scalar loop may enclose uniform guards around the whole EXECZ
+    // interval. None may close before its local restore or interleave
+    // with the selected suffix that owns the counter.
+    const auto prefix=flow.arms.size()-e.pixelPaths.size();
+    if (prefix && (flow.loops.size()<2 || flow.loops[flow.loops.size()-2].masked)) return false;
+    for (size_t i=0;i<flow.arms.size();++i) {
+        const auto& arm=flow.arms[i];
+        if (arm.selected!=(i>=prefix) || (i<prefix && (arm.end<=join || arm.restored ||
+            arm.otherRestored || arm.inheritedSave!=UINT_MAX))) return false;
+    }
     bool unguardedVM=false;
     for (UINT i=0;i<256;++i) {
         if (e.state.pendingLocal[i]) return false;
@@ -271,10 +302,7 @@ inline bool PixelExecution::SelectedCounter(Emitter& e,size_t edge) const
     // A bit drain can issue image operations. Replayed VM words are
     // guarded against writes as well as reads until their actual wait.
     // Only the linear body below may carry other preheader VM results.
-    // VCC ballots, lane snapshots and bit drains use Wave32 identities.
-    // A linear DWORD induction loop with an SCC latch has no such
-    // dependency. Wave64 only admits that scalar proof below.
-    if (narrow && !unguardedVM && SelectedProgress(e,edge)) return true;
+    if (!unguardedVM && SelectedProgress(e,edge)) return true;
     UINT latch=0;
     if (!compute_detail::ReadPod(e.code,edge*4,latch) || latch>>16!=0xbf84) return false;
     std::bitset<106> written,increment,bounded,cleared;
@@ -320,13 +348,16 @@ inline bool PixelExecution::SelectedCounter(Emitter& e,size_t edge) const
             continue;
         }
         if (op>>26==0x3d) {
-            if (!narrow) return false;
             const UINT kind=(op>>18)&255, dst=(op>>6)&127;
             if (kind!=2 && kind!=3 && (kind<8 || kind>12)) return false;
             const UINT width=1u<<(kind>=8 ? kind-8 : kind);
             if (dst+width>106) return false;
             for (UINT i=dst;i<dst+width;++i) {
-                if (!CanSave(e,i) || Mask(e,i)!=Scope::Unknown || (compared && (cleared[i] || increment[i] || i==invariant)))
+                // EXEC masks use aligned pairs on Wave64. Protect the
+                // pair even if SMEM overwrites only its high DWORD.
+                const UINT pair=narrow ? i : i&~1u;
+                if (!CanSave(e,pair) || Mask(e,pair)!=Scope::Unknown ||
+                    (compared && (cleared[i] || increment[i] || i==invariant)))
                     return false;
                 written.set(i);
                 increment.reset(i);
@@ -337,9 +368,8 @@ inline bool PixelExecution::SelectedCounter(Emitter& e,size_t edge) const
             continue;
         }
         const UINT dst=(op>>16)&127, kind=op>>23;
-        // S_ADD_{U,I}32 and S_CSELECT_B32 write exactly one scalar
-        // word on both wave widths. Reject B64 pairs and mask updates.
-        if (!narrow && kind!=0x100 && kind!=0x102 && kind!=0x10a) return false;
+        // These numeric operations all write a single DWORD on both
+        // wave widths. Mask pairs are confined to SelectedProgress.
         const bool ff1=(op&0xff80ff00u)==0xbe801300u;
         if (compared || dst>=106 || (!ff1 && kind!=0x100 && kind!=0x102 && kind!=0x107 && kind!=0x109 && kind!=0x10a &&
             kind!=0x10e && kind!=0x110 && kind!=0x112 && kind!=0x11e && kind!=0x120 &&
