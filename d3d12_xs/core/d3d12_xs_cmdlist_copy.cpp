@@ -93,6 +93,11 @@ struct TrackedCopyBarrierContext : cmdlist_core_detail::CommonCopyBarrierContext
     {
         if (!res) return;
         if (!copy_detail::IsBufferCached(res, side)) {
+            // An untracked COMMON-rest texture uses COPY-queue promotion.
+            // Do not imprint the DIRECT/COMPUTE copy state on this queue.
+            if (owner.titleListType == D3D12_COMMAND_LIST_TYPE_COPY && !owner.textureStates.IsTracked(res)) {
+                return;
+            }
             if (textureCount < std::size(textures) && copy_detail::CanTransitionCopyResource(res, side)) {
                 textures[textureCount++] = {res, subresource, copyState};
             }
@@ -853,6 +858,7 @@ void PropagateCopyToPlacedTwins(
             ? 1u
             : (sibDesc.DepthOrArraySize > 0u ? static_cast<UINT>(sibDesc.DepthOrArraySize) : 1u);
         bool anyCopied = false;
+        bool copiedSubresourceZero = false;
         if (wholeResource) {
             const UINT commonMips = (std::min)(dstMips, sibMips);
             const UINT commonSlices = (std::min)(dstSlices, sibSlices);
@@ -862,6 +868,7 @@ void PropagateCopyToPlacedTwins(
                     const UINT sibSub = slice * sibMips + mip;
                     if (mirrorSubresource(sibNative, sibDesc, sibSub, srcSub, 0u, 0u, 0u, nullptr)) {
                         anyCopied = true;
+                        copiedSubresourceZero |= sibSub == 0u;
                     }
                 }
             }
@@ -872,13 +879,26 @@ void PropagateCopyToPlacedTwins(
                 const UINT sibSub = slice * sibMips + mip;
                 anyCopied = mirrorSubresource(
                     sibNative, sibDesc, sibSub, dstSub, dstX, dstY, dstZ, dstWrittenBox);
+                copiedSubresourceZero = anyCopied && sibSub == 0u;
             }
         }
         if (anyCopied) {
             pc_compat::GpuWrittenResourceTracker::Instance().MarkWritten(sibNative, 0ull, UINT64_MAX);
-            pc_compat::MappedTextureReadbackHub::NoteCandidateWrite(self->mappedTexReadbackWrites, sibNative);
+            if (self->titleListType != D3D12_COMMAND_LIST_TYPE_COPY || copiedSubresourceZero) {
+                pc_compat::MappedTextureReadbackHub::NoteCandidateWrite(self->mappedTexReadbackWrites, sibNative);
+            }
         }
     }
+}
+
+void NoteMappedTextureRegionCopy(
+    ScarlettCommandList& list, const D3D12_TEXTURE_COPY_LOCATION& dst) noexcept
+{
+    // Mapped texture snapshots cover subresource 0. For COPY queues this must
+    // describe an actual write to that subresource, not just another mip.
+    if (list.titleListType == D3D12_COMMAND_LIST_TYPE_COPY &&
+        (dst.Type != D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX || dst.SubresourceIndex != 0u)) return;
+    pc_compat::MappedTextureReadbackHub::NoteCandidateWrite(list.mappedTexReadbackWrites, dst.pResource);
 }
 
 void CopyTextureRegionCommon(
@@ -1106,8 +1126,7 @@ void CopyTextureRegionCommon(
                                 self, side, dstNative, dstDesc, dstNativeLoc, dstX, dstY, dstZ,
                                 srcNativeLoc, hasBox ? &boxSnap : nullptr, hr)) {
                             if (SUCCEEDED(hr)) {
-                                pc_compat::MappedTextureReadbackHub::NoteCandidateWrite(
-                                    self->mappedTexReadbackWrites, dstNative);
+                                NoteMappedTextureRegionCopy(*self, dstNativeLoc);
                             }
                             return;
                         }
@@ -1210,8 +1229,7 @@ void CopyTextureRegionCommon(
                             }
                             if (SUCCEEDED(hr)) {
                                 pc_compat::GpuWrittenResourceTracker::Instance().MarkWritten(dstNative, 0ull, UINT64_MAX);
-                                pc_compat::MappedTextureReadbackHub::NoteCandidateWrite(
-                                    self->mappedTexReadbackWrites, dstNative);
+                                NoteMappedTextureRegionCopy(*self, dstNativeLoc);
                                 copy_detail::NoteTexSubSrc();
                                 D3D12_BOX twinBox{};
                                 PropagateCopyToPlacedTwins(
@@ -1262,8 +1280,7 @@ void CopyTextureRegionCommon(
                             } else {
                                 pc_compat::GpuWrittenResourceTracker::Instance().AdvanceWriteEpoch(dstNative);
                             }
-                            pc_compat::MappedTextureReadbackHub::NoteCandidateWrite(
-                                self->mappedTexReadbackWrites, dstNative);
+                            NoteMappedTextureRegionCopy(*self, dstNativeLoc);
                             if (dstNativeLoc.Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX) {
                                 D3D12_BOX twinBox{};
                                 PropagateCopyToPlacedTwins(
@@ -2177,7 +2194,9 @@ void STDMETHODCALLTYPE ScarlettCommandList::ResolveSubresourceX(
         if (dest) {
             if (ID3D12Resource* const dstNat = pc_compat::ScarlettResource::UnwrapIfMaterialized(dest)) {
                 pc_compat::GpuWrittenResourceTracker::Instance().MarkWritten(dstNat, 0ull, UINT64_MAX);
-                pc_compat::MappedTextureReadbackHub::NoteCandidateWrite(self->mappedTexReadbackWrites, dstNat);
+                if (self->titleListType != D3D12_COMMAND_LIST_TYPE_COPY) {
+                    pc_compat::MappedTextureReadbackHub::NoteCandidateWrite(self->mappedTexReadbackWrites, dstNat);
+                }
             }
         }
     } else {

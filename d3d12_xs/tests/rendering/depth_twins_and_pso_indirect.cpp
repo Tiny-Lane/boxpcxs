@@ -2,6 +2,7 @@
 #include "../../core/binding/compute_pso_demand.h"
 #include "c03_p05_barriers_state_oracles.h"
 #include "indirect_compute_root_constants_fixture.h"
+#include "mapped_texture_dma_readback_oracle.h"
 #include "self_texture_copy_replay_oracle.h"
 
 #if defined(PC_COMPAT_ENABLE_OWNED_DEPTH_BLIT_IR)
@@ -2605,6 +2606,7 @@ void RegisterC03P05BarriersStateCases(std::vector<pc_compat::test_runner::CaseSp
     const size_t startIdx = cases.size();
     pc_compat::tests::c03_p05_oracles::RegisterC03P05BarriersStateOracleCases(cases);
     pc_compat::tests::RegisterSelfTextureCopyReplayCase(cases);
+    pc_compat::tests::RegisterMappedTextureDmaReadbackCase(cases);
     for (size_t i = startIdx; i < cases.size(); ++i) {
         cases[i].mandatory = true;
     }

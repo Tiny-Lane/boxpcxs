@@ -778,7 +778,9 @@ void InvalidateAliasSourceForBarrier(const D3D12_RESOURCE_BARRIER& barrier) noex
 void NoteMappedTextureReadbackBarrierWrite(
     ScarlettCommandList* self, const D3D12_RESOURCE_BARRIER& barrier) noexcept
 {
-    if (!self || !pc_compat::MappedTextureReadbackHub::HasEnrolledTextures()) {
+    // A barrier is not proof that COPY wrote the mapped subresource.
+    if (!self || self->titleListType == D3D12_COMMAND_LIST_TYPE_COPY ||
+        !pc_compat::MappedTextureReadbackHub::HasEnrolledTextures()) {
         return;
     }
     if (barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION) {
@@ -3406,8 +3408,9 @@ void STDMETHODCALLTYPE ScarlettCommandList::BarrierX(
                         if (!unwrapped || IsUploadOrReadbackHeapResource(unwrapped, side)) {
                             continue;
                         }
-                        if (priorWrite || isWriteAccess(norm.after.access) ||
-                            isWriteLayout(layoutAfter) || depthTwinUav) {
+                        if (listType != D3D12_COMMAND_LIST_TYPE_COPY &&
+                            (priorWrite || isWriteAccess(norm.after.access) ||
+                             isWriteLayout(layoutAfter) || depthTwinUav)) {
                             pc_compat::MappedTextureReadbackHub::NoteCandidateWrite(
                                 self->mappedTexReadbackWrites, unwrapped);
                         }
@@ -5203,7 +5206,8 @@ HRESULT RestoreResourceAfterExternalPass(
     if (snapshot.isWrite) {
         pc_compat::GpuWrittenResourceTracker::Instance().MarkWritten(
             snapshot.nativeResource, 0ull, UINT64_MAX);
-        if (!IsBufferResourceCached(snapshot.nativeResource, side)) {
+        if (list.titleListType != D3D12_COMMAND_LIST_TYPE_COPY &&
+            !IsBufferResourceCached(snapshot.nativeResource, side)) {
             pc_compat::MappedTextureReadbackHub::NoteCandidateWrite(
                 list.mappedTexReadbackWrites, snapshot.nativeResource);
         }

@@ -168,6 +168,8 @@ bool ResolveMappedTextureSourceState(
 {
     const auto& source = *static_cast<const MappedTextureSourceContext*>(context);
     bool managedCommonRest = false;
+    const bool copyQueue = source.queueType == D3D12_COMMAND_LIST_TYPE_COPY;
+    bool recordedCopy = false;
     // The snapshot follows the last title list. An earlier transition only proves
     // the state when every later list is observable and leaves subresource 0 alone.
     for (auto it = source.lists.rbegin(); it != source.lists.rend(); ++it) {
@@ -183,6 +185,14 @@ bool ResolveMappedTextureSourceState(
             return std::find(list.mappedTexReadbackWrites.begin(), list.mappedTexReadbackWrites.end(), resource) !=
                 list.mappedTexReadbackWrites.end();
         };
+        if (copyQueue) {
+            if (list.titleListType != D3D12_COMMAND_LIST_TYPE_COPY) return false;
+            // COPY yields COMMON at the separate native execute boundary.
+            // Unlike a generic dirty epoch, this candidate proves a write to
+            // subresource 0 on this queue. Later lists must still be observable.
+            recordedCopy |= wroteTexture();
+            continue;
+        }
         if (q.trackedStatefulTransition || q.trackedInTextureStates) {
             state = q.state;
             if ((resource->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS) != 0u) {
@@ -204,7 +214,7 @@ bool ResolveMappedTextureSourceState(
         managedCommonRest |= q.managedCommonRest;
     }
     state = D3D12_RESOURCE_STATE_COMMON;
-    return managedCommonRest;
+    return copyQueue ? recordedCopy : managedCommonRest;
 }
 
 std::mutex g_presentDescBridgeMutex;
@@ -2723,8 +2733,10 @@ static void ExecuteCommandListsImmediateImpl(ScarlettCommandQueue* self, UINT co
             mappedTexWrites.clear();
             const bool collectMappedTexWrites =
                 (queueType == D3D12_COMMAND_LIST_TYPE_DIRECT ||
-                 queueType == D3D12_COMMAND_LIST_TYPE_COMPUTE) &&
+                 queueType == D3D12_COMMAND_LIST_TYPE_COMPUTE ||
+                 queueType == D3D12_COMMAND_LIST_TYPE_COPY) &&
                 pc_compat::MappedTextureReadbackHub::HasEnrolledTextures();
+            const bool includeMappedInitialOrEpochWrites = queueType != D3D12_COMMAND_LIST_TYPE_COPY;
             const bool trackWritableUses = HasTrackedWritableBufferUses();
             auto& layoutObjects = tlExecScratch.layoutObjects;
             auto& physicalLayouts = tlExecScratch.physicalLayouts;
@@ -3562,13 +3574,13 @@ static void ExecuteCommandListsImmediateImpl(ScarlettCommandQueue* self, UINT co
                     }
                 }
                 if (SUCCEEDED(result) && !IsDeviceRemovedObserved() && queueDesktopDevice &&
-                    collectMappedTexWrites) {
+                    collectMappedTexWrites && (includeMappedInitialOrEpochWrites || !mappedTexWrites.empty())) {
                     auto& mappedTexHub = pc_compat::MappedTextureReadbackHub::Instance();
                     const MappedTextureSourceContext stateContext{submittedLists, queueType};
                     const pc_compat::MappedTextureReadbackHub::SourceStateResolver sourceStates{
                         &stateContext, &ResolveMappedTextureSourceState};
                     if (mappedTexHub.HasPendingWorkForSubmit(
-                            queueDesktopDevice, mappedTexWrites, /*includeInitialOrEpochWrites=*/true,
+                            queueDesktopDevice, mappedTexWrites, includeMappedInitialOrEpochWrites,
                             sourceStates)) {
                         const HRESULT acqHr = AcquireReadbackCopyList(
                             self, queueDesktopDevice, queueType, mappedTexAfter);
@@ -3576,7 +3588,7 @@ static void ExecuteCommandListsImmediateImpl(ScarlettCommandQueue* self, UINT co
                             UINT recordedCount = 0u;
                             const HRESULT recHr = mappedTexHub.RecordPendingCopies(
                                 *mappedTexAfter.list.Get(), queueDesktopDevice, queueType,
-                                mappedTexWrites, /*includeInitialOrEpochWrites=*/true, sourceStates,
+                                mappedTexWrites, includeMappedInitialOrEpochWrites, sourceStates,
                                 mappedTexAfterKeepAlive, &recordedCount);
                             if (recHr == S_OK && recordedCount > 0u) {
                                 const HRESULT closeHr = mappedTexAfter.list->Close();

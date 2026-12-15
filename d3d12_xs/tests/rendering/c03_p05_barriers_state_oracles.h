@@ -175,7 +175,7 @@ struct DebugGpuContext {
         }
     }
 
-    bool Init(std::string& outBlockReason)
+    bool Init(std::string& outBlockReason, bool gpuValidation = false, bool allowWarp = true)
     {
         d3d12Mod = LoadLibraryW(L"d3d12.dll");
         if (!d3d12Mod) {
@@ -199,9 +199,17 @@ struct DebugGpuContext {
             return false;
         }
         debugController->EnableDebugLayer();
+        if (gpuValidation) {
+            ComPtr<ID3D12Debug1> gpuDebug;
+            if (FAILED(debugController.As(&gpuDebug)) || !gpuDebug) {
+                outBlockReason = "D3D12 GPU-based validation unavailable";
+                return false;
+            }
+            gpuDebug->SetEnableGPUBasedValidation(TRUE);
+        }
 
         HRESULT hr = createDevice(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(device.GetAddressOf()));
-        if (FAILED(hr) || !device) {
+        if (allowWarp && (FAILED(hr) || !device)) {
             dxgiMod = LoadLibraryW(L"dxgi.dll");
             const auto createFactory = dxgiMod
                 ? std::bit_cast<PfnCreateDxgiFactory1>(GetProcAddress(dxgiMod, "CreateDXGIFactory1"))
@@ -215,7 +223,8 @@ struct DebugGpuContext {
             }
         }
         if (FAILED(hr) || !device) {
-            outBlockReason = "D3D12CreateDevice failed (default adapter and WARP)";
+            outBlockReason = allowWarp ? "D3D12CreateDevice failed (default adapter and WARP)"
+                                       : "D3D12CreateDevice failed (default hardware adapter)";
             return false;
         }
 

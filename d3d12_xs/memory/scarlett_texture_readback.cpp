@@ -3355,10 +3355,11 @@ HRESULT MappedTextureReadbackHub::RecordPendingCopies(
 
     std::vector<D3D12_RESOURCE_BARRIER> preBarriers;
     std::vector<D3D12_RESOURCE_BARRIER> postBarriers;
+    const bool copyQueue = listType == D3D12_COMMAND_LIST_TYPE_COPY;
     try {
-        preBarriers.reserve(count + 1u);
-        postBarriers.reserve(count);
-        if (listType != D3D12_COMMAND_LIST_TYPE_COPY) {
+        if (!copyQueue) {
+            preBarriers.reserve(count + 1u);
+            postBarriers.reserve(count);
             D3D12_RESOURCE_BARRIER uav{};
             uav.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
             uav.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
@@ -3366,6 +3367,12 @@ HRESULT MappedTextureReadbackHub::RecordPendingCopies(
             preBarriers.push_back(uav);
         }
         for (const auto& copy : keepAlive->copies) {
+            if (copyQueue) {
+                // This is a separate native COPY execute after decay.
+                // Leave each proven COMMON source to implicit promotion.
+                if (copy.sourceState != D3D12_RESOURCE_STATE_COMMON) return DXGI_ERROR_UNSUPPORTED;
+                continue;
+            }
             // A read-state combination can already include COPY_SOURCE.
             if ((copy.sourceState & D3D12_RESOURCE_STATE_COPY_SOURCE) != 0u) {
                 continue;
