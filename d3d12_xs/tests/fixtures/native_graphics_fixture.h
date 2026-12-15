@@ -556,7 +556,8 @@ enum class NativeLinkCase {
     SelectedDrain32, SelectedDrainClobber32,
     FlatHalfVop3, FlatHalfHigh, LiveTopTest, LiveTopEnd, FlatHalfHeapClobber,
     LiveMaskNot, LiveMaskClobber, SurvivorLiteral, SurvivorStale, SelectedMux, SelectedMuxMissing,
-    FixedScalarRaw, ReleasedMask, ReleasedMaskStale, LiveChild, LiveChildStale
+    FixedScalarRaw, ReleasedMask, ReleasedMaskStale, LiveChild, LiveChildStale,
+    PixelPrefix32, PixelPrefixMask32, PixelPrefix64
 };
 
 inline bool UsesSplitGradient(NativeLinkCase link)
@@ -1256,6 +1257,14 @@ inline std::vector<uint8_t> NativeGraphicsShader(bool vertex, bool green, bool c
                 ps.insert(ps.end()-3,{mov(7,128),0xbe94047e,0x7da40c80,0xbf880003,
                     0x816af280,0x8116806a,mov(7,22),0xbefe0414});
                 if (link==Case::EscapedVccWord) ps.insert(ps.end()-3,0x8116806a);
+            }
+            if (link==Case::PixelPrefix32 || link==Case::PixelPrefixMask32 || link==Case::PixelPrefix64) {
+                // Add one in LO, then update the same VGPR in HI. In
+                // Wave32 HI has no predecessors. Scale by 1/128 so UNORM
+                // resolves each valid count to an exact even byte.
+                ps.insert(ps.end()-3,{0xbe8a0381,0xd765000a,
+                    link==Case::PixelPrefixMask32 ? 0x0001020au : 0x000102c1u,
+                    0xd766000a,0x000214c1,0x7e0c0d0a,0x0e0c0cff,0x3c000000});
             }
             if (link==Case::FirstParent32 || link==Case::FirstParent64 || link==Case::FirstBadModifier) {
                 // The interpolated Y is strictly positive in every covered
@@ -2299,7 +2308,8 @@ inline std::vector<uint8_t> NativeGraphicsShader(bool vertex, bool green, bool c
     if (!vertex) {
         if (link==Case::Loop32 || link==Case::ScalarMask32 || UsesLoopCarry(link) || reduce32 || selectedDrain ||
             link==Case::FirstQuad32 || link==Case::FirstCovered32 || link==Case::FirstGuard32 ||
-            link==Case::FirstGuardWrong32 || link==Case::FirstParent32) r[5]|=32;
+            link==Case::FirstGuardWrong32 || link==Case::FirstParent32 ||
+            link==Case::PixelPrefix32 || link==Case::PixelPrefixMask32) r[5]|=32;
         if (sample) r[5]|=(nested ? 13u : 12u)<<16; // optional resource heap in s12
         if (link==Case::PositionOnly || counter || nested || UsesSelectedLod(link) ||
             link==Case::SplitPartialUV || link==Case::NestedSplitPartial ||
@@ -2876,6 +2886,7 @@ inline bool CheckNativeColor(ID3D12PipelineState* pipeline, ID3D12RootSignature*
                     "PASS: guest PS typed UAV atomic, 64 increments and incompatible format rejection");
     }
     UINT winners=0;
+    std::array<UINT,size/2> prefixQuads{};
     for (UINT y=0; y<size; ++y) for (UINT x=0; x<size; ++x) {
         // The oversized triangle covers all pixels. Quantize each channel
         // separately, matching the UNORM render target.
@@ -2927,6 +2938,21 @@ inline bool CheckNativeColor(ID3D12PipelineState* pipeline, ID3D12RootSignature*
         const UINT red=typedHeap ? unit(x<4 ? 0 : 12) : unit(4*x-6);
         const auto actual = static_cast<const UINT*>(pixels)[y*pitch/4+x];
         UINT gradient = 0xff000000u | (blue<<16) | (unit(2*y+1)<<8) | red;
+        if (link==NativeLinkCase::PixelPrefix32) {
+            // Raster quad order is device-specific. Every complete 2x2
+            // quad must nevertheless contain four distinct lane IDs in
+            // 0..31, even in the upper half of a wider hardware wave.
+            const UINT encoded=(actual>>16)&255;
+            auto& seen=prefixQuads[x/2];
+            if (!(x&1) && !(y&1)) seen=0;
+            const UINT bit=encoded>=2 && encoded<=64 && !(encoded&1) ? 1u<<(encoded/2-1) : 0;
+            if (!bit || (seen&bit)) {
+                if (ok) std::fprintf(stderr,"pixel (%u,%u) invalid prefix byte %u, quad lanes %08X\n",
+                                     x,y,encoded,seen);
+                ok=false;
+            }
+            seen|=bit;
+        }
         if (link==NativeLinkCase::QuadCoverage) {
             // The diagonal is the bottom-right edge and is excluded.
             const bool helper=(x^1u)+y>=size-1;
@@ -2958,8 +2984,12 @@ inline bool CheckNativeColor(ID3D12PipelineState* pipeline, ID3D12RootSignature*
                           UsesLiveGradient(link) && y==7 ? 0xffff0000u :
                           sample ? (extraBlue | (x<4 ? 0xff00ff00u : expectGpuFault ? 0xffff0000u : 0xff0000ffu)) & sampleMask :
                           killed || nullCounter ? 0xffff0000u : expected ? expected : gradient;
-        if (ok && actual != want) std::fprintf(stderr,"pixel (%u,%u) expected %08X got %08X\n",x,y,want,actual);
-        ok &= actual==want;
+        // Prefix blue was checked against the quad above. All other
+        // channels use the ordinary interpolation oracle.
+        const UINT channels=link==NativeLinkCase::PixelPrefix32 ? 0xff00ffffu : UINT_MAX;
+        const bool matches=((actual^want)&channels)==0;
+        if (ok && !matches) std::fprintf(stderr,"pixel (%u,%u) expected %08X got %08X\n",x,y,want,actual);
+        ok &= matches;
         if (sparse) ok &= static_cast<const UINT*>(pixels)[(y+size)*pitch/4+x]==0xff00ff00u;
     }
     const D3D12_RANGE none{};
@@ -3167,6 +3197,7 @@ inline bool CheckNativeVaryings(void* device, auto create, ID3D12RootSignature* 
                       Case::ReduceMissingLanes, Case::ReduceWrongRestore, Case::ReduceEscapedVector, Case::ReduceEscapedScalar,
                       Case::FirstQuad32, Case::FirstCovered32, Case::FirstGuard32, Case::FirstGuardWrong32,
                       Case::FirstParent32, Case::FirstParent64, Case::FirstBadModifier,
+                      Case::PixelPrefix32, Case::PixelPrefixMask32, Case::PixelPrefix64,
                       Case::LiveSplit32, Case::LiveSplit64, Case::LiveChangedVote, Case::LiveMissingWord, Case::LiveStaleParent,
                       Case::LiveIf, Case::LiveElse, Case::LiveCross, Case::LiveBadNull, Case::LiveBadMask, Case::LiveEscapesArm,
                       Case::PixelCounter, Case::WrongCounterRoot, Case::QuadCounter,
@@ -3272,7 +3303,8 @@ inline bool CheckNativeVaryings(void* device, auto create, ID3D12RootSignature* 
                            (link==Case::ReduceBranchWqm && native_shader::SupportsPixelHelperWaves(adapter.Get())) ||
                            link==Case::FirstQuad32 || link==Case::FirstCovered32 || link==Case::FirstGuard32 ||
                            link==Case::FirstParent32 ||
-                           (link==Case::FirstParent64 && native_shader::SupportsPixelHelperWaves(adapter.Get())) ||
+                           ((link==Case::FirstParent64 || link==Case::PixelPrefix32) &&
+                            native_shader::SupportsPixelHelperWaves(adapter.Get())) ||
                            link==Case::PixelPartition || link==Case::PixelPartition32 ||
                            link==Case::LiveSplit32 || link==Case::LiveSplit64 ||
                            link==Case::LiveIf || link==Case::LiveElse || link==Case::LiveCross ||

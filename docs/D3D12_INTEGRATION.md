@@ -1005,6 +1005,10 @@ progress and remains an error for its consumers.
 
 Pixel-frequency shaders with conservative depth output use screen-linear
 centroid position. Other interpolants retain their original qualifiers.
+Wave32 pixel MBCNT with an all-ones mask uses the low five bits of the
+host lane index for LO and preserves the addend for HI. The helper-lane
+profile requires waves of at least 32 lanes. A variable mask or a guest
+Wave64 requires a separate proof of lane correspondence.
 Low-half quad agreement is tracked separately from whole-register agreement.
 Implicit texture gradients still require defined coordinates for the quad.
 

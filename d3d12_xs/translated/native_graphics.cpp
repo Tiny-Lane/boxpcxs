@@ -436,7 +436,24 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps,
             }
             return e.Vector(op);
         }
-        if (kind==0x362 || kind==0x365 || kind==0x366 || kind==0x377 || kind==0x378) return false;
+        if (kind==0x365 || kind==0x366) {
+            // A PS cannot request a physical wave size. HelperWaves checks
+            // that each raster wave holds at least one complete Wave32.
+            // For -1 the prefix is independent of EXEC and helper coverage.
+            // A ballot needs its own layout proof, and a Wave64 can straddle
+            // two host waves with no shared raster lane index.
+            UINT arg=0;
+            if (!ps || e.waveSize!=32 || !ReadPod(e.code,e.pc*4,arg) || (arg&511)!=193)
+                return false;
+            ps->profile=PixelProfile::HelperWaves;
+            e.body+="{uint lane=WaveGetLaneIndex();\n";
+            // The shared decoder masks the lane to five bits, validates
+            // SRC1 and modifiers, and predicates the destination on EXEC.
+            if (!e.Vector(op)) return false;
+            e.body+="}\n";
+            return e.valid;
+        }
+        if (kind==0x362 || kind==0x377 || kind==0x378) return false;
         if (ps && family!=0x35 && kind==0x181 && (op&511)==250)
             return ps->Swizzle(e,op,true);
         if (family!=0x35 && ((op&511)==233 || (op&511)==234 || (op&511)==250)) return false;
