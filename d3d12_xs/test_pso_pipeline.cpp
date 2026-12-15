@@ -809,48 +809,6 @@ bool CheckDecoupledSchedulerAndWarmLibrary(ID3D12Device* device, const std::vect
         const std::wstring demandedKey = std::wstring(kGraphicsPrewarmJobKeyPrefix) + L"blocking_job";
         if (!warmLib->WasDemanded(demandedKey) ||
             warmLib->WasDemanded(L"C_test_fast_phase1_0")) return false;
-        // Submit two background jobs behind a single occupied worker.
-        // Reopening the library must reorder them without treating the
-        // scheduling hint as a successful native pipeline lookup.
-        {
-            std::mutex mutex;
-            std::condition_variable cv;
-            bool release = false, entered = false;
-            std::vector<unsigned> order;
-            AsyncPsoCompiler pool(warmLib, 1u, true);
-            auto submit = [&](const wchar_t* key, unsigned id) {
-                PsoBuildPhaseCallbacks phases{};
-                phases.compileAndStore = [&, id](TranslatedPipelineLibrary*, ComPtr<ID3D12PipelineState>& result) {
-                    std::unique_lock lock(mutex);
-                    if (!id) {
-                        entered = true;
-                        cv.notify_all();
-                        if (!cv.wait_for(lock, std::chrono::seconds(10), [&] { return release; })) return E_FAIL;
-                    }
-                    order.push_back(id);
-                    cv.notify_all();
-                    result = realPso;
-                    return S_OK;
-                };
-                PsoBuildExecutionOptions options{};
-                options.priority = PsoCompilePriority::BackgroundPrewarm;
-                return SUCCEEDED(pool.SubmitPhased(key, std::move(phases), options));
-            };
-            bool ok = submit(L"C_warm_gate", 0);
-            std::unique_lock lock(mutex);
-            ok = ok && cv.wait_for(lock, std::chrono::seconds(5), [&] { return entered; });
-            lock.unlock();
-            ok = ok && submit(L"C_test_fast_phase1_0", 1) && submit(demandedKey.c_str(), 2);
-            lock.lock();
-            release = true;
-            cv.notify_all();
-            ok = ok && cv.wait_for(lock, std::chrono::seconds(5), [&] { return order.size() == 3; });
-            lock.unlock();
-            if (FAILED(pool.Shutdown()) || !ok || order != std::vector<unsigned>{0, 2, 1}) {
-                std::fprintf(stderr, "FAIL: prewarm did not honor prior demand\n");
-                return false;
-            }
-        }
         if (FAILED(warmLib->Status()) || !warmLib->IsWarmLibrary() ||
             !warmLib->IsWarmCacheServing() || warmLib->LibraryShardCount() != 2u) {
             std::fprintf(stderr, "FAIL: warm .psolib reopen failed (hr=0x%08lX warm=%u serving=%u shards=%u)\n",
@@ -921,6 +879,58 @@ bool CheckDecoupledSchedulerAndWarmLibrary(ID3D12Device* device, const std::vect
             return false;
         }
         (void)warmCompiler->Shutdown();
+        // Run after the warm-load assertions. These callbacks really enter
+        // the cold path and must make the library stop serving as warm.
+        // A previous demand leads even the smallest speculative compile.
+        // Seven short jobs may then pass the oldest native source before
+        // it runs. Equal sizes retain submission order.
+        {
+            std::mutex mutex;
+            std::condition_variable cv;
+            bool release = false, entered = false;
+            std::vector<unsigned> order;
+            AsyncPsoCompiler pool(warmLib, 1u, true);
+            auto submit = [&](const wchar_t* key, unsigned id, size_t sourceBytes = 0) {
+                PsoBuildPhaseCallbacks phases{};
+                phases.compileAndStore = [&, id](TranslatedPipelineLibrary*, ComPtr<ID3D12PipelineState>& result) {
+                    std::unique_lock lock(mutex);
+                    if (!id) {
+                        entered = true;
+                        cv.notify_all();
+                        if (!cv.wait_for(lock, std::chrono::seconds(10), [&] { return release; })) return E_FAIL;
+                    }
+                    order.push_back(id);
+                    cv.notify_all();
+                    result = realPso;
+                    return S_OK;
+                };
+                PsoBuildExecutionOptions options{};
+                options.priority = PsoCompilePriority::BackgroundPrewarm;
+                options.nativeSourceBytes = sourceBytes;
+                return SUCCEEDED(pool.SubmitPhased(key, std::move(phases), options));
+            };
+            bool ok = submit(L"C_warm_gate", 0);
+            std::unique_lock lock(mutex);
+            ok = ok && cv.wait_for(lock, std::chrono::seconds(5), [&] { return entered; });
+            lock.unlock();
+            ok = ok && submit(L"C_test_fast_phase1_0", 1, 400000) && submit(demandedKey.c_str(), 2, 450000);
+            for (unsigned i = 3; ok && i <= 11; ++i) {
+                const auto key = L"C_warm_short_" + std::to_wstring(i);
+                ok = submit(key.c_str(), i, i == 3 ? 8192 : 4096);
+            }
+            lock.lock();
+            release = true;
+            cv.notify_all();
+            ok = ok && cv.wait_for(lock, std::chrono::seconds(5), [&] { return order.size() == 12; });
+            lock.unlock();
+            if (FAILED(pool.Shutdown()) || !ok ||
+                order != std::vector<unsigned>{0, 2, 4, 5, 6, 7, 8, 9, 10, 1, 11, 3}) {
+                std::fprintf(stderr, "FAIL: prewarm demand, short-source order or starvation bound\n");
+                return false;
+            }
+        }
+        if (warmLib->IsWarmCacheServing() || warmLib->Telemetry().compileMissCount != 12u)
+            return false;
     }
 
     // Phase C: Reopen with openExisting = false (--force) starts a clean empty library.

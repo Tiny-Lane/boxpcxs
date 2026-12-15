@@ -520,7 +520,8 @@ HRESULT QueueComputePipeline(
     // shared scheduler limits speculative DXC work even on a warm library,
     // but dispatch promotion still bypasses that limit.
     constexpr size_t largeSourceBytes = 512u * 1024u;
-    options.isHeavyOrSlow = (build->unpacked ? build->unpacked : input.source.size()) >= largeSourceBytes;
+    options.nativeSourceBytes = build->unpacked ? build->unpacked : input.source.size();
+    options.isHeavyOrSlow = options.nativeSourceBytes >= largeSourceBytes;
     return compiler->SubmitPhased(std::move(key), std::move(phases), options);
 }
 

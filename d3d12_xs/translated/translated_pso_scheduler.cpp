@@ -702,6 +702,8 @@ struct AsyncPsoCompiler::Impl {
         bool isScreenPass = false;
         bool heavyOrSlow = false;
         bool previouslyDemanded = false;
+        size_t nativeSourceBytes = 0;
+        unsigned overtakes = 0;
         bool urgentDemand = false;
         // DXC admission observes promotions without taking the scheduler mutex.
         std::atomic<PsoCompilePriority> priority{PsoCompilePriority::Normal};
@@ -1140,6 +1142,7 @@ struct AsyncPsoCompiler::Impl {
         }
         constexpr size_t kMaxDeferScan = 256u;
         size_t scanned = 0u;
+        auto first = q.end(), best = q.end();
         for (auto it = q.begin(); it != q.end() && scanned < kMaxDeferScan; ++it, ++scanned) {
             const Job& candidate = **it;
             if (!allowHeavy && candidate.heavyOrSlow) {
@@ -1159,9 +1162,25 @@ struct AsyncPsoCompiler::Impl {
                     continue;
                 }
             }
-            return it;
+            // Driver-library hits still need DXC. During a creation burst
+            // pick a short native source from a bounded window, preserving
+            // demand history, FIFO ties and progress for the oldest owner.
+            if (candidate.priority != PsoCompilePriority::BackgroundPrewarm ||
+                candidate.previouslyDemanded || !candidate.nativeSourceBytes ||
+                candidate.isScreenPass || candidate.urgentDemand) {
+                if (first == q.end()) return it;
+                break;
+            }
+            if (first == q.end()) {
+                if (candidate.overtakes >= 7u) return it;
+                first = best = it;
+            } else if (candidate.nativeSourceBytes < (*best)->nativeSourceBytes) {
+                best = it;
+            }
+            if (scanned >= 31u) break;
         }
-        return q.end();
+        if (best != first) ++(*first)->overtakes;
+        return best;
     }
 
     [[nodiscard]] bool CanStartHeavyColdLocked(bool isForeground) const noexcept
@@ -1921,6 +1940,7 @@ struct AsyncPsoCompiler::Impl {
                 job->priority = options.priority;
                 job->isScreenPass = isHigh;
                 job->heavyOrSlow = options.isHeavyOrSlow;
+                job->nativeSourceBytes = options.nativeSourceBytes;
                 job->previouslyDemanded = library && options.priority == PsoCompilePriority::BackgroundPrewarm &&
                                           library->WasDemanded(job->submitKey);
                 job->shaderKeys = options.shaderKeys;

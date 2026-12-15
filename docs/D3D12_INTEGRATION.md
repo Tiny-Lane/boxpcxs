@@ -252,6 +252,10 @@ worker for demand and stops under memory pressure. A consumer promoting
 a background job records its submission-key digest in `pipeline-demand.keys`
 beside the library. The next launch gives those submissions earlier turns
 within background work. They remain cancellable until demanded again.
+For speculative native compilations in the same queue, a worker compares
+uncompressed source lengths in the first 32 positions. The oldest eligible
+source runs after at most seven shorter jobs pass it at the head. Previous
+demand, active consumers and requests without a size hint keep their order.
 The file contains up to 8,192 scheduling hashes and a checksum. It cannot
 supply a shader, establish a cache hit or bypass validation.
 
