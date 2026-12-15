@@ -500,7 +500,11 @@ relocated UAV. Dispatch still checks the entire table and write lease.
 An internal run of UAVs can also retain its physical ordinals when a
 reflected SRV and trailing CBV bound the outputs, every declaration matches
 the private dictionary and a separate renamed constants argument proves
-the same slot and width. An unreferenced SRV in the physical prefix can
+the same slot and width. Without a trailing CBV, an all-typed buffer table
+requires every physical ordinal to be reflected and loaded, a renamed
+constants argument and a distinct FORMAT write to every UAV. Neither an
+atomic nor a dynamic selection proves those individual writes.
+An unreferenced SRV in the physical prefix can
 be absent from PSV only with reflected constants and complete UAV and
 CBV coverage. The recorder checks the GPU descriptor size for
 direct CBVs and also checks the original byte extent for staged UMA CBVs.
@@ -1939,6 +1943,9 @@ Targeted coverage in `d3d12_xs_binding_uma_coherency_test.exe` includes `--root-
   buffers serve as copy sources in their fixed state. Translated graphics
   restores the tracked source state after copying and transitions the shadow
   through its shader access state before returning it to COMMON.
+- Native Compute programs with only primary table UAVs do not synchronize
+  unused writable RAW twins. Primary shadows and read-only twins still
+  synchronize. Direct, opaque and mixed-bank writes keep the full checks.
 - When a writable raw twin in a mirrored Compute lease starts at a 16-byte
   boundary, verified access metadata can exclude the last, incomplete DWORD from its
   accessible range. The lease then publishes a raw UAV over the same native

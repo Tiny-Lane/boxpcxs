@@ -42,6 +42,9 @@ struct ImageProgram {
     // Only instantiate typed loads for dimensions used by the shader.
     UINT directTextureLoadMask = 0;
     bool directTypedRead = false, directTypedStore = false;
+    // An output-only creation root cannot name multiple physical writes.
+    // Require an independent typed FORMAT consumer at every physical slot.
+    bool requireTypedStores = false;
     bool directTextureStore = false;
     bool directBufferCount = false, directBufferAddress = false;
     bool dynamicSampler = false;

@@ -6827,6 +6827,31 @@ bool RunWideTableGpuReadback(TestRunState& s)
         const UINT value=*static_cast<const UINT*>(mapped);
         readback->Unmap(0,nullptr);
         if (!check(value==canaries[3]+21,"compact output preserves physical SRV and UAV ordinals")) return false;
+        const auto typedProjection=[&](ProjectedFormat format) {
+            return createStore(NativeProjectedOutput(true,0xc0,UINT_MAX,ProjectedGap::None,format));
+        };
+        if (!check(typedProjection(ProjectedFormat::WrongStride)==DXGI_ERROR_UNSUPPORTED && !pso &&
+                   typedProjection(ProjectedFormat::WrongRegister)==DXGI_ERROR_UNSUPPORTED && !pso &&
+                   typedProjection(ProjectedFormat::ReadOnlyOutput)==DXGI_ERROR_UNSUPPORTED && !pso &&
+                   SUCCEEDED(typedProjection(ProjectedFormat::Typed)) && pso &&
+                   recordMulti(20,false)==E_NOTIMPL,
+                   "typed projection needs matching PSV and a FORMAT store to every physical UAV")) return false;
+        auto typedInput=inputDesc;
+        typedInput.Format=DXGI_FORMAT_R32_UINT;
+        typedInput.Buffer.StructureByteStride=0;
+        createSRV(titleDeviceVoid,pool.Get(),&typedInput,slotHandle(kRewriteSlot));
+        auto typedOutput=uav;
+        typedOutput.Format=DXGI_FORMAT_R32_UINT;
+        typedOutput.Buffer.StructureByteStride=0;
+        for (UINT i=0;i<2;++i) {
+            typedOutput.Buffer.FirstElement=i;
+            titleDevice->CreateUnorderedAccessView(outBuffer.Get(),nullptr,&typedOutput,slotHandle(kRewriteSlot+1+i));
+        }
+        if (!check(checkPair(NativeProjectedOutput(true,0xc0,UINT_MAX,ProjectedGap::None,ProjectedFormat::Typed),
+                             canaries[0]+20u,canaries[0]+21u),
+                   "typed output projection preserves both physical writes and their order")) return false;
+        createSRV(titleDeviceVoid,pool.Get(),&inputDesc,slotHandle(kRewriteSlot));
+        titleDevice->CreateUnorderedAccessView(outBuffer.Get(),nullptr,&uav,slotHandle(kRewriteSlot+1));
         // The input SRV and trailing CBV delimit two physical UAVs.
         // Changing the trailing descriptor to an SRV must fail Close,
         // even though the public creation table mentions only a UAV.

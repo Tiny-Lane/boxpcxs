@@ -127,7 +127,8 @@ struct GraphicsRootDictionary {
 };
 bool HasComputeTableRanges(std::span<const uint8_t> root,
     std::span<const NativeTableRange> ranges, std::span<NativeStaticSampler> samplers,
-    const NativeRootLayout& layout, std::span<const NativeStaticSampler> compact) noexcept;
+    const NativeRootLayout& layout, std::span<const NativeStaticSampler> compact,
+    bool* requireTypedStores=nullptr) noexcept;
 
 bool ParseLlvm37Bitcode(
     std::span<const unsigned char> bitcode,

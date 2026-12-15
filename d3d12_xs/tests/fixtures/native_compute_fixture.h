@@ -457,15 +457,19 @@ inline std::vector<uint8_t> NativeUnusedAnchor(uint8_t packed=0x78, uint8_t head
 }
 
 enum class ProjectedGap { None, UnusedSrv, ReadUnusedSrv, BadDeclaration, UnusedUav };
+enum class ProjectedFormat { Structured, Typed, ReadOnlyOutput, WrongStride, WrongRegister };
 
 // The creation root declares a single UAV. The shader consumes a
 // structured SRV first and writes to the second physical descriptor.
-// Two outputs with no trailing input leave the projection ambiguous.
+// Two structured outputs with no trailing input remain ambiguous.
 inline std::vector<uint8_t> NativeProjectedOutput(bool two=false, uint8_t packed=0xc0,
                                                   UINT tailOffset=UINT_MAX,
-                                                  ProjectedGap gap=ProjectedGap::None)
+                                                  ProjectedGap gap=ProjectedGap::None,
+                                                  ProjectedFormat format=ProjectedFormat::Structured)
 {
     const bool cbvTail=tailOffset!=UINT_MAX;
+    const bool typed=format!=ProjectedFormat::Structured;
+    if (typed && (!two || cbvTail)) return {};
     if (cbvTail && (!two || tailOffset>65532 || tailOffset%4)) return {};
     const bool sparse=gap!=ProjectedGap::None;
     if (sparse && !cbvTail) return {};
@@ -479,11 +483,21 @@ inline std::vector<uint8_t> NativeProjectedOutput(bool two=false, uint8_t packed
     };
     if (two) words.insert(words.end(),{0xf4080602,0xfa000040u+4*shift});
     if (cbvTail) words.insert(words.end(),{0xf4080702,0xfa000060u+4*shift,0xbf8cc07f,0xf420054e,0xfa000000u|tailOffset});
-    words.insert(words.end(),{0xbf8cc07f,0xf4200506,0xfa00000c,0xbf8cc07f,
-                              0x7e000214,0x4a000006});
-    if (cbvTail) words.push_back(0x4a000015);
-    words.insert(words.end(),{0xe0700000,0x80040000});
-    if (two) words.insert(words.end(),{0xe0700004,0x80060000});
+    if (typed) {
+        // FORMAT_X at a fixed table ordinal, indexed by the zero in v1.
+        // The read-only variant still consumes the last descriptor.
+        words.insert(words.end(),{0xbf8cc07f,0x7e020280,0xe0000000,0x80030000,
+            0xbf8c3f70,0x4a000006,0xe0102000,0x80040001});
+        if (format==ProjectedFormat::ReadOnlyOutput)
+            words.insert(words.end(),{0xe0002000,0x80060201,0xbf8c3f70});
+        else words.insert(words.end(),{0x4a000081,0xe0102000,0x80060001}); // Distinguish swapped outputs.
+    } else {
+        words.insert(words.end(),{0xbf8cc07f,0xf4200506,0xfa00000c,0xbf8cc07f,
+                                  0x7e000214,0x4a000006});
+        if (cbvTail) words.push_back(0x4a000015);
+        words.insert(words.end(),{0xe0700000,0x80040000});
+        if (two) words.insert(words.end(),{0xe0700004,0x80060000});
+    }
     words.push_back(0xbf810000);
     constexpr UINT code=480;
     std::vector<UINT> raw((16+code)/4+words.size());
@@ -496,11 +510,13 @@ inline std::vector<uint8_t> NativeProjectedOutput(bool two=false, uint8_t packed
     r[0]=code; r[2]=UINT(words.size()*4);
     r[10]=256; r[12]=376; r[15]=3u+UINT(two)+UINT(cbvTail); r[14]=r[15]+UINT(sparse);
     r[20]=7; r[30]=6u<<1; r[31]=r[32]=r[33]=1;
+    const UINT stride=typed ? 4u : 16u;
+    const UINT lastStride=format==ProjectedFormat::WrongStride ? 8u : stride;
     const UINT layout[]{
         3,srv,1,7,4, 3,8+shift,1,6,4, 0,0,1,10,0x105, 3,16+shift,1,5,4, 3,24+shift,1,4,4,
         3,8-srv,1,gap==ProjectedGap::BadDeclaration ? 2u : 3u,4,
-        2,0,10,0,0x10504, 0x303,8+shift,6,16,0x404, 0x300,srv,7,16,0x404,
-        0x303,16+shift,5,16,0x404, 0x302,24+shift,4,0,0x404
+        2,0,10,0,0x10504, 0x303,8+shift,6,stride,0x404, 0x300,srv,7,stride,0x404,
+        0x303,16+shift,5,lastStride,0x404, 0x302,24+shift,4,0,0x404
     };
     std::memcpy(p+64,layout,sizeof(layout));
     std::memcpy(p+code/4,words.data(),words.size()*4);
@@ -512,6 +528,11 @@ inline std::vector<uint8_t> NativeProjectedOutput(bool two=false, uint8_t packed
     extra[1]=160; extra[16]=4;
     const UINT second[]{8,3,5,5,12,0};
     std::memcpy(extra+std::size(psv),second,sizeof(second));
+    if (typed) {
+        extra[18]=3; extra[30]=extra[36]=6;
+        extra[22]=extra[34]=extra[40]=10;
+        if (format==ProjectedFormat::WrongRegister) extra[38]=extra[39]=8;
+    }
     if (cbvTail) {
         UINT all[std::size(extra)+6]{};
         std::memcpy(all,extra,sizeof(extra));

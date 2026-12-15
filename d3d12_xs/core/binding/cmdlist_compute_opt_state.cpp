@@ -961,7 +961,8 @@ HRESULT CollectAndSyncOptUavShadows(
     const pc_compat::ScarlettDescriptorBridge* descriptors,
     std::span<const pc_compat::ScarlettDescriptorBridge::DynamicTableLease* const> leases,
     std::span<const OptDirectUavShadowTable> directTables,
-    std::vector<pc_compat::ScarlettDescriptorBridge::UavShadowEntry>& synced) noexcept
+    std::vector<pc_compat::ScarlettDescriptorBridge::UavShadowEntry>& synced,
+    bool primaryUavsOnly) noexcept
 try
 {
     if (!descriptors || (leases.empty() && directTables.empty())) {
@@ -1144,6 +1145,10 @@ try
         if (clobbered) self->RestoreDesktopGraphicsAndHeapsAfterInternalBlit();
     };
     for (const auto& entry : candidates) {
+        // A typed view may also own an unaligned RAW twin. Copying its
+        // untouched contents back would overwrite the actual typed store.
+        // Keep primary shadows, SRV twins and all unknown writer paths.
+        if (primaryUavsOnly && entry.rawTwin && !entry.readOnly) continue;
         preSyncEntry(entry);
         if (failedTextureSync) return DXGI_ERROR_UNSUPPORTED;
     }

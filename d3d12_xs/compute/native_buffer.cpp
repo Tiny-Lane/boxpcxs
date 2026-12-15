@@ -628,6 +628,10 @@ bool Emitter::BufferAccess(UINT op, UINT arg, UINT selected)
     const UINT addr=arg&255, scalar=arg>>24;
     // MUBUF bit 25 is opcode bit 7 (D16), not a cache modifier.
     const UINT opcode=mtbuf ? ((op>>16)&7) : (op>>18)&255;
+    // A selected descriptor can cover several possible destinations,
+    // and an atomic also marks typedWrites. Neither proves a distinct
+    // FORMAT consumer for each projected table entry.
+    if (out.requireTypedStores && (selected!=UINT_MAX || mtbuf || (opcode&127)>=8)) return false;
     const UINT format=mtbuf ? (op>>19)&127 : 0;
     const UINT channels=(opcode&3)+1;
     if (mtbuf && (opcode>=4 || (format==24 ? channels>2 :

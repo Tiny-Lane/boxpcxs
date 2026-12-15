@@ -117,6 +117,7 @@ struct NativeRootInfo {
     bool missingSamplers = false;
     bool extendedSamplers = false;
     bool requireCompact = false;
+    bool* requireTypedStores = nullptr;
     // In the same order as visible static entries in the provided root.
     SmallBuf<translated_shader_cache::StaticSamplerSpec,16> states;
 };
@@ -522,12 +523,12 @@ static bool RenamedConstants(const NativeRootLayout& layout, const ProvidedRootB
 // input/output table. Never substitute a similarly typed descriptor:
 // the shader still uses the complete table at its original SGPR and
 // ordinals. A single write target has a unique projection. Multiple
-// writes need a fully reflected internal UAV interval (see below).
+// writes need a bounded UAV interval or an independent typed-store proof.
 // Emitter::Run requires the actual store and use of every view. Close
 // validates the full leased span and each physical view at its ordinal.
 static bool ProvesOutputProjection(const NativeRootLayout& layout,
     std::span<const ProvidedRootBinding> bindings, std::span<const NativeTableRange> ranges,
-    bool hasStaticSamplers, UINT srvCount) noexcept
+    bool hasStaticSamplers, UINT srvCount, bool* requireTypedStores) noexcept
 {
     const ProvidedRootBinding* output=nullptr;
     const ProvidedRootBinding* constants=nullptr;
@@ -573,8 +574,23 @@ static bool ProvesOutputProjection(const NativeRootLayout& layout,
     // all physical ordinals and reject a partially reflected interval.
     // The separate constants argument must independently attest a rename
     // even when dead-code elimination removed its PSV record.
-    if (!input || !tail || layout.count!=2 || !constants || !RenamedConstants(layout,*constants))
+    if (!input || layout.count!=2 || !constants || !RenamedConstants(layout,*constants))
         return false;
+    if (!tail) {
+        // With no CBV boundary, accept only a fully reflected typed
+        // SRV prefix and UAV suffix, independently renamed constants and
+        // no surviving public output name. Never select a "best" UAV.
+        // As in LARP's loaded descriptor path, the scalar load fixes the
+        // original slot and offset. Run must prove each FORMAT store.
+        if (!requireTypedStores || !readsConstants || hasStaticSamplers ||
+            seen.count()!=count || srvCount+writes!=count || output->baseReg==UINT_MAX)
+            return false;
+        for (const auto& v:ranges)
+            if (v.type==D3D12_DESCRIPTOR_RANGE_TYPE_UAV && v.reflectedRegister==output->baseReg)
+                return false;
+        *requireTypedStores=true;
+        return true;
+    }
     // PSV lists used resources only. A hole is safe solely inside the
     // independently decoded PRIV SRV prefix with a reflected constants
     // block. Keep every UAV and CBV, including the first write, mandatory.
@@ -993,7 +1009,8 @@ static bool MatchEmbeddedTable(const NativeRootLayout& layout,
         if (declared!=total) return false;
     } else if (match!=EmbeddedMatch::Dictionary && !shifted && !(tables==1 && constants && !srvs &&
         ((!layout.heapFlags && (!priv[7] || match==EmbeddedMatch::Remap) &&
-          ProvesOutputProjection(layout,bindings,ranges,priv[7]!=0,tableSrvs)) ||
+          ProvesOutputProjection(layout,bindings,ranges,priv[7]!=0,tableSrvs,
+              native ? native->requireTypedStores : nullptr)) ||
          (match==EmbeddedMatch::Remap && ProvesRenamedPrefix(layout,bindings,ranges))))) {
         if (!native || tables!=1 || srvs) return false;
         mixed=true;
@@ -1308,7 +1325,8 @@ static bool ReorderedStaticSamplers(const NativeRootLayout& layout, const Native
 
 bool HasComputeTableRanges(std::span<const uint8_t> root,
     std::span<const NativeTableRange> ranges, std::span<NativeStaticSampler> samplers,
-    const NativeRootLayout& layout, std::span<const NativeStaticSampler> compact) noexcept
+    const NativeRootLayout& layout, std::span<const NativeStaticSampler> compact,
+    bool* requireTypedStores) noexcept
 {
     SmallBuf<ProvidedRootBinding, 128> provided;
     if (!compact.empty() && compact.size()!=samplers.size()) return false;
@@ -1316,6 +1334,7 @@ bool HasComputeTableRanges(std::span<const uint8_t> root,
     UINT flags = 0;
     if (ranges.empty() || ranges.size()>ImageProgram::maxViews ||
         !ParseComputeRootSigProvided(root, provided, flags, &native)) return false;
+    if (!flags) native.requireTypedStores=requireTypedStores;
     const std::span<const ProvidedRootBinding> bindings{provided.data(),provided.size()};
     std::array<UINT,64> viewCounts{};
     for (size_t i=0; i<ranges.size(); ++i) {

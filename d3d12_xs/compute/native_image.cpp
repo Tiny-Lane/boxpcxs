@@ -508,6 +508,18 @@ bool Emitter::Run(UINT config, UINT wave)
         out.directTypedStore || out.directTextureStore;
     if (program.resources && (writable!=hasStore || (!writable && !checkedImageRead))) return false;
     out.rejection={"view-coverage"};
+    if (out.requireTypedStores) {
+        // A table fetch, a typed UAV read or a raw twin cannot witness
+        // the store. Do not nominate a missing ordinal for a reduced pass.
+        if (accessed.count()!=out.views.size() || accessed!=out.tableLoads ||
+            joinedTyped.any() || out.guestMemory || out.directTypedRead || out.directTypedStore)
+            return false;
+        for (size_t i=0;i<out.views.size();++i) {
+            const auto& view=out.views[i];
+            if (view.kind==Kind::UintSrv) continue;
+            if (view.kind!=Kind::UintUav || !typedWrites[i] || view.alternateUav) return false;
+        }
+    }
     if (accessed.count()!=out.views.size()) {
         // A load without a consumer still has to fail coverage. Only
         // declarations absent from every path can be reconsidered.

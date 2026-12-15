@@ -326,7 +326,8 @@ using OptDirectUavShadowTable = OptComputeListState::DirectUavShadowTable;
     const pc_compat::ScarlettDescriptorBridge* descriptors,
     std::span<const pc_compat::ScarlettDescriptorBridge::DynamicTableLease* const> leases,
     std::span<const OptDirectUavShadowTable> directTables,
-    std::vector<pc_compat::ScarlettDescriptorBridge::UavShadowEntry>& synced) noexcept;
+    std::vector<pc_compat::ScarlettDescriptorBridge::UavShadowEntry>& synced,
+    bool primaryUavsOnly = false) noexcept;
 
 // Descriptor heap identity changes invalidate the dependent table and stride caches.
 void RefreshOptComputeHeapState(

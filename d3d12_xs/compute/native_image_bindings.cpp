@@ -483,6 +483,13 @@ bool ReadImageBindings(const native_shader::Program& program, Bytes psv, Bytes r
         out.samplerBindings.resize(kept);
         compact.resize(kept);
     }
-    return HasComputeTableRanges(root,{required.data(),numRequired},out.samplerBindings,full,compact);
+    // Only the complete original PSV/FSSM table can request a proof by
+    // typed buffer usage. RAW aliases and cropped tables cannot attest it.
+    const bool typed=!measured && out.samplerBindings.empty() && out.spans.size()==1 &&
+        std::all_of(out.views.begin(),out.views.end(),[](const auto& v) {
+            return v.stride==4 && (v.kind==Kind::DwordSrv || v.kind==Kind::UintUav);
+        });
+    return HasComputeTableRanges(root,{required.data(),numRequired},out.samplerBindings,full,compact,
+                                 typed ? &out.requireTypedStores : nullptr);
 }
 } // namespace pc_compat::compute_detail

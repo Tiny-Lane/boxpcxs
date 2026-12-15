@@ -2732,9 +2732,14 @@ bool TryRecordTranslatedComputeOptimized(
     syncedUavEntries.clear();
     {
         ScopedPhaseTimer subUavShadow(GetPhaseProfileCounters().computeSubUavShadowTicks);
+        // Native table UAVs address the primary bank by physical ordinal.
+        // An opaque or directly indexed write still requires both banks.
+        const bool primaryUavsOnly=plan.RequiresNativeViews() && !plan.rawViewsBase &&
+            !access.opaqueBufferUavAccess &&
+            !translated_shader_cache::UsesDirectResourceHeapBufferUav(plan.cs.featureMask);
         const HRESULT shadowHr = workListAllocationFailed ? E_OUTOFMEMORY : CollectAndSyncOptUavShadows(
                 self, desktop, tableRefreshCtx, descriptors,
-                uavShadowLeases, directUavShadowTables, syncedUavEntries);
+                uavShadowLeases, directUavShadowTables, syncedUavEntries, primaryUavsOnly);
         if (FAILED(shadowHr)) {
             self->RollbackDynamicTableLeases(leasesBefore);
             if (umaRestoreCount > 0u) {
