@@ -139,6 +139,9 @@ public:
         const std::atomic<bool>& joined;
         Request* next = nullptr;
         std::atomic<bool> granted{false};
+        // Promotion can race completion. Return the class actually
+        // granted, independent of subsequent changes in priority.
+        bool speculative = false;
 
         bool Foreground() const noexcept
         {
@@ -149,45 +152,55 @@ public:
 
     bool Acquire(Request& request) noexcept
     {
-        if (active_ < limit) {
-            ++active_;
-            return true;
-        }
         *tail_ = &request;
         tail_ = &request.next;
-        return false;
+        GrantAvailable();
+        return request.granted.load(std::memory_order_relaxed);
     }
 
-    void Release() noexcept
+    void Release(const Request& request) noexcept
     {
-        if (!head_) {
-            --active_;
-            bypasses_ = 0;
-            return;
-        }
-        // Check demand at handoff, including dispatches that promoted an
-        // already queued job. After three overtakes the oldest owner wins.
-        auto** selected = &head_;
-        if (bypasses_ < 3) {
-            for (auto** p = &head_; *p; p = &(*p)->next) {
-                if ((*p)->Foreground()) { selected = p; break; }
-            }
-        }
-        bypasses_ = selected == &head_ ? 0 : bypasses_ + 1;
-        auto* owner = *selected;
-        *selected = owner->next;
-        if (!*selected) tail_ = selected;
-        // The owner must reacquire the cache mutex to publish the result,
-        // so its stack request remains alive until this notification returns.
-        owner->granted.store(true, std::memory_order_release);
-        owner->granted.notify_one();
+        --active_;
+        if (request.speculative) --background_;
+        GrantAvailable();
     }
 
 private:
     static constexpr unsigned limit = 8;
-    unsigned active_ = 0, bypasses_ = 0;
+    unsigned active_ = 0, background_ = 0, bypasses_ = 0;
     Request* head_ = nullptr;
     Request** tail_ = &head_;
+
+    void GrantAvailable() noexcept
+    {
+        while (head_ && active_ < limit) {
+            // A stream can request its producer only after its pixel
+            // signature is known. Leave room for the next stage during
+            // synchronous bursts. Existing compiles are never cancelled.
+            const bool reserve = active_ != background_ && background_ >= limit / 2;
+            auto** selected = &head_;
+            if (reserve || bypasses_ < 3) {
+                while (*selected && !(*selected)->Foreground()) selected = &(*selected)->next;
+                if (!*selected) {
+                    if (reserve) return;
+                    selected = &head_;
+                }
+            }
+            auto* owner = *selected;
+            bypasses_ = selected == &head_ ? 0 : (std::min)(3u, bypasses_ + 1);
+            *selected = owner->next;
+            if (!*selected) tail_ = selected;
+            owner->speculative = !owner->Foreground();
+            if (owner->speculative) ++background_;
+            ++active_;
+            // A waiter reacquires this mutex to publish, keeping the
+            // stack request alive until notification completes.
+            owner->granted.store(true, std::memory_order_release);
+            owner->granted.notify_one();
+        }
+        // The last foreground release can admit multiple prewarms.
+        if (!head_) bypasses_ = 0;
+    }
 };
 
 // Only validated DXIL is shared. Every caller still checks its own root,
@@ -327,7 +340,7 @@ public:
         const HRESULT hr = Build(key, job->source, compiler, out);
 
         lock.lock();
-        admission_.Release();
+        admission_.Release(request);
         job->status = hr;
         job->code = out;
         job->lastUse = ++clock_;

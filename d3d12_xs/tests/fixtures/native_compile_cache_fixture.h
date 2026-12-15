@@ -109,28 +109,52 @@ inline bool TestNativeCompileCache()
         std::atomic<Priority> background{Priority::BackgroundPrewarm}, promoted{Priority::BackgroundPrewarm};
         std::atomic<bool> single{false}, joined{false};
         Admission slots;
+        Admission::Request active[]{{nullptr,single},{nullptr,single},{nullptr,single},{nullptr,single},
+            {nullptr,single},{nullptr,single},{nullptr,single},{nullptr,single}};
+        unsigned done = 0;
         for (unsigned i = 0; i < 8; ++i) {
-            Admission::Request active{nullptr, single};
-            if (!slots.Acquire(active)) return false;
+            if (!slots.Acquire(active[i])) return false;
         }
         Admission::Request oldest{&background, single}, dispatch{&promoted, single},
             shared{&background, joined}, graphics{nullptr, single}, next{nullptr, single};
         if (slots.Acquire(oldest) || slots.Acquire(dispatch) || slots.Acquire(shared) ||
             slots.Acquire(graphics)) return false;
         promoted = Priority::High;
-        slots.Release();
+        slots.Release(active[done++]);
         if (!dispatch.granted || oldest.granted || shared.granted || graphics.granted) return false;
         joined = true;
-        slots.Release();
+        slots.Release(active[done++]);
         if (!shared.granted || oldest.granted || graphics.granted) return false;
-        slots.Release();
+        slots.Release(active[done++]);
         if (!graphics.granted || oldest.granted || slots.Acquire(next)) return false;
         // Further foreground arrivals cannot starve the oldest prewarm.
-        slots.Release();
+        slots.Release(active[done++]);
         if (!oldest.granted || next.granted) return false;
-        slots.Release();
+        slots.Release(active[done++]);
         if (!next.granted) return false;
-        for (unsigned i = 0; i < 8; ++i) slots.Release();
+        slots.Release(oldest);
+        slots.Release(shared);
+        slots.Release(dispatch);
+        slots.Release(graphics);
+        slots.Release(next);
+        while (done < 8) slots.Release(active[done++]);
+
+        // Active synchronous graphics leaves room for its next stages.
+        // Releasing the final consumer must wake every eligible owner.
+        Admission::Request pixel{nullptr, single}, producer{nullptr, single};
+        if (!slots.Acquire(pixel)) return false;
+        Admission::Request jobs[]{{&background,single},{&background,single},
+            {&background,single},{&background,single},{&background,single},
+            {&background,single},{&background,single},{&background,single}};
+        for (unsigned i = 0; i < 8; ++i)
+            if (slots.Acquire(jobs[i]) != (i < 4)) return false;
+        if (!slots.Acquire(producer)) return false;
+        slots.Release(pixel);
+        if (jobs[4].granted) return false;
+        slots.Release(producer);
+        for (auto& job : jobs) if (!job.granted) return false;
+        background = Priority::High;
+        for (auto& job : jobs) slots.Release(job);
     }
     NativeCompileCache<> cache;
     std::mutex gate;

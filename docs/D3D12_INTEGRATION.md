@@ -901,7 +901,11 @@ same key wait on that generation's completion flag. Up to eight request
 threads compile and validate different keys outside the cache lock.
 At capacity, the completing owner hands its slot directly to a waiter.
 Synchronous calls, promoted jobs and joined keys take priority over
-speculative work. After three overtakes the oldest request goes first.
+speculative work. While foreground compilation is active, newly admitted
+background owners can occupy up to four slots. This leaves room for
+producers requested after pixel signatures become available. Existing
+owners finish normally. The last foreground release wakes all eligible
+background owners. After three overtakes the oldest eligible request goes first.
 Failure wakes that key's waiters
 and removes the failed generation, so a later request can retry. The compute
 PSO lookup uses the actual host root and DXIL. Encodable root signatures
