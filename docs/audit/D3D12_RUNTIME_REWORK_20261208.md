@@ -1,14 +1,14 @@
 # D3D12 运行时问题与正确性审计
 
-> 源码核查至 `main@ae19a04`。实机证据按会话记录。性能设计见[架构优化报告](D3D12_ARCHITECTURE_OPTIMIZATION_20261209.md)，宽派发跨仓 ABI 见[专项设计](WIDE_DISPATCH_PLAN_20261209.md)，非 D3D12 跨仓边界见[系统架构审计](SYSTEM_ARCHITECTURE_AUDIT_20261210.md)。
+> 源码核查至 `main@a69cbca`。实机证据按会话记录。性能设计见[架构优化报告](D3D12_ARCHITECTURE_OPTIMIZATION_20261209.md)，宽派发跨仓 ABI 见[专项设计](WIDE_DISPATCH_PLAN_20261209.md)，非 D3D12 跨仓边界见[系统架构审计](SYSTEM_ARCHITECTURE_AUDIT_20261210.md)。
 
 ## 1. 实机渲染与流式视觉故障
 
-**启动画面仍为黑色。** XSX 运行目录 `v36d-planes` 的第 128、256、512、1024 和 2048 次 Present 回读中，P0 与合成后、HUD 前的 P2 均为全黑。五组样本的 RGB 最小值和最大值都是 0。[合成路径](../../d3d12_xs/scarlett_present.cpp)在绘制 HUD 前记录 P2。采样覆盖的首批 15 次绘制及后续每 1024 次抽样只出现两组纯色管线。一个直接输出插值颜色，另一个乘以 b27 的偏移 32 处常量。两组均未采样纹理。磁盘上有采样程序的编译记录，仍须把实际创建结果、绑定、绘制和对应 RTV 内容关联起来，定位纹理绘制缺失的位置。这轮回读因可用物理内存低于 4 GiB 停止。
+**启动画面仍为黑色。** XSX `v36o-planes` 的第 128 至 16384 次 Present 有八组读回。P0 和[合成后、HUD 前的 P2](../../d3d12_xs/scarlett_present.cpp) 均全黑，七组第三次绘制后的 P5 也全黑。前两次绘制将插值色和乘常量的颜色写到同一中间 RTV，第三次绘制采样它并乘顶点色。P5 未包含前两次绘制的 TYPELESS 中间 RTV。须分别读回该 RTV、采样输入和对应常量，再判断黑色从哪一步开始。绑定拒绝清零及两个真实 VS/PS 组合通过驱动创建，均不能证明最终有画面。
 
-[图形创建](../../d3d12_xs/core/device/device_pso_creation.cpp)与 Compute 共用队列，预热统计包含在途任务。六核心、六工作线程的 XSX 实测中，120 秒内预热未结束，未记录有效 3D 帧。须分开检查 [DXC 编译](../../d3d12_xs/translated/native_compile_cache.h)、驱动库命中、输入恢复和首个有效 3D 提交。缓存文件名包含模块身份，跨 DLL 保留旧文件不保证热命中。
+**基础预热尚未跑完。** XSX `v36p-cold` 的六个[冷编译线程](../../d3d12_xs/translated/translated_pso_scheduler.cpp)在五秒采样内各消耗 4.27 至 4.78 秒 CPU。30 分钟超时前，按去重后的原生后台任务计，2,991/3,632 项结束，其中缓存命中 12 项，失败 1 项。635 项排队，6 项在途。最低可用物理内存 6,932 MiB，最低提交余量 8,753 MiB。未触发守卫，输入仍锁定，有效 3D 帧为零。输入等待最后一次发布、同步流创建结束和三秒静默后的有效 Present。一次冷构建返回 `E_OUTOFMEMORY`，当前计数不区分编译器与驱动失败。须分别测量两阶段耗时与错误，并以同一 DLL、适配器和驱动复测冷、热启动。当前 [Compute 和 Graphics](../../d3d12_xs/core/device/device_pso_creation.cpp) 在查询驱动库前已解析宿主字节码，[驱动库](../../d3d12_xs/translated/translated_pipeline_library.cpp)文件身份包含兼容层模块摘要。已有 PSO 文件不能保证省去 DXC。
 
-[像素控制流](../../d3d12_xs/translated/native_graphics_wave.h)仍拒绝无法证明四角坐标有效的隐式采样、未匹配的 EXEC 恢复和无法证明进度的回边。计算语料仍有根签名不匹配和源码超限。离线阶段编译通过后，需继续验证链接、资源绑定和 GPU 输出。只清屏或仅提交 UI 的 Present 不计入 3D 帧率。
+**离线与实机的验收口径。** `v36r` 共 19,061 条，按实际源码和目标复用相同的已验证 DXIL。Compute 绑定与编译 2,689/2,689，Mesh 6,685/6,685，Pixel 6,151/8,522，VS 1,156/1,165。没有独立 AS 语料。剩余[像素控制流](../../d3d12_xs/translated/native_graphics_wave.h)限制包括隐式采样缺少完整四角输入、标量操作数有效性与跨分支 EXEC 恢复。35 个标量比较样本中，31 个需要证明投票的退出目标跨越外层分支仍然有效，4 个需要在条件加载的两条路径上保留向量写入。仍须验证实际链接、绑定及 GPU 输出。仅清屏或仅提交 UI 的 Present 不计入 3D 帧率。
 
 ### 1.1 手机屏幕/离屏 UI 内容无法渲染（P0）
 - **实机现象与遥测证据**：`play_performance_20261211_015652_130`（`577.78s`，`rec_fail=0, close_fail=0, gfxSkip=0, rtv_mismatch=0`）反馈游戏内手机屏幕内容无法正常显示；`alias_pool_telemetry` 记录 `pl=367(rt=178, nrt=189)`、**`vaRej=31`、`late=3/2`、`fb=33/35.7MB`**，且 `translated_3d_diag` 记录 **`aliasTwinCreated=0, aliasTwinCopied=0`**。
