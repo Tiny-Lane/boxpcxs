@@ -28,6 +28,10 @@
 #include <vector>
 
 namespace pc_compat::scarlett_compute {
+#if defined(BOXPCXS_TEST_FAULT_INJECTION)
+thread_local unsigned failUmaRootUploadOrdinal = 0;
+#endif
+
 namespace {
 
 std::atomic<int> g_dispatchThreadDimsOverride{-1};
@@ -975,11 +979,10 @@ bool UmaRootBufferPool::ResolveWithBounds(
         if (TryFastLookupSharedEntry(
                 device, titleVa, needWritable, effectiveMinBytes, alignMask, currentEpoch,
                 sharedEntry, resolvedCpuVa, srvMinLookahead)) {
-            if (FinalizeExistingEntryHit(
-                    registryKey, registryEpoch, device, titleVa, resolvedCpuVa,
-                    paramType, currentEpoch, sharedEntry, out, /*publishAlias=*/false)) {
-                return true;
-            }
+            // A refresh error on an existing entry is not a cache miss.
+            return FinalizeExistingEntryHit(
+                registryKey, registryEpoch, device, titleVa, resolvedCpuVa,
+                paramType, currentEpoch, sharedEntry, out, /*publishAlias=*/false);
         }
     }
 
@@ -1097,11 +1100,10 @@ bool UmaRootBufferPool::ResolveWithBounds(
     if (cpuVa != titleVa) {
         std::shared_ptr<PoolEntryData> hitEntry;
         if (TryLookupByCpuVaShared(
-                device, cpuVa, needWritable, effectiveMinBytes, currentEpoch, hitEntry, srvMinLookahead) &&
-            FinalizeExistingEntryHit(
+                device, cpuVa, needWritable, effectiveMinBytes, currentEpoch, hitEntry, srvMinLookahead)) {
+            return FinalizeExistingEntryHit(
                 registryKey, registryEpoch, device, titleVa, cpuVa,
-                paramType, currentEpoch, hitEntry, out, /*publishAlias=*/true)) {
-            return true;
+                paramType, currentEpoch, hitEntry, out, /*publishAlias=*/true);
         }
     }
 
@@ -1171,20 +1173,16 @@ bool UmaRootBufferPool::ResolveWithBounds(
                 device, titleVa, needWritable, effectiveMinBytes, alignMask, currentEpoch,
                 sharedEntry, resolvedCpuVa, srvMinLookahead)) {
             creationLock.unlock();
-            if (FinalizeExistingEntryHit(
-                    registryKey, registryEpoch, device, titleVa, resolvedCpuVa,
-                    paramType, currentEpoch, sharedEntry, out, /*publishAlias=*/false)) {
-                return true;
-            }
+            return FinalizeExistingEntryHit(
+                registryKey, registryEpoch, device, titleVa, resolvedCpuVa,
+                paramType, currentEpoch, sharedEntry, out, /*publishAlias=*/false);
         } else if (cpuVa != titleVa &&
                    TryLookupByCpuVaShared(
                        device, cpuVa, needWritable, effectiveMinBytes, currentEpoch, sharedEntry, srvMinLookahead)) {
             creationLock.unlock();
-            if (FinalizeExistingEntryHit(
-                    registryKey, registryEpoch, device, titleVa, cpuVa,
-                    paramType, currentEpoch, sharedEntry, out, /*publishAlias=*/true)) {
-                return true;
-            }
+            return FinalizeExistingEntryHit(
+                registryKey, registryEpoch, device, titleVa, cpuVa,
+                paramType, currentEpoch, sharedEntry, out, /*publishAlias=*/true);
         }
     }
 
@@ -2658,27 +2656,26 @@ UINT64 UmaRootBufferPool::ComputeCommittedBytesFromOffset(
     return 0ull;
 }
 
-void UmaRootBufferPool::RefreshCpuUpdatedSrvRange(
+bool UmaRootBufferPool::RefreshCpuUpdatedSrvRange(
     ID3D12Device* device,
     PoolEntryData& entry,
     UINT64 startOffset,
-    UINT64 maxExclusiveOffset) noexcept
+    bool claimForUav) noexcept
 {
-    if (!device || !entry.resource || !entry.writable || entry.isDemandReserve ||
-        entry.committedSpanCount == 0u) {
-        return;
-    }
-    if (startOffset >= entry.sizeBytes ||
-        startOffset >= entry.gpuWrittenMinOffset.load(std::memory_order_acquire)) {
-        return;
-    }
+    if (!device || !entry.resource || startOffset >= entry.sizeBytes) return false;
+    if (startOffset >= entry.gpuWrittenMinOffset.load(std::memory_order_acquire)) return true;
+
     std::lock_guard<std::mutex> coherencyLock(entry.coherencyMutex);
-    const UINT64 gpuLimit = (std::min)(
-        maxExclusiveOffset,
-        entry.gpuWrittenMinOffset.load(std::memory_order_acquire));
-    if (startOffset >= gpuLimit || startOffset >= entry.sizeBytes) {
-        return;
-    }
+    const UINT64 gpuLimit = entry.gpuWrittenMinOffset.load(std::memory_order_acquire);
+    if (startOffset >= gpuLimit) return true;
+    const UINT64 checkBegin = startOffset & ~(kCoherencyPageBytes - 1ull);
+    const auto complete = [&]() noexcept {
+        // A UAV takes ownership only after refreshing its CPU-owned prefix.
+        // Commit that handoff while another refresh is still excluded.
+        if (claimForUav) LowerGpuWrittenOffset(entry, checkBegin);
+        return true;
+    };
+    if (entry.committedSpanCount == 0u) return complete();
     const size_t numPages = static_cast<size_t>(
         (entry.sizeBytes + kCoherencyPageBytes - 1ull) >> kCoherencyPageShift);
     const size_t numRoBlocks = static_cast<size_t>(
@@ -2696,16 +2693,12 @@ void UmaRootBufferPool::RefreshCpuUpdatedSrvRange(
                 entry.roBlocks.resize(numRoBlocks, PoolEntryData::RoBlockState{});
             }
         } catch (const std::bad_alloc&) {
-            return;
+            return false;
         }
     }
-    const UINT64 checkBegin = startOffset & ~(kCoherencyPageBytes - 1ull);
     // The root descriptor exposes the whole tail of the backing. An unsized
     // shader read can reach any committed CPU-owned page in that tail.
     const UINT64 checkEnd = (std::min)(entry.sizeBytes, gpuLimit);
-    if (checkEnd <= checkBegin) {
-        return;
-    }
 
     using RoGuard = pc_compat::ScarlettReadOnlyPageGuard;
     auto& roGuard = RoGuard::SharedInstance();
@@ -2717,43 +2710,56 @@ void UmaRootBufferPool::RefreshCpuUpdatedSrvRange(
         size_t pageIdx = 0u;
         UINT64 hash = 0ull;
     };
-    std::array<UploadSlice, 64u> dirtySlices{};
+    constexpr size_t kInlineBatchPages = 64u;
+    constexpr size_t kMaxBatchPages = kMaxPersistentStagingBytes / kCoherencyPageBytes;
+    std::array<UploadSlice, kInlineBatchPages> inlineSlices{};
+    std::array<PendingPageHash, kInlineBatchPages> inlineHashes{};
+    std::span<UploadSlice> dirtySlices{inlineSlices};
+    std::span<PendingPageHash> pendingHashes{inlineHashes};
     size_t dirtySliceCount = 0u;
-    std::array<PendingPageHash, 64u> pendingHashes{};
     size_t pendingHashCount = 0u;
+    struct LargeBatch {
+        std::array<UploadSlice, kMaxBatchPages> slices;
+        std::array<PendingPageHash, kMaxBatchPages> hashes;
+    };
+    std::unique_ptr<LargeBatch> largeBatch;
+    bool triedBatchGrowth = false;
 
     const UINT64 resGpuBase = entry.resource->GetGPUVirtualAddress();
     const UINT64 dstBaseOff = (resGpuBase != 0ull && entry.gpuVa > resGpuBase)
         ? (entry.gpuVa - resGpuBase) : 0ull;
-    auto flushDirtyBatch = [&]() noexcept {
-        if (dirtySliceCount == 0u) {
-            return;
-        }
-        // UploadUmaSlices uses slice.offset for both chunkCpuBase + slice.offset and
-        // CopyBufferRegion dstOffset. For split suffixEntry / trimFront > 0 entries where
-        // entry.gpuVa > resource->GetGPUVirtualAddress(), shift chunkCpuBase down and
-        // slice.offset up by dstBaseOff so GPU writes land at dstBaseOff (never offset 0!).
+    const auto flushDirtyBatch = [&]() noexcept {
+        if (dirtySliceCount == 0u) return true;
+        // A split/trimmed entry can refer to a suffix of the native buffer.
+        // Rebase the destination offsets without moving the CPU source.
+        if (entry.cpuBase < dstBaseOff) return false;
         if (dstBaseOff != 0ull) {
-            if (entry.cpuBase < dstBaseOff) {
-                dirtySliceCount = 0u;
-                pendingHashCount = 0u;
-                return;
-            }
             for (size_t i = 0u; i < dirtySliceCount; ++i) {
                 dirtySlices[i].offset += dstBaseOff;
             }
         }
-        if (UploadUmaSlices(
-                device, entry.resource.Get(), entry.cpuBase - dstBaseOff,
-                std::span<const UploadSlice>(dirtySlices.data(), dirtySliceCount))) {
+        if (!UploadUmaSlices(device, entry.resource.Get(), entry.cpuBase - dstBaseOff,
+                dirtySlices.first(dirtySliceCount))) {
+            // A failure can be reported after Execute. Even the old hash no
+            // longer proves the GPU contents if the CPU restores old bytes.
             for (size_t i = 0u; i < pendingHashCount; ++i) {
-                entry.pageHashes[pendingHashes[i].pageIdx] = pendingHashes[i].hash;
-                entry.pageHashValid[pendingHashes[i].pageIdx] = 1u;
+                const size_t p = pendingHashes[i].pageIdx;
+                entry.pageHashValid[p] = 0u;
+                auto& block = entry.roBlocks[p >> (PoolEntryData::kRoBlockShift - kCoherencyPageShift)];
+                block.kind = PoolEntryData::RoBlockState::Kind::Unarmed;
+                block.cleanStreak = 0u;
             }
-            cpuRefreshes_.fetch_add(1ull, std::memory_order_relaxed);
+            return false;
         }
+
+        for (size_t i = 0u; i < pendingHashCount; ++i) {
+            entry.pageHashes[pendingHashes[i].pageIdx] = pendingHashes[i].hash;
+            entry.pageHashValid[pendingHashes[i].pageIdx] = 1u;
+        }
+        cpuRefreshes_.fetch_add(1ull, std::memory_order_relaxed);
         dirtySliceCount = 0u;
         pendingHashCount = 0u;
+        return true;
     };
 
     using RoKind = PoolEntryData::RoBlockState::Kind;
@@ -2962,7 +2968,6 @@ void UmaRootBufferPool::RefreshCpuUpdatedSrvRange(
                 : 0ull;
 
             bool blockDirty = false;
-            bool blockReadFailed = false;
             const size_t firstPage = static_cast<size_t>(bOffBegin >> kCoherencyPageShift);
             const size_t lastPage = static_cast<size_t>((bOffEnd - 1ull) >> kCoherencyPageShift);
             for (size_t p = firstPage; p <= lastPage && p < numPages; ++p) {
@@ -2975,18 +2980,31 @@ void UmaRootBufferPool::RefreshCpuUpdatedSrvRange(
                 if (!uma_root_detail::HashUmaBytesGuarded(
                         reinterpret_cast<const void*>(static_cast<uintptr_t>(entry.cpuBase + pBegin)),
                         static_cast<SIZE_T>(pEnd - pBegin), curHash)) {
-                    blockReadFailed = true;
-                    continue;
+                    // This page was part of a committed span. Do not expose
+                    // the old GPU bytes if the current CPU data is unreadable.
+                    roBlk.kind = RoKind::Unarmed;
+                    roBlk.cleanStreak = 0u;
+                    return false;
                 }
                 if (entry.pageHashValid[p] != 0u && entry.pageHashes[p] == curHash) {
                     continue;
                 }
                 blockDirty = true;
-                if (pendingHashCount == pendingHashes.size() ||
-                    (dirtySliceCount == dirtySlices.size() &&
-                     (dirtySliceCount == 0u ||
-                      dirtySlices[dirtySliceCount - 1u].offset + dirtySlices[dirtySliceCount - 1u].bytes != pBegin))) {
-                    flushDirtyBatch();
+                if (pendingHashCount == pendingHashes.size()) {
+                    if (!triedBatchGrowth) {
+                        triedBatchGrowth = true;
+                        // Only dirty-heavy refreshes allocate. There is at most
+                        // one slice per hash, and each hash covers at most 4 KiB.
+                        largeBatch.reset(new (std::nothrow) LargeBatch);
+                        if (largeBatch) {
+                            std::copy_n(dirtySlices.data(), dirtySliceCount, largeBatch->slices.data());
+                            std::copy_n(pendingHashes.data(), pendingHashCount, largeBatch->hashes.data());
+                            dirtySlices = largeBatch->slices;
+                            pendingHashes = largeBatch->hashes;
+                        }
+                    }
+                    // On allocation failure retain the original bounded small batch.
+                    if (pendingHashCount == pendingHashes.size() && !flushDirtyBatch()) return false;
                 }
                 if (dirtySliceCount > 0u &&
                     dirtySlices[dirtySliceCount - 1u].offset + dirtySlices[dirtySliceCount - 1u].bytes == pBegin) {
@@ -2998,7 +3016,7 @@ void UmaRootBufferPool::RefreshCpuUpdatedSrvRange(
             }
 
             if (fullAligned64k) {
-                if (blockDirty || blockReadFailed) {
+                if (blockDirty) {
                     roBlk.kind = RoKind::Unarmed;
                     roBlk.cleanStreak = 0u;
                 } else if (armedBeforeHash) {
@@ -3037,7 +3055,7 @@ void UmaRootBufferPool::RefreshCpuUpdatedSrvRange(
             }
         }
     }
-    flushDirtyBatch();
+    return flushDirtyBatch() && complete();
 }
 
 bool UmaRootBufferPool::TryLookupCbvSpanCache(
@@ -3268,8 +3286,10 @@ bool UmaRootBufferPool::FinalizeExistingEntryHit(
             }
         }
     } else if (offset < gpuMin) {
-        if (sp->writable && !sp->isDemandReserve) RefreshCpuUpdatedSrvRange(device, *sp, offset, gpuMin);
-        if (paramType == D3D12_ROOT_PARAMETER_TYPE_UAV) {
+        const bool claimForUav = paramType == D3D12_ROOT_PARAMETER_TYPE_UAV;
+        if (sp->writable && !sp->isDemandReserve) {
+            if (!RefreshCpuUpdatedSrvRange(device, *sp, offset, claimForUav)) return false;
+        } else if (claimForUav) {
             LowerGpuWrittenOffset(*sp, offset & ~(kCoherencyPageBytes - 1ull));
         }
     }
@@ -3575,6 +3595,10 @@ bool UmaRootBufferPool::UploadUmaSlices(
         uploadStaging_.Reset();
         uploadStagingCapacity_ = 0ull;
     }
+#if defined(BOXPCXS_TEST_FAULT_INJECTION)
+    // Inject after a real copy so callers cannot rely on untouched old GPU data.
+    if (failUmaRootUploadOrdinal && --failUmaRootUploadOrdinal == 0u) return false;
+#endif
     return waitOk;
 }
 

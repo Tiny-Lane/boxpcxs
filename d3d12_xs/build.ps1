@@ -419,7 +419,7 @@ if ($DepthBlitIrProof) {
 $testVariantObjs = @{}
 $testInjectionConsumerExes = @('d3d12_xs_binding_uma_coherency_test.exe', 'd3d12_xs_writable_alias_gpu_test.exe')
 foreach ($variantSrc in @('..\srv_backing\srv_backing_upload.cpp', '..\srv_backing\srv_backing_decode.cpp',
-        '..\core\uma\uma_buffer_refresh_state.cpp')) {
+        '..\core\uma\uma_buffer_refresh_state.cpp', '..\core\binding\uma_root_buffer_pool.cpp')) {
     $prodObj = Get-ObjPath -SrcRelPath $variantSrc
     $testVariantObjs[$prodObj] = Add-CompileEdge -SrcRelPath $variantSrc -ObjectPath (Get-ObjPath -SrcRelPath $variantSrc -ObjectSuffix '_test') -ExtraCflags '/DBOXPCXS_TEST_FAULT_INJECTION=1'
 }

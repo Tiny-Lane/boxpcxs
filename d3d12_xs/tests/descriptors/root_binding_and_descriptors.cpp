@@ -13,6 +13,11 @@
 // and the 500k/294912 split-heap descriptor allocator wide-zone isolation
 // contract (formerly Phase 11A, 26, and Phase 30 Parts H/I/K/N7b/N7c/N7e/N8).
 
+namespace pc_compat::scarlett_compute {
+// Only the test-variant pool object defines this one-shot fault.
+extern thread_local unsigned failUmaRootUploadOrdinal;
+}
+
 namespace pc_compat::uma_coherency_test {
 namespace {
 
@@ -2025,6 +2030,99 @@ int RunDescriptorAllocator500kWideZone()
     return kTestRcPass;
 }
 
+int CheckRootRefreshBatchAndRetry(DirectQueueFixture& fx, SIZE_T prefix, unsigned batches)
+{
+    using Microsoft::WRL::ComPtr;
+    using namespace pc_compat::scarlett_compute;
+    // A bounded UAV in the middle of a tile leaves a CPU-owned prefix.
+    // Unlike a pure SRV, this entry is reused by earlier UAV lookups.
+    constexpr SIZE_T page = UmaRootBufferPool::kCoherencyPageBytes;
+    const SIZE_T tile = std::bit_ceil(prefix + UmaRootBufferPool::kMinTileBytes);
+    const SIZE_T bytes = prefix + page;
+    ScopedVirtualMem memory;
+    if (!memory.Allocate(2u * tile)) return ReturnTestBlocked("Root refresh allocation failed");
+    const UINT64 base = (reinterpret_cast<UINT64>(memory.ptr) + tile - 1u) & ~(tile - 1u);
+    auto* const cpu = reinterpret_cast<std::byte*>(base);
+    struct Disarm {
+        UINT64 address, size;
+        ~Disarm() { ScarlettReadOnlyPageGuard::SharedInstance().DisarmRange(address, size); }
+    } disarm{base, tile};
+    std::memset(cpu, 0x17, tile);
+    UmaRootBufferPool pool(tile, 4u * tile);
+    ResolvedRootGpuVa tail{}, resolved{};
+    if (!pool.ResolveWithBounds(nullptr, 0, fx.device.Get(), base + prefix,
+            D3D12_ROOT_PARAMETER_TYPE_UAV, UmaRootBufferPool::kMinTileBytes, tail) ||
+        !tail.resource || tail.gpuVirtualAddress - tail.resource->GetGPUVirtualAddress() != prefix) {
+        std::puts("FAIL: could not establish the GPU-owned tail of the root tile");
+        return kTestRcFail;
+    }
+    const auto refreshes = pool.GetStats().cpuRefreshes;
+    std::memset(cpu, 0x91, bytes); // The last page is GPU-owned: do not upload it.
+    d3d12_internal::MarkDirectStorageDirtyRange(base, bytes);
+    const auto resolve = [&](D3D12_ROOT_PARAMETER_TYPE type) {
+        return pool.Resolve(fx.device.Get(), base, type, resolved);
+    };
+    // Failure must reach the caller, not retry implicitly, publish hashes, or
+    // move the GPU boundary. Either mistake makes the next attempt skip work.
+    for (auto type : {D3D12_ROOT_PARAMETER_TYPE_UAV, D3D12_ROOT_PARAMETER_TYPE_SRV}) {
+        failUmaRootUploadOrdinal = type == D3D12_ROOT_PARAMETER_TYPE_UAV ? batches : 1u;
+        const bool accepted = resolve(type);
+        const bool missedFault = std::exchange(failUmaRootUploadOrdinal, 0u) != 0u;
+        if (accepted || missedFault || resolved.resource || resolved.gpuVirtualAddress ||
+            pool.GetStats().cpuRefreshes != refreshes + batches - 1u) {
+            std::printf("FAIL: root refresh failure not propagated: type=%u accepted=%u missed=%u\n",
+                static_cast<unsigned>(type), unsigned(accepted), unsigned(missedFault));
+            return kTestRcFail;
+        }
+    }
+    // Restore one page of the failed batch to the original CPU bytes. The
+    // previous copy really ran, so even this page must be refreshed on retry.
+    std::memset(cpu + prefix - page, 0x17, page);
+    d3d12_internal::MarkDirectStorageDirtyRange(base + prefix - page, page);
+    if (!resolve(D3D12_ROOT_PARAMETER_TYPE_SRV) || resolved.resource.Get() != tail.resource.Get() ||
+        resolved.gpuVirtualAddress != tail.resource->GetGPUVirtualAddress() ||
+        pool.GetStats().cpuRefreshes != refreshes + batches ||
+        !resolve(D3D12_ROOT_PARAMETER_TYPE_SRV) || pool.GetStats().cpuRefreshes != refreshes + batches) {
+        std::puts("FAIL: dirty root retry did not upload exactly one batch");
+        return kTestRcFail;
+    }
+    ComPtr<ID3D12Resource> readback;
+    ComPtr<ID3D12CommandAllocator> alloc;
+    ComPtr<ID3D12GraphicsCommandList> list;
+    if (!fx.CreateBuffer(bytes, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, readback) ||
+        FAILED(fx.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&alloc))) ||
+        FAILED(fx.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc.Get(), nullptr,
+                                           IID_PPV_ARGS(&list)))) return kTestRcFail;
+    test_fixtures::RecordCopyCommonBufferToReadback(list.Get(), readback.Get(), 0, tail.resource.Get(), 0, bytes);
+    if (FAILED(list->Close())) return kTestRcFail;
+    ID3D12CommandList* exec[]{list.Get()};
+    fx.queue->ExecuteCommandLists(1u, exec);
+    if (!fx.WaitQueue()) return kTestRcFail;
+    std::vector<std::byte> expected(bytes, std::byte{0x17});
+    std::fill_n(expected.begin(), prefix - page, std::byte{0x91});
+    size_t mismatch = 0;
+    if (test_fixtures::CompareReadbackBufferBytes(readback.Get(), expected, &mismatch) != S_OK) {
+        std::printf("FAIL: root refresh GPU byte mismatch at %zu\n", mismatch);
+        return kTestRcFail;
+    }
+    return kTestRcPass;
+}
+
+int RunRootRefreshBatchAndRetry()
+{
+    DirectQueueFixture fx;
+    if (!fx.Init()) return ReturnTestBlocked("Root refresh device/queue init failed");
+    constexpr SIZE_T mib = 1024u * 1024u;
+    for (SIZE_T bytes : {mib, 4u * mib, 4u * mib + 4096u}) {
+        const int rc = CheckRootRefreshBatchAndRetry(fx, bytes, bytes <= 4u * mib ? 1u : 2u);
+        if (rc != kTestRcPass) {
+            std::printf("Root refresh prefix: %zu bytes\n", bytes);
+            return rc;
+        }
+    }
+    return kTestRcPass;
+}
+
 // Historical ID: Phase 30 Parts H (R17), I (R18/R19), N7b (R25), N7c (R25c), N7e (R25d), and N8 (R26).
 // UmaRootBufferPool backward MEM_MAPPED + RO-split walk, UAV-SRV disjoint suffix
 // real-GPU readback, dead unmapped gpuWritten eviction, 1 MiB centered runtime SRV
@@ -2521,6 +2619,10 @@ void RegisterRootBindingAndDescriptorsCases(std::vector<pc_compat::test_runner::
         "root-multi-writer-buffer-aliases", "descriptors", "root,gpu-ownership", kDepGpu, true, true, false,
         "Multi-writer GPU buffer aliases with projected offsets and newer Map binding",
         []() { return RunMultiWriterBufferAliases(); }));
+    cases.push_back(MakeCaseSpec(
+        "root-refresh-batch-and-retry", "descriptors", "root,uma", kDepGpu, true, true, false,
+        "SRV/UAV late failure, retry and GPU ownership at 1 MiB, 4 MiB and one page beyond the batch cap",
+        &RunRootRefreshBatchAndRetry));
     cases.push_back(MakeCaseSpec(
         "root-pool-mem-mapped-split-and-eviction", "descriptors", "root,uma", kDepGpu, true, true, false,
         "UmaRootBufferPool MEM_MAPPED walk, UAV-SRV suffix GPU readback, eviction, centered window, and MEM_RESERVE survival",

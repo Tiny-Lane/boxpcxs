@@ -272,8 +272,8 @@ private:
     static void LowerGpuWrittenOffset(PoolEntryData& entry, UINT64 newOffset) noexcept;
     static UINT64 ComputeCommittedBytesFromOffset(
         const PoolEntryData& entry, UINT64 offset, UINT64 maxEndOffset) noexcept;
-    void RefreshCpuUpdatedSrvRange(
-        ID3D12Device* device, PoolEntryData& entry, UINT64 startOffset, UINT64 maxExclusiveOffset) noexcept;
+    bool RefreshCpuUpdatedSrvRange(
+        ID3D12Device* device, PoolEntryData& entry, UINT64 startOffset, bool claimForUav) noexcept;
     bool TryLookupCbvSpanCache(
         ID3D12Device* device, UINT64 currentEpoch, UINT64 titleVa,
         UINT64& outCpuVa, UINT64& outCommittedEnd) noexcept;
