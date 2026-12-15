@@ -775,7 +775,11 @@ struct Emitter {
     // Defer typed reads and descriptor selectors in source order. Read
     // width zero is a FORMAT_X that still uses the uint path. A selector
     // is a zero-length insertion at the defining edge, never at the join.
-    struct TypedUse { size_t begin, end; UINT view, width, selector=UINT_MAX; };
+    struct TypedUse {
+        size_t begin, end;
+        UINT view, width, selector=UINT_MAX;
+        auto operator<=>(const TypedUse&) const = default;
+    };
     std::vector<TypedUse> typedUses;
     ViewSet joinedTyped;
     void BufferSelector(UINT dst, UINT index);
@@ -826,6 +830,20 @@ struct Emitter {
     bool usesTruncation = false;
     bool selectWrites = false;
     UINT temp = 0;
+    // Reused blocks have private lexical scopes. Keep the global proof
+    // counter monotonic and number only their local HLSL names relatively.
+    size_t sharedPc=SIZE_MAX;
+    UINT sharedTemp=0;
+    std::string LocalId()
+    {
+        const auto id=temp++;
+        return sharedPc==SIZE_MAX ? to_string(id) : "b"+to_string(id-sharedTemp);
+    }
+    std::string PcValue(size_t word) const
+    {
+        if (sharedPc==SIZE_MAX) return to_string(word)+"u";
+        return word==sharedPc ? "blockPc" : "blockPc+"+to_string(word-sharedPc)+"u";
+    }
     // Mask identities are analysis-only. Allocating one must not
     // renumber HLSL temporaries or change an existing cache key.
     UINT indexSerial=0;

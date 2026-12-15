@@ -687,7 +687,7 @@ bool Emitter::BufferAccess(UINT op, UINT arg, UINT selected)
         } else if (!(read && Descriptor(base,4,Kind::UintSrv,index)) &&
                    !Descriptor(base,4,Kind::UintUav,index)) return false;
         auto& view=out.views[index];
-        const auto r="r"+to_string(index), id=to_string(temp++);
+        const auto r="r"+to_string(index), id=LocalId();
         const auto element=indexEnabled ? Read(256+addr,0) : "0u";
         view.variableAddress|=indexEnabled;
         const bool typedSrv=read && view.kind==Kind::UintSrv;

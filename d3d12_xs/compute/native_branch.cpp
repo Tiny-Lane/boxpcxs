@@ -10,8 +10,8 @@ void Emitter::EndBlock()
 
 void Emitter::BeginBlock(size_t start)
 {
-    if (guarded || (targets.empty() && loops.empty() && !earlyExit)) return;
-    body+="if(jump<="+to_string(start)+"u){\n";
+    if (guarded || (sharedPc==SIZE_MAX && targets.empty() && loops.empty() && !earlyExit)) return;
+    body+="if(jump<="+PcValue(start)+"){\n";
     guarded=true;
 }
 
@@ -492,16 +492,16 @@ bool Emitter::Branch(UINT op)
         std::string vote="scc";
         if (kind>=6 || !state.uniformScc) {
             reduces=true;
-            vote="vote"+to_string(temp++);
+            vote="vote"+LocalId();
             const auto predicate=kind<6 ? "scc" : kind<8 ? "mask[106]" : "active";
             body+="bool "+vote+"=anyLane("+predicate+",lane);\n";
         }
-        if (guardVote) body += "if(jump<="+to_string(pc-1)+"u) ";
+        if (guardVote) body += "if(jump<="+PcValue(pc-1)+") ";
         test = kind&1 ? vote : "!"+vote;
     } else if (kind!=2) return false;
     blockStart=pc;
     if (!test.empty()) body += "if ("+test+") ";
-    body += "jump="+to_string(target)+"u;\n";
+    body += "jump="+PcValue(target)+";\n";
     EndBlock();
     reachable = kind!=2;
     return true;

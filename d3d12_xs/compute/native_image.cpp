@@ -207,6 +207,107 @@ static std::string BufferStoreHelper(const View& view, size_t index, const std::
     return code+(view.alternateUav ? "}}\n" : "}\n");
 }
 
+// Very large straight-line regions can contain thousands of repeated
+// branch arms. Intern only complete lowered scopes, including any delayed
+// typed-view edits. Every occurrence goes through normal ISA validation,
+// register-state merging, resource tracking and the wait-counter model.
+struct ForwardBlocks {
+    using Key=std::pair<std::string,std::vector<Emitter::TypedUse>>;
+    std::map<Key,UINT> cases;
+    std::vector<UINT> order;
+    size_t first=SIZE_MAX, end=0, offset=0, uses=0, bytes=0;
+
+    void Find(const Emitter& e)
+    {
+        // A packed entry is a 20-bit scheduled PC and a 12-bit case.
+        // Avoid changing compiler input for ordinary register programs.
+        if (e.code.size()<256*1024 || e.code.size()/4>(1u<<20) ||
+            !e.program.resources || e.out.directRegister!=UINT_MAX ||
+            e.localWords || e.threads>e.waveSize) return;
+        std::vector<UINT> words(e.code.size()/4);
+        std::memcpy(words.data(),e.code.data(),e.code.size());
+        size_t begin=0, branches=0, best=2047;
+        for (size_t i=0;i<words.size();) {
+            const auto loop=e.schedule.loops.find(i);
+            const UINT op=words[i], tag=op>>26, kind=op>>16;
+            const size_t n=InstructionLength(words,i);
+            if (!n || n>words.size()-i) return;
+            const bool edge=kind==0xbf82 || (kind>=0xbf84 && kind<=0xbf89) ||
+                            (op&0xffffff00u)==0xbe802000u;
+            // An unscheduled SCC loop may replay the same PC, and a
+            // folded unconditional jump may advance past a boundary.
+            if (edge && !e.schedule.Active() && (kind==0xbf82 || e.schedule.BranchTarget(i,op)<=i))
+                return;
+            const UINT mem=(op>>18)&255;
+            // Exclude loop headers through their latches, barriers,
+            // program exits and stores. A jump can still leave the
+            // interval: its target remains an absolute scheduled PC.
+            const bool eligible=edge ? e.schedule.BranchTarget(i,op)>i :
+                op>>23==0x17f ? kind==0xbf8c || kind==0xbf80 :
+                tag<0x30 || tag==0x35 || (tag==0x38 && (mem<4 || (mem>=12 && mem<=15)));
+            if (loop==e.schedule.loops.end() && eligible) {
+                if (edge) ++branches;
+                i+=n;
+                continue;
+            }
+            if (branches>best) { first=begin; end=i; best=branches; }
+            if (op==0xbf810000) break;
+            i=loop==e.schedule.loops.end() ? i+n : loop->second+1;
+            begin=i;
+            branches=0;
+        }
+    }
+
+    bool Boundary(Emitter& e)
+    {
+        if (e.pc<first || e.pc>end || (e.pc!=first && e.pc!=end && e.guarded)) return true;
+        if (!e.loops.empty() || e.bitTemps.any()) return false;
+        e.EndBlock();
+        if (e.sharedPc!=SIZE_MAX) {
+            Key key{e.body.substr(offset),std::vector<Emitter::TypedUse>(
+                e.typedUses.begin()+uses,e.typedUses.end())};
+            for (auto& use:key.second) {
+                if (use.begin<offset || use.begin>use.end || use.end>e.body.size()) return false;
+                use.begin-=offset;
+                use.end-=offset;
+            }
+            const auto [it,added]=cases.try_emplace(std::move(key),UINT(cases.size()));
+            if (added) bytes+=it->first.first.size();
+            if (cases.size()>4096 || order.size()>=16384 ||
+                bytes+offset>kMaxNativeSourceBytes) return false;
+            order.push_back((UINT(e.sharedPc)<<12)|it->second);
+            e.body.resize(offset);
+            e.typedUses.resize(uses);
+            e.sharedPc=SIZE_MAX;
+        }
+        if (e.pc!=end) {
+            offset=e.body.size();
+            uses=e.typedUses.size();
+            e.sharedTemp=e.temp;
+            e.sharedPc=e.pc;
+            return true;
+        }
+        if (order.empty()) return false;
+        // All invocations follow the same immutable schedule, even those
+        // parked at a later jump. Each case retains its own jump guard,
+        // so both halves of Wave64 still rendezvous at every vote.
+        e.body+="[loop]for(uint stepId=0u;stepId<"+to_string(order.size())+
+                "u;++stepId){uint entry=blockOrder[stepId],blockPc=entry>>12;switch(entry&4095u){\n";
+        for (const auto& [key,id]:cases) {
+            e.body+="case "+to_string(id)+"u:{\n";
+            for (auto use:key.second) {
+                use.begin+=e.body.size();
+                use.end+=e.body.size();
+                e.typedUses.push_back(use);
+            }
+            e.body+=key.first;
+            e.body+="break;}\n";
+        }
+        e.body+="}}\n";
+        return e.body.size()<=kMaxNativeSourceBytes;
+    }
+};
+
 bool Emitter::Run(UINT config, UINT wave)
 {
     const auto [x,y,z]=out.group;
@@ -266,6 +367,8 @@ bool Emitter::Run(UINT config, UINT wave)
     // The compiler can compute a bounded lane offset before GETPC.
     // Allocate the proof state only for programs with a counted trailer.
     if (schedule.tableStart) state.codeFacts=std::make_shared<CodeFacts>();
+    ForwardBlocks shared;
+    shared.Find(*this);
     out.rejection={"control-flow"};
     while (pc<code.size()/4) {
         const auto start = pc;
@@ -297,6 +400,12 @@ bool Emitter::Run(UINT config, UINT wave)
             targets.erase(next);
             reachable=true;
             blockStart=pc;
+        }
+        // AlignMasks may append a conversion to the predecessor. Intern
+        // its scope only after this edge has been reconciled and closed.
+        if (!shared.Boundary(*this)) {
+            out.rejection={"shared-block",start};
+            return false;
         }
         if (schedule.loops.contains(pc)) {
             const auto edge=schedule.scalarEdges.find(pc);
@@ -374,6 +483,13 @@ bool Emitter::Run(UINT config, UINT wave)
                     [](const auto& binding){return !binding.referenced;})) return false;
     out.rejection={"group-memory"};
     if (!AppendGroupHelpers()) return false;
+    if (sharedPc!=SIZE_MAX) return false;
+    if (!shared.order.empty()) {
+        out.source+="static const uint blockOrder["+to_string(shared.order.size())+"]={";
+        for (const auto word:shared.order) out.source+=Bits(word)+",";
+        out.source.back()='}';
+        out.source+=";\n";
+    }
     return AppendComputeSource(x,y,z);
 }
 

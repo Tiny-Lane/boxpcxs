@@ -1023,7 +1023,7 @@ bool Emitter::Instruction(UINT op)
         // even when it is also SRC0. A pending load still owns its SGPRs.
         if (single!=(waveSize==32) || dst>106 || (!single && (dst&1)) ||
             state.pendingScalar[dst] || (!single && state.pendingScalar[dst+1])) return false;
-        const auto next="next"+to_string(temp++);
+        const auto next="next"+LocalId();
         // As in LARP's mask combiner SRC0 is the left operand, old
         // EXEC the right. WREXEC publishes the new mask to both outputs.
         // Capture the result first since SRC0 can alias the destination.

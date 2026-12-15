@@ -598,6 +598,23 @@ inline std::vector<uint8_t> LocalSubwordShader(UINT low=0xd8d8003c, UINT high=0x
     },9,64,512,1);
 }
 
+// A guest Wave64 repeatedly tests lane 32, which only the second host
+// wave sees. VCCZ must fall through and VCCNZ must skip its increment.
+// The invalid variant reads an undefined VGPR in the final repeated arm.
+inline std::vector<uint8_t> RepeatedForwardArms(bool invalid=false)
+{
+    std::vector<UINT> words{0xf4200506,0xfa000000,0xbf8cc07f,0x7e020214,0x7e040206,0x7da800c0};
+    for (UINT i=0;i<2048;++i) {
+        words.insert(words.end(),{0x7d8400a0,0xbf860010});
+        words.insert(words.end(),16,0x4a020281);
+        words.insert(words.end(),{0x7d8400a0,0xbf870010});
+        words.insert(words.end(),16,0x4a040481);
+    }
+    if (invalid) words.back()=0x4a0405fe;
+    words.insert(words.end(),{0x7da40080,0xe0740000,0x80040100});
+    return TwoTableProgram(words,9,64);
+}
+
 // After two complete iterations only lanes 0 and 1 of the first guest
 // wave survive. Count visits and accumulate the first lane of each wave.
 inline std::vector<uint8_t> WaveLoopShader(UINT distance=14, UINT granules=0)
