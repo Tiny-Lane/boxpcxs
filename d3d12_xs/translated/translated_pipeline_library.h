@@ -242,7 +242,7 @@ struct PsoWorkerPoolTelemetry {
     bool moderateMemoryPressure = false;
     bool slowThrottleActive = false;
     uint64_t priorityBoostCount = 0ull;
-    uint64_t memoryDeferRetryCount = 0ull;
+    uint64_t coldOomCount = 0ull;
 };
 
 [[nodiscard]] StablePipelineAdapterIdentity QueryStablePipelineAdapterIdentity(

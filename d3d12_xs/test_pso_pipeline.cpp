@@ -1614,14 +1614,15 @@ bool CheckPublishRetryAndPersistenceEdgeCases(ID3D12Device* device, const std::v
             return pubHr;
         };
 
+        const auto priorOom = compiler->WorkerPoolTelemetry().coldOomCount;
         const HRESULT firstHr = runOne(E_OUTOFMEMORY);
-        if (firstHr != E_OUTOFMEMORY) {
+        if (firstHr != E_OUTOFMEMORY || compiler->WorkerPoolTelemetry().coldOomCount != priorOom + 1) {
             std::fprintf(stderr, "FAIL: transient OOM not propagated (hr=0x%08lX)\n",
                          static_cast<unsigned long>(firstHr));
             return false;
         }
         const HRESULT retryHr = runOne(S_OK);
-        if (retryHr != S_OK) {
+        if (retryHr != S_OK || compiler->WorkerPoolTelemetry().coldOomCount != priorOom + 1) {
             std::fprintf(stderr, "FAIL: retry after transient OOM failed (hr=0x%08lX)\n",
                          static_cast<unsigned long>(retryHr));
             return false;

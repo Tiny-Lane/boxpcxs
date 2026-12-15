@@ -490,31 +490,28 @@ struct PrepareLoadOutcome {
     bool fromDedup = false;
 };
 
-// Shared Phase 1 (prepare, timed) + Phase 2 (tryLoad) orchestration used by the
-// synchronous executor, the sync submit branch, and the async phase1 runner.
-// Compile, publish, key resolution, and queue transitions stay with callers.
-// catchPhaseExceptions preserves the async runner's outer-catch contract.
+// Keep thrown failures identical across queued, inline and standalone builds.
+template<class Call>
+HRESULT InvokeBuildStep(Call&& invoke) noexcept
+{
+    try {
+        return invoke();
+    } catch (const std::bad_alloc&) {
+        return E_OUTOFMEMORY;
+    } catch (...) {
+        return E_FAIL;
+    }
+}
+
 PrepareLoadOutcome RunPrepareAndTryLoad(
     TranslatedPipelineLibrary* library,
     const PsoBuildPhaseCallbacks& phases,
-    bool inspectOnly,
-    bool catchPhaseExceptions)
+    bool inspectOnly) noexcept
 {
     PrepareLoadOutcome outcome{};
     if (phases.prepare) {
         const auto prepStart = Clock::now();
-        HRESULT prepHr = E_FAIL;
-        if (catchPhaseExceptions) {
-            try {
-                prepHr = phases.prepare(library);
-            } catch (const std::bad_alloc&) {
-                prepHr = E_OUTOFMEMORY;
-            } catch (...) {
-                prepHr = E_FAIL;
-            }
-        } else {
-            prepHr = phases.prepare(library);
-        }
+        const HRESULT prepHr = InvokeBuildStep([&] { return phases.prepare(library); });
         if (library) {
             library->RecordPrepareUs(pso_internal::ElapsedUs(prepStart));
         }
@@ -527,18 +524,7 @@ PrepareLoadOutcome RunPrepareAndTryLoad(
     if (phases.tryLoad) {
         PsoBuildPhaseCallbacks::Pipeline pso;
         bool fromDedup = false;
-        HRESULT loadHr = S_FALSE;
-        if (catchPhaseExceptions) {
-            try {
-                loadHr = phases.tryLoad(library, pso, fromDedup);
-            } catch (const std::bad_alloc&) {
-                loadHr = E_OUTOFMEMORY;
-            } catch (...) {
-                loadHr = E_FAIL;
-            }
-        } else {
-            loadHr = phases.tryLoad(library, pso, fromDedup);
-        }
+        const HRESULT loadHr = InvokeBuildStep([&] { return phases.tryLoad(library, pso, fromDedup); });
         if (SUCCEEDED(loadHr) && loadHr != S_FALSE && pso) {
             outcome.kind = PrepareLoadOutcome::Kind::Hit;
             outcome.hr = S_OK;
@@ -567,6 +553,29 @@ PrepareLoadOutcome RunPrepareAndTryLoad(
     return outcome;
 }
 
+// Only the executing callback owns this TLS slot. Restore the caller's
+// context before publication, even when a nested cold build throws.
+template<class Compile>
+HRESULT RunColdBuild(TranslatedPipelineLibrary* library,
+                     pso_internal::ActiveCompileOutcome& outcome,
+                     PsoBuildPhaseCallbacks::Pipeline& pso, Compile&& compile) noexcept
+{
+    const auto start = Clock::now();
+    HRESULT hr;
+    {
+        const pso_internal::ScopedActiveColdPsoCompile active;
+        auto* previous = pso_internal::g_activeCompileOutcome;
+        pso_internal::g_activeCompileOutcome = &outcome;
+        hr = InvokeBuildStep([&] { return compile(pso); });
+        pso_internal::g_activeCompileOutcome = previous;
+    }
+    if (SUCCEEDED(hr) && !pso) hr = E_FAIL;
+    if (FAILED(hr)) pso.Reset();
+    if (library && !IsRetryablePsoCompileFailure(hr) && !outcome.resolvedFromCache)
+        library->RecordColdCompileUs(pso_internal::ElapsedUs(start));
+    return hr;
+}
+
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -593,7 +602,7 @@ try
     };
 
     // Phases 1-2 via the shared prepare/load orchestration.
-    PrepareLoadOutcome preLoad = RunPrepareAndTryLoad(library, phases, inspectOnly, true);
+    PrepareLoadOutcome preLoad = RunPrepareAndTryLoad(library, phases, inspectOnly);
     Pipeline pso;
     switch (preLoad.kind) {
     case PrepareLoadOutcome::Kind::Hit:
@@ -611,35 +620,8 @@ try
 
     // Phase 3: CompileAndStore.
     pso_internal::ActiveCompileOutcome outcome{};
-    pso_internal::ActiveCompileOutcome* const prevOutcome = pso_internal::g_activeCompileOutcome;
-    pso_internal::g_activeCompileOutcome = &outcome;
-    struct OutcomeResetGuard {
-        pso_internal::ActiveCompileOutcome* prev = nullptr;
-        ~OutcomeResetGuard() { pso_internal::g_activeCompileOutcome = prev; }
-    } outcomeGuard{prevOutcome};
-
-    const auto compileStart = Clock::now();
-    HRESULT hr = E_FAIL;
-    {
-        const pso_internal::ScopedActiveColdPsoCompile activeGuard;
-        try {
-            hr = phases.compileAndStore(library, pso);
-        } catch (const std::bad_alloc&) {
-            hr = E_OUTOFMEMORY;
-        } catch (...) {
-            hr = E_FAIL;
-        }
-    }
-    const uint64_t compileUs = pso_internal::ElapsedUs(compileStart);
-    if (SUCCEEDED(hr) && !pso) {
-        hr = E_FAIL;
-    }
-    if (FAILED(hr)) {
-        pso.Reset();
-    }
-    if (library && !IsRetryablePsoCompileFailure(hr) && !outcome.resolvedFromCache) {
-        library->RecordColdCompileUs(compileUs);
-    }
+    const HRESULT hr = RunColdBuild(library, outcome, pso,
+        [&](Pipeline& out) { return phases.compileAndStore(library, out); });
 
     // Phase 4: Publish.
     invokePublish(hr, std::move(pso), outcome.resolvedFromCache, outcome.resolvedFromDedup);
@@ -809,7 +791,7 @@ struct AsyncPsoCompiler::Impl {
     bool stopping = false;
     std::atomic<uint64_t> submissionState{0ull};
     std::atomic<uint64_t> priorityBoostCount{0ull};
-    std::atomic<uint64_t> memoryDeferRetryCount{0ull};
+    std::atomic<uint64_t> coldOomCount{0ull};
     std::once_flag stopOnce;
     HRESULT shutdownResult = S_FALSE;
 
@@ -1402,45 +1384,14 @@ struct AsyncPsoCompiler::Impl {
         bool& outFromDedup,
         const std::atomic<PsoCompilePriority>* priority = nullptr) noexcept
     {
-        outFromCache = false;
-        outFromDedup = false;
-        const auto start = Clock::now();
-        HRESULT hr = E_FAIL;
         pso_internal::ActiveCompileOutcome outcome{};
         outcome.priority = priority;
-        pso_internal::ActiveCompileOutcome* const prevOutcome = pso_internal::g_activeCompileOutcome;
-        pso_internal::g_activeCompileOutcome = &outcome;
-        struct OutcomeResetGuard {
-            pso_internal::ActiveCompileOutcome* prev = nullptr;
-            ~OutcomeResetGuard() { pso_internal::g_activeCompileOutcome = prev; }
-        } outcomeGuard{prevOutcome};
-        {
-            const pso_internal::ScopedActiveColdPsoCompile activeGuard;
-            try {
-                hr = compile(pso);
-            } catch (const std::bad_alloc&) {
-                hr = E_OUTOFMEMORY;
-            } catch (...) {
-                hr = E_FAIL;
-            }
-        }
-        if (SUCCEEDED(hr) && !pso) {
-            hr = E_FAIL;
-        }
-        if (FAILED(hr)) {
-            pso.Reset();
-            if (hr == E_OUTOFMEMORY) {
-                memoryDeferRetryCount.fetch_add(1ull, std::memory_order_relaxed);
-            }
-        }
+        const HRESULT hr = RunColdBuild(library.get(), outcome, pso, compile);
+        if (hr == E_OUTOFMEMORY) coldOomCount.fetch_add(1ull, std::memory_order_relaxed);
         outFromCache = outcome.resolvedFromCache;
         outFromDedup = outcome.resolvedFromDedup;
-        if (library && !IsRetryablePsoCompileFailure(hr) && !outcome.resolvedFromCache) {
-            library->RecordColdCompileUs(pso_internal::ElapsedUs(start));
-            if (pso && outcome.storedLibrary != library.get()) {
-                (void)library->StorePipeline(key.c_str(), pso.Get());
-            }
-        }
+        if (library && pso && !outcome.resolvedFromCache && outcome.storedLibrary != library.get())
+            (void)library->StorePipeline(key.c_str(), pso.Get());
         return hr;
     }
 
@@ -2144,7 +2095,7 @@ struct AsyncPsoCompiler::Impl {
             };
 
             // Phases 1-2 via the shared prepare/load orchestration.
-            PrepareLoadOutcome preLoad = RunPrepareAndTryLoad(library.get(), phases, options.inspectOnly, true);
+            PrepareLoadOutcome preLoad = RunPrepareAndTryLoad(library.get(), phases, options.inspectOnly);
             Pipeline pso;
             bool fromDedup = false;
             switch (preLoad.kind) {
@@ -2206,7 +2157,7 @@ struct AsyncPsoCompiler::Impl {
             outFromCache = false;
             outFromDedup = false;
             outResolvedColdKey.clear();
-            PrepareLoadOutcome preLoad = RunPrepareAndTryLoad(activeLib, *sharedPhases, inspectOnly, false);
+            PrepareLoadOutcome preLoad = RunPrepareAndTryLoad(activeLib, *sharedPhases, inspectOnly);
             switch (preLoad.kind) {
             case PrepareLoadOutcome::Kind::Hit:
                 outPso = std::move(preLoad.pso);
@@ -2347,7 +2298,7 @@ struct AsyncPsoCompiler::Impl {
         t.screenWorkers = alloc.screenWorkers;
         t.limitedHostRam = alloc.limitedHostRam;
         t.priorityBoostCount = priorityBoostCount.load(std::memory_order_relaxed);
-        t.memoryDeferRetryCount = memoryDeferRetryCount.load(std::memory_order_relaxed);
+        t.coldOomCount = coldOomCount.load(std::memory_order_relaxed);
         {
             const std::lock_guard lock(mutex);
             t.cacheQueueDepth = static_cast<uint32_t>(

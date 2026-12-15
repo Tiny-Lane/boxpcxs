@@ -926,7 +926,7 @@ private:
                     appendFmt(std::snprintf(line, sizeof(line),
                         "[pc_compat][pso_pipeline_telemetry] warm=%u serving=%u shards=%u "
                         "workers(cache=%u cold=%u screen=%u) queues(cache=%u cold=%u screen=%u) "
-                        "mem(lim=%u commit=%u mod=%u) slowThr=%u boost=%llu defer=%llu "
+                        "mem(lim=%u commit=%u mod=%u) slowThr=%u boost=%llu coldOom=%llu "
                         "hits(load=%llu dedup=%llu store=%llu miss=%llu coalesced=%llu) dedupActive=%llu "
                         "intern(rsHit=%llu rsMiss=%llu rsEnt=%llu) "
                         "stageUs(queue=%llu/%llu/%llu prep=%llu/%llu/%llu cache=%llu/%llu/%llu cold=%llu/%llu/%llu memThr=%llu/%llu/%llu) "
@@ -936,7 +936,7 @@ private:
                         poolTel.cacheQueueDepth, poolTel.coldQueueDepth, poolTel.screenQueueDepth,
                         poolTel.limitedHostRam ? 1u : 0u, poolTel.commitPressure ? 1u : 0u,
                         poolTel.moderateMemoryPressure ? 1u : 0u, poolTel.slowThrottleActive ? 1u : 0u,
-                        ull(poolTel.priorityBoostCount), ull(poolTel.memoryDeferRetryCount),
+                        ull(poolTel.priorityBoostCount), ull(poolTel.coldOomCount),
                         ull(libTel.loadedCount), ull(libTel.lazyDedupHitCount), ull(libTel.storedCount),
                         ull(libTel.compileMissCount), ull(libTel.inFlightCoalescedCount), ull(libTel.activeDedupEntries),
                         ull(internTel.rootSigInternHits), ull(internTel.rootSigInternMisses), ull(internTel.rootSigInternEntries),

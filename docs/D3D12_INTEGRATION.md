@@ -273,6 +273,11 @@ The worker that starts a cold compile owns the reservation for each supplied
 stage key until that compile ends. Cache hits, failures during preparation
 and coalesced followers cannot release another worker's reservation.
 Waiting workers can resume before the publication callback completes.
+Standalone, inline and queued builds use the same exception and result
+checks. A cold build that returns no pipeline fails even when its callback
+reports success. The scheduler's `coldOom` counter counts failed cold
+builds. Retrying requires another request. The worker never replays a
+callback that may have consumed the source during its first invocation.
 
 The [registry](../d3d12_xs/scarlett_compute_binding.h) keeps the submitted generation alive through recording. A recycled COM address cannot redirect a pending dispatch to a later PSO. The same-key GPU regression releases the first proxy, overwrites the caller's input and checks both direct and indirect writes through the remaining proxies.
 
