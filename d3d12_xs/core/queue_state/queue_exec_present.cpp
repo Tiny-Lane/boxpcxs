@@ -1672,12 +1672,12 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandQueue::Wait(ScarlettCommandQueue* self,
     return DispatchTitleFenceOp(self, fence, value, false);
 }
 
-namespace {
-
-HRESULT PresentXImmediate(ScarlettCommandQueue* self, UINT count,
-                          const pc_compat::ScarlettPresentPlane* planes)
+HRESULT STDMETHODCALLTYPE ScarlettCommandQueue::PresentX(ScarlettCommandQueue* self, UINT count,
+                                                         const pc_compat::ScarlettPresentPlane* planes, const void*)
 {
     if (!self) return E_POINTER;
+    // The ordered worker also drains retained work and submits its producers.
+    // Keep the potentially blocking presentation boundary on the caller.
     LARGE_INTEGER apiStart{};
     UINT submittedPlaneMask = 0u;
     if (self->frameTiming && count && count <= 2u && planes) {
@@ -2132,86 +2132,6 @@ HRESULT PresentXImmediate(ScarlettCommandQueue* self, UINT count,
         }
     }
     return hr;
-}
-
-} // namespace
-
-HRESULT STDMETHODCALLTYPE ScarlettCommandQueue::PresentX(ScarlettCommandQueue* self, UINT count,
-                                                         const pc_compat::ScarlettPresentPlane* planes, const void*)
-{
-    if (!self) return E_POINTER;
-    if (Enabled(L"PC_COMPAT_D3D12_ASYNC_PRESENT") &&
-        count <= 2u &&
-        !OrderedAsyncSubmitLane::IsOnWorkerThread() &&
-        !IsDeviceRemovedObserved()) {
-        if (auto* asyncLane = OrderedAsyncSubmitLane::Instance()) {
-            bool canCapture = true;
-            for (UINT i = 0u; i < count; ++i) {
-                if (!planes || planes[i].extendedDescCount != 0u) {
-                    canCapture = false;
-                    break;
-                }
-            }
-            if (canCapture) {
-                struct AsyncPresentCapture {
-                    struct PlaneStorage {
-                        std::vector<ComPtr<ID3D12Resource>> retainedResources;
-                        std::vector<ID3D12Resource*> rawResources;
-                        std::vector<D3D12_RECT> sourceRects;
-                        pc_compat::ScarlettViewRect destRect{};
-                    };
-                    std::vector<PlaneStorage> storage;
-                    std::vector<pc_compat::ScarlettPresentPlane> planes;
-                };
-                try {
-                    auto cap = std::make_shared<AsyncPresentCapture>();
-                    cap->storage.resize(count);
-                    cap->planes.resize(count);
-                    for (UINT i = 0u; i < count; ++i) {
-                        const auto& src = planes[i];
-                        auto& st = cap->storage[i];
-                        auto& dst = cap->planes[i];
-                        dst = src;
-                        dst.extendedDescCount = 0u;
-                        dst.extendedDescs = nullptr;
-                        if (src.resourceCount > 0u && src.resources) {
-                            st.retainedResources.reserve(src.resourceCount);
-                            st.rawResources.reserve(src.resourceCount);
-                            for (UINT r = 0u; r < src.resourceCount; ++r) {
-                                st.retainedResources.emplace_back(src.resources[r]);
-                                st.rawResources.push_back(src.resources[r]);
-                            }
-                            dst.resources = st.rawResources.data();
-                        } else {
-                            dst.resources = nullptr;
-                        }
-                        if (src.resourceCount > 0u && src.sourceRects) {
-                            st.sourceRects.assign(src.sourceRects, src.sourceRects + src.resourceCount);
-                            dst.sourceRects = st.sourceRects.data();
-                        } else {
-                            dst.sourceRects = nullptr;
-                        }
-                        if (src.destinationRect) {
-                            st.destRect = *src.destinationRect;
-                            dst.destinationRect = &st.destRect;
-                        } else {
-                            dst.destinationRect = nullptr;
-                        }
-                    }
-                    if (asyncLane->TryEnqueuePresent(self, [self, cap]() noexcept -> HRESULT {
-                            return PresentXImmediate(
-                                self,
-                                static_cast<UINT>(cap->planes.size()),
-                                cap->planes.empty() ? nullptr : cap->planes.data());
-                        })) {
-                        return S_OK;
-                    }
-                } catch (...) {
-                }
-            }
-        }
-    }
-    return PresentXImmediate(self, count, planes);
 }
 
 HRESULT STDMETHODCALLTYPE ScarlettCommandQueue::SuspendX(ScarlettCommandQueue* self, UINT flags)

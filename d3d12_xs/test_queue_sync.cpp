@@ -890,9 +890,10 @@ using pc_compat::test_fixtures::TicksToMs;
 // records a real GPU CopyBufferRegion, and signals a completion fence.
 // Event-driven SetEventOnCompletion must wake the held queue without waiting
 // for the next 15.625ms Windows system timer tick.
-static bool TestHeldTitleFenceEventDrivenHandoff(ID3D12Device* desktop)
+static bool TestHeldTitleFenceEventDrivenHandoff(ID3D12Device* desktop, bool callerPresent = false)
 {
-    SetEnvironmentVariableW(L"PC_COMPAT_D3D12_ASYNC_SUBMIT", L"0");
+    if (!SetEnvironmentVariableW(L"PC_COMPAT_D3D12_ASYNC_SUBMIT", callerPresent ? L"1" : L"0") ||
+        (callerPresent && !SetEnvironmentVariableW(L"PC_COMPAT_D3D12_ASYNC_PRESENT", L"1"))) return false;
     const HMODULE dll = LoadLibraryW(L"d3d12_xs.dll");
     const auto createDevice = dll ? std::bit_cast<PFN_D3D12_XBOX_CREATE_DEVICE>(
         GetProcAddress(dll, "D3D12XboxCreateDevice")) : nullptr;
@@ -963,6 +964,46 @@ static bool TestHeldTitleFenceEventDrivenHandoff(ID3D12Device* desktop)
     const auto* ct = *reinterpret_cast<const FARPROC* const*>(computeQueue.Get());
     const auto* dl = *reinterpret_cast<const FARPROC* const*>(directList.Get());
     if (FAILED(std::bit_cast<CloseFn>(dl[0x48 / sizeof(FARPROC)])(directList.Get()))) return false;
+    if (callerPresent) {
+        using PresentFn = HRESULT (STDMETHODCALLTYPE*)(void*, UINT, const pc_compat::ScarlettPresentPlane*, const void*);
+        const auto present = std::bit_cast<PresentFn>(dt[0x100 / sizeof(FARPROC)]);
+        pc_compat::ScarlettPresentPlane invalid{};
+        invalid.resourceCount = 1u;
+        if (present(directQueue.Get(), 1u, &invalid, nullptr) != E_INVALIDARG) return false;
+
+        ComPtr<IUnknown> producer;
+        if (FAILED(std::bit_cast<CreateDirectQueue>(vt[0x40 / sizeof(FARPROC)])(device.Get(), &directDesc,
+            __uuidof(ID3D12CommandQueue), reinterpret_cast<void**>(producer.GetAddressOf())))) return false;
+        const auto* pt = *reinterpret_cast<const FARPROC* const*>(producer.Get());
+        constexpr UINT64 payload = 0x51C010FE7924A63Dull;
+        constexpr D3D12_RANGE noRead{};
+        void* mapped = nullptr;
+        if (FAILED(uploadBuf->Map(0u, &noRead, &mapped)) || !mapped) return false;
+        std::memcpy(mapped, &payload, sizeof(payload));
+        const D3D12_RANGE written{0u, sizeof(payload)};
+        uploadBuf->Unmap(0u, &written);
+
+        if (FAILED(directAlloc->Reset()) || FAILED(std::bit_cast<ResetFn>(dl[0x458 / sizeof(FARPROC)])(
+            directList.Get(), directAlloc.Get(), nullptr, 0u))) return false;
+        std::bit_cast<CopyBufFn>(dl[0x78 / sizeof(FARPROC)])(
+            directList.Get(), readbackBuf.Get(), 0u, uploadBuf.Get(), 0u, sizeof(payload));
+        if (FAILED(std::bit_cast<CloseFn>(dl[0x48 / sizeof(FARPROC)])(directList.Get()))) return false;
+        void* batch[]{directList.Get()};
+        // The wait has a submitted, independent producer. Check observable
+        // behavior without ever wedging an ordered worker.
+        std::bit_cast<ExecuteFn>(pt[0x118 / sizeof(FARPROC)])(producer.Get(), 1u, batch, 0u, 0u);
+        if (FAILED(std::bit_cast<FenceOpFn>(pt[0x80 / sizeof(FARPROC)])(producer.Get(), computeFence.Get(), 1u)) ||
+            FAILED(std::bit_cast<FenceOpFn>(dt[0x88 / sizeof(FARPROC)])(directQueue.Get(), computeFence.Get(), 1u)) ||
+            present(directQueue.Get(), 0u, nullptr, nullptr) != S_OK ||
+            pc_compat::WaitForFenceProgress(computeFence.Get(), 1u, 3000u, desktop) != S_OK) return false;
+
+        mapped = nullptr;
+        if (FAILED(readbackBuf->Map(0u, &written, &mapped)) || !mapped) return false;
+        UINT64 observed = 0u;
+        std::memcpy(&observed, mapped, sizeof(observed));
+        readbackBuf->Unmap(0u, &noRead);
+        return observed == payload;
+    }
     using pc_compat::d3d12_internal::ScarlettCommandQueue;
     const auto* direct = reinterpret_cast<const ScarlettCommandQueue*>(directQueue.Get());
     const auto* compute = reinterpret_cast<const ScarlettCommandQueue*>(computeQueue.Get());
@@ -1653,6 +1694,16 @@ int main(int argc, char** argv)
              return RunBoolCase(TestHeldTitleFenceEventDrivenHandoff(FixtureDevice(ctx)),
                  "PASS: held title fence wakes via event and completes GPU copy promptly",
                  "FAIL: held title fence event-driven handoff");
+         }},
+        {"present_caller_path", "present-isolated", nullptr, kDepGpu, false, false, true,
+         "Present returns errors synchronously and preserves independent producer progress under legacy flags",
+         [](const CaseContext& ctx) {
+             if (!ctx.options || ctx.options->selectedCases.size() != 1u || !ctx.options->selectedGroups.empty()) {
+                 return CaseResult::Blocked("run --case present_caller_path alone to isolate cached queue flags");
+             }
+             return RunBoolCase(TestHeldTitleFenceEventDrivenHandoff(FixtureDevice(ctx), true),
+                 "PASS: Present caller results and independent queue copy",
+                 "FAIL: Present caller results or independent queue copy");
          }},
         {"descriptor_pressure_event_wake", "event", nullptr, kDepGpu, true, false, false,
          "Descriptor pressure drain wakes via fence event",

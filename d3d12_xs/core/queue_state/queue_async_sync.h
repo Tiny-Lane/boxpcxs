@@ -238,8 +238,6 @@ private:
 struct OrderedAsyncOp : queue_state_detail::QueueSubmissionPacket {
     uint64_t seq = 0ull;
     ScarlettCommandQueue* queue = nullptr;
-    bool isPresent = false;
-    std::function<HRESULT()> presentTask;
 
     OrderedAsyncOp() = default;
     OrderedAsyncOp(OrderedAsyncOp&& other) noexcept;
@@ -254,7 +252,6 @@ private:
 
 class OrderedAsyncSubmitLane final {
 public:
-    static constexpr uint32_t kMaxInFlightPresents = 2u;
     enum class DrainReason : uint8_t { PageTable, Fallback };
 
     static OrderedAsyncSubmitLane* Instance() noexcept;
@@ -276,12 +273,6 @@ public:
         ScarlettCommandQueue* self,
         ID3D12Fence* fence,
         UINT64 value) noexcept;
-
-    // Enqueues an ordered Present task behind prior Exec/Signal/Wait packets
-    // (gated by PC_COMPAT_D3D12_ASYNC_PRESENT=1, bounded to <=2 in-flight presents).
-    bool TryEnqueuePresent(
-        ScarlettCommandQueue* self,
-        std::function<HRESULT()> presentTask) noexcept;
 
     HRESULT DrainAll(DrainReason reason, DWORD timeoutMs = INFINITE) noexcept;
     HRESULT FlushQueue(const ScarlettCommandQueue* queue, bool eraseAfter, DWORD timeoutMs = INFINITE) noexcept;
@@ -325,7 +316,6 @@ private:
     bool workerStarted_ = false;
     bool workerInitAttempted_ = false;
     bool workerFailed_ = false;
-    uint32_t pendingPresents_ = 0u;
     std::atomic<uint64_t> pendingOrInFlight_{0ull};
     std::atomic<uint64_t> enqueuedExec_{0ull};
     std::atomic<uint64_t> enqueuedSignal_{0ull};

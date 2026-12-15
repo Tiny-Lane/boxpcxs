@@ -1493,7 +1493,6 @@ OrderedAsyncOp& OrderedAsyncOp::operator=(OrderedAsyncOp&& other) noexcept
 
 OrderedAsyncOp::~OrderedAsyncOp() noexcept
 {
-    presentTask = nullptr;
     ReleaseReferences();
     if (queue) {
         ScarlettCommandQueue::Release(queue);
@@ -1506,8 +1505,6 @@ void OrderedAsyncOp::Swap(OrderedAsyncOp& other) noexcept
     QueueSubmissionPacket::Swap(other);
     swap(seq, other.seq);
     swap(queue, other.queue);
-    swap(isPresent, other.isPresent);
-    presentTask.swap(other.presentTask);
 }
 
 OrderedAsyncSubmitLane* OrderedAsyncSubmitLane::Instance() noexcept
@@ -1812,78 +1809,6 @@ bool OrderedAsyncSubmitLane::TryEnqueueFenceOpIfQueueActive(
         else FlushQueue(self, /*eraseAfter=*/false);
     }
     return false;
-}
-
-bool OrderedAsyncSubmitLane::TryEnqueuePresent(
-    ScarlettCommandQueue* self,
-    std::function<HRESULT()> presentTask) noexcept
-{
-    const auto presentAsyncEnabled = []() noexcept -> bool {
-        const auto readEnv = []() noexcept -> bool {
-            wchar_t value[2]{};
-            return GetEnvironmentVariableW(L"PC_COMPAT_D3D12_ASYNC_PRESENT", value, 2u) == 1u &&
-                   value[0] == L'1';
-        };
-        static const bool s_cached = readEnv();
-        return s_cached;
-    };
-    if (!self || !presentTask || !OrderedAsyncSubmitEnabled() || !presentAsyncEnabled() ||
-        IsOnWorkerThread() || IsProcessShuttingDownForQueueWorkers() || IsDeviceRemovedObserved()) {
-        return false;
-    }
-
-    OrderedAsyncOp op{};
-    op.isPresent = true;
-    op.presentTask = std::move(presentTask);
-    ScarlettCommandQueue::AddRef(self);
-    op.queue = self;
-
-    bool enqueued = false;
-    bool logWorkerStarted = false;
-    {
-        std::unique_lock<std::mutex> lock(mutex_);
-        if (suspendedQueues_.find(self) != suspendedQueues_.end() ||
-            !EnsureWorkerStartedLocked(logWorkerStarted)) {
-            lock.unlock();
-            return false;
-        }
-        while (pendingPresents_ >= kMaxInFlightPresents &&
-               !IsDeviceRemovedObserved() &&
-               !IsProcessShuttingDownForQueueWorkers() &&
-               !workerFailed_) {
-            spaceCv_.wait_for(lock, std::chrono::milliseconds(100));
-        }
-        if (IsDeviceRemovedObserved() ||
-            IsProcessShuttingDownForQueueWorkers() ||
-            workerFailed_ ||
-            suspendedQueues_.find(self) != suspendedQueues_.end()) {
-            lock.unlock();
-            return false;
-        }
-        try {
-            const uint64_t assignedSeq = nextSeq_;
-            ops_.push_back(std::move(op));
-            ops_.back().seq = assignedSeq;
-            ++nextSeq_;
-            ++pendingPresents_;
-            const uint64_t curDepth =
-                pendingOrInFlight_.fetch_add(1ull, std::memory_order_release) + 1ull;
-            RecordMaxDepth(curDepth);
-            enqueued = true;
-        } catch (...) {
-            enqueued = false;
-        }
-    }
-    if (logWorkerStarted) {
-        pc_compat::Trace("[pc_compat] Scarlett ordered async submit worker started (maxDepth=%u)",
-                         OrderedAsyncSubmitMaxDepth());
-    }
-    if (!enqueued) {
-        return false;
-    }
-    GetHeldQueueWakeState().SignalWake();
-    workerCv_.notify_one();
-    return true;
 }
 
 HRESULT OrderedAsyncSubmitLane::DrainAll(DrainReason reason, DWORD timeoutMs) noexcept
@@ -2218,7 +2143,6 @@ void OrderedAsyncSubmitLane::WorkerLoop() noexcept
                     const uint64_t lastDroppedSeq = ops_.back().seq;
                     const uint64_t dropCount = static_cast<uint64_t>(ops_.size());
                     dropped.swap(ops_);
-                    pendingPresents_ = 0u;
                     completedSeq_ = lastDroppedSeq;
                     pendingOrInFlight_.fetch_sub(dropCount, std::memory_order_acq_rel);
                     spaceCv_.notify_all();
@@ -2233,13 +2157,12 @@ void OrderedAsyncSubmitLane::WorkerLoop() noexcept
                     // back-to-back submissions share a single native dispatch batch.
                     // Uses pre-captured QueueSubmissionPacket wait flags (zero guest-list walk).
                     constexpr size_t kMaxCoalescedLists = 64u;
-                    if (!op.isPresent && op.kind == OrderedAsyncOp::Kind::Exec &&
+                    if (op.kind == OrderedAsyncOp::Kind::Exec &&
                         !op.lists.empty() && op.lists.size() < kMaxCoalescedLists &&
                         !op.hasValueWaits) {
                         while (!ops_.empty()) {
                             const auto& next = ops_.front();
-                            if (next.isPresent ||
-                                next.kind != OrderedAsyncOp::Kind::Exec ||
+                            if (next.kind != OrderedAsyncOp::Kind::Exec ||
                                 next.queue != op.queue ||
                                 next.flags != op.flags ||
                                 next.lists.empty() ||
@@ -2436,36 +2359,26 @@ void OrderedAsyncSubmitLane::WorkerLoop() noexcept
         const bool phaseProfile = PhaseProfileEnabled();
         const uint64_t busyStart = phaseProfile ? QueryTicks() : 0ull;
         const uint64_t finishedSeq = op.seq;
-        const bool wasPresent = op.isPresent;
         if (op.queue) {
-            if (op.isPresent) {
-                if (op.presentTask) {
-                    const HRESULT presentHr = op.presentTask();
-                    if (FAILED(presentHr)) {
-                        RecordQueueDependencyFailure(op.queue, presentHr);
-                    }
+            switch (op.kind) {
+            case OrderedAsyncOp::Kind::Exec:
+                if (!op.lists.empty()) {
+                    queue_state_detail::ExecuteCommandListsSynchronousDispatchFromPacket(
+                        op.queue, op);
                 }
-            } else {
-                switch (op.kind) {
-                case OrderedAsyncOp::Kind::Exec:
-                    if (!op.lists.empty()) {
-                        queue_state_detail::ExecuteCommandListsSynchronousDispatchFromPacket(
-                            op.queue, op);
-                    }
-                    break;
-                case OrderedAsyncOp::Kind::Signal:
-                    if (op.fence) {
-                        RecordQueueDependencyFailure(op.queue, SignalSynchronousDispatch(
-                            op.queue, op.fence.Get(), op.fenceValue));
-                    }
-                    break;
-                case OrderedAsyncOp::Kind::Wait:
-                    if (op.fence) {
-                        RecordQueueDependencyFailure(op.queue, WaitSynchronousDispatch(
-                            op.queue, op.fence.Get(), op.fenceValue));
-                    }
-                    break;
+                break;
+            case OrderedAsyncOp::Kind::Signal:
+                if (op.fence) {
+                    RecordQueueDependencyFailure(op.queue, SignalSynchronousDispatch(
+                        op.queue, op.fence.Get(), op.fenceValue));
                 }
+                break;
+            case OrderedAsyncOp::Kind::Wait:
+                if (op.fence) {
+                    RecordQueueDependencyFailure(op.queue, WaitSynchronousDispatch(
+                        op.queue, op.fence.Get(), op.fenceValue));
+                }
+                break;
             }
         }
         if (phaseProfile) {
@@ -2485,10 +2398,6 @@ void OrderedAsyncSubmitLane::WorkerLoop() noexcept
         coalescedShells.clear();
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            if (wasPresent && pendingPresents_ > 0u) {
-                --pendingPresents_;
-                spaceCv_.notify_all();
-            }
             completedSeq_ = finishedSeq;
             inFlightSeq_ = 0ull;
             inFlightQueue_ = nullptr;
