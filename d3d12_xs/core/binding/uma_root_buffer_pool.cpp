@@ -398,6 +398,12 @@ HRESULT RootSignatureCatalog::Register(
     try {
         auto entry = std::make_shared<Entry>();
         entry->root = root;
+        // Preserve the native translator's size bound without discarding
+        // the binding metadata of a larger desktop root.
+        if (blobBytes<=1024u*1024u) {
+            const auto* data=static_cast<const uint8_t*>(blob);
+            entry->bytes.assign(data,data+blobBytes);
+        }
         auto appendParams = [&](UINT count, const auto* parameters) {
             entry->params.reserve(count);
             for (UINT i = 0u; i < count; ++i) {
@@ -445,10 +451,19 @@ HRESULT RootSignatureCatalog::Register(
             Microsoft::WRL::ComPtr<ID3D12VersionedRootSignatureDeserializer> deserializer;
             HRESULT hr = createVersionedDeserializer(blob, blobBytes, IID_PPV_ARGS(deserializer.GetAddressOf()));
             if (FAILED(hr) || !deserializer) return FAILED(hr) ? hr : E_FAIL;
-            const D3D12_VERSIONED_ROOT_SIGNATURE_DESC* desc = nullptr;
-            hr = deserializer->GetRootSignatureDescAtVersion(D3D_ROOT_SIGNATURE_VERSION_1_1, &desc);
-            if (FAILED(hr) || !desc) return FAILED(hr) ? hr : E_FAIL;
-            appendParams(desc->Desc_1_1.NumParameters, desc->Desc_1_1.pParameters);
+            // All supported versions expose the required fields. Forcing
+            // a down-conversion can reject valid 1.2 static sampler flags.
+            const auto* desc=deserializer->GetUnconvertedRootSignatureDesc();
+            if (!desc) return E_FAIL;
+            switch (desc->Version) {
+            case D3D_ROOT_SIGNATURE_VERSION_1_0:
+                appendParams(desc->Desc_1_0.NumParameters,desc->Desc_1_0.pParameters); break;
+            case D3D_ROOT_SIGNATURE_VERSION_1_1:
+                appendParams(desc->Desc_1_1.NumParameters,desc->Desc_1_1.pParameters); break;
+            case D3D_ROOT_SIGNATURE_VERSION_1_2:
+                appendParams(desc->Desc_1_2.NumParameters,desc->Desc_1_2.pParameters); break;
+            default: return E_INVALIDARG;
+            }
         } else {
             Microsoft::WRL::ComPtr<ID3D12RootSignatureDeserializer> deserializer;
             const HRESULT hr = createDeserializer(blob, blobBytes, IID_PPV_ARGS(deserializer.GetAddressOf()));
@@ -457,7 +472,11 @@ HRESULT RootSignatureCatalog::Register(
             if (!desc) return E_FAIL;
             appendParams(desc->NumParameters, desc->pParameters);
         }
+        Microsoft::WRL::ComPtr<IUnknown> canonical;
+        root->QueryInterface(IID_PPV_ARGS(&canonical));
         std::lock_guard<std::mutex> lock(mutex_);
+        if (canonical && canonical.Get()!=static_cast<const void*>(root))
+            entries_.insert_or_assign(canonical.Get(),entry);
         entries_.insert_or_assign(root, std::move(entry));
         return S_OK;
     } catch (const std::bad_alloc&) {

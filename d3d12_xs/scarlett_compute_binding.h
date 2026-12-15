@@ -131,6 +131,9 @@ public:
 
     struct Entry {
         Microsoft::WRL::ComPtr<ID3D12RootSignature> root;
+        // A single immutable record owns both the physical parameter layout
+        // and the exact serialized identity consumed by native PSO creation.
+        std::vector<uint8_t> bytes;
         std::vector<ParamInfo> params;
 
         bool Accepts32BitConstants(UINT paramIndex, UINT num32BitValues, UINT destOffset) const noexcept;

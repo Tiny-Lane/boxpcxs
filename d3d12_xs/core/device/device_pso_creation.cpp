@@ -613,8 +613,8 @@ HRESULT TryCreateNativeComputeX(
     if (!native && outTr.inspection.disposition != ComputeTranslationDisposition::NativeDesktopPassthrough)
         return DXGI_ERROR_UNSUPPORTED;
 
-    const auto record = desc.pRootSignature
-        ? device_detail::LookupRootSignatureFastRecord(self, desc.pRootSignature) : nullptr;
+    const auto record = self->rootSignatureCatalog
+        ? self->rootSignatureCatalog->Find(desc.pRootSignature) : nullptr;
     const auto root = record ? std::span<const uint8_t>(record->bytes) : std::span<const uint8_t>{};
     if (outRootBlobSize) *outRootBlobSize = root.size();
     // Own the host bytecode across all driver attempts. The proxy below
@@ -1101,7 +1101,7 @@ struct GraphicsStages {
     // A root SRV is just a VA. Preserve the original parameters, ranges,
     // flags and samplers, then append lengths only for dynamically indexed
     // roots. Never let an application CBV alias these host-only constants.
-    bool ExtendRoot(ScarlettDevice* device, ID3D12RootSignature* root,
+    bool ExtendRoot(ScarlettDevice* device,
                     std::vector<translated_shader_cache::NativeRootSrv>& roots,
                     translated_shader_cache::TranslatedGraphicsPlan& graphics)
     {
@@ -1113,11 +1113,10 @@ struct GraphicsStages {
         const bool extendRoot=direct || fault ||
             std::any_of(roots.begin(),roots.end(),[](auto& r){return r.variableAddress;});
         if (!extendRoot && vertexIO.staticSamplers.empty() && pixelIO.staticSamplers.empty()) return true;
-        const auto record=device_detail::LookupRootSignatureFastRecord(device,root);
         const auto& rt=Runtime();
         ComPtr<ID3D12VersionedRootSignatureDeserializer> decoder;
-        if (!record || !rt.createVersionedRootSignatureDeserializer || !rt.serializeRootSignature ||
-            FAILED(rt.createVersionedRootSignatureDeserializer(record->bytes.data(),record->bytes.size(),
+        if (!hostRootBytes || !rt.createVersionedRootSignatureDeserializer || !rt.serializeRootSignature ||
+            FAILED(rt.createVersionedRootSignatureDeserializer(hostRootBytes->data(),hostRootBytes->size(),
                                                                IID_PPV_ARGS(&decoder)))) return false;
         auto desc=*decoder->GetUnconvertedRootSignatureDesc();
         const auto extend=[&](auto& original) {
@@ -1401,7 +1400,10 @@ struct GraphicsStages {
             if (!inspect(mesh ? p->ms : p->vs,vertex.code) || (pixel && !inspect(p->ps,pixel.code))) return false;
         }
         if (vertex.code) SetDigests(*p);
-        if (!ExtendRoot(device,root,layout->rootSrvs,*p)) return false;
+        // Keep exactly the generation whose parameters were validated.
+        // Extending the root replaces this alias with the host serialization.
+        if (entry && !entry->bytes.empty()) hostRootBytes={entry,&entry->bytes};
+        if (!ExtendRoot(device,layout->rootSrvs,*p)) return false;
         p->nativeLayout=std::move(layout);
         plan=std::move(p);
         return true;
@@ -2048,17 +2050,16 @@ struct GraphicsStreamIdentity {
     }
 };
 
-GraphicsStreamIdentity StreamIdentity(ScarlettDevice* device, const TranslatedScarlettSubobjectStream& stream) noexcept
+GraphicsStreamIdentity StreamIdentity(const TranslatedScarlettSubobjectStream& stream) noexcept
 {
     // A root with unprimed static samplers is process-scoped even if no
     // translated stage references the sampler. Inspect the full host root.
     const auto& stages = stream.stages;
     auto* root = stages.hostRoot ? stages.hostRoot.Get() : stream.rootSignature;
-    const auto record = stages.hostRoot ? nullptr : device_detail::LookupRootSignatureFastRecord(device, root);
-    const auto* bytes = stages.hostRoot ? stages.hostRootBytes.get() : (record ? &record->bytes : nullptr);
+    const auto& bytes=stages.hostRootBytes;
     const auto deserialize = Runtime().createVersionedRootSignatureDeserializer;
     ComPtr<ID3D12VersionedRootSignatureDeserializer> decoder;
-    if (!bytes || !deserialize || FAILED(deserialize(bytes->data(), bytes->size(), IID_PPV_ARGS(&decoder))) ||
+    if (!bytes || bytes->empty() || !deserialize || FAILED(deserialize(bytes->data(), bytes->size(), IID_PPV_ARGS(&decoder))) ||
         !decoder) return {};
     const auto* layout = decoder->GetUnconvertedRootSignatureDesc();
     if (!layout) return {};
@@ -2069,8 +2070,7 @@ GraphicsStreamIdentity StreamIdentity(ScarlettDevice* device, const TranslatedSc
     case D3D_ROOT_SIGNATURE_VERSION_1_2: samplers = layout->Desc_1_2.NumStaticSamplers; break;
     default: return {};
     }
-    return {root, stages.hostRoot ? stages.hostRootBytes :
-        std::shared_ptr<const std::vector<uint8_t>>(record,bytes), samplers!=0};
+    return {root,bytes,samplers!=0};
 }
 
 // Capture the validated stream and the two root identities, never a
@@ -2169,7 +2169,7 @@ HRESULT CreateNativeScarlettPipelineStream(
         dev2->GetNodeCount() == 1u) {
         const auto fast = device_detail::GetOrCreateDeviceFastStateShared(self);
         if (fast && fast->psoState) {
-            identity=StreamIdentity(self,translated);
+            identity=StreamIdentity(translated);
             // Stream output, IA semantics and view instancing can contain
             // application pointers. Finish those within the caller's lifetime.
             // Table UAV reflection and rectangle GS synthesis already need DXIL.

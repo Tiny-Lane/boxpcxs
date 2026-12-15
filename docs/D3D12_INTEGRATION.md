@@ -922,7 +922,12 @@ background owners. After three overtakes the oldest eligible request goes first.
 Failure wakes that key's waiters
 and removes the failed generation, so a later request can retry. The compute
 PSO lookup uses the actual host root and DXIL. Encodable root signatures
-are interned per device. Deterministic static-sampler disk keys require an
+are interned per device. The root signature catalog keeps the original
+serialized bytes (up to 1 MiB) and the decoded parameters together for
+each registered root. Graphics validation and host key generation pin
+the same record until root extension supplies a new serialization.
+Creating more roots cannot evict a live root's identity.
+Deterministic static-sampler disk keys require an
 identified adapter and a primed sampler set. A job promoted by a waiter
 returns to its original thread priority when the promotion ends.
 New variants use the Windows SDK 10.0.28000.0 x64 DXC and validator.

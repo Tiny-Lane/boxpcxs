@@ -6808,7 +6808,17 @@ bool RunWideTableGpuReadback(TestRunState& s)
         if (!check(makeRoot() && createStore(NativeProjectedOutput())==DXGI_ERROR_UNSUPPORTED && !pso,
                    "reject compact output in a different space")) return false;
         outputRange.RegisterSpace=3;
-        if (!check(makeRoot() && createStore(NativeProjectedOutput(true))==DXGI_ERROR_UNSUPPORTED && !pso &&
+        if (!makeRoot()) return false;
+        // Keep the first root live while crossing the old 4096-entry cliff.
+        // Reuse it below for both rejection and a real dispatch/readback.
+        const auto retainedRoot=root;
+        for (UINT i=0;i<4097;++i) {
+            outputRange.RegisterSpace=4+i;
+            if (!makeRoot()) return false;
+        }
+        outputRange.RegisterSpace=3;
+        root=retainedRoot;
+        if (!check(createStore(NativeProjectedOutput(true))==DXGI_ERROR_UNSUPPORTED && !pso &&
                    createStore(NativeProjectedOutput(false,0xa0))==DXGI_ERROR_UNSUPPORTED && !pso &&
                    SUCCEEDED(createStore(NativeProjectedOutput())) && pso &&
                    recordMulti(21,true)==E_NOTIMPL && SUCCEEDED(recordMulti(21,false)) && submitAndWait() &&

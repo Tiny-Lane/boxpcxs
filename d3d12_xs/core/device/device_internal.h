@@ -24,10 +24,6 @@ namespace pc_compat::d3d12_internal::device_detail {
 // Increments, Root Signature Metadata, Generic Compute PSO)
 // ---------------------------------------------------------------------------
 
-struct RootSigFastRecord {
-    std::vector<uint8_t> bytes;
-};
-
 // Optional native pipeline compiler and library, scoped to the device.
 struct NativeDevicePsoState {
     ~NativeDevicePsoState();
@@ -52,7 +48,6 @@ struct DeviceFastState : std::enable_shared_from_this<DeviceFastState> {
         : psoState(std::move(nativePso)) {}
 
     static constexpr size_t kFormatCacheSize = 256u;
-    static constexpr size_t kMaxRootSigEntries = 4096u;
     static constexpr size_t kMaxSingleCpuMirrorBytes = 16u * 1024u * 1024u;
     static constexpr size_t kMaxTotalCpuMirrorBytes = 64u * 1024u * 1024u;
 
@@ -64,9 +59,6 @@ struct DeviceFastState : std::enable_shared_from_this<DeviceFastState> {
 
     std::mutex cpuMirrorMutex;
     size_t cpuMirrorTotalBytes = 0u;
-
-    mutable std::shared_mutex rootSigMutex;
-    std::unordered_map<const void*, std::shared_ptr<const RootSigFastRecord>> rootSigCache;
 
     const std::shared_ptr<NativeDevicePsoState> psoState;
 
@@ -98,8 +90,6 @@ struct DeviceFastState : std::enable_shared_from_this<DeviceFastState> {
         DXGI_FORMAT fmt,
         UINT sampleCount) noexcept;
 
-    void OnRootSignatureDestroyed(const void* rawPtr, const void* canonicalPtr) noexcept;
-
     void EnsureDetilePsoWarmupStarted(ID3D12Device* desktop) noexcept;
 
     std::shared_ptr<void> AllocateCpuStagingMirror(size_t bytes, bool trackCpuWrites) noexcept;
@@ -113,20 +103,6 @@ std::shared_ptr<DeviceFastState> GetOrCreateDeviceFastStateShared(const Scarlett
 void DestroyDeviceFastState(const ScarlettDevice* self) noexcept;
 
 void FormatSha256HexLower(const uint8_t digest[32], char (&out)[65]) noexcept;
-
-// ---------------------------------------------------------------------------
-// Root-Signature Fast Record & Compute Root Context Helpers
-// ---------------------------------------------------------------------------
-
-void StoreRootSignatureFastRecord(
-    const ScarlettDevice* self,
-    ID3D12RootSignature* root,
-    const void* blob,
-    SIZE_T blobBytes) noexcept;
-
-std::shared_ptr<const RootSigFastRecord> LookupRootSignatureFastRecord(
-    const ScarlettDevice* self,
-    ID3D12RootSignature* root) noexcept;
 
 // ---------------------------------------------------------------------------
 // Device OOM Recovery & Fatal Failure Diagnostics

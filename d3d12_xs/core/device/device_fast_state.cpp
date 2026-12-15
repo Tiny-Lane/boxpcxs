@@ -30,34 +30,6 @@ namespace device_detail {
 
 namespace {
 
-// {5B47C9D1-82A4-4E6F-B931-6F8E2C1A4D73}
-constexpr GUID kDeviceFastRootSigSentinelGuid = {
-    0x5b47c9d1u, 0x82a4u, 0x4e6fu,
-    {0xb9u, 0x31u, 0x6fu, 0x8eu, 0x2cu, 0x1au, 0x4du, 0x73u}};
-
-class DeviceFastRootSigSentinel final
-    : public pc_compat::srv_backing::PrivateDataIUnknownBase<DeviceFastRootSigSentinel> {
-public:
-    DeviceFastRootSigSentinel(
-        std::weak_ptr<DeviceFastState> state,
-        const void* rawPtr,
-        const void* canonicalPtr) noexcept
-        : state_(std::move(state)), rawPtr_(rawPtr), canonicalPtr_(canonicalPtr)
-    {
-    }
-
-private:
-    friend class pc_compat::srv_backing::PrivateDataIUnknownBase<DeviceFastRootSigSentinel>;
-    ~DeviceFastRootSigSentinel() noexcept
-    {
-        if (auto state = state_.lock()) state->OnRootSignatureDestroyed(rawPtr_, canonicalPtr_);
-    }
-
-    std::weak_ptr<DeviceFastState> state_;
-    const void* rawPtr_ = nullptr;
-    const void* canonicalPtr_ = nullptr;
-};
-
 struct DeviceFastStateRegistry {
     std::atomic<const ScarlettDevice*> primaryDevice{nullptr};
     std::atomic<DeviceFastState*> primaryState{nullptr};
@@ -326,17 +298,6 @@ bool DeviceFastState::QueryMsaaSampleCountCached(
     }
 }
 
-void DeviceFastState::OnRootSignatureDestroyed(const void* rawPtr, const void* canonicalPtr) noexcept
-{
-    std::unique_lock<std::shared_mutex> lock(rootSigMutex);
-    if (rawPtr) {
-        rootSigCache.erase(rawPtr);
-    }
-    if (canonicalPtr && canonicalPtr != rawPtr) {
-        rootSigCache.erase(canonicalPtr);
-    }
-}
-
 void DeviceFastState::EnsureDetilePsoWarmupStarted(ID3D12Device* desktop) noexcept
 {
     if (!desktop || !pc_compat::Rdna2DetileCs::IsEnvEnabled()) {
@@ -427,10 +388,6 @@ void NativeDevicePsoState::Shutdown() noexcept
 void DeviceFastState::Shutdown() noexcept
 {
     detilePsoWarmup.Shutdown();
-    {
-        std::unique_lock<std::shared_mutex> lock(rootSigMutex);
-        rootSigCache.clear();
-    }
     {
         std::lock_guard<std::mutex> lock(indirectClampMutex);
         indirectClampPass.reset();
@@ -747,83 +704,6 @@ __declspec(noinline) void LogDeviceFatalFailureSlow(
     }
 }
 
-void StoreRootSignatureFastRecord(
-    const ScarlettDevice* self,
-    ID3D12RootSignature* root,
-    const void* blob,
-    SIZE_T blobBytes) noexcept
-{
-    constexpr SIZE_T kMaxRootBlobBytes = 1024u * 1024u;
-    if (!self || !root || !blob || blobBytes == 0u || blobBytes > kMaxRootBlobBytes) {
-        return;
-    }
-    DeviceFastState* fast = GetOrCreateDeviceFastState(self);
-    if (!fast) {
-        return;
-    }
-    ComPtr<IUnknown> canonical;
-    const void* canonicalPtr = root;
-    if (SUCCEEDED(root->QueryInterface(IID_PPV_ARGS(canonical.GetAddressOf()))) && canonical) {
-        canonicalPtr = canonical.Get();
-    }
-    try {
-        auto rec = std::make_shared<RootSigFastRecord>();
-        rec->bytes.resize(blobBytes);
-        std::memcpy(rec->bytes.data(), blob, blobBytes);
-
-        std::weak_ptr<DeviceFastState> weakFast = fast->weak_from_this();
-        auto* sentinel = new (std::nothrow) DeviceFastRootSigSentinel(
-            std::move(weakFast), root, canonicalPtr);
-        if (sentinel) {
-            (void)root->SetPrivateDataInterface(kDeviceFastRootSigSentinelGuid, sentinel);
-            sentinel->Release();
-        }
-
-        std::unique_lock<std::shared_mutex> lock(fast->rootSigMutex);
-        if (fast->rootSigCache.size() >= DeviceFastState::kMaxRootSigEntries) {
-            fast->rootSigCache.clear();
-        }
-        fast->rootSigCache.insert_or_assign(root, rec);
-        if (canonicalPtr != root) {
-            fast->rootSigCache.insert_or_assign(canonicalPtr, std::move(rec));
-        }
-    } catch (...) {
-    }
-}
-
-std::shared_ptr<const RootSigFastRecord> LookupRootSignatureFastRecord(
-    const ScarlettDevice* self,
-    ID3D12RootSignature* root) noexcept
-{
-    if (!self || !root) {
-        return nullptr;
-    }
-    DeviceFastState* fast = GetOrCreateDeviceFastState(self);
-    if (!fast) {
-        return nullptr;
-    }
-    try {
-        {
-            std::shared_lock<std::shared_mutex> lock(fast->rootSigMutex);
-            const auto it = fast->rootSigCache.find(root);
-            if (it != fast->rootSigCache.end()) {
-                return it->second;
-            }
-        }
-        ComPtr<IUnknown> canonical;
-        if (SUCCEEDED(root->QueryInterface(IID_PPV_ARGS(canonical.GetAddressOf()))) &&
-            canonical && canonical.Get() != static_cast<const void*>(root)) {
-            std::shared_lock<std::shared_mutex> lock(fast->rootSigMutex);
-            const auto it = fast->rootSigCache.find(canonical.Get());
-            if (it != fast->rootSigCache.end()) {
-                return it->second;
-            }
-        }
-    } catch (...) {
-    }
-    return nullptr;
-}
-
 void STDMETHODCALLTYPE CreateShaderResourceViewFast(
     ScarlettDevice* self,
     ID3D12Resource* resource,
@@ -972,7 +852,6 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateRootSignature(
     if (SUCCEEDED(hr) && out && *out && blob && blobBytes > 0u) {
         ComPtr<ID3D12RootSignature> rs;
         if (SUCCEEDED(static_cast<IUnknown*>(*out)->QueryInterface(IID_PPV_ARGS(rs.GetAddressOf())))) {
-            device_detail::StoreRootSignatureFastRecord(self, rs.Get(), blob, blobBytes);
             if (self->rootSignatureCatalog) {
                 self->rootSignatureCatalog->Register(
                     rs.Get(), blob, blobBytes,
