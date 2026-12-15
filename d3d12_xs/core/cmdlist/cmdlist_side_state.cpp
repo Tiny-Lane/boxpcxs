@@ -2,6 +2,7 @@
 // pending-barrier queue, staging pools, and UMA/readback copy helpers.
 
 #include "cmdlist_core_internal.h"
+#include "cmdlist_barriers_state.h"
 #include "../queue_state/queue_execution_metrics.h"
 #include "../uma/uma_budget_trim.h"
 #include "../uma/uma_buffer_refresh.h"
@@ -4078,7 +4079,10 @@ void EnqueueNativeBarrier(
                     sanitized.Flags == D3D12_RESOURCE_BARRIER_FLAG_NONE) {
                     if (existing.Transition.StateAfter == sanitized.Transition.StateBefore) {
                         if (existing.Transition.StateBefore == sanitized.Transition.StateAfter) {
-                            // Exact inverse transitions (A -> B then B -> A) with no intervening work cancel out.
+                            if (barrier_contract::PreserveRoundTripUavOrdering(existing)) {
+                                return; // Keep the original slot and its pending registration.
+                            }
+                            // A non-UAV round-trip with no intervening work cancels out.
                             for (uint32_t j = i - 1u; j + 1u < side.pendingBarrierCount; ++j) {
                                 side.pendingBarriers[j] = side.pendingBarriers[j + 1u];
                             }

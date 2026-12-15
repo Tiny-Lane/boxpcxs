@@ -1558,6 +1558,98 @@ inline pc_compat::test_runner::CaseResult RunC03DiscardMixedSubresourcesGpu(
     return CaseResult::Pass("Mixed mip and stencil-plane discard with neighboring mip readback");
 }
 
+// Record single-barrier calls so the batch coalescer cannot hide a pending-queue regression.
+inline pc_compat::test_runner::CaseResult RunC03CrossCallUavRoundTripRecording(
+    const pc_compat::test_runner::CaseContext& ctx)
+{
+    using namespace pc_compat::d3d12_internal;
+    using Microsoft::WRL::ComPtr;
+    using pc_compat::test_runner::CaseResult;
+
+    detail::DebugGpuContext gpu;
+    std::string reason;
+    if (!gpu.Init(reason)) {
+        return ctx.requireGpu ? CaseResult::Fail(reason) : CaseResult::Blocked(reason);
+    }
+    constexpr auto uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    constexpr auto srv = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    constexpr auto common = D3D12_RESOURCE_STATE_COMMON;
+    constexpr auto flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    const D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT,
+        D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+    const D3D12_RESOURCE_DESC desc{D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0u,
+        4u, 4u, 1u, 2u, DXGI_FORMAT_R32_UINT, {1u, 0u}, D3D12_TEXTURE_LAYOUT_UNKNOWN, flags};
+    ComPtr<ID3D12Resource> tex, other, tagged, buffer;
+    detail::ResourceCleanupGuard cleanup;
+    auto list = gpu.CreateScarlettList();
+    if (!list || FAILED(gpu.device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE,
+            &desc, uav, nullptr, IID_PPV_ARGS(tex.GetAddressOf()))) ||
+        FAILED(gpu.CreateTexture2D(4u, 4u, desc.Format, srv, flags, nullptr, other, cleanup, false)) ||
+        FAILED(gpu.CreateTexture2D(4u, 4u, desc.Format, common, flags, nullptr, tagged, cleanup, true)) ||
+        FAILED(gpu.CreateBuffer(D3D12_HEAP_TYPE_DEFAULT, 256u, common, flags, buffer, cleanup))) {
+        return CaseResult::Fail("UAV round-trip recording setup failed");
+    }
+    cleanup.Track(tex.Get());
+    const auto transition = [&](ID3D12Resource* res, UINT sub,
+                                D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after) {
+        D3D12_RESOURCE_BARRIER b{};
+        b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b.Transition = {res, sub, before, after};
+        ScarlettCommandList::ResourceBarrierX(list.get(), 1u, &b);
+    };
+    transition(tex.Get(), 0u, uav, srv);
+    const auto* side = cmdlist_core_detail::FindSideState(list.get());
+    if (!side || side->pendingBarrierCount != 1u ||
+        side->pendingBarriers[0].Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION) {
+        return CaseResult::Fail("untagged texture did not queue its first explicit transition");
+    }
+    const auto targeted = [&](ID3D12Resource* res) {
+        const auto& b = side->pendingBarriers[0];
+        return side->pendingRegistered && side->pendingBarrierCount == 1u &&
+            b.Type == D3D12_RESOURCE_BARRIER_TYPE_UAV && b.Flags == D3D12_RESOURCE_BARRIER_FLAG_NONE &&
+            b.UAV.pResource == res;
+    };
+    transition(tex.Get(), 0u, srv, uav);
+    if (!targeted(tex.Get())) {
+        return CaseResult::Fail("cross-call UAV round-trip lost targeted ordering");
+    }
+    cmdlist_core_detail::FlushPendingBarriersIfAny(list.get());
+    if (side->pendingBarrierCount || side->pendingRegistered) {
+        return CaseResult::Fail("round-trip UAV did not drain at flush");
+    }
+
+    transition(tex.Get(), 1u, uav, srv);
+    cmdlist_core_detail::FlushPendingBarriersIfAny(list.get());
+    transition(tex.Get(), 1u, srv, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    transition(tex.Get(), 1u, D3D12_RESOURCE_STATE_COPY_SOURCE, srv);
+    if (side->pendingBarrierCount || side->pendingRegistered) {
+        return CaseResult::Fail("non-UAV inverse retained a pending barrier");
+    }
+    transition(tex.Get(), 0u, uav, srv);
+    transition(other.Get(), 0u, srv, uav);
+    transition(tex.Get(), 1u, srv, uav);
+    if (side->pendingBarrierCount != 3u ||
+        side->pendingBarriers[0].Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION ||
+        side->pendingBarriers[1].Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION ||
+        side->pendingBarriers[2].Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION) {
+        return CaseResult::Fail("opposite transitions merged across resources or mips");
+    }
+    cmdlist_core_detail::FlushPendingBarriersIfAny(list.get());
+
+    // COMMON-managed resources convert at classification, never as explicit round-trips.
+    for (auto* res : {tagged.Get(), buffer.Get()}) {
+        transition(res, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, common, uav);
+        if (!targeted(res)) return CaseResult::Fail("COMMON resource lost immediate UAV conversion");
+        transition(res, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, uav, common);
+        if (!targeted(res)) return CaseResult::Fail("COMMON resource lost targeted UAV deduplication");
+        cmdlist_core_detail::FlushPendingBarriersIfAny(list.get());
+    }
+    if (FAILED(ScarlettCommandList::Close(list.get())) || !gpu.CheckNoDebugErrors(reason)) {
+        return CaseResult::Fail(reason.empty() ? "UAV round-trip recording did not close" : reason);
+    }
+    return CaseResult::Pass("cross-call UAV ordering, cancellation and resource boundaries preserved");
+}
+
 // No shader or queue submission: observe the claimed mips in the native recording.
 inline pc_compat::test_runner::CaseResult RunC03Texture3dConsecutiveUavMipsRecording(
     const pc_compat::test_runner::CaseContext& ctx)
@@ -2973,6 +3065,17 @@ inline void RegisterC03P05BarriersStateOracleCases(
         false,
         "C03 GPU + Debug Layer regional discard of mixed-state mips and planes",
         &RunC03DiscardMixedSubresourcesGpu,
+    });
+    cases.push_back(CaseSpec{
+        "c03_cross_call_uav_round_trip_recording",
+        "barriers",
+        "c03,p04,rendering",
+        kDepGpu,
+        true,
+        false,
+        false,
+        "Native recording only: pending inverse transitions retain targeted UAV ordering across calls",
+        &RunC03CrossCallUavRoundTripRecording,
     });
     cases.push_back(CaseSpec{
         "c03_texture3d_consecutive_uav_mips_recording",

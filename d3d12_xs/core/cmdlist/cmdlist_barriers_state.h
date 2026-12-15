@@ -316,6 +316,21 @@ inline bool BarrierEntryTouchesResource(
     }
 }
 
+// Both coalescers call this only for an exact, non-split inverse on the same
+// resource and subresource. The state change cancels, but UAV ordering must not.
+inline bool PreserveRoundTripUavOrdering(D3D12_RESOURCE_BARRIER& first) noexcept
+{
+    if (((first.Transition.StateBefore | first.Transition.StateAfter) &
+         D3D12_RESOURCE_STATE_UNORDERED_ACCESS) == 0) {
+        return false;
+    }
+    D3D12_RESOURCE_BARRIER uav{};
+    uav.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+    uav.UAV.pResource = first.Transition.pResource;
+    first = uav;
+    return true;
+}
+
 // Coalesces redundant native barriers within a single barrier submission batch
 // (zero intervening GPU work) while strictly preserving every real ordering hazard:
 // - Deduplicates repeated UAV barriers on the same resource or under a global UAV.
@@ -444,15 +459,7 @@ inline size_t CoalesceNativeBarrierBatchImpl(
                             }
                             if (prev.Transition.StateAfter == b.Transition.StateBefore) {
                                 if (prev.Transition.StateBefore == b.Transition.StateAfter) {
-                                    const bool involvesUav =
-                                        ((prev.Transition.StateBefore | prev.Transition.StateAfter) &
-                                         D3D12_RESOURCE_STATE_UNORDERED_ACCESS) != 0;
-                                    if (involvesUav) {
-                                        D3D12_RESOURCE_BARRIER uav{};
-                                        uav.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-                                        uav.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
-                                        uav.UAV.pResource = prev.Transition.pResource;
-                                        prev = uav;
+                                    if (PreserveRoundTripUavOrdering(prev)) {
                                         ++coalesced;
                                     } else {
                                         for (size_t s = k - 1u; s + 1u < outCount; ++s) {
