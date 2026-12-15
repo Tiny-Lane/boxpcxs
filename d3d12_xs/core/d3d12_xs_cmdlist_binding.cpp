@@ -710,6 +710,26 @@ bool binding_detail::MatchesNativeViews(
 
 namespace {
 
+bool IndirectSuppliesConstants(
+    std::span<const CommandSignatureMeta::ConstantArg> args,
+    UINT slot, UINT firstDword, UINT count) noexcept
+{
+    if (args.empty()) return false;
+    // A fast-pack run may straddle adjacent CONSTANT arguments. Do not use
+    // an overlapping range as proof for an uncovered word in the run.
+    for (UINT i = 0u; i < count; ++i) {
+        const UINT dword = firstDword + i;
+        if (!std::any_of(args.begin(), args.end(), [&](const auto& arg) noexcept {
+                return arg.rootParameterIndex == slot &&
+                    dword >= arg.destOffsetIn32BitValues &&
+                    dword - arg.destOffsetIn32BitValues < arg.num32BitValuesToSet;
+            })) {
+            return false;
+        }
+    }
+    return true;
+}
+
 // FSSM describes the physical user-data words. A different guest root
 // can stage those words for the same synthesized host root. For a rebind
 // require a complete argument set, full table coverage and a unique range
@@ -719,7 +739,8 @@ static bool MatchesNativeArguments(
     const translated_shader_cache::TranslatedComputePlan& plan,
     const scarlett_compute::RootSignatureCatalog::Entry& root,
     const scarlett_compute::ComputeCommandRecording& recording, UINT& failedSlot,
-    const scarlett_compute::RootSignatureCatalog::Entry* original) noexcept
+    const scarlett_compute::RootSignatureCatalog::Entry* original,
+    std::span<const CommandSignatureMeta::ConstantArg> guestConstantArgs) noexcept
 {
     if (!plan.RequiresNativeViews() || plan.cs.userData.empty())
         return false;
@@ -755,7 +776,9 @@ static bool MatchesNativeArguments(
             if (!table.bound || !table.titleHandle) return reject("table-missing",arg.slot);
         } else if (arg.rootKind==translated_shader_cache::kRootKindConstants) {
             if (!root.Accepts32BitConstants(arg.slot,1,arg.dword) ||
-                !recording.HasStagedConstant(arg.slot,arg.dword)) return reject("constant",arg.slot,arg.dword);
+                (!recording.HasStagedConstant(arg.slot,arg.dword) &&
+                 !IndirectSuppliesConstants(guestConstantArgs,arg.slot,arg.dword,1u)))
+                return reject("constant",arg.slot,arg.dword);
         } else if (memory && arg.rootKind==cache::kRootKindOther && arg.otherCode==cache::kUserMemoryBase) {
             if (memoryBase) return reject("duplicate-memory-base",arg.slot);
             memoryBase=true;
@@ -910,7 +933,7 @@ bool TryRecordTranslatedComputeOptimized(
         const auto original=activePso->translatedPlan->rootDescriptors.empty() ? nullptr :
             LookupCachedRootSignature(self->rootSignatureCatalog.get(),activePso->root.Get());
         if (!MatchesNativeArguments(*activePso->translatedPlan,*activeRoot,self->computeRecording,
-                                    failedSlot,original.get()))
+                                    failedSlot,original.get(),execIn.guestConstantArgs))
             return unavailable("translated-root-mismatch",failedSlot);
     }
 
@@ -2162,9 +2185,11 @@ bool TryRecordTranslatedComputeOptimized(
                         const UINT src = UINT{run.srcDword} + ci;
                         udDwords[UINT{run.destUdIndex} + ci] = (src < stagedCount) ? ptr[src] : 0u;
                     }
-                } else if (anyRootBindingStaged && run.rootAllowsZeroFallback &&
-                           UINT32{run.srcDword} + UINT32{run.count} <= run.rootNum32BitValues) {
-                    // Already zero-initialized above.
+                } else if (run.rootAllowsZeroFallback &&
+                           UINT32{run.srcDword} + UINT32{run.count} <= run.rootNum32BitValues &&
+                           (anyRootBindingStaged || IndirectSuppliesConstants(
+                               execIn.guestConstantArgs, run.titleSlot, run.srcDword, run.count))) {
+                    // Zero-initialized above; the GPU supplies any covered words.
                 } else {
                     udFailSubcase = UdFailSubcase::Const;
                     failedUdSlot = run.titleSlot;
@@ -2305,10 +2330,9 @@ bool TryRecordTranslatedComputeOptimized(
                         outVal = (dwordIdx < stagedCount) ? ptr[dwordIdx] : 0u;
                         return true;
                     }
-                    if (anyRootBindingStaged &&
-                        titleSlot < activeRoot->params.size() &&
-                        activeRoot->params[titleSlot].type == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS &&
-                        dwordIdx < activeRoot->params[titleSlot].num32BitValues) {
+                    if (activeRoot->Accepts32BitConstants(titleSlot,1u,dwordIdx) &&
+                        (anyRootBindingStaged || IndirectSuppliesConstants(
+                            execIn.guestConstantArgs,titleSlot,dwordIdx,1u))) {
                         outVal = 0u;
                         return true;
                     }
@@ -2960,8 +2984,9 @@ bool TryRecordTranslatedComputeOptimized(
             execIn.argBuffer, execIn.argOffset,
             execIn.countBuffer, execIn.countOffset);
         if (execIn.mutatesRootConstants) {
-            // Indirect CONSTANT arguments mutate desktop root constants on the GPU;
-            // drop the CPU shadow so later dispatches re-upload staged constants.
+            // ExecuteIndirect resets the affected desktop words. Invalidate the
+            // upload filter; the caller applies the separate guest reset once
+            // after the complete logical ExecuteIndirect.
             state.lastUdParam = UINT_MAX;
             state.lastUdCount = 0u;
         }
@@ -3963,7 +3988,8 @@ bool ScarlettCommandList::TryRecordTranslatedIndirectCompute(
     ID3D12CommandSignature* cmdSig, UINT maxCount, ID3D12Resource* clampedArgs,
     UINT64 clampedArgOffset, ID3D12Resource* countBuf, UINT64 countOffset,
     bool* outMayMutateLiveBatchInputs,
-    bool mutatesRootConstants) noexcept
+    std::span<const CommandSignatureMeta::ConstantArg> guestConstantArgs,
+    bool writesWideOffset) noexcept
 {
     if (outMayMutateLiveBatchInputs) {
         *outMayMutateLiveBatchInputs = true;
@@ -4003,7 +4029,8 @@ bool ScarlettCommandList::TryRecordTranslatedIndirectCompute(
     ScopedActiveComputeRefreshList activeRefreshGuard(this, context.refresh.listGeneration);
     OptTranslatedComputeExec exec{};
     exec.isIndirect = true;
-    exec.mutatesRootConstants = mutatesRootConstants;
+    exec.mutatesRootConstants = writesWideOffset || !guestConstantArgs.empty();
+    exec.guestConstantArgs = guestConstantArgs;
     exec.cmdSig = cmdSig;
     exec.maxCount = maxCount;
     exec.argBuffer = clampedArgs;

@@ -1596,7 +1596,16 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
                 FAILED(lazyResolveHr) ? lazyResolveHr : E_FAIL, maxCount, 0ull, 0ull, failureDetails);
             return skipIndirect(IndirectSkipBucket::ComputeNoPso, /*poisonList=*/true);
         }
-        if (activeComputePso->translatedPlan->memory.Required() && !translatedPageDirectory) {
+        const auto& computePlan = *activeComputePso->translatedPlan;
+        if (computePlan.memory.Required() && preparedSig.hasConstantArgs) {
+            // Page preparation scans CPU-staged root constants. A GPU prefix
+            // can replace an address, and the plan has no proof identifying
+            // which words are safe to omit from that dependency scan.
+            RecordFailure("ExecuteIndirectX: GPU constant pages", 0x1E8,
+                          _ReturnAddress(), E_NOTIMPL, maxCount);
+            return skipIndirect(IndirectSkipBucket::RootArgsOrStride, /*poisonList=*/true);
+        }
+        if (computePlan.memory.Required() && !translatedPageDirectory) {
             pc_compat::scarlett_compute::GetTranslatedComputeDispatchCounters()
                 .skipSlotMemoryIndirect.fetch_add(1ull, std::memory_order_relaxed);
             RecordFailure("ExecuteIndirectX: slot-memory backing unavailable", 0x1E8,
@@ -1640,6 +1649,7 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
         }
         ID3D12CommandSignature* effectiveComputeCmdSig = preparedSig.nativeCmdSig.Get();
         ComPtr<ID3D12CommandSignature> translatedComputeCmdSig;
+        std::span<const CommandSignatureMeta::ConstantArg> guestConstantArgs;
         if (preparedSig.hasConstantArgs || wideExpand) {
             ComPtr<ID3D12Device> devHold;
             ID3D12Device* dev = ResolveDesktopDevice(*this, devHold);
@@ -1651,6 +1661,22 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
             }
             effectiveComputeCmdSig = translatedComputeCmdSig.Get();
         }
+        if (preparedSig.hasConstantArgs) {
+            // The signature remap already checked the descriptor count and
+            // each mapped word. Also prove those ranges exist in the bound
+            // guest root before treating the prefix as a source of values.
+            guestConstantArgs = std::span(sigMeta.constantArgs).first(sigMeta.constantArgCount);
+            const auto root = computeRecording.ActiveRoot();
+            for (const auto& arg : guestConstantArgs) {
+                if (!root || !root->Accepts32BitConstants(arg.rootParameterIndex,
+                        arg.num32BitValuesToSet, arg.destOffsetIn32BitValues)) {
+                    RecordFailure("ExecuteIndirectX: GPU root constant range", 0x1E8,
+                                  _ReturnAddress(), E_INVALIDARG, arg.rootParameterIndex,
+                                  arg.destOffsetIn32BitValues, arg.num32BitValuesToSet);
+                    return skipIndirect(IndirectSkipBucket::RootArgsOrStride, /*poisonList=*/true);
+                }
+            }
+        }
         if (!computeRecording.RetainExternalObject(effectiveComputeCmdSig)) {
             RecordFailure("ExecuteIndirectX: retain command signature", 0x1E8,
                           _ReturnAddress(), E_OUTOFMEMORY, maxCount);
@@ -1658,7 +1684,6 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
         }
         if (listType == D3D12_COMMAND_LIST_TYPE_DIRECT) RestoreTextureStates();
 
-        const auto& computePlan = *activeComputePso->translatedPlan;
         const auto* const preResolvedCompute = binding_detail::AcquirePreResolvedComputeBinding(
             activeComputePso->translatedPlan, computeRecording.ActiveRoot());
         const auto computeAccess = preResolvedCompute
@@ -1680,7 +1705,7 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
                     indirectClampScratch->Arguments(), clampedOffset,
                     hasCount ? indirectClampScratch->Arguments() : nullptr,
                     hasCount ? clampedOffset + chunkArgBytes : 0ull,
-                    &mayMutateLiveBatchInputs, preparedSig.hasConstantArgs || wideExpand);
+                    &mayMutateLiveBatchInputs, guestConstantArgs, wideExpand);
                 if (!ok) {
                     NotifyIndirectClampBarrierOrWrite(nullptr);
                     g_translatedIndirectSkipBreakdown.execFailCompute.fetch_add(1ull, std::memory_order_relaxed);
@@ -1704,6 +1729,19 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
             },
             computeFailBucket, computeHasRecordedChunk);
         if (!computeOk) return skipIndirect(computeFailBucket, computeHasRecordedChunk);
+        // This is the title call boundary, not a host chunk boundary. Keep
+        // inherited words and unrelated parameters intact. A synthetic wide-X
+        // offset was never in the title's constants and is not in this span.
+        constexpr std::array<UINT32, pc_compat::scarlett_compute::StagedRootConstants::kMaxDwordsPerParam> zeros{};
+        for (const auto& arg : guestConstantArgs) {
+            const HRESULT hr = computeRecording.StageRoot32BitConstants(arg.rootParameterIndex,
+                std::span(zeros).first(arg.num32BitValuesToSet), arg.destOffsetIn32BitValues);
+            if (FAILED(hr)) {
+                RecordFailure("ExecuteIndirectX: reset GPU root constants", 0x1E8, _ReturnAddress(),
+                              hr, arg.rootParameterIndex, arg.destOffsetIn32BitValues);
+                return skipIndirect(IndirectSkipBucket::ExecFail, /*poisonList=*/true);
+            }
+        }
         g_translatedIndirectCounters.execDispatch.fetch_add(1ull, std::memory_order_relaxed);
         return true;
     }

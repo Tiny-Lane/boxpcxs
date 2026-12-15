@@ -1920,8 +1920,9 @@ struct ScarlettCommandList {
     [[nodiscard]] bool TryRecordTranslatedIndirectCompute(
         ID3D12CommandSignature* cmdSig, UINT maxCount, ID3D12Resource* clampedArgs,
         UINT64 clampedArgOffset, ID3D12Resource* countBuf, UINT64 countOffset,
-        bool* outMayMutateLiveBatchInputs = nullptr,
-        bool mutatesRootConstants = false) noexcept;
+        bool* outMayMutateLiveBatchInputs,
+        std::span<const CommandSignatureMeta::ConstantArg> guestConstantArgs,
+        bool writesWideOffset) noexcept;
     void FinalizeTranslatedIndirectScratch() noexcept;
 
     void NotifyIndirectClampBarrierOrWrite(

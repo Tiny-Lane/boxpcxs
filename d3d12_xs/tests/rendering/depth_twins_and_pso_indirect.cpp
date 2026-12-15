@@ -1,6 +1,7 @@
 #include "../integration/uma_coherency_common.h"
 #include "../../core/binding/compute_pso_demand.h"
 #include "c03_p05_barriers_state_oracles.h"
+#include "indirect_compute_root_constants_fixture.h"
 #include "self_texture_copy_replay_oracle.h"
 
 #if defined(PC_COMPAT_ENABLE_OWNED_DEPTH_BLIT_IR)
@@ -2412,6 +2413,10 @@ void RegisterDepthTwinsAndPsoIndirectCases(std::vector<pc_compat::test_runner::C
         "indirect-gpu-producer-and-cpu-uma-records", "rendering", "pso-indirect,compute,uma", kDepGpu, true, true, false,
         "GPU producer -> ExecuteIndirect consumer readback and CPU-authored UMA indirect records",
         []() { return RunIndirectGpuProducerAndCpuUmaRecords(); }));
+    cases.push_back(MakeCaseSpec(
+        "indirect-compute-root-constant-shadow", "rendering", "pso-indirect,compute", kDepGpu, true, true, false,
+        "GPU-written root constants reset exactly and preserve sibling words and parameters",
+        &RunIndirectComputeRootConstantShadow));
     cases.push_back(MakeCaseSpec(
         "indirect-mixed-xmem-ownership", "rendering", "pso-indirect,compute,uma", kGpuXmemDeps, true, true, false,
         "Mixed CPU/GPU indirect argument and count ownership on split XMem pages",

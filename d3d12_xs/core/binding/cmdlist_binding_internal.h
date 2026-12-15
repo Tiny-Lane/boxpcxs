@@ -67,6 +67,7 @@ HRESULT RefreshComputeTableUmaBuffersTrampoline(
 struct OptTranslatedComputeExec {
     bool isIndirect = false;
     bool mutatesRootConstants = false;
+    std::span<const CommandSignatureMeta::ConstantArg> guestConstantArgs{};
     UINT groupsX = 0u;
     UINT groupsY = 0u;
     UINT groupsZ = 0u;
