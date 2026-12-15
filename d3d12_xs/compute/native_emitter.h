@@ -42,6 +42,9 @@ enum Value : int {
     // Valid on matched VCC lanes only. Never a numeric SGPR or a
     // whole-wave predicate until a Boolean operation proves every bit.
     GuardedPredicate = -16,
+    // Eight opaque component tags (-17 through -24) awaiting relocation
+    // of a complete dynamic texture. No component is a scalar value.
+    PartialImage = -17,
     HeapBuffer = ImageProgram::maxViews*8, HeapTexture = HeapBuffer+108,
     HeapTextureTail = HeapTexture+108, CodeLow=HeapTextureTail+108, CodeHigh,
     // A numeric low word awaiting a matching READFIRSTLANE of the high
@@ -69,12 +72,43 @@ struct CodeFacts {
         // A paired, dynamic code address needs a GPU range check.
         // Never confuse this provenance with a statically bounded base.
         UINT checkedBase=UINT_MAX;
+        // Zero offset means an ordinary DWORD, not a pair whose two
+        // incoming definitions disagree. Keep that distinction at joins.
+        bool lostPair=false;
+        bool LosesPairWith(const VectorWord& other) const
+        {
+            return lostPair || other.lostPair || offset!=other.offset || base!=other.base ||
+                   address!=other.address || checkedBase!=other.checkedBase;
+        }
         UINT Upper() const { return (std::min)(bits,maximum); }
     };
     std::array<VectorWord,256> v{};
-    // A completed, explicitly tracked data load can supply a dynamic
-    // index. Unknown arithmetic and failed static proofs cannot.
+    // A completed load or an extracted integer field can supply a
+    // dynamic index. An EXEC change can expose previously inactive
+    // values: the field tag never grants a static bound on those lanes.
     std::bitset<256> runtimeIndex;
+    // Bit i proves that v[i+1] is the sign extension of v[i].
+    // Either word being overwritten invalidates this relation.
+    std::bitset<256> signExtended;
+    // Only raw integer definitions can start a new signed offset.
+    // ASHR by itself cannot prove that a preceding float conversion
+    // was finite and in range. Such conversions need the affine proof.
+    struct Origins {
+        std::bitset<256> field, integer;
+        bool any() const { return field.any() || integer.any(); }
+        void Invalidate(UINT reg) { field.reset(reg); integer.reset(reg); }
+        void Intersect(const Origins& rhs)
+        {
+            // A field is also an integer. Joining a field with a
+            // replacement DWORD loses only the extraction proof.
+            integer=(integer|field)&(rhs.integer|rhs.field);
+            field&=rhs.field;
+        }
+        void Restore(const Origins& rhs) { field|=rhs.field; integer|=rhs.integer; }
+    } origins;
+    // Suspended at the outer loop header. No instruction can use this
+    // set until the merged latch proves that every backedge preserves it.
+    Origins deferredFields;
     std::bitset<108> noCarry;
     struct Carry {
         int address=0, offset=0;
@@ -89,23 +123,33 @@ struct CodeFacts {
     void Merge(const CodeFacts& other)
     {
         for (size_t i=0;i<v.size();++i) {
+            const bool lost=v[i].LosesPairWith(other.v[i]);
             if (v[i].base!=other.v[i].base) v[i]={};
             else {
                 const auto& incoming=other.v[i];
                 // Each edge may encode a tighter bound in its bit mask.
                 // Joining the bits first can invent a larger index.
-                v[i].maximum=(std::max)(v[i].Upper(),incoming.Upper());
+                // Identical bit masks with no explicit range still have
+                // no range proof. Alignment alone (e.g. index << 3)
+                // must not turn a checked dynamic index into a bounded one.
+                if (v[i].bits!=incoming.bits || v[i].maximum!=incoming.maximum)
+                    v[i].maximum=(std::max)(v[i].Upper(),incoming.Upper());
                 v[i].bits|=incoming.bits;
                 if (v[i].offset!=incoming.offset) v[i].offset=0;
                 if (v[i].address!=incoming.address) v[i].address=0;
                 if (v[i].checkedBase!=incoming.checkedBase) v[i].checkedBase=UINT_MAX;
             }
+            v[i].lostPair=lost;
+            if (lost) runtimeIndex.reset(i);
         }
         for (size_t i=0;i<carries.size();++i)
             if (carries[i]!=other.carries[i]) carries[i]={};
         if (firstAddress!=other.firstAddress) firstAddress=0;
         noCarry&=other.noCarry;
         runtimeIndex&=other.runtimeIndex;
+        signExtended&=other.signExtended;
+        origins.Intersect(other.origins);
+        deferredFields.Intersect(other.deferredFields);
         range.Merge(other.range);
         indices.Merge(other.indices);
     }
@@ -196,34 +240,57 @@ struct State {
     // recovers the very same lanes, even when the result overwrote A.
     struct MaskCopies {
         using Set=std::bitset<127>;
-        std::vector<Set> groups;
+        // A copy made inside an inner loop need not depend on any
+        // alias at the outer header. Track exactly which headers lent
+        // the class an assumed equality until their latches confirm it.
+        struct Group {
+            Set regs;
+            unsigned headers;
+            bool operator==(const Group&) const = default;
+        };
+        std::vector<Group> groups;
         Set parents, direct;
+        unsigned parentHeaders=0;
         UINT child=UINT_MAX;
         bool testsChild=false;
 
         Set Copies(UINT reg) const
         {
-            for (const auto& group:groups) if (group[reg]) return group;
+            for (const auto& group:groups) if (group.regs[reg]) return group.regs;
             return Set{}.set(reg);
+        }
+        unsigned Headers(UINT reg) const
+        {
+            for (const auto& group:groups) if (group.regs[reg]) return group.headers;
+            return 0;
+        }
+        void ResolveHeader(unsigned header)
+        {
+            for (auto& group:groups) group.headers&=~header;
+            parentHeaders&=~header;
         }
         void Forget(UINT reg)
         {
             parents.reset(reg);
             direct.reset(reg);
             if (child==reg) { child=UINT_MAX; testsChild=false; }
-            for (auto& group:groups) if (group[reg]) {
-                group.reset(reg);
-                if (group.count()<2) { group=groups.back(); groups.pop_back(); }
+            for (auto& group:groups) if (group.regs[reg]) {
+                group.regs.reset(reg);
+                if (group.regs.count()<2) { group=groups.back(); groups.pop_back(); }
                 break;
             }
         }
         // Called after Forget(dst). Copies of a source that is not
         // already shared form a new two-element class.
-        void Copy(UINT dst, UINT src)
+        void Copy(UINT dst, UINT src, unsigned headers=0)
         {
             if (dst==src) return;
-            for (auto& group:groups) if (group[src]) { group.set(dst); return; }
-            groups.push_back(Set{}.set(src).set(dst));
+            for (auto& group:groups) if (group.regs[src]) {
+                group.regs.set(dst);
+                group.headers|=headers;
+                return;
+            }
+            groups.push_back({Set{}.set(src).set(dst),headers});
         }
         void Merge(const MaskCopies& other)
         {
@@ -231,10 +298,13 @@ struct State {
             testsChild=testsChild && other.testsChild && child!=UINT_MAX;
             parents&=other.parents;
             direct&=other.direct;
+            parentHeaders|=other.parentHeaders;
             if (groups==other.groups) return;
-            std::vector<Set> common;
-            for (const auto& a:groups) for (const auto& b:other.groups)
-                if ((a&b).count()>1) common.push_back(a&b);
+            std::vector<Group> common;
+            for (const auto& a:groups) for (const auto& b:other.groups) {
+                const auto regs=a.regs&b.regs;
+                if (regs.count()>1) common.push_back({regs,a.headers|b.headers});
+            }
             groups=std::move(common);
         }
     } copies;
@@ -533,6 +603,10 @@ struct State {
 void AppendValidationHelpers(const ImageProgram& out, std::string& source, UINT space);
 void AppendHeapHelpers(const ImageProgram& out, std::string& source, UINT space);
 
+// Bits guaranteed by the scalar definition reaching a relative read.
+// An empty mask requires the complete physical source range.
+struct RelativeIndex { UINT mask=0, bits=0; };
+
 struct Emitter {
     const native_shader::Program& program;
     ImageProgram& out;
@@ -565,9 +639,13 @@ struct Emitter {
     bool graphicsStage = false;
     bool usesVccWords = false;
     bool pixelShader = false;
+    bool pixelRepeat = false;
     // After PS coverage shrinks, a value can still agree across the
     // entire remaining parent EXEC. It cannot be inferred in a sub-arm.
     bool pixelUniformScope = false;
+    // A selected loop can inherit unfinished VM results from either
+    // its preheader or a back edge. Protect those destinations until wait.
+    std::bitset<256> pixelLoopPending;
     // Pixel EXEC splits may only narrow a parent's predicate domain.
     // Invalidate on every predicate definition, including nested arms.
     std::bitset<107> pixelParentPredicates;
@@ -720,12 +798,17 @@ struct Emitter {
         // destination, including the second word of a pair and every
         // compacted load component, before publishing a new definition.
         if (graphicsStage && state.pendingLocal[dst]) valid=false;
+        if (pixelShader && pixelLoopPending[dst] && state.pendingBuffer[dst]) valid=false;
         if (out.registerFaults)
             for (const auto& loop:loops) if (loop.unavailable[dst]) valid=false;
         if (state.codeFacts) {
             auto& facts=state.EditCodeFacts();
             facts.v[dst]={};
             facts.runtimeIndex.reset(dst);
+            facts.signExtended.reset(dst);
+            if (dst) facts.signExtended.reset(dst-1);
+            facts.origins.Invalidate(dst);
+            facts.deferredFields.Invalidate(dst);
             facts.range.WriteVector(dst,laneWrite);
             facts.indices.WriteVector(dst,laneWrite);
         }
@@ -790,7 +873,7 @@ struct Emitter {
     static std::string SwizzleMask(UINT mask);
     bool Image(UINT op, const std::bitset<256>* quadInputs=nullptr);
     bool PermutedBinary(UINT op, UINT dst, UINT src);
-    bool Vector(UINT op);
+    bool Vector(UINT op, RelativeIndex relative={});
     void EndBlock();
     void BeginBlock(size_t start);
     bool UniformScc();
@@ -889,6 +972,11 @@ struct Emitter {
     void WriteExec(bool subset=false, State::Nonempty proof=false,
                    UINT source=UINT_MAX, UINT intersect=UINT_MAX)
     {
+        // Keep only the identity of unmodified extracted fields across
+        // EXEC changes. A later access must still prove its complete
+        // address and validate every active lane on the GPU.
+        const auto fields=state.codeFacts ? state.codeFacts->origins : CodeFacts::Origins{};
+        const auto deferred=state.codeFacts ? state.codeFacts->deferredFields : CodeFacts::Origins{};
         if (state.codeFacts) state.copies.Forget(126);
         if (!graphicsStage && state.codeFacts && intersect==UINT_MAX && IsPredicate(source))
             state.copies.Copy(126,source);
@@ -914,6 +1002,10 @@ struct Emitter {
             // Two broadcasts must observe the same first active lane.
             facts.firstAddress=0;
         }
+        if (!subset && state.codeFacts) {
+            state.codeFacts->origins=fields;
+            state.codeFacts->deferredFields=deferred;
+        }
         masked=true;
         state.nonemptyExec=proof;
         state.emptyExec=false;
@@ -933,7 +1025,13 @@ struct Emitter {
             saved.OpenLoop(waveSize==64 ? written|(written>>1) : written);
         }
         WriteExec(subset,proof);
-        if (state.codeFacts) state.codeFacts->indices=std::move(saved);
+        if (state.codeFacts) {
+            state.codeFacts->indices=std::move(saved);
+            // A nested loop can invalidate an outer proof, never renew
+            // it through a fresh definition of the same VGPR.
+            if (loops.empty()) state.codeFacts->deferredFields=state.codeFacts->origins;
+            state.codeFacts->origins={};
+        }
     }
     void DefineMaskOperation(UINT dst, UINT kind, UINT a, UINT b)
     {
@@ -943,7 +1041,9 @@ struct Emitter {
         };
         int mask=0, vote=0;
         if ((kind|1u)==11 && ((full(a) && b==128) || (full(b) && a==128))) {
-            mask=vote=static_cast<int>(++temp);
+            // Scoped pixel loops can reuse HLSL names, never proof IDs.
+            ++temp;
+            mask=vote=static_cast<int>(pixelShader ? ++indexSerial : temp);
         } else if ((kind|1u)==15) {
             // An intersection with narrowed EXEC retains the original
             // nonzero test only on a proven nonempty incoming edge.
@@ -973,14 +1073,21 @@ struct Emitter {
         State::Nonempty proof;
         if ((kind|1u)==17) proof=NonemptySource(a).Union(NonemptySource(b));
         State::MaskCopies::Set parents;
+        unsigned parentHeaders=0;
         if (!graphicsStage && state.codeFacts && ((kind|1u)==15 || (kind|1u)==21)) {
-            if (a==126 || IsPredicate(a)) parents=state.copies.Copies(a);
-            if ((kind|1u)==15 && (b==126 || IsPredicate(b))) parents|=state.copies.Copies(b);
+            const auto include=[&](UINT src) {
+                if (src!=126 && !IsPredicate(src)) return;
+                parents|=state.copies.Copies(src);
+                parentHeaders|=state.copies.Headers(src);
+            };
+            include(a);
+            if ((kind|1u)==15) include(b);
         }
         DefinePredicate(dst,proof);
         if (parents.reset(dst).any()) {
             state.copies.child=dst;
             state.copies.parents=parents;
+            state.copies.parentHeaders=parentHeaders;
             // A direct operand is a parent by construction on this
             // iteration, independent of any saved EXEC equality.
             state.copies.direct.reset();

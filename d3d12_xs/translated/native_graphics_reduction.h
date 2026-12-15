@@ -55,7 +55,7 @@ static bool DrainsSelectedBits(const compute_detail::rdna::Emitter& e,size_t edg
             std::fill_n(words.begin()+dst,width,Word{});
             continue;
         }
-        if (family==0x33 || family==0x3c) {
+        if (family==0x33 || family==0x38 || family==0x3a || family==0x3c) {
             vector=UINT_MAX;
             continue;
         }
@@ -95,16 +95,18 @@ static bool DrainsSelectedBits(const compute_detail::rdna::Emitter& e,size_t edg
         // Only scalar DWORD results are modelled here. In particular
         // a B64 write must not silently retain the upper word's facts.
         if (tag==0x17d) {
-            if (b!=3 && b!=0x13 && b!=0x3c) return false;
-            if (b==0x3c || dst==126) vector=UINT_MAX;
-        } else if (tag!=0x100 && tag!=0x102 && tag!=0x10a && tag!=0x10e &&
+            if (b!=3 && b!=7 && b!=0x0b && b!=0x13 && b!=0x3c && b!=0x3d) return false;
+            if (b==0x3c || b==0x3d || dst==126) vector=UINT_MAX;
+        } else if (tag!=0x100 && tag!=0x102 && tag!=0x103 && tag!=0x10a && tag!=0x10e &&
                    tag!=0x110 && tag!=0x112 && tag!=0x114 && tag!=0x11e &&
-                   tag!=0x120 && tag!=0x126 && tag!=0x127 && tag!=0x160 &&
+                   tag!=0x120 && tag!=0x126 && tag!=0x127 && tag!=0x135 && tag!=0x160 &&
                    tag!=0x16f && tag!=0x170) return false;
         if (dst>=words.size()) {
             if (dst==126) vector=UINT_MAX;
             continue;
         }
+        // A guarded SUB, NOT or MUL_HI must kill its destination
+        // without invalidating an independent loop-carried bit set.
         Word value;
         if (unconditional) {
             if (tag==0x17d && b==3) value=left;
@@ -202,17 +204,17 @@ inline bool PixelExecution::SelectedCounter(Emitter& e,size_t edge) const
     if (e.waveSize!=32 || armPartition!=UINT_MAX ||
         armSaveEnd || e.state.spills || e.pixelPaths.size()!=flow.arms.size()) return false;
     for (const auto& arm:flow.arms) if (!arm.selected) return false;
-    bool pendingVM=false;
+    bool unguardedVM=false;
     for (UINT i=0;i<256;++i) {
         if (e.state.pendingLocal[i]) return false;
-        pendingVM|=e.state.pendingBuffer[i]!=0;
+        unguardedVM|=e.state.pendingBuffer[i] && !e.pixelLoopPending[i];
     }
     if (beforeSelect!=Scope::Covered && beforeSelect!=Scope::Quad &&
         beforeSelect!=Scope::Surviving && beforeSelect!=Scope::LiveQuad) return false;
-    // A bit drain can issue image operations. Only the linear
-    // SALU/VALU/SMEM body below leaves a preheader VM queue untouched.
-    // Operand checks and the latch still see the original issue ages.
-    if (!pendingVM && DrainsSelectedBits(e,edge)) return true;
+    // A bit drain can issue image operations. Replayed VM words are
+    // guarded against writes as well as reads until their actual wait.
+    // Only the linear body below may carry other preheader VM results.
+    if (!unguardedVM && DrainsSelectedBits(e,edge)) return true;
     std::bitset<106> written,increment,bounded,cleared;
     // Store source+1 for the index and one-hot bit of an unmodified
     // loop input. XOR with that very bit removes one set bit per pass.
@@ -505,17 +507,26 @@ inline bool PixelCollectiveRegion(const PixelExecution::Emitter& e,const PixelEx
 
 inline bool PixelExecution::SelectedBallot(Emitter& e,std::string& condition)
 {
+    const bool quad=beforeSelect==Scope::Quad || beforeSelect==Scope::LiveQuad;
     if (e.waveSize!=32 || !e.masked || scope!=Scope::Selected || drain ||
-        (beforeSelect!=Scope::Quad && beforeSelect!=Scope::LiveQuad) ||
-        !selectedPredicates[106] || !PixelCollectiveRegion(e,*this,true,true)) return false;
+        (!quad && beforeSelect!=Scope::Covered && beforeSelect!=Scope::Surviving) ||
+        !selectedPredicates[106] || !PixelCollectiveRegion(e,*this,quad,true)) return false;
+    EmitBallot(e,quad,condition);
+    return true;
+}
+
+inline void PixelExecution::EmitBallot(Emitter& e,bool quad,std::string& condition)
+{
     // WaveActiveBallot packs lane n into bit n of a uint4. Select just
     // our guest DWORD, even on a 64/128-lane host. Materialize before
     // the branch, leaving per-lane VCC intact for later CNDMASKs.
-    // A helper-only bit can decide the scalar branch under WQM.
-    profile=PixelProfile::HelperWaves;
+    // WQM includes helpers. A covered vote must exclude them even
+    // when a separate WQM operation enables helpers for this shader.
+    if (quad) profile=PixelProfile::HelperWaves;
+    else coveredCollective=true;
     condition="vccAny"+std::to_string(++e.temp);
-    e.body+="bool "+condition+"=WaveActiveBallot(active&&mask[106])[WaveGetLaneIndex()>>5u]!=0u;\n";
-    return true;
+    e.body+="bool "+condition+"=WaveActiveBallot("+(quad ? "" : "rasterLane&&")+
+            "active&&mask[106])[WaveGetLaneIndex()>>5u]!=0u;\n";
 }
 
 inline bool PixelFirstLane(PixelExecution::Emitter& e,PixelExecution& ps,UINT op,UINT src,UINT dst)
@@ -532,6 +543,233 @@ inline bool PixelFirstLane(PixelExecution::Emitter& e,PixelExecution& ps,UINT op
     e.pixelParentPredicates.reset(dst);
     ps.selectedPredicates.reset(dst);
     ps.uniformEnd=e.pc;
+    return e.valid;
+}
+
+// Carry Wave32 mask provenance through scheduling gaps, independent of
+// the VGPR being exchanged. A scalar overwrite, branch or EXEC transition
+// ends the affected proof. The ordinary decoder checks every instruction.
+inline std::optional<bool> PixelLaneStep(PixelExecution::Emitter& e,PixelExecution& ps,UINT op,
+                                          const std::array<UINT,256>& partial)
+{
+    using Scope=PixelExecution::Scope;
+    auto& facts=ps.lanes;
+    const UINT head=op>>16,tag=op>>23,family=op>>26,dst=head&127,a=op&255,b=(op>>8)&255;
+    if (e.waveSize!=32 || (!facts.end && tag!=0x10e &&
+        (op&0xff80ff00)!=0xbe801300 && (op&0xff80ff00)!=0xbe800f00)) return {};
+    if (ps.flow.Open() || ps.join || ps.discarded || !ps.WholeQuads() ||
+        (ps.scope!=Scope::Quad && ps.scope!=Scope::LiveQuad)) {
+        facts={};
+        return {};
+    }
+    const auto at=e.pc-1;
+    // VINTRP bypasses RegisterInstruction and only writes a VGPR.
+    while (facts.end && facts.end<at) {
+        UINT word=0;
+        if (!compute_detail::ReadPod(e.code,facts.end*4,word) || word>>26!=0x32) break;
+        ++facts.end;
+    }
+    if (facts.end!=at) facts={};
+    UINT w[5]{};
+    const auto count=(std::min)(std::size(w),e.code.size()/4-at);
+    std::memcpy(w,e.code.data()+at*4,count*4);
+    const auto length=compute_detail::InstructionLength({w,count},0);
+    if (!length || length>count) return false;
+    facts.end=at+length;
+    const auto forget=[&](UINT reg) {
+        if (reg<106) {
+            facts.first.reset(reg);
+            facts.nonempty.reset(reg);
+            facts.subset.reset(reg);
+        }
+    };
+    const auto survivor=[&](UINT r) {
+        return r<106 && r==ps.survivors && !ps.retiredSurvivors && ps.scope==Scope::LiveQuad &&
+               ps.Mask(e,r)==Scope::Surviving;
+    };
+    const auto full=[&](UINT r) { return r==126 || survivor(r) || (r<106 && facts.nonempty[r]); };
+    const auto subset=[&](UINT r) { return full(r) || (r<106 && facts.subset[r]); };
+    if ((tag==0x10e || tag==0x110 || tag==0x112) && dst<106) {
+        const bool bounded=tag==0x10e ? subset(a) || subset(b) : subset(a) && subset(b);
+        // A live quad contains at least one survivor. Two arbitrary
+        // nonempty subsets, in contrast, can be disjoint.
+        const bool nonempty=tag==0x10e && ((a==126 && full(b)) || (b==126 && full(a)));
+        forget(dst);
+        facts.subset.set(dst,bounded);
+        facts.nonempty.set(dst,nonempty);
+        return {};
+    }
+    if ((op&0xff80ff00)==0xbe801300 || (op&0xff80ff00)==0xbe800f00) {
+        const bool first=b==0x13;
+        const bool ready=first ? full(a) : subset(a);
+        forget(dst);
+        if (a!=126 && !e.IsPredicate(a)) return {};
+        if (!ready || dst>=106 || e.state.pendingScalar[dst] || (a<106 && e.state.pendingScalar[a]) ||
+            dst==ps.survivors || dst==ps.localSave || dst==ps.expanded) return false;
+        // Read exactly the guest DWORD, even on a wider host wave.
+        // Helper lanes participate in WQM, including helper-only bits.
+        ps.profile=PixelProfile::HelperWaves;
+        const auto mask=a==126 ? std::string("active") : e.Mask(a);
+        const auto ballot="WaveActiveBallot("+mask+")[WaveGetLaneIndex()>>5u]";
+        e.body+=e.S(dst)+(first ? "=uint(firstbitlow("+ballot+"));\n" : "=countbits("+ballot+");\n");
+        if (first) facts.first.set(dst);
+        else {
+            e.body+="scc="+e.S(dst)+"!=0u;\n";
+            e.state.scc=e.state.uniformScc=true;
+            e.state.knownScc=-1;
+        }
+        e.state.s[dst]=compute_detail::rdna::Data;
+        ps.saved[dst]=Scope::Unknown;
+        ps.liveParents.reset(dst);
+        ps.flow.uniform.reset(dst);
+        ps.flow.liveVotes.reset(dst);
+        return true;
+    }
+    if (head==0xd760) {
+        const UINT lane=(w[1]>>9)&511,src=w[1]&511;
+        const bool proven=lane<106 && facts.first[lane];
+        forget(a);
+        if (!proven) return {};
+        if (length!=2 || (op&0xff00) || (w[1]>>18) || src<256 || partial[src-256] ||
+            !e.state.v[src-256] || e.state.PendingVector(src-256) || ps.outstanding[src-256] ||
+            a>=106 || e.state.pendingScalar[a] || e.state.pendingScalar[lane] ||
+            e.state.s[lane]!=compute_detail::rdna::Data || a==ps.survivors ||
+            a==ps.localSave || a==ps.expanded) return false;
+        ++e.pc;
+        e.body+=e.S(a)+"=WaveReadLaneAt("+e.V(src-256)+",(WaveGetLaneIndex()&~31u)|("+e.S(lane)+"&31u));\n";
+        e.state.s[a]=compute_detail::rdna::Data;
+        ps.saved[a]=Scope::Unknown;
+        ps.liveParents.reset(a);
+        ps.flow.uniform.reset(a);
+        ps.flow.liveVotes.reset(a);
+        return true;
+    }
+    if (family==0x3d) {
+        const UINT start=(op>>6)&127,width=1u<<((op>>18)&7);
+        for (UINT i=0;i<width;++i) forget(start+i);
+    } else if (!(op>>31) || family==0x35) {
+        const bool ext=family==0x35;
+        const UINT kind=ext ? head&1023 : op>>25==62 ? (op>>17)&255 :
+                        op>>25==63 ? 384+((op>>9)&255) : 256+(op>>25);
+        if ((kind<256 && (kind&16)) || (!ext && (op&511)==249)) facts={};
+        else if (kind==0x182 || (ext && kind<256)) forget(ext ? a : (op>>17)&255);
+        else if (ext && ((kind>=0x128 && kind<=0x12a) || kind==0x30f || kind==0x310 || kind==0x319))
+            forget(b&127);
+    } else if (family!=0x33 && family!=0x3c && family!=0x38 && family!=0x3a &&
+               head!=0xbf80 && head!=0xbf8c) facts={};
+    return {};
+}
+
+// A pixel predicate is one Boolean per invocation. Its guest DWORDs
+// can be parked in arbitrary VGPR lanes, but a Wave64 restore needs
+// both halves of the *same* mask, never two host ballots. Check every
+// instruction separating the saves for a possible write to the pair.
+inline bool SameParkedMask(const PixelExecution::Emitter& e, size_t start, size_t end, UINT pair)
+{
+    while (start<end) {
+        UINT words[5]{};
+        const auto count=(std::min)(end-start,std::size(words));
+        std::memcpy(words,e.code.data()+start*4,count*4);
+        const auto n=compute_detail::InstructionLength({words,count},0);
+        if (!n || n>count) return false;
+        start+=n;
+        const UINT op=words[0],head=op>>16,family=op>>26;
+        if (head==0xbf8c || head==0xbf80 || op>>23==0x17e ||
+            family==0x32 || family==0x33 || family==0x3c || family==0x38 || family==0x3a) continue;
+        if (family==0x3d) {
+            const UINT base=(op>>6)&127,width=1u<<((op>>18)&7);
+            if (base<pair+2 && base+width>pair) return false;
+            continue;
+        }
+        if ((op>>31) && family!=0x35) return false;
+        const bool ext=family==0x35;
+        // SDWA can name an SGPR destination in its extension word.
+        if (!ext && (op&511)==249) return false;
+        const UINT kind=ext ? head&1023 : op>>25==62 ? (op>>17)&255 :
+                        op>>25==63 ? 384+((op>>9)&255) : 256+(op>>25);
+        if (kind<256 && (kind&16)) return false;
+        if (kind==0x182 || kind==0x360 || (ext && kind<256)) {
+            const UINT dst=ext ? op&255 : (op>>17)&255;
+            if ((dst&~1u)==pair) return false;
+        }
+        if (ext && ((kind>=0x128 && kind<=0x12a) || kind==0x30f || kind==0x310 || kind==0x319) &&
+            ((op>>8)&126)==pair) return false;
+    }
+    return start==end;
+}
+
+inline std::optional<bool> ParkPixelMask(PixelExecution::Emitter& e,PixelExecution& ps,UINT op,
+                                          const std::array<UINT,256>& partial)
+{
+    using namespace compute_detail::rdna;
+    using Scope=PixelExecution::Scope;
+    const bool write=op>>16==0xd761,wide=e.waveSize==64;
+    UINT arg=0;
+    if ((op&0xff00) || !compute_detail::ReadPod(e.code,e.pc*4,arg) || arg>>18) return false;
+    const UINT src=arg&511,lane=(arg>>9)&511,dst=op&255;
+    if (lane<128 || lane>=128+e.waveSize) return {};
+    const UINT vg=write ? dst : src&255,reg=write ? src : dst,pair=wide ? reg&~1u : reg;
+    if (reg>=106 || (!write && src<256)) return {};
+    if (partial[vg] || e.state.PendingVector(vg) || e.state.pendingScalar[reg]) return false;
+    const UINT key=vg*64+lane-128;
+    // The shared spill map uses [0, HeapBuffer) for static views and
+    // values above DynamicSampler for pixel scalar temporaries.
+    const auto slot=[&](UINT pos) -> const PixelExecution::ParkedMask* {
+        if (!e.state.spills) return nullptr;
+        const auto it=e.state.spills->find(pos);
+        if (it==e.state.spills->end() || it->second<HeapBuffer) return nullptr;
+        const UINT id=UINT(it->second-HeapBuffer);
+        return id<ps.parkedMasks.size() ? &ps.parkedMasks[id] : nullptr;
+    };
+    if (write) {
+        if (!e.IsPredicate(pair)) return {};
+        if (vg<2 || (wide && e.state.pendingScalar[reg^1]) ||
+            ps.parkedMasks.size()>=DynamicSampler-HeapBuffer) return false;
+        const auto role=ps.Mask(e,pair);
+        const auto id=ps.parkedMasks.size();
+        ps.parkedMasks.push_back({e.pc-1,reg,role});
+        e.body+="bool parkedMask"+std::to_string(id)+"="+e.Mask(pair);
+        if (role==Scope::Covered) {
+            // The original covered EXEC cannot pick up helper lanes
+            // if the guest later restores the word inside WQM.
+            ps.profile=(std::max)(ps.profile,PixelProfile::Helpers);
+            e.body+="&&!IsHelperLane()";
+        }
+        e.body+=";\n";
+        e.state.EditSpills()[key]=HeapBuffer+int(id);
+        e.DefineVector(vg,false,true);
+        ++e.pc;
+        return e.valid;
+    }
+    const auto* value=slot(key);
+    if (!value) return {};
+    if (!ps.CanSave(e,pair) || (wide && (value->source&1)!=(reg&1))) return false;
+    ++e.pc;
+    if (wide) {
+        // Consume the adjacent pair atomically only when no control
+        // edge can enter at its second read or bypass that read alone.
+        if ((ps.join && ps.join<=e.pc) || e.pc+2>e.code.size()/4 ||
+            std::find(ps.flow.destinations.begin(),ps.flow.destinations.end(),e.pc)!=ps.flow.destinations.end() ||
+            e.Next()!=(0xd7600000u|(dst^1))) return false;
+        const UINT arg2=e.Next(),vg2=arg2&255,lane2=(arg2>>9)&511;
+        if (!e.valid || arg2>>18 || !(arg2&256) || lane2<128 || lane2>=192 ||
+            partial[vg2] || e.state.PendingVector(vg2)) return false;
+        const auto* other=slot(vg2*64+lane2-128);
+        if (!other || other->source!=(value->source^1) || other->scope!=value->scope ||
+            !SameParkedMask(e,(std::min)(value->pc,other->pc)+2,(std::max)(value->pc,other->pc),
+                            value->source&~1u)) return false;
+    }
+    if (ps.join) {
+        if (!ps.TemporaryWord(e,pair) || (wide && !ps.TemporaryWord(e,pair+1))) return false;
+        ps.selectedPredicates.set(pair);
+    }
+    e.DefinePredicate(pair);
+    ps.saved[pair]=!ps.join && value->scope==Scope::Covered ? Scope::Covered : Scope::Unknown;
+    ps.liveParents.reset(pair);
+    ps.flow.uniform.reset(pair);
+    ps.flow.liveVotes.reset(pair);
+    ps.selectedCopies.reset(pair);
+    e.body+=e.Mask(pair)+"=parkedMask"+std::to_string(value-ps.parkedMasks.data())+";\n";
     return e.valid;
 }
 

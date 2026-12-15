@@ -174,6 +174,7 @@ bool Emitter::CloseLoop(size_t target, UINT kind)
     if (loop.requiresNonempty && latch.depth>loops.size()) return false;
     for (auto& [exit,pending]:targets) {
         if (!keptCopies) pending.copies={};
+        else pending.copies.ResolveHeader(1u<<(loops.size()-1));
         pending.ResolveLoop(loops.size(),latch);
         // An exit can carry a sampler word to a later sibling loop.
         // Even if this loop never sampled it, retain the literal proof
@@ -184,10 +185,23 @@ bool Emitter::CloseLoop(size_t target, UINT kind)
             if (state.s[i]!=LoopInput || state.pendingScalar[i] ||
                 state.literals[i]!=loop.literals[i]) pending.s[i]=Data;
         }
-        if (pending.codeFacts && !pending.codeFacts->indices.splits.empty()) {
-            auto& indices=pending.EditCodeFacts().indices;
-            if (state.codeFacts) indices.CloseLoop(loops.size(),state.codeFacts->indices);
-            else indices={};
+        if (pending.codeFacts && (!pending.codeFacts->indices.splits.empty() ||
+                                  pending.codeFacts->deferredFields.any())) {
+            auto& facts=pending.EditCodeFacts();
+            if (state.codeFacts) {
+                facts.indices.CloseLoop(loops.size(),state.codeFacts->indices);
+                facts.deferredFields.Intersect(state.codeFacts->deferredFields);
+            } else {
+                facts.indices={};
+                facts.deferredFields={};
+            }
+            // An early exit may observe a value from a prior iteration.
+            // Restore only the numeric origin after the outermost latch,
+            // never an address, a carry or an active-lane range.
+            if (loops.size()==1) {
+                facts.origins.Restore(facts.deferredFields);
+                facts.deferredFields={};
+            }
         }
     }
     loops.pop_back();
@@ -288,9 +302,10 @@ bool Emitter::OpenLoop(size_t target)
     // Retain only the header's exact EXEC copies. Any intersection
     // relying on these equalities requires them at the merged latch.
     const auto copies=ExecCopies(*this);
+    const auto headers=state.copies.Headers(126) | (1u<<loops.size());
     WriteExec(false,invariant,written);
     state.copies={};
-    if (copies.count()>1) state.copies.groups.push_back(copies);
+    if (copies.count()>1) state.copies.groups.push_back({copies,headers});
     // A saved EXEC can predate a loop and be restored on every exit.
     // Preserve its proof only when neither half can change on any pass.
     for (UINT i=0;i<108;++i) {

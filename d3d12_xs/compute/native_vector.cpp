@@ -622,7 +622,7 @@ bool PackedAlu(Emitter& e, UINT op)
 }
 } // namespace
 
-bool Emitter::Vector(UINT op)
+bool Emitter::Vector(UINT op, RelativeIndex relative)
 {
     // DefineVector and DefinePredicate detach a shared predecessor before
     // publishing a result. Follow the current state's pointer after Put.
@@ -949,7 +949,11 @@ bool Emitter::Vector(UINT op)
                 const UINT64 pair=PossibleBits(b,literal)|(UINT64{PossibleBits(b+1,literal)}<<32);
                 bits=pair<<(shift&63);
                 const auto& input=codeFacts->v[b-256];
-                runtimeIndex=codeFacts->runtimeIndex[b-256] && (shift&63)<32;
+                // A sign-extended DWORD is also an integer index. It
+                // can be negative, so its shifted address still needs
+                // the full GPU high-word and table extent checks.
+                runtimeIndex=(codeFacts->runtimeIndex[b-256] ||
+                              codeFacts->signExtended[b-256]) && (shift&63)<32;
                 const auto limit=input.base==UINT_MAX ? input.Upper() : UINT_MAX;
                 if ((shift&63)<32 && limit<=(UINT_MAX>>(shift&31))) upper=limit<<(shift&31);
             }
@@ -1016,10 +1020,11 @@ bool Emitter::Vector(UINT op)
                 if (!carryIn && !(reg&1) && base!=UINT_MAX && !((base|bits)&3)) {
                     address.address=int(++temp);
                     outgoing={address.address,term.offset,reg};
-                    // Only a real 64-bit offset pair with no static
-                    // bound can defer validation to the load. A bounded
-                    // index outside the table remains a compile error.
-                    if (offset>=256 && term.offset>0 && term.maximum==UINT_MAX &&
+                    // A DWORD offset uses a zero high addend. A shifted
+                    // pair must instead consume its own high word, even
+                    // when another register also happens to contain zero.
+                    // A bounded overrun remains a compile error.
+                    if (offset>=256 && !term.lostPair && term.offset>=0 && term.maximum==UINT_MAX &&
                         address.base==UINT_MAX && codeFacts->runtimeIndex[offset-256])
                         address.checkedBase=base;
                 } else if (carryIn && !base) {
@@ -1027,7 +1032,8 @@ bool Emitter::Vector(UINT op)
                     if (prior.address && prior.base+1==reg &&
                         (!bits || (prior.offset>0 && term.offset==-prior.offset))) {
                         address.address=-prior.address;
-                        if (prior.offset>0 && term.offset==-prior.offset)
+                        if ((prior.offset>0 && term.offset==-prior.offset) ||
+                            (!prior.offset && !term.offset && !term.lostPair && !bits))
                             address.checkedBase=base;
                     }
                 }
@@ -1166,8 +1172,10 @@ bool Emitter::Vector(UINT op)
         const bool read=kind!=0x1c2, write=kind!=0x1c3;
         std::string input;
         bool packed=true;
-        if (!read || state.m0) {
-            const UINT offset=read ? *state.m0 : 0;
+        // The known one bits form a lower bound. If even that offset
+        // falls outside the file, every runtime index reads VGPR0.
+        if (!read || state.m0 || relative.bits>=regs-base) {
+            const UINT offset=read ? state.m0.value_or(relative.bits) : 0;
             // RDNA 2 ISA 6.2.6 selects VGPR0 on an out-of-range
             // source. An undefined in-range word still fails Read().
             const UINT sourceIndex=offset<regs-base ? base+offset : 0u;
@@ -1187,6 +1195,10 @@ bool Emitter::Vector(UINT op)
             const bool checked=!write && !loops.empty() && program.resources &&
                 out.directRegister==UINT_MAX && guarded && pc<0xf00000u;
             for (UINT i=base;i<regs;) {
+                // Only offsets matching every proven bit of M0 can
+                // select a register. Keep Read() and all wait checks
+                // for the remaining leaves, including VGPR0 on OOB.
+                if (((i-base)&relative.mask)!=relative.bits) { ++i; continue; }
                 if (state.HasSpill(i)) {
                     // Numeric WRITELANE words are real VGPR data only at
                     // their individual guest lanes. No symbolic or merged
@@ -1518,6 +1530,15 @@ bool Emitter::Vector(UINT op)
         if (uniformResult) state.uniform.set(dst);
         return valid;
     };
+    // Only whole integer operands can feed a checked signed index.
+    // Read this fact before Put invalidates an aliased source.
+    const auto integerIndex=[&](UINT src) {
+        if (src>=256) return bool(codeFacts->origins.integer[src-256] ||
+                                  codeFacts->origins.field[src-256]);
+        if (src>=128 && src<=208) return true;
+        return src<106 && (state.s[src]==Data || state.s[src]==Immediate ||
+                           state.s[src]==Zero || state.s[src]==LoopInput);
+    };
     if (kind==0x181) {
         if (clamp || scale || absMask || neg) return false;
         // A zero-filled word may be the other arm of a packed store.
@@ -1539,9 +1560,11 @@ bool Emitter::Vector(UINT op)
         }
         const bool runtimeIndex=codeFacts && !selected && source0>=256 &&
             codeFacts->runtimeIndex[source0-256];
+        const bool rawInteger=codeFacts && !graphicsStage && !selected && integerIndex(source0);
         Put(dst,first,zero || ((select0&7)==6 && source0>=256 && state.packed[source0-256]));
         if (codeFacts) {
             codeFacts->v[dst]=copy;
+            codeFacts->origins.integer.set(dst,rawInteger);
             codeFacts->runtimeIndex.set(dst,runtimeIndex);
         }
         state.zero.set(dst,zero);
@@ -1644,7 +1667,25 @@ bool Emitter::Vector(UINT op)
         // SDWA places the selected field after the low/high product,
         // including when the old destination is itself a factor.
         if (placement!=6) return putInteger(expr,UINT_MAX);
+        // Bound the unsigned product after truncating both factors,
+        // before clobbering either input. A bit cover alone can round a
+        // non-power-of-two record stride past the end of a code table.
+        UINT maximum=UINT_MAX;
+        if (codeFacts && !graphicsStage && kind==0x10b && !selected) {
+            const auto upper=[&](UINT src) {
+                UINT bound=PossibleBits(src,literal)&0xffffffu;
+                if (src>=256 && codeFacts->v[src-256].base==UINT_MAX)
+                    bound=(std::min)(bound,codeFacts->v[src-256].Upper());
+                return bound;
+            };
+            const UINT64 product=UINT64{upper(source0)}*upper(source1);
+            if (product<=UINT_MAX) maximum=static_cast<UINT>(product);
+        }
         Put(dst,expr,true);
+        if (maximum!=UINT_MAX) {
+            codeFacts->v[dst].bits=CodeIndexRange::Cover(maximum);
+            codeFacts->v[dst].maximum=maximum;
+        }
         return valid;
     }
     if (kind==0x344 || kind==0x345 || kind==0x346 || kind==0x347 || kind==0x36d || kind==0x36f ||
@@ -1663,10 +1704,17 @@ bool Emitter::Vector(UINT op)
         case 0x371: expr="("+first+"&"+second+")|"+third; break;
         case 0x372: expr=first+"|"+second+"|"+third; break;
         }
-        const auto bits=codeFacts && kind==0x371 ?
+        auto bits=codeFacts && kind==0x371 ?
             (PossibleBits(a,literal)&PossibleBits(b,literal))|PossibleBits(c,literal) : UINT_MAX;
         CodeIndexRange::Product term;
         UINT shift=0;
+        if (codeFacts && !graphicsStage && kind==0x148) {
+            // V_BFE_U32 masks offset and width independently. Logical
+            // shift fills the extracted field with zeros past bit 31.
+            UINT width=0;
+            if (state.Constant(c,literal,width)) bits=(1u<<(width&31u))-1u;
+            if (state.Constant(b,literal,shift)) bits&=PossibleBits(a,literal)>>(shift&31u);
+        }
         if (codeFacts && kind==0x346 && state.Constant(b,literal,shift)) {
             const auto& range=codeFacts->range;
             term=range.Term(a).Shift(shift,false).Add(range.Term(c));
@@ -1736,9 +1784,27 @@ bool Emitter::Vector(UINT op)
         const UINT bits=codeFacts && !absMask && !neg ?
             SelectedBits(PossibleBits(source0,literal),select0)|
             SelectedBits(PossibleBits(source1,literal),select1) : UINT_MAX;
+        // A select cannot sanitize an unbounded float conversion or
+        // restore the identity of a partially overwritten address.
+        const bool raw=codeFacts && !graphicsStage && !selected && !absMask && !neg &&
+                       integerIndex(source0) && integerIndex(source1);
+        // A loop-carried select of the old word or a new integer is
+        // inductive. Keep it suspended until every backedge is checked.
+        // A different suspended VGPR could change on a later iteration
+        // and therefore cannot serve as the independent input here.
+        const bool retained=codeFacts && !graphicsStage && !selected && !absMask && !neg &&
+            (codeFacts->deferredFields.integer[dst] || codeFacts->deferredFields.field[dst]) &&
+            ((source0==256+dst && integerIndex(source1)) ||
+             (source1==256+dst && integerIndex(source0)));
         Put(dst,condition+"?"+second+":"+first,!absMask && !neg &&
             packed(a) && packed(extended ? b : 256+((op>>9)&255)));
-        if (codeFacts) codeFacts->v[dst].bits=bits;
+        if (codeFacts) {
+            codeFacts->v[dst].bits=bits;
+            // Unmodified CNDMASK selects a whole DWORD. Its value
+            // has no static range and must still pass the GPU check.
+            codeFacts->origins.integer.set(dst,raw);
+            codeFacts->deferredFields.integer.set(dst,retained);
+        }
         return valid;
     }
     case 0x103: expr=x+"+"+y; break;
@@ -1785,11 +1851,20 @@ bool Emitter::Vector(UINT op)
     case 0x118: {
         if (absMask || neg || clamp || scale || (extended && c)) return false;
         UINT shift=0,bits=UINT_MAX;
+        bool signHigh=false;
         if (codeFacts && state.Constant(source0,literal,shift)) {
             const auto mask=SelectedBits(PossibleBits(source1,literal),select1);
             bits=static_cast<UINT>(static_cast<int32_t>(mask)>>(SelectedBits(shift,select0)&31));
+            if (!graphicsStage && !selected && (shift&31)==31 && dst && source1==255+dst) {
+                const auto& low=codeFacts->v[dst-1];
+                signHigh=(codeFacts->origins.integer[dst-1] || codeFacts->origins.field[dst-1]) &&
+                         !low.lostPair && !low.address && !low.offset &&
+                         low.base==UINT_MAX && low.checkedBase==UINT_MAX;
+            }
         }
-        return putInteger("asuint(asint("+second+")>>("+first+"&31u))",bits);
+        if (!putInteger("asuint(asint("+second+")>>("+first+"&31u))",bits)) return false;
+        if (signHigh) codeFacts->signExtended.set(dst-1);
+        return true;
     }
     case 0x113: case 0x114: case 0x116: case 0x11a: case 0x11b: case 0x11c:
     case 0x11d: case 0x11e: case 0x125: case 0x126: case 0x127: case 0x169: {
@@ -1852,12 +1927,46 @@ bool Emitter::Vector(UINT op)
         const bool aligned=pixelShader && (!masked || pixelUniformScope) && kind==0x11a &&
             !selected && state.Constant(source0,literal,shift) && (shift&31u)>=4;
         const bool runtimeIndex=codeFacts && !selected && kind==0x11a && source1>=256 &&
-            state.Constant(source0,literal,shift) && codeFacts->runtimeIndex[source1-256];
+            state.Constant(source0,literal,shift) &&
+            (codeFacts->runtimeIndex[source1-256] || codeFacts->origins.field[source1-256]);
+        // A packed pointer shifted to bytes can select a field by ORing
+        // the low word with a constant in its known-zero bits. This is
+        // carry-free, so the original shifted high word still belongs
+        // to this pair. Capture it before an aliased destination write.
+        int pairedOffset=0;
+        bool lostPair=false;
+        bool integerField=false;
+        // A logical right shift extracts the upper bits just as AND
+        // extracts the lower bits. An EXEC change loses the bound, but
+        // the field can still feed a range-checked signed table offset.
+        if (codeFacts && !graphicsStage && !selected && kind==0x116 && source1>=256 &&
+            state.Constant(source0,literal,shift) && (shift&31u)) {
+            const auto& input=codeFacts->v[source1-256];
+            integerField=!input.lostPair && !input.address && !input.offset &&
+                         input.base==UINT_MAX && input.checkedBase==UINT_MAX;
+        }
+        if (codeFacts && !selected && kind>=0x11b && kind<=0x11d) {
+            const UINT input=source0>=256 ? source0 : source1;
+            UINT field=0;
+            if (input>=256 && state.Constant(input==source0 ? source1 : source0,literal,field)) {
+                const auto& low=codeFacts->v[input-256];
+                if (kind==0x11c && low.offset>0 && !(field&low.bits)) pairedOffset=low.offset;
+                if (kind==0x11c) lostPair=low.lostPair || (low.offset && !pairedOffset);
+                // AND extracts a numeric field. A constant OR/XOR can
+                // select a different record without inventing a bound
+                // for any lane exposed since the extraction.
+                integerField=!graphicsStage && !low.lostPair && !low.address && !low.offset && low.base==UINT_MAX &&
+                    ((kind==0x11b && field && field!=UINT_MAX) || codeFacts->origins.field[input-256]);
+            }
+        }
         if (!putInteger(expr,bits)) return false;
         if (codeFacts) {
             codeFacts->range.SaveProduct(dst,term);
             codeFacts->range.SaveMinimum(dst,lower);
             codeFacts->v[dst].maximum=limit;
+            codeFacts->v[dst].offset=pairedOffset;
+            codeFacts->v[dst].lostPair=lostPair;
+            codeFacts->origins.field.set(dst,integerField);
             codeFacts->runtimeIndex.set(dst,runtimeIndex);
         }
         if (aligned) state.aligned16.set(dst);

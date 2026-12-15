@@ -60,18 +60,98 @@ inline std::vector<uint8_t> NarrowCodeTable(bool bytes=false, UINT extra=0, UINT
 // With 43 DWORDs, index 20 reaches the last complete pair, while
 // index 21 straddles the boundary. Index 2^29 aliases zero in the
 // low DWORD but carries into the high word of the address.
-inline std::vector<uint8_t> CheckedLdsCodeTable(UINT high=0x01aa060b, UINT wait=0xbf8cc07f)
+inline std::vector<uint8_t> CheckedLdsCodeTable(UINT high=0x01aa060b, UINT wait=0xbf8cc07f,
+                                                bool dwordOffset=false, bool splitShift=false)
 {
     std::vector<UINT> words{
         0xf4200606,0xfa000000,0xbf8cc07f,0xbe8a1f00,0x800aff0a,0,0x820b800b,
         0x7e020206,0xd8340000,0x00000100,0xbf8cc07f,0xd8d80000,0x02000000,wait,
-        0x7e060280,0xd6ff0002,0x00020483,0xd70f6a02,0x00001502,0xd5286a03,high,
-        0xdc348000,0x007d0002,0xbf8c3f70,0x4a000018,0xe0740000,0x80040000
     };
+    // A DWORD shift truncates before ADD_CO. Only that form may add a
+    // literal zero to the high DWORD instead of the paired shift result.
+    const auto shift=[&] {
+        if (dwordOffset) words.push_back(0x34040483);
+        else words.insert(words.end(),{0x7e060280,0xd6ff0002,0x00020483});
+    };
+    if (splitShift) {
+        // Independent B64 definitions lose their identity at the join.
+        // That must not make either low word a standalone DWORD offset.
+        const UINT length=dwordOffset ? 1u : 3u;
+        words.insert(words.end(),{0xbf068006,0xbf840001u+length});
+        shift();
+        words.push_back(0xbf820000u+length);
+    }
+    shift();
+    words.insert(words.end(),{
+        0xd70f6a02,0x00001502,0xd5286a03,high,
+        0xdc348000,0x007d0002,0xbf8c3f70,0x4a000018,0xe0740000,0x80040000
+    });
     words[5]=4u*(UINT(words.size())+3-4);
     words.insert(words.end(),{0xbf810000,0xbf810000,43});
     for (UINT i=0;i<43;++i) words.push_back(i+1);
     return TwoTableProgram(words,9,1,512,1);
+}
+
+// Sign extension must survive until the in-place B64 shift. A stale
+// high word cannot be paired with a newly written low word or vice versa.
+inline std::vector<uint8_t> SignedIndexCodeTable(UINT high=0x3006049f, UINT overwrite=0xbf800000,
+                                                bool loop=false, bool floating=false)
+{
+    std::vector<UINT> words{
+        0xf4200606,0xfa000000,0xbf8cc07f,0xbe8a1f00,0x800aff0a,0,0x820b800b,
+        0x7e040206,high,overwrite,0xd6ff0002,0x00020483,
+        0xd70f6a02,0x00001502,0xd5286a03,0x01aa060b,
+        0xdc348000,0x007d0002,0xbf8c3f70,0xe0740000,0x80040000
+    };
+    if (loop) {
+        // Extract the top 31 bits, then conditionally replace that field
+        // with a scalar on each iteration. The rejected variant selects
+        // an unbounded float conversion on the very same backedge.
+        words.insert(words.begin()+8,{
+            0x2c040481,0xbe880380,0x87098106,0x81098209,
+            0x81088108,0xbf060908,0xbf850006,0xd4c2006a,0x00020080,
+            0x7e080f02,0xd5010002,258u|((floating ? 260u : 8u)<<9)|(106u<<18),0xbf82fff7
+        });
+    }
+    words[5]=4u*(UINT(words.size())+3-4);
+    words.insert(words.end(),{0xbf810000,0xbf810000,42});
+    for (UINT i=0;i<42;++i) words.push_back(i+1);
+    return TwoTableProgram(words);
+}
+
+// The conditional exit precedes a possible write on the backedge.
+// Even if the first visit sees a field in v2, every later visit must
+// retain its definition for the checked table lookup to be legal.
+inline std::vector<uint8_t> LoopFieldCodeTable(bool overwrite=false)
+{
+    std::vector<UINT> words{
+        0xf4200606,0xfa000000,0xbf8cc07f,0xbe8a1f00,0x800aff0a,0,0x820b800b,
+        0x7e040206,0x36040481,0x87098106,0x81098209,0xbe880380,
+        0x81088108,0xbf060908,0xbf850002,overwrite ? 0x7e040206u : 0xbf800000u,0xbf82fffb,
+        0x3a040481,0x34040483,0xd70f6a02,0x00001502,0xd5286a03,0x01a81680,
+        0xdc348000,0x007d0002,0xbf8c3f70,0xe0740000,0x80040000
+    };
+    words[5]=4u*(UINT(words.size())+3-4);
+    words.insert(words.end(),{0xbf810000,0xbf810000,4,1,2,3,4});
+    return TwoTableProgram(words);
+}
+
+// An unsigned three-bit field selects one of eight nine-DWORD records.
+// The displaced X4 read reaches word 71 and the scalar-width load
+// reaches word 72. Both use the same in-place BFE/MUL_U24/shift result.
+inline std::vector<uint8_t> PackedFieldCodeTable(UINT count=72)
+{
+    std::vector<UINT> words{
+        0xf4200606,0xfa000000,0xbf8cc07f,0xbe8a1f00,0x800aff0a,0,0x820b800b,
+        0x7e040206,0xd5480002,0x020d0502,0x16040489,0x34040482,
+        0xd70f6a02,0x00001502,0xd5286a03,0x01a81680,
+        0xdc388010,0x047d0002,0xdc308020,0x017d0002,0xbf8c3f70,
+        0x7e000307,0xe0740000,0x80040000
+    };
+    words[5]=4u*(UINT(words.size())+3-4);
+    words.insert(words.end(),{0xbf810000,0xbf810000,count});
+    for (UINT i=0;i<count;++i) words.push_back(i+1);
+    return TwoTableProgram(words);
 }
 
 // Select a one-based index from the last three DWORDs, subtract
@@ -405,8 +485,25 @@ inline std::vector<uint8_t> NativePagedRayNode(bool wide,UINT64 pointer)
 // Compute the byte address from the same table as the BVH instructions.
 // Two scalar loads read distinct child IDs. The global pair overwrites
 // its address VGPRs and straddles both a page and a 32-bit carry.
-inline std::vector<uint8_t> NativePagedLoads()
+inline std::vector<uint8_t> NativePagedLoads(bool packed=false)
 {
+    if (packed) {
+        // A second address space is present. Rebuild a packed 256-byte
+        // pointer, select byte 252 with OR and copy the matching high
+        // word. The resulting DWORD pair still crosses the page edge.
+        const UINT words[]{
+            0xbe880305,0xbe890380,0xbe850380,
+            0xf4080302,0xfa000000,0xf4080404,0xfa000000,0xbf8cc07f,
+            0x8000ff0c,0xff00,0x8201800d,
+            0xf4000500,0xfa0000c0,0xf4000540,0xfa0000cc,
+            0xbf8cc07f,0x7e040214,0x7e060215,
+            0x90868800,0x7e080206,0x7e0a0207,0xd6ff0004,0x00020888,
+            0x380008ff,0xfc,0x7e020305,0xdc348000,0x007d0000,
+            0xbf8c3f70,0xe0780000,0x80040000,0xbf810000,
+            0xbf810000,1,0x12345678,0xbf810000
+        };
+        return PackNativeBufferPair(words,4,4,16);
+    }
     const UINT words[]{
         0xbe880305,0xbe890380,0xbe850380,
         0xf4080302,0xfa000000,0xf4080404,0xfa000000,0xbf8cc07f,
@@ -474,17 +571,17 @@ inline bool CheckNativePagedReads(CommandQueueFixture& queue,ID3DBlob* root)
     table[tailPage-1]=cache::EncodePageDirectoryEntry(1,0,true);
     const std::span<const uint8_t> rootBytes{static_cast<const uint8_t*>(root->GetBufferPointer()),
                                              root->GetBufferSize()};
-    enum class Read { E6,E7,Loads };
-    for (auto op:{Read::E6,Read::E7,Read::Loads}) {
-        const bool wide=op==Read::E7,loads=op==Read::Loads;
-        const char* label=loads ? "SMEM/GLOBAL" : wide ? "BVH E7" : "BVH E6";
+    enum class Read { E6,E7,Loads,Packed };
+    for (auto op:{Read::E6,Read::E7,Read::Loads,Read::Packed}) {
+        const bool wide=op==Read::E7,packed=op==Read::Packed,loads=packed || op==Read::Loads;
+        const char* label=packed ? "packed VA" : loads ? "SMEM/GLOBAL" : wide ? "BVH E7" : "BVH E6";
         // E7 requires bit 32 of the node pointer. Both additions must
         // carry the tail address into the next high DWORD.
         UINT64 base=loads ? UINT64{tailPage-1}*page : wide ? 0x1fff00000ull : 0x9fff00000ull;
         const UINT64 pointer=((address-base)>>3)|5;
         compute_detail::NativeComputeOutput native;
         ComputeShaderInspection inspection{};
-        const auto shader=loads ? NativePagedLoads() : NativePagedRayNode(wide,pointer);
+        const auto shader=loads ? NativePagedLoads(packed) : NativePagedRayNode(wide,pointer);
         auto hr=compute_detail::PrepareNativeCompute(device,shader,rootBytes,inspection,native);
         if (SUCCEEDED(hr)) hr=compute_detail::CompileNativeCompute(native);
         if (FAILED(hr) || !native.plan) {

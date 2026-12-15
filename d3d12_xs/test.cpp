@@ -6887,11 +6887,30 @@ bool RunWideTableGpuReadback(TestRunState& s)
                expectFault(4,canaries[0],2u+2u*canaries[0]),"M0 numeric lane and sparse fault")) return false;
     std::puts("PASS: dynamic M0, disjoint source ranges and GPU faults before undefined reads");
     if (!check(rejectNative(CheckedLdsCodeTable(0x01a81680)) &&
+               rejectNative(CheckedLdsCodeTable(0x01a81680,0xbf8cc07f,false,true)) &&
                rejectNative(CheckedLdsCodeTable(0x01aa060b,0xbf800000)) &&
                checkPair(CheckedLdsCodeTable(),canaries[0]+41u,42u) &&
                expectFault(21,canaries[0]+41u,42u) &&
                expectFault(1u<<29,canaries[0]+41u,42u),
                "LDS code index, straddling tuple and high address carry")) return false;
+    if (!check(rejectNative(CheckedLdsCodeTable(0x01a81681,0xbf8cc07f,true)) &&
+               checkPair(CheckedLdsCodeTable(0x01a81680,0xbf8cc07f,true,true),canaries[0]+41u,42u) &&
+               checkPair(CheckedLdsCodeTable(0x01a81680,0xbf8cc07f,true),canaries[0]+41u,42u) &&
+               expectFault(21,canaries[0]+41u,42u),
+               "DWORD LDS code offset, nonzero high addend and straddling tuple")) return false;
+    if (!check(rejectNative(SignedIndexCodeTable(0x3006049e)) &&
+               rejectNative(SignedIndexCodeTable(0x3006049f,0x7e040206)) &&
+               rejectNative(SignedIndexCodeTable(0x3006049f,0x7e060206)) &&
+               rejectNative(SignedIndexCodeTable(0x3006049f,0xbf800000,true,true)) &&
+               checkPair(SignedIndexCodeTable(0x3006049f,0xbf800000,true),3u,4u) &&
+               checkPair(SignedIndexCodeTable(),41u,42u) &&
+               expectFault(UINT_MAX,41u,42u) && expectFault(1u<<29,41u,42u),
+               "signed table index, stale sign word, negative and high-word faults")) return false;
+    if (!check(rejectNative(PackedFieldCodeTable(70)) && rejectNative(PackedFieldCodeTable(71)) &&
+               checkPair(PackedFieldCodeTable(),53u,54u),
+               "packed field selects a complete record inside the counted code table")) return false;
+    if (!check(rejectNative(LoopFieldCodeTable(true)) && checkPair(LoopFieldCodeTable(),3u,4u),
+               "code offset retains only fields untouched by every backedge")) return false;
     if (!check(CheckNativeIntegerOps(rejectNative,checkPair,canaries[0]),
                "GFX10 wide predicates, SDWA, alignment, integer bounds and whole quad")) return false;
     if (!CheckNativePermutations(rejectNative,checkPair,check,canaries[0])) return false;
@@ -6915,7 +6934,7 @@ bool RunWideTableGpuReadback(TestRunState& s)
                "DPP i24/FMAC/PKRTZ/FMAC_F16 forms")) return false;
     if (!check(CheckNativeBranchSoppGap(rejectNative,checkPair,canaries[0]),
                "SOPP fallthrough forms, canonical immediates and rejected kinds")) return false;
-    if (!check(createStore(Wave32Predicates(false))==DXGI_ERROR_UNSUPPORTED && !pso &&
+    if (!check(rejectNative(Wave32Predicates(false)) && rejectNative(Wave32Predicates(true,true)) &&
                checkPair(Wave32Predicates(),canaries[0],20),
                "single-word wave32 predicates and adjacent SGPR preservation")) return false;
     if (!check(checkPair(BitScanLoop(0x7e027500,0x7e000300),0xc0000000u,30) &&
@@ -7230,6 +7249,9 @@ bool RunWideTableGpuReadback(TestRunState& s)
             }),"direct UINT/SINT texture extension, swizzle and dimensions")) return false;
     createSRV(titleDeviceVoid,input.Get(),&readView,slotHandle(20));
     if (!check(createStore(DirectImageLoad(0xbf8cc07f,0x8f148506,true,true))==DXGI_ERROR_UNSUPPORTED && !pso &&
+               rejectNative(DirectImageLoad(0xbf800000,0x8f148506,false,false,true)) &&
+               rejectNative(DirectImageLoad(0xbf8cc07f,0x8f148506,false,true,true)) &&
+               checkPair(DirectImageLoad(0xbf8cc07f,0x8f148506,false,false,true),canaries[0]+8,canaries[132]) &&
                checkPair(DirectImageLoad(0xbf8cc07f,0x8f148506,true),canaries[0]+8,canaries[132]) &&
                checkPair(DirectImageLoad(),canaries[0]+8,canaries[132]) &&
                checkPair(DirectImageLoad(0xbf8cc07f,0x8f149406),canaries[0]+1,0),

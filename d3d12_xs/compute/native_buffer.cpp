@@ -377,14 +377,21 @@ bool Emitter::GlobalCodeLoad(UINT op)
         (arg&0x00ffff00)!=0x007d0000 || addr==255 || dst+width>256) return false;
     if (!narrow && out.guestMemory) {
         // Programs may use GETPC literals as well as scene addresses.
-        // Keep every code base, checked pair, index pair and known-zero
-        // high word on the code path even when its bounds proof fails.
-        const auto plain=[](const CodeFacts::VectorWord& v) {
-            return v.base==UINT_MAX && !v.address && !v.offset && v.checkedBase==UINT_MAX;
+        // A shifted numeric pair can be a packed VA. Require the high
+        // and low words from the same shift, including through MOV and
+        // carry-free field selection. Never send an incomplete pair, a
+        // known-zero high word or a failed GETPC proof to guest pages.
+        const auto numeric=[](const CodeFacts::VectorWord& v) {
+            return !v.lostPair && v.base==UINT_MAX && !v.address && v.checkedBase==UINT_MAX;
         };
-        if (!schedule.tableStart || (codeFacts && plain(codeFacts->v[addr]) &&
-            plain(codeFacts->v[addr+1]) && codeFacts->v[addr+1].Upper()))
+        if (!schedule.tableStart)
             return LoadGuestWords(*this,false,dst,width,256+addr,"0u",displacement);
+        if (codeFacts) {
+            const auto& lo=codeFacts->v[addr];
+            const auto& hi=codeFacts->v[addr+1];
+            if (numeric(lo) && numeric(hi) && lo.offset>=0 && hi.offset==-lo.offset && hi.Upper())
+                return LoadGuestWords(*this,false,dst,width,256+addr,"0u",displacement);
+        }
     }
     if (!codeFacts || !schedule.tableStart) return false;
     const auto lo=codeFacts->v[addr],hi=codeFacts->v[addr+1];

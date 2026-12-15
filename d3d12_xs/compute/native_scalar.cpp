@@ -31,6 +31,24 @@ std::string Emitter::NumericWord(UINT src, UINT literal, UINT needed)
 }
 
 namespace {
+// Only a complete compute wave can carry an all-ones ballot through
+// scalar operations without losing the bits of absent lanes. Check the
+// live predicate tag too: numeric SGPR writes can reuse a saved mask.
+bool FullBallot(const Emitter& e, UINT src)
+{
+    if (e.graphicsStage || !e.threads || !e.waveSize || e.threads%e.waveSize) return false;
+    return src==193 || (src==126 && !e.masked) ||
+           (e.IsPredicate(src) && e.state.wholeMask[src]==State::FullMask);
+}
+
+void CopyPredicate(Emitter& e, UINT dst, UINT src)
+{
+    const bool full=FullBallot(e,src);
+    e.DefinePredicate(dst,e.NonemptySource(src));
+    if (src==126) e.SaveExecIndexBounds(dst);
+    else if (full) e.state.wholeMask[dst]=State::FullMask;
+}
+
 // The B32/B64 SOP2 pairs share their truth tables. N2 complements
 // only SRC1. NAND, NOR and XNOR complement the combined result.
 std::string ScalarLogic(UINT kind, const std::string& left, const std::string& right, bool predicate)
@@ -187,6 +205,13 @@ bool Emitter::ScalarBinary(UINT op)
             result=ScalarLogic(kind,left,right,true);
         }
         const auto target=dst==126 ? std::string("active") : Mask(dst);
+        // AND with all ones preserves the peer, including any loop
+        // dependency of its nonempty proof. Snapshot before an aliased
+        // destination replaces either mask.
+        const bool intersect=(kind|1u)==15;
+        const bool fullA=intersect && FullBallot(*this,a);
+        const bool fullB=intersect && FullBallot(*this,b);
+        const auto retained=fullA ? NonemptySource(b) : fullB ? NonemptySource(a) : State::Nonempty{};
         if (dst==126) {
             // ANDN2(saved EXEC, EXEC) selects exactly the lanes omitted
             // by AND_SAVEEXEC if nothing else has changed EXEC since.
@@ -201,27 +226,31 @@ bool Emitter::ScalarBinary(UINT op)
             if (!graphicsStage && (kind|1u)==21 && b==126 && IsPredicate(a))
                 for (const auto& edge:state.edges)
                     if (edge.savedWhenEmpty[a]) whenEmpty|=edge.words;
-            State::Nonempty proof;
+            State::Nonempty proof=retained;
             if ((kind|1u)==17) proof=NonemptySource(a).Union(NonemptySource(b));
             const UINT child=state.copies.child;
             const UINT parent=a==child ? b : a;
             const bool exact=(kind|1u)==15 && (a==child || b==child) &&
                              IsPredicate(child) && IsPredicate(parent) && state.copies.parents[parent];
-            const bool inherited=exact && !state.copies.direct[parent];
+            const unsigned headers=exact && !state.copies.direct[parent] ?
+                                   state.copies.parentHeaders : 0;
             if (exact) {
                 proof=NonemptySource(child);
                 // An alias inherited at a loop header is speculative
                 // until all backedges retain it. Like the incoming EXEC
                 // itself, discharge this only if a consumer needs it.
-                if (inherited && proof.depth<loops.size()) proof.depth=uint8_t(loops.size());
+                if (headers && proof.depth<loops.size()) proof.depth=uint8_t(loops.size());
             }
             if ((kind|1u)==15 || (kind|1u)==21)
                 WriteExec(false,proof,a,(kind|1u)==15 ? b : 128u);
             else WriteExec(false,proof);
             state.whenExecEmpty=whenEmpty;
             if (exact) {
-                state.copies.Copy(126,child);
-                if (inherited) for (auto& loop:loops) loop.requiresCopies=true;
+                state.copies.Copy(126,child,headers);
+                // Copies freshly established in this iteration never
+                // require an unrelated outer header alias to survive.
+                for (size_t i=0;i<loops.size();++i)
+                    if (headers&(1u<<i)) loops[i].requiresCopies=true;
             }
             if (state.codeFacts) state.codeFacts->range.SetScale(restore);
         } else {
@@ -229,6 +258,8 @@ bool Emitter::ScalarBinary(UINT op)
             if ((kind|1u)==15 && state.codeFacts && IsPredicate(a) && IsPredicate(b))
                 bounds=state.codeFacts->range.Intersect(a,b);
             DefineMaskOperation(dst,kind,a,b);
+            if (fullA || fullB) state.nonemptyMasks[dst]=retained;
+            if (fullA && fullB) state.wholeMask[dst]=State::FullMask;
             if (state.codeFacts && bounds!=CodeIndexRange::Bounds{})
                 state.codeFacts->range.predicates[dst]=bounds;
         }
@@ -422,6 +453,13 @@ bool Emitter::ScalarBinary(UINT op)
         const UINT result=x+y;
         state.scc=state.uniformScc=true;
         state.knownScc=int(((x^result)&(y^result))>>31);
+        if (pixelRepeat && dst<106) {
+            // Retain the constant for the guest latch, but emit the
+            // actual induction operation so equal trips can share code.
+            state.SetConstant(dst,result);
+            body+=(state.knownScc ? "scc=true;" : "scc=false;")+S(dst)+"="+left+"+"+right+";\n";
+            return valid;
+        }
         body += state.knownScc ? "scc=true;" : "scc=false;";
         if (dst==124) {
             state.hasM0=true;
@@ -682,6 +720,61 @@ bool Emitter::Instruction(UINT op)
     }
     if ((op&0xff80ff00)==0xbe800400) {
         const UINT dst = (op>>16)&127, src = op&255;
+        // The low SGPR of a table or direct heap denotes an opaque
+        // binding, not an address that can be materialized as a DWORD.
+        // A B64 save must retain that binding and its proven zero high
+        // word even when both original SGPRs are subsequently reused.
+        if (!graphicsStage && src<105 && (state.s[src]<=Table ||
+            state.s[src]==ResourceHeap || state.s[src]==SamplerHeap)) {
+            if (((src|dst)&1) || dst>=105 || state.s[src+1]!=Zero ||
+                state.pendingScalar[src] || state.pendingScalar[src+1] ||
+                state.pendingScalar[dst] || state.pendingScalar[dst+1]) return false;
+            RequireIdentity(src,2);
+            state.s[dst]=state.s[src];
+            state.SetConstant(dst+1,0);
+            state.descriptorDefined[dst]=state.descriptorDefined[dst+1]=pc;
+            body+=S(dst+1)+"="+S(src+1)+";\n";
+            return true;
+        }
+        // An image descriptor may move by overlapping B64 pairs. Keep
+        // each pair opaque until the entire destination is assembled
+        // from one definition. The old selector and dimension fields
+        // are captured at their actual MOV, before a later overwrite.
+        if (!graphicsStage && src<105 && (state.s[src]==int(HeapTexture+src) ||
+                                         state.s[src]==int(HeapTextureTail+src))) {
+            const bool tail=state.s[src]==int(HeapTextureTail+src);
+            if ((tail && src<4) || ((src|dst)&1) || dst>=105 || !loops.empty() || expandedWords ||
+                state.pendingScalar[src] || state.pendingScalar[src+1] ||
+                state.pendingScalar[dst] || state.pendingScalar[dst+1]) return false;
+            const UINT from=(src&~3u)-(tail ? 4u : 0u), part=src-from;
+            const auto issue=state.descriptorDefined[src];
+            if (dst<part || ((dst-part)&3) || dst-part+8>106 || !issue || issue>(UINT_MAX>>7) ||
+                state.descriptorDefined[src+1]!=issue || state.s[src+1]!=HeapWord(from,part+1,true))
+                return false;
+            const UINT base=dst-part, identity=(UINT(issue)<<7)|from;
+            RequireIdentity(src,2);
+            for (UINT k=0;k<2;++k) {
+                if (part+k<4) {
+                    const auto value=part+k ? S(src+k) : "heapOffset["+to_string(from/4)+"]";
+                    body+=S(dst+k)+"="+value+";\n";
+                }
+                state.s[dst+k]=PartialImage-int(part+k);
+                state.literals[dst+k]=identity;
+                state.descriptorDefined[dst+k]=pc;
+            }
+            // A split, pending load or changed issue cannot complete a
+            // partially copied tuple, even when both selectors coincide.
+            for (UINT i=0;i<8;++i) {
+                if (state.s[base+i]!=PartialImage-int(i) || state.literals[base+i]!=identity ||
+                    state.descriptorDefined[base+i]<=blockStart || state.pendingScalar[base+i]) return true;
+            }
+            body+="heapOffset["+to_string(base/4)+"]="+S(base)+";\n";
+            for (UINT i=0;i<8;++i) {
+                state.s[base+i]=HeapWord(base,i,true);
+                state.descriptorDefined[base+i]=pc;
+            }
+            return true;
+        }
         // A static buffer descriptor can be relocated in two B64 moves.
         // Preserve its view and component identities, never scalarize a
         // guest address. Descriptor() still checks all four words at use.
@@ -747,8 +840,7 @@ bool Emitter::Instruction(UINT op)
             WriteExec(false,NonemptySource(src),src);
             body += "active="+source+";\n";
         } else {
-            DefinePredicate(dst,NonemptySource(src));
-            if (src==126) SaveExecIndexBounds(dst);
+            CopyPredicate(*this,dst,src);
             body += Mask(dst)+"="+source+";\n";
         }
         return true;
@@ -915,7 +1007,7 @@ bool Emitter::Instruction(UINT op)
             bounds=state.codeFacts->range.Predicate(op&255);
         const auto oldExec=NonemptySource(126);
         State::Nonempty nextExec;
-        if (fn==0 && IsPredicate(op&255) && state.wholeMask[op&255]==State::FullMask)
+        if (fn==0 && FullBallot(*this,op&255))
             nextExec=oldExec;
         if (fn==1) nextExec=oldExec.Union(NonemptySource(op&255));
         if (fn==9) nextExec=oldExec;
@@ -1053,8 +1145,7 @@ bool Emitter::Instruction(UINT op)
                 WriteExec(false,NonemptySource(src),src);
                 body+="active="+value+";\n";
             } else {
-                DefinePredicate(dst,NonemptySource(src));
-                if (src==126) SaveExecIndexBounds(dst);
+                CopyPredicate(*this,dst,src);
                 body+=Mask(dst)+"="+value+";\n";
             }
             return true;
@@ -1090,8 +1181,15 @@ bool Emitter::Instruction(UINT op)
             RequireIdentity(src,1);
             state.s[dst]=state.s[src];
             state.descriptorDefined[dst]=pc;
-        } else if (src<106 && state.s[src]<=ResourceHeap && state.s[src]!=Aligned16 &&
-                   state.s[src]!=GuardedPredicate)
+        } else if (src<106 && (state.s[src]<=Table || state.s[src]==ResourceHeap ||
+                              state.s[src]==SamplerHeap)) {
+            // A component of an incomplete image must not transfer as
+            // a pointer or retain an unrelated destination's issue tag.
+            if (state.pendingScalar[src]) return false;
+            RequireIdentity(src,1);
+            state.s[dst]=state.s[src];
+            state.descriptorDefined[dst]=pc;
+        } else if (src<106 && state.s[src]>=PayloadHigh && state.s[src]<=PixelParameter)
             state.s[dst]=state.s[src];
         else {
             UINT bits = src==255 ? Next() : 0;

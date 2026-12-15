@@ -748,8 +748,16 @@ inside the selected EXEC arm. The [interval check](../d3d12_xs/compute/native_co
 expands both endpoints for rounding and flush-to-zero. The final address
 proof includes the displacement, alignment and every loaded DWORD within
 the declared table. Masked lanes cannot issue table reads.
-For a dynamic LDS index, a complete shifted offset pair and a matching
-ADD_CO/ADDC chain must retain the original GETPC table base. The GPU
+For a dynamic index from LDS, a sign-extended DWORD or an extracted integer field, a matching
+ADD_CO/ADDC chain must retain the original GETPC table base. A 64-bit
+shift supplies both offset words. A DWORD shift truncates before the
+addition and needs a proven zero high addend. A join that loses a pair's
+identity cannot reinterpret its low word as a standalone DWORD. The
+sign-extension proof expires on a write to either part. A logical right
+shift extracts an upper field. A loop may keep that word or replace it
+with an independent integer through CNDMASK. Every back edge must preserve
+the integer origin before the exit can use it. Its prior numeric
+bound does not survive an EXEC expansion. The GPU
 checks the high word, alignment and complete tuple extent before access.
 A fault parks the guest wave and records the scheduled PC. Failed float
 range proofs and mismatched address pairs cannot use this path.
@@ -766,12 +774,19 @@ only when the definition stamps match and the words return to an aligned
 pair in one block. For unsigned remainder indexing, the multiply-high
 reciprocal and shift must yield the exact quotient for all 32-bit inputs.
 The original dividend and all scaled terms must survive every incoming edge.
+Unsigned field extraction followed by a 24-bit multiply can also prove
+the extent of a strided record, including the last displaced read.
+For packed guest addresses, OR may select a field in known zero bits
+of the low word while retaining the matching shifted high word.
 
 On a complete compute wave, scalar operations can read a predicate as a
 DWORD and write a single VCC word. Wave64 requires a defined opposite
 half. Packed and half-precision VALU operands use the same ballot
 reconstruction before extracting a subword. A numeric S_MOV_B64 preserves
-both scalar words even when some guest lanes do not exist. Graphics SALU
+both scalar words even when some guest lanes do not exist. Compute can
+move a heap or table pointer together with its validated zero high word.
+Overlapping image moves keep all eight components opaque until every
+pair has arrived from a single load in the same block. Graphics SALU
 can write numeric VCC halves for arithmetic and scalar buffer offsets.
 An overwritten half invalidates the previous ballot. A temporary word
 defined only under selected EXEC cannot escape an EXECZ bypass. Compute
@@ -779,7 +794,11 @@ ADDK on a complete VCC half updates signed overflow. MULK leaves SCC
 unchanged. Both preserve the opposite half of a 64-lane ballot.
 Paired READFIRSTLANE broadcasts of a compute code address require a
 nonempty EXEC on both reads. A proof inherited from a loop must survive
-the merged latch and every saved-mask equality it uses. An empty-EXEC
+the merged latch and every saved-mask equality it uses. Each EXEC copy
+records the loop headers on which that equality depends. A local save
+and restore can therefore survive reuse of an unrelated outer register.
+MOV, AND and AND_SAVEEXEC preserve the peer's nonempty proof when a
+complete guest wave supplies an all-ones mask. An empty-EXEC
 branch proven unreachable can be folded only when the join is not needed
 for LDS visibility between host waves. On an empty incoming edge,
 `saved & ~EXEC` equals the saved mask. A subsequent zero test can
@@ -891,6 +910,16 @@ while later vector instructions retain the original per-lane VCC.
 Inside a loop this vote may run at the converged preheader only when
 the entry EXEC is unchanged and no path writes either source word.
 Complementary EXEC arms share the scalar memory scoreboard.
+An initial scalar bypass may skip the sibling block and a loop update.
+The actual back edge determines which update belongs to the loop.
+For relative vertex reads, known low bits of M0 exclude unreachable
+VGPRs. Every possible source still needs a definition and completed loads.
+An out-of-range relative read selects VGPR0. A read-only loop with an
+independent scalar limit may retire lanes individually when both exits
+restore the same EXEC and no lane exchange or scalar result escapes.
+An early exit and the latch may each clear lanes from the same remaining
+mask. The initial jump can bypass the continuation update. Each exit
+must still reach the matching restore at an instruction boundary.
 Mesh DS reads and cross-lane exchanges share Compute's LGKM issue ages.
 READ2 retires both words together. An unrelated ALU instruction can run
 before the wait, but neither word can be consumed or overwritten early.
@@ -966,14 +995,21 @@ Pixel paths that re-enter whole-quad mode require a proven helper-lane
 state and restore live coverage before export. Between kills, a live quad
 may split into opposite predicated ALU arms using a fresh copy of its
 parent EXEC. Only words defined on both arms survive the restore.
-An EXECZ bypass supplies no active lanes to the selected partition.
+A scalar branch can narrow the surviving set again, provided its local
+save is consumed before the join. A straight-line SAVEEXEC region can
+reuse the old mask register while a separate intact parent still
+supplies the restore. An EXECZ bypass supplies no active lanes to the selected partition.
 Its scalar state and pending reads still participate in the merge.
 Uniform alternatives can each restore covered execution from whole-quad
 mode. Both arms must agree at the join before the shader can export.
 A parent vote remains uniform across that split only if no arm replaced
 its predicate. DPP16 moves support full row and bank masks with quad-local
 broadcasts, exchanges and arbitrary four-corner selections in whole-quad
-execution. Lane IDs identify the current corner through a quad read without
+execution. With partial EXEC, fetch-inactive reads need a definition
+at the first split for every source corner. With FI clear, an inactive
+source contributes zero. READLANE and WRITELANE before WQM preserve the
+availability of unrelated inputs. A sparse VGPR still requires a known
+lane to restore its word. Lane IDs identify the current corner through a quad read without
 assuming a particular host lane ordering. DPP issues no LGKM request.
 DS_SWIZZLE exchanges in loops must retire before the latch
 and cannot enter the loop pending. Inside a selected branch the four
@@ -1044,7 +1080,16 @@ exiting lanes. A nested equality exit can advance one VGPR by one
 modulo 2^32 if the other operand is invariant. Ordered exits must
 prove progress before wraparound. Fixed descriptor reloads must pass binding and wait checks
 on each trip. Loop-local scalars cannot escape. Selected fixed-trip SCC
-loops use the same bounded expansion as compute programs.
+loops use the same bounded expansion as compute programs. The emitter
+checks every trip, then combines consecutive identical bodies into a
+fixed-count HLSL loop only when temporary values stay inside the body.
+A selected scalar loop merges pending vector reads at its header. The
+preheader, back edges and exit all enforce waits before reads or overwrites.
+Large pixel programs share one EXEC guard across adjacent VGPR assignments
+after the last control-flow edit. Each other statement ends the group.
+A saved EXEC followed by CMPX can restore its direct parent without
+an EXECZ bypass. A shrinking EXEC loop can exit when a unit counter
+reaches an inclusive unsigned bound and the selected mask covers EXEC.
 Within a selected Wave32 pixel region, [lane analysis](../d3d12_xs/translated/native_graphics_reduction.h)
 tracks the input set of each DPP and PERMLANEX16 result. READLANE can
 consume a complete unsigned minimum, maximum or bitwise OR with the
@@ -1059,9 +1104,16 @@ factor or addend preserves agreement when both register inputs agree.
 GET_LOD in partial EXEC requires a static resource and sampler and
 defined spatial coordinates at all four corners. The query runs before
 the lane guard and only active lanes receive the result.
+Quads that stay complete until a later EXEC split retain newly defined
+gradient inputs on their inactive corners. This does not publish those
+registers on an earlier empty-EXEC bypass to the same join.
 Uniform VGPRs remain usable across independent scalar loads and ALU
-writes inside a selected branch. The proof expires at an alternate
-arm or join. It cannot justify a varying Wave64 vote on a Wave32 host.
+writes inside a selected branch. A wave-uniform scalar branch restores
+the incoming facts on the alternate arm and intersects both sets at the
+join. It cannot justify a varying Wave64 vote on a Wave32 host.
+Wave32 ballots select the guest DWORD. Covered execution excludes
+helpers, while whole-quad execution includes them. FF1 can select a
+READLANE source only while the nonempty mask and index proofs hold.
 VS and MS keep scalar edges into shared tails separate from EXECZ
 bypasses until the join. Complementary partitions preserve parent
 uniformity only for unmodified words fully defined on both paths.

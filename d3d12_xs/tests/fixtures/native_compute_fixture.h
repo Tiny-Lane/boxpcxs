@@ -798,10 +798,14 @@ inline std::vector<uint8_t> DirectScalarLoad(UINT setup=0xba80f814, UINT wait=0x
 
 // A wave32 comparison can target s21 without modifying s22. Select the
 // complement twice to isolate lane zero, then restore EXEC from s23.
-inline std::vector<uint8_t> Wave32Predicates(bool wave32=true)
+inline std::vector<uint8_t> Wave32Predicates(bool wave32=true, bool clear=false)
 {
     return TwoTableProgram({
-        0xf4200506,0xfa000000,0xbf8cc07f,0xbe960306,0xbe97037e,
+        0xf4200506,0xfa000000,0xbf8cc07f,0xbe97037e,
+        // Copy the complete ballot into s24 and alias it in AND.
+        // An empty intersection can skip s22, making the store invalid.
+        0xbe980317,clear ? 0x87188018u : 0x87187e18u,
+        0xbe993c18,0xbf880001,0xbe960306,
         0xd4c20015,0x00020080,0x8a7e157e,0x8a7e7e17,
         0x7e000214,0x7e020216,0xe0740000,0x80040000,0xbefe0317
     },9,32,0,0,0,1,6,wave32);
@@ -823,12 +827,25 @@ inline std::vector<uint8_t> BitScanLoop(UINT first, UINT second, UINT step=0x910
 // field and as an IMAGE_GET_RESINFO result. Read (1,2) using separate
 // address registers and overwrite the address only after issuing the load.
 inline std::vector<uint8_t> DirectImageLoad(UINT wait=0xbf8cc07f, UINT slotShift=0x8f148506,
-                                             bool spill=false, bool mix=false)
+                                             bool spill=false, bool mix=false, bool relocate=false)
 {
     std::vector<UINT> words{
         0xf4200706,0xfa000000,0xbe880307,slotShift,0xf40c0504,0x28000000,wait
     };
-    if (spill) {
+    if (relocate) {
+        // Save the UAV table and direct heap in separate pairs. Reuse
+        // s8:9 before issuing either load so a register alias would fail.
+        words={0xbea40408,0xbe880307,0xbea60408,0xbe880480,
+               0xf4080412,0xfa000000,0xf4200806,0xfa000000,
+               slotShift,0xf40c0513,0x28000000,wait};
+        // s20..27 -> s24..31 -> s20..27. Change the copy direction
+        // on the return path and keep the canary out of both tuples.
+        // Recompute the same slot in s34. s20 already holds an opaque
+        // descriptor, so using it as SOFFSET would fail before the mix.
+        if (mix) words.insert(words.end(),{0x8f228506,0xf40c0a13,0x44000000,0xbf8cc07f});
+        words.insert(words.end(),{0xbe9e041a,0xbe9c0418,0xbe9a0416,
+            mix ? 0xbe980428u : 0xbe980414u,0xbe940418,0xbe96041a,0xbe98041c,0xbe9a041e});
+    } else if (spill) {
         // Reuse both the original SGPRs and the heap selector. A single
         // lane from the second load must not validate a mixed descriptor.
         for (UINT i=0;i<8;++i)
@@ -843,7 +860,7 @@ inline std::vector<uint8_t> DirectImageLoad(UINT wait=0xbf8cc07f, UINT slotShift
         0x90009e15,0x8f018216,0x88000100,0x8700ff00,0x0000ffff,0x81008100,
         0x7e000280,0x7e020281,0x7e040282,0xf0381308,0x00050400,
         0xf004110a,0x00050101,0x00000002,0xbf8c3f70,
-        0x4a000800,0x4a00001c,0xe0740000,0x80040000
+        0x4a000800,relocate ? 0x4a000020u : 0x4a00001cu,0xe0740000,0x80040000
     });
     return TwoTableProgram(words,9,spill ? 32 : 1,0,0,5,1,6,spill);
 }
