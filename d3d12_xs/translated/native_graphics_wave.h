@@ -828,7 +828,7 @@ struct PixelFlow {
     // vector guard that forces the following vote. Evaluate only the
     // pure predicate region on this edge, with unknown SCC as both
     // possibilities. Keep the ordinary decoder on the loaded edge.
-    bool ExtendGuard(const Emitter& e,Arm& arm)
+    bool ExtendGuard(Emitter& e,Arm& arm)
     {
         if (arm.selected || arm.alternate || arm.inheritedSave!=UINT_MAX ||
             !loops.empty() || arms.size()>=8) return false;
@@ -837,7 +837,9 @@ struct PixelFlow {
         std::array<Truth,107> masks{};
         Predicates written;
         std::bitset<106> laneWords;
-        std::string moves;
+        std::bitset<256> moved;
+        std::array<UINT,16> moves;
+        size_t moveCount=0;
         bool missing=false, scoped=false, knownCompare=false;
         const bool wide=e.waveSize==64;
         const auto read=[&](UINT r) {
@@ -847,7 +849,7 @@ struct PixelFlow {
         };
         const auto invert=[](Truth x){return x==Either ? Either : x==Set ? Clear : Set;};
         // Never move a wait, memory access, EXEC change or export.
-        for (size_t pc=e.pc;pc<e.pc+16;++pc) {
+        for (size_t pc=e.pc;pc<e.pc+moves.size();++pc) {
             UINT op=0;
             if (!compute_detail::ReadPod(e.code,pc*4,op)) return false;
             const UINT head=op>>16, a=op&255, b=(op>>8)&255;
@@ -860,6 +862,19 @@ struct PixelFlow {
                     masks[106]!=(head==0xbf87 ? Set : Clear) || (e.masked && !scoped) ||
                     end>=e.code.size()/4 || (arms.size()>1 && end>arms[arms.size()-2].end))
                     return false;
+                // Only now is the bypass known to take the branch.
+                // Replay the single-word inline writes with the normal
+                // VALU decoder so their bits and all VGPR facts agree.
+                // The loaded predecessor still executes the entire region.
+                if (moveCount) {
+                    std::swap(e.state,bypass);
+                    e.body.swap(arm.bypassMoves);
+                    for (size_t i=0;i<moveCount;++i)
+                        if (!e.Vector(moves[i])) { e.valid=false; break; }
+                    e.body.swap(arm.bypassMoves);
+                    std::swap(e.state,bypass);
+                    if (!e.valid) return false;
+                }
                 // This path goes directly to the vote target. Its
                 // temporary masks and SCC cannot be read after the join.
                 for (UINT reg=0;reg<=106;++reg) if (written[reg]) {
@@ -878,18 +893,19 @@ struct PixelFlow {
                 }
                 bypass.scc=bypass.uniformScc=false;
                 bypass.knownScc=-1;
-                arm.bypassMoves+=moves;
                 arm.end=end;
                 return true;
             }
-            if ((op&0xfe01ffffu)==0x7e000280u) {
-                // V_MOV_B32 of inline integer zero. A reset is transparent
-                // to this proof only on an edge already holding that value.
-                // The loaded edge still decodes the actual write normally.
+            if ((op&0xfe01fe00u)==0x7e000200u) {
+                // A full inline MOV can replace the sentinel after CMP.
+                // It cannot supply a later vote from the old definition.
                 const UINT reg=(op>>17)&255;
-                if (e.masked || !knownCompare || !bypass.v[reg] || !bypass.zero[reg] ||
-                    bypass.PendingVector(reg) || bypass.HasSpill(reg)) return false;
-                moves+=e.V(reg)+"="+e.Bits(0)+";\n";
+                UINT bits=0;
+                if (e.masked || !knownCompare || !InlineBits(op&511,bits) ||
+                    bypass.PendingVector(reg) || bypass.HasSpill(reg) ||
+                    bypass.opaque[reg] || e.PartialSource(256+reg)) return false;
+                moves[moveCount++]=op;
+                moved.set(reg);
                 continue;
             }
             if ((op&0xfe01ff00u)==0x7e000500u) {
@@ -898,7 +914,7 @@ struct PixelFlow {
                 // Its only permitted consumer here is a scalar compare,
                 // and the other edge still needs an actual uniform VGPR.
                 const UINT dst=(op>>17)&255, src=op&255;
-                if (!knownCompare || dst>=106 || bypass.pendingScalar[dst] ||
+                if (!knownCompare || moved[src] || dst>=106 || bypass.pendingScalar[dst] ||
                     !bypass.v[src] || bypass.PendingVector(src) || !e.state.v[src] ||
                     !e.state.uniform[src] || e.state.PendingVector(src) ||
                     written[wide ? dst&~1u : dst]) return false;
@@ -906,13 +922,15 @@ struct PixelFlow {
                 continue;
             }
             if (head>=0xbf00 && head<=0xbf0b) {
-                // The bypass may still own a nonnumeric descriptor or
-                // mask in this slot. It never needs to materialize it.
+                // SCC is unknown even if the bypass has a numeric word.
+                // A later CSELECT must prove the vote for both choices.
+                // Keep numeric compares alone on the ordinary decoder.
                 UINT ignored=0;
-                if (a>=106 || b<128 || b>208 || bypass.pendingScalar[a] ||
-                    (!laneWords[a] && (bypass.s[a]==compute_detail::rdna::Data ||
-                                      bypass.Constant(a,0,ignored)))) return false;
-                missing=true;
+                if (a>=106 || b<128 || b>208 || bypass.pendingScalar[a]) return false;
+                const bool numeric=!laneWords[a] && (bypass.s[a]==compute_detail::rdna::Data ||
+                                                     bypass.Constant(a,0,ignored));
+                if (numeric && !knownCompare) return false;
+                missing|=!numeric;
                 continue;
             }
             UINT dst=(op>>16)&127;
@@ -920,7 +938,7 @@ struct PixelFlow {
             if ((op&0xfffe0000u)==0x7d840000u || (op&0xfffe0000u)==0x7d8a0000u) {
                 const UINT src=(op>>9)&255;
                 UINT bits=0;
-                if (!bypass.v[src] || !bypass.zero[src] || bypass.PendingVector(src) ||
+                if (moved[src] || !bypass.v[src] || !bypass.zero[src] || bypass.PendingVector(src) ||
                     !InlineBits(op&511,bits)) return false;
                 value=(!bits)==((op&0xfffe0000u)==0x7d840000u) ? Set : Clear;
                 knownCompare=true;
@@ -1336,6 +1354,10 @@ struct PixelExecution {
     // unchanged EXEC can extend this interval.
     std::bitset<256> selectedUniform, oppositeUniform;
     size_t uniformEnd=0;
+    // An unsigned bound established under EXEC applies only to this
+    // straight-line selection, including closed, EXEC-restoring reductions.
+    std::bitset<256> selectedU16;
+    size_t boundEnd=0;
     UINT inlineRestore=0;
     // A chain of CMPX without EXECZ only removes lanes. All intermediate
     // copies are predicates, never a second parent at reconvergence.
@@ -1728,6 +1750,9 @@ struct PixelExecution {
 
     bool Begin(Emitter& e)
     {
+        if (selectedU16.any() && (e.pc!=boundEnd || e.pc==join ||
+            std::find(flow.destinations.begin(),flow.destinations.end(),e.pc)!=flow.destinations.end()))
+            selectedU16.reset();
         if (outerSave!=UINT_MAX && (flow.arms.empty() || !flow.loops.empty() ||
             scope!=Scope::Selected || localSave>=106 || Mask(e,outerSave)!=beforeSelect ||
             e.state.pendingScalar[outerSave] || (e.waveSize==64 && e.state.pendingScalar[outerSave+1])))

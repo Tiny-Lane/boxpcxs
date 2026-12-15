@@ -2480,9 +2480,19 @@ struct GraphicsWaveFlow {
         UINT arg=op;
         if (ext && !compute_detail::ReadPod(e.code,e.pc*4,arg)) return false;
         const UINT a=arg&511, b=ext ? (arg>>9)&511 : 256+((op>>9)&255);
-        // A compact SDWA/DPP selector changes the source banks, the
-        // lane, or the preserved portion of the destination.
-        if ((!ext && (a==233 || a==234 || a==249 || a==250)) || !same(a)) return false;
+        if (!ext && a==249) {
+            // A binary integer SDWA with a full DWORD destination only
+            // selects fields within each lane. Resolve both register
+            // banks before an aliased write. Vector's DecodeSdwa still
+            // validates the selectors, modifiers and actual operands.
+            if (!((kind>=0x11a && kind<=0x11e) || (kind>=0x125 && kind<=0x127)) ||
+                !compute_detail::ReadPod(e.code,e.pc*4,arg) || ((arg>>8)&31)!=6) return false;
+            const UINT left=(arg&255)+((arg&0x800000) ? 0u : 256u);
+            const UINT right=arg>>31 ? b-256 : b;
+            return same(left) && same(right);
+        }
+        // DPP can read a different lane.
+        if ((!ext && (a==233 || a==234 || a==250)) || !same(a)) return false;
         if (kind==0x181 || (kind>=0x185 && kind<=0x188) || (kind>=0x191 && kind<=0x194) ||
             (kind>=0x1a0 && kind<=0x1a5) || kind==0x1a7 || kind==0x1aa || kind==0x1ab ||
             kind==0x1ae || kind==0x1b3 || (kind>=0x1b5 && kind<=0x1bb)) return true;

@@ -273,7 +273,7 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps,
                 // A shifted DWORD is still numeric. A subsequent add can
                 // destroy its alignment and the scalar decoder then returns
                 // ordinary Data. Keep code addresses and descriptors out.
-                (e.state.s[src]==compute_detail::rdna::Data ||
+                (e.state.s[src]==compute_detail::rdna::Data || e.state.s[src]==compute_detail::rdna::Unsigned16 ||
                  e.state.s[src]==compute_detail::rdna::Aligned16 || e.state.Constant(src,0,bits)));
     };
     // Uniformity belongs to the whole live parent, including helpers
@@ -589,7 +589,14 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps,
         if (quad) e.state.quadUniform.set(family==0x35 ? op&255 : (op>>17)&255);
         if (uniformAlu) e.state.uniform.set(family==0x35 ? op&255 : (op>>17)&255);
         if (tracked) {
-            ps->selectedUniform.set(family==0x35 ? op&255 : (op>>17)&255,same);
+            const UINT result=family==0x35 ? op&255 : (op>>17)&255;
+            ps->selectedUniform.set(result,same);
+            // Compact LSHRREV with an inline count writes the entire
+            // DWORD. Other ALU definitions kill an aliased upper bound.
+            UINT count=0;
+            ps->selectedU16.set(result,kind==0x116 && family!=0x35 &&
+                InlineBits(op&511,count) && (count&31)>=16);
+            ps->boundEnd=e.pc;
             ps->uniformEnd=e.pc;
         } else if (selected && kind<256) ps->uniformEnd=e.pc; // VCMP only writes a mask.
         return true;

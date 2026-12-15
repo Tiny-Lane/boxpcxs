@@ -532,7 +532,7 @@ enum class NativeLinkCase {
     ScalarBits, ScalarBallot, ScalarMissingCarry, NestedScc, NestedStale, StaticScc, StaleScc, EndlessScc, LiteralSccTarget, SpillImage, SpillWrongWord, SpillMissingLane,
     DppLiveVote, DppLiveVarying, BiasVote, BiasVarying, TexelVote, TexelVarying, TexelPackedMip,
     ReduceMin32, ReduceMax32, ReduceOr32, ReduceBranch32, ReduceBranchWqm, ReduceBranchEscape,
-    ReduceWrongNeutral, ReduceMissingLanes,
+    ReduceBound32, ReduceBoundWide, ReduceBoundClobber, ReduceWrongNeutral, ReduceMissingLanes,
     ReduceWrongRestore, ReduceEscapedVector, ReduceEscapedScalar, FirstQuad32, FirstCovered32, FirstGuard32, FirstGuardWrong32,
     FirstParent32, FirstParent64, FirstBadModifier,
     QuadArm, QuadArmBypass, QuadArmMissingWait, QuadArmFetch, QuadArmMasked, QuadArmLate,
@@ -562,8 +562,11 @@ enum class NativeLinkCase {
     LiveSharedExit, LivePrivateExit, LivePrivateBypass, LivePrivateUndefined,
     AlternateExit, AlternateContinue, AlternateUndefined,
     SentinelLoad, SentinelBypass, SentinelBadBypass, SentinelEscape,
+    SentinelMoves, SentinelStaleVote, SentinelNumericLoad, SentinelNumericBypass, SentinelNumericFall,
     InterleavedFirst, InterleavedSecond, InterleavedUndefined,
-    FlatMaskJoin, FlatMaskVarying, FlatMaskBypass, FlatMaskOverwrite
+    FlatMaskJoin, FlatMaskVarying, FlatMaskBypass, FlatMaskOverwrite,
+    FlatSdwa, FlatSdwaLeft, FlatSdwaRight, FlatSdwaPartial,
+    ScalarTable32, ScalarTable64, ScalarTableWrap, ScalarTableClobber
 };
 
 inline bool UsesSplitGradient(NativeLinkCase link)
@@ -682,6 +685,11 @@ inline bool UsesFlatMaskJoin(NativeLinkCase link)
            link==Case::FlatMaskBypass || link==Case::FlatMaskOverwrite;
 }
 
+inline bool UsesFlatSdwa(NativeLinkCase link)
+{
+    return link>=NativeLinkCase::FlatSdwa && link<=NativeLinkCase::FlatSdwaPartial;
+}
+
 inline bool UsesFlatGradient(NativeLinkCase link)
 {
     return link==NativeLinkCase::NestedFlat || link==NativeLinkCase::NestedFlatOverwrite ||
@@ -689,7 +697,8 @@ inline bool UsesFlatGradient(NativeLinkCase link)
            link==NativeLinkCase::FlatSelector || link==NativeLinkCase::FlatSelectorClobbered ||
            link==NativeLinkCase::FlatSaveExec || link==NativeLinkCase::FlatHalf ||
            link==NativeLinkCase::FlatHalfClobbered || link==NativeLinkCase::FlatHalfWhole ||
-           link==NativeLinkCase::FlatHalfSave || UsesExtendedFlatHalf(link) || UsesFlatMaskJoin(link);
+           link==NativeLinkCase::FlatHalfSave || UsesExtendedFlatHalf(link) || UsesFlatMaskJoin(link) ||
+           UsesFlatSdwa(link);
 }
 
 inline bool UsesNestedTexture(NativeLinkCase link)
@@ -1218,6 +1227,24 @@ inline std::vector<uint8_t> NativeGraphicsShader(bool vertex, bool green, bool c
                     link==Case::InlineAncestorClobber ? 0xbe990380u : 0xbf800000u,
                     0xbefe0418,mov(6,missing ? 274 : 262),0xbefe0414});
             }
+            if (link>=Case::ScalarTable32 && link<=Case::ScalarTableClobber) {
+                // The high byte gives a limit of three. The unsigned LT
+                // guard or the two EQ guards exclude zero and one. On
+                // the second trip CSELECT picks two, so blue is 2/8.
+                const bool narrowTable=link==Case::ScalarTable32;
+                ps.insert(ps.end()-3,{narrowTable ? 0xbe8c037eu : 0xbe8c047eu,0x7da40c80,0xbf880013,
+                    0xbf068080,0xbf840010,0xbe9803ff,0x03000000,0x90169818,
+                    narrowTable ? 0xbf0a8216u : 0xbf068016u,0xbf85000b,
+                    narrowTable ? 0xbf800000u : 0xbf068116u,narrowTable ? 0xbf800000u : 0xbf850009u,
+                    // Entering at the lower bound does not prove an
+                    // equality latch can exit without a DWORD wrap.
+                    link==Case::ScalarTableWrap ? 0xbe940382u : 0xbe940381u,
+                    0xbf068114,0x851a8281,
+                    link==Case::ScalarTableClobber ? 0x81168114u : 0x81148114u,
+                    narrowTable ? 0xbf091614u : 0xbf061614u,
+                    0x7e240c1a,0x0e0c24ff,0x3e000000,0xbf84fff8,
+                    0xbf800000,narrowTable ? 0xbefe030cu : 0xbefe040cu});
+            }
             if (selectedDrain || (link>=Case::ArmDrain && link<=Case::ArmDrainMissingZero)) {
                 // Two local EXEC copies survive the inner EXECZ. Left
                 // pixels keep counter zero, right pixels increment twice.
@@ -1327,7 +1354,8 @@ inline std::vector<uint8_t> NativeGraphicsShader(bool vertex, bool green, bool c
                 // inputs are 1 and 2 regardless of host lane order.
                 // Save the outer EXEC in s20 and the selection in s2.
                 const bool branch=link>=Case::ReduceBranch32 && link<=Case::ReduceBranchEscape;
-                const UINT op=link==Case::ReduceMax32 ? 0x28101000u :
+                const bool bounded=link>=Case::ReduceBound32 && link<=Case::ReduceBoundClobber;
+                const UINT op=link==Case::ReduceMax32 || bounded ? 0x28101000u :
                               (link==Case::ReduceOr32 || branch) ? 0x38101000u : 0x26101000u;
                 const UINT neutral=op==0x26101000u && link!=Case::ReduceWrongNeutral ? 193u : 128u;
                 std::vector<UINT> arm{
@@ -1346,6 +1374,18 @@ inline std::vector<uint8_t> NativeGraphicsShader(bool vertex, bool green, bool c
                     arm.resize(arm.size()-3);
                     arm.insert(arm.end(),{0xbf068101,0xbf840006,mov(11,1),0xbe8f0380,
                         0x7e08050b,0x7e0c0c04,0x0e0c0cff,0x3e400000});
+                }
+                if (bounded) {
+                    // The selected maximum is two. A strict GT latch
+                    // exits at three. A wider extraction or a replacement
+                    // before the reduction loses the unsigned bound.
+                    arm.insert(arm.begin(),{0x34141490,
+                        link==Case::ReduceBoundWide ? 0x2c14148fu : 0x2c141490u});
+                    if (link==Case::ReduceBoundClobber) arm.insert(arm.begin()+2,mov(10,193));
+                    arm.resize(arm.size()-3);
+                    arm.insert(arm.end(),{0xbf068080,0xbf840007,0xbe900380,
+                        0x81108110,0xbf080110,0xbf84fffd,
+                        0x7e0c0c10,0x0e0c0cff,0x3e400000});
                 }
                 if (link==Case::ReduceMax32) {
                     // Repeat twice with a fresh EXEC save on both trips.
@@ -1403,6 +1443,27 @@ inline std::vector<uint8_t> NativeGraphicsShader(bool vertex, bool green, bool c
                     0xbe9403f2,mov(22,193),0x7d842cc1,mov(22,128),0x8aea6a7e,
                     0xbf870002,0xbf068014,mov(6,20),0x060c2d06});
                 if (link==Case::SentinelEscape) ps.insert(ps.end()-3,mov(7,20));
+            }
+            if (link==Case::SentinelMoves || link==Case::SentinelStaleVote) {
+                // The bypass must publish both new words. Blue = v22-v23
+                // is one only if the old zero and one were both replaced.
+                // A second CMP after replacing v22 with -1 instead makes
+                // VCCNZ fall through to an undefined s20 on this edge.
+                const bool stale=link==Case::SentinelStaleVote;
+                ps.insert(ps.end()-3,{mov(22,128),mov(23,242),0xbf068080,0xbf850002,
+                    0xbe9403f2,mov(22,193),0x7d842cc1,mov(22,stale ? 193 : 242),mov(23,128)});
+                if (stale) ps.insert(ps.end()-3,0x7d842cc1);
+                ps.insert(ps.end()-3,{0x8aea6a7e,0xbf870002,0xbf068014,mov(6,20),0x080c2f16});
+            }
+            if (link>=Case::SentinelNumericLoad && link<=Case::SentinelNumericFall) {
+                // Both arms have numeric s18, only the loaded arm has s20.
+                // OR with the inverse sentinel forces the bypass regardless
+                // of SCC. AND permits a fallthrough and must be rejected.
+                ps.insert(ps.end()-3,{0xbe9203f2,mov(22,128),0xbf068080,
+                    link==Case::SentinelNumericLoad ? 0xbf840002u : 0xbf850002u,
+                    0xbe9403f2,mov(22,193),0x7d842cc1,0xbf068012,0x858c807e,0x898ec16a,
+                    link==Case::SentinelNumericFall ? 0x878c0e0cu : 0x888c0e0cu,
+                    0x87ea0c7e,0xbf870003,0x8710ff14,0x3f800000,mov(6,16)});
             }
             if (link>=Case::InterleavedFirst && link<=Case::InterleavedUndefined) {
                 // Both arms continue after the opposite arm's first
@@ -1910,6 +1971,17 @@ inline std::vector<uint8_t> NativeGraphicsShader(bool vertex, bool green, bool c
                     // Only v15.lo is a converted copy of flat P0.x.
                     ps.insert(ps.end()-3,{mov(15,259),0x7e1e150cu});
                     if (link==Case::FlatHalfClobbered) ps.insert(ps.end()-3,mov(15,259));
+                } else if (UsesFlatSdwa(link)) {
+                    // In the P0.x==0 arm compute v15 = (1024 + P0.x.byte3).byte1 - 4.
+                    // The result must be zero for the nested sample. Each
+                    // source bank independently swaps between scalar and
+                    // vector. Position.y on either side loses quad agreement.
+                    ps.insert(ps.end()-3,{mov(15,129),0xbe9403ff,1024,0xbe950384,
+                        0xbe9e047e,0x7da41880,0xbf880004,
+                        link==Case::FlatSdwaRight ? 0x4a1e06f9u : 0x4a1e18f9u,0x03860614,
+                        0x4c1e2af9,link==Case::FlatSdwaLeft ? 0x86010603u :
+                                    link==Case::FlatSdwaPartial ? 0x8601050fu : 0x8601060fu,
+                        0xbefe041e});
                 } else if (UsesFlatMaskJoin(link)) {
                     // Two tests of P0.x select v16 through OR into VCC.
                     // Keep the comparison of v16 across an unrelated
@@ -1960,7 +2032,7 @@ inline std::vector<uint8_t> NativeGraphicsShader(bool vertex, bool green, bool c
             // CMPX_EQ_F16 preserves every corner needed for v13.
             // CMPX_EQ_U32 also observes the unproven high half.
             if (halfFlat) ps[setup+3]=link==Case::FlatHalfWhole ? 0x7da41e80u : 0x7db41e80u;
-            if (UsesFlatMaskJoin(link)) ps[setup+3]=0x7da41e80u;
+            if (UsesFlatMaskJoin(link) || UsesFlatSdwa(link)) ps[setup+3]=0x7da41e80u;
             if (link==Case::FlatSaveExec || link==Case::FlatHalfSave) {
                 // The VCMP itself is flat, but need not agree between
                 // primitives. SAVEEXEC consumes it before v13 exists.
@@ -2400,7 +2472,7 @@ inline std::vector<uint8_t> NativeGraphicsShader(bool vertex, bool green, bool c
         if (link==Case::Loop32 || link==Case::ScalarMask32 || UsesLoopCarry(link) || reduce32 || selectedDrain ||
             link==Case::FirstQuad32 || link==Case::FirstCovered32 || link==Case::FirstGuard32 ||
             link==Case::FirstGuardWrong32 || link==Case::FirstParent32 ||
-            link==Case::PixelPrefix32 || link==Case::PixelPrefixMask32) r[5]|=32;
+            link==Case::PixelPrefix32 || link==Case::PixelPrefixMask32 || link==Case::ScalarTable32) r[5]|=32;
         if (sample) r[5]|=(nested ? 13u : 12u)<<16; // optional resource heap in s12
         if (link==Case::PositionOnly || counter || nested || UsesSelectedLod(link) ||
             link==Case::SplitPartialUV || link==Case::NestedSplitPartial ||
@@ -3011,6 +3083,7 @@ inline bool CheckNativeColor(ID3D12PipelineState* pipeline, ID3D12RootSignature*
         const UINT blue=UsesPixelPartition(link) ? unit(y>=4 && x<4 ? 4 : 10) :
                         link==NativeLinkCase::LiveSharedExit || link==NativeLinkCase::LivePrivateExit ||
                         link==NativeLinkCase::AlternateExit || link==NativeLinkCase::SentinelLoad ||
+                        link==NativeLinkCase::SentinelMoves || link==NativeLinkCase::SentinelNumericLoad ||
                         link==NativeLinkCase::InterleavedSecond ? 255 :
                         link==NativeLinkCase::LivePrivateBypass ? 0 :
                         (link==NativeLinkCase::ReleasedMask ||
@@ -3025,8 +3098,10 @@ inline bool CheckNativeColor(ID3D12PipelineState* pipeline, ID3D12RootSignature*
                         (link==NativeLinkCase::RepeatTopTest || link==NativeLinkCase::RepeatGuard) ?
                             (x>=4 ? 255 : unit(4)) :
                         (link==NativeLinkCase::ArmDrain || link==NativeLinkCase::SelectedDrain32) && x>=4 ? unit(4) :
+                        link==NativeLinkCase::ScalarTable32 || link==NativeLinkCase::ScalarTable64 ? unit(4) :
                         link==NativeLinkCase::ReduceMin32 && x>=4 ? unit(3) :
                         link==NativeLinkCase::ReduceMax32 && x>=4 ? unit(6) :
+                        link==NativeLinkCase::ReduceBound32 && x>=4 ? unit(9) :
                         (link==NativeLinkCase::ReduceOr32 || link==NativeLinkCase::ReduceBranch32 ||
                          link==NativeLinkCase::ReduceBranchWqm) && x>=4 ? unit(9) :
                         (link==NativeLinkCase::FirstQuad32 || link==NativeLinkCase::FirstCovered32 ||
@@ -3267,6 +3342,7 @@ inline bool CheckNativeVaryings(void* device, auto create, ID3D12RootSignature* 
                       Case::ArmDrain, Case::ArmDrainNoLimit, Case::ArmDrainClobber, Case::ArmDrainMissingZero,
                       Case::RepeatGuard, Case::RepeatGuardEscape,
                       Case::SelectedDrain32, Case::SelectedDrainClobber32,
+                      Case::ScalarTable32, Case::ScalarTable64, Case::ScalarTableWrap, Case::ScalarTableClobber,
                       Case::LiveTopTest, Case::LiveTopEnd,
                       Case::LiveMaskNot, Case::LiveMaskClobber, Case::SurvivorLiteral,
                       Case::SurvivorStale, Case::SelectedMux, Case::SelectedMuxMissing,
@@ -3274,6 +3350,8 @@ inline bool CheckNativeVaryings(void* device, auto create, ID3D12RootSignature* 
                       Case::LiveSharedExit, Case::LivePrivateExit, Case::LivePrivateBypass, Case::LivePrivateUndefined,
                       Case::AlternateExit, Case::AlternateContinue, Case::AlternateUndefined,
                       Case::SentinelLoad, Case::SentinelBypass, Case::SentinelBadBypass, Case::SentinelEscape,
+                      Case::SentinelMoves, Case::SentinelStaleVote, Case::SentinelNumericLoad,
+                      Case::SentinelNumericBypass, Case::SentinelNumericFall,
                       Case::InterleavedFirst, Case::InterleavedSecond, Case::InterleavedUndefined,
                       Case::ColdPredicated, Case::ColdPredicatedWrong, Case::LiveCoverage,
                       Case::LiveCoverageBypass, Case::LiveCoverageUnknown, Case::LiveCoverageEscape,
@@ -3310,6 +3388,7 @@ inline bool CheckNativeVaryings(void* device, auto create, ID3D12RootSignature* 
                       Case::LiveBallot32,
                       Case::DppLiveVote, Case::DppLiveVarying, Case::LiveSpill, Case::LiveSpillWrongLane,
                       Case::ReduceMin32, Case::ReduceMax32, Case::ReduceOr32, Case::ReduceBranch32,
+                      Case::ReduceBound32, Case::ReduceBoundWide, Case::ReduceBoundClobber,
                       Case::ReduceBranchWqm, Case::ReduceBranchEscape, Case::ReduceWrongNeutral,
                       Case::ReduceMissingLanes, Case::ReduceWrongRestore, Case::ReduceEscapedVector, Case::ReduceEscapedScalar,
                       Case::FirstQuad32, Case::FirstCovered32, Case::FirstGuard32, Case::FirstGuardWrong32,
@@ -3341,6 +3420,7 @@ inline bool CheckNativeVaryings(void* device, auto create, ID3D12RootSignature* 
                       Case::FlatHalf, Case::FlatHalfClobbered, Case::FlatHalfWhole, Case::FlatHalfSave,
                       Case::FlatHalfVop3, Case::FlatHalfHigh, Case::FlatHalfHeapClobber,
                       Case::FlatMaskJoin, Case::FlatMaskVarying, Case::FlatMaskBypass, Case::FlatMaskOverwrite,
+                      Case::FlatSdwa, Case::FlatSdwaLeft, Case::FlatSdwaRight, Case::FlatSdwaPartial,
                       Case::NestedLiveFlat, Case::NestedLiveVarying,
                       Case::NestedSharedTail, Case::NestedSharedWrongMask,
                       Case::DualSampler, Case::DualSamplerEarly, Case::DualResourceFirst,
@@ -3417,6 +3497,7 @@ inline bool CheckNativeVaryings(void* device, auto create, ID3D12RootSignature* 
                             native_shader::SupportsPixelHelperWaves(adapter.Get())) ||
                            link==Case::DppLiveVote || link==Case::LiveSpill ||
                            link==Case::ReduceMin32 || link==Case::ReduceMax32 || link==Case::ReduceOr32 ||
+                           link==Case::ReduceBound32 ||
                            link==Case::ReduceBranch32 ||
                            (link==Case::ReduceBranchWqm && native_shader::SupportsPixelHelperWaves(adapter.Get())) ||
                            link==Case::FirstQuad32 || link==Case::FirstCovered32 || link==Case::FirstGuard32 ||
@@ -3431,11 +3512,14 @@ inline bool CheckNativeVaryings(void* device, auto create, ID3D12RootSignature* 
                            link==Case::InlineAncestor || link==Case::RepeatTopTest || link==Case::ArmDrain ||
                            link==Case::RepeatGuard || link==Case::ColdPredicated || link==Case::LiveCoverage ||
                            link==Case::SelectedDrain32 || link==Case::LiveTopTest ||
+                           link==Case::ScalarTable32 || link==Case::ScalarTable64 ||
                            link==Case::LiveMaskNot || link==Case::SurvivorLiteral || link==Case::SelectedMux ||
                            link==Case::ReleasedMask || link==Case::LiveChild ||
                            link==Case::LiveSharedExit || link==Case::LivePrivateExit || link==Case::LivePrivateBypass ||
                            link==Case::AlternateExit || link==Case::AlternateContinue ||
                            link==Case::SentinelLoad || link==Case::SentinelBypass ||
+                           link==Case::SentinelMoves || link==Case::SentinelNumericLoad ||
+                           link==Case::SentinelNumericBypass ||
                            link==Case::InterleavedFirst || link==Case::InterleavedSecond ||
                            link==Case::DualSampler || link==Case::DualSamplerEarly ||
                            link==Case::DualResourceFirst || link==Case::DualResourceLate || link==Case::DualReusedKey ||
@@ -3444,7 +3528,7 @@ inline bool CheckNativeVaryings(void* device, auto create, ID3D12RootSignature* 
                            link==Case::NestedTexture || link==Case::NestedFlat || link==Case::NestedLiveFlat ||
                            link==Case::FlatSelector || link==Case::FlatSaveExec || link==Case::FlatHalf ||
                            link==Case::FlatHalfSave || link==Case::FlatHalfVop3 ||
-                           link==Case::FlatMaskJoin ||
+                           link==Case::FlatMaskJoin || link==Case::FlatSdwa ||
                            link==Case::SharedQuadGradient || link==Case::CrossPartition ||
                            link==Case::NestedDimensions || link==Case::NestedVoteNsa ||
                            link==Case::NestedSharedTail || link==Case::NestedUniformOuter || link==Case::Loop32 ||

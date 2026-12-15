@@ -45,6 +45,9 @@ enum Value : int {
     // Eight opaque component tags (-17 through -24) awaiting relocation
     // of a complete dynamic texture. No component is a scalar value.
     PartialImage = -17,
+    // A reduced unsigned DWORD in [0,65535]. Unlike BoundedOffset it
+    // proves neither alignment nor eligibility for a table access.
+    Unsigned16 = -25,
     HeapBuffer = ImageProgram::maxViews*8, HeapTexture = HeapBuffer+108,
     HeapTextureTail = HeapTexture+108, CodeLow=HeapTextureTail+108, CodeHigh,
     // A numeric low word awaiting a matching READFIRSTLANE of the high
@@ -548,7 +551,7 @@ struct State {
         }
         // Keep a conditional numeric word only when its defining path
         // is proven. Never promote descriptors, pending reads or masks.
-        const auto word=[](int x) { return x==Data || x==Aligned16 || x==BoundedOffset || x==LoopInput ||
+        const auto word=[](int x) { return x==Data || x==Unsigned16 || x==Aligned16 || x==BoundedOffset || x==LoopInput ||
             x==Zero || x==Immediate || x==FirstCodeLow; };
         // Rebuild at every join. Further predecessors may invalidate
         // either the zero on one path or the definition on the other.
@@ -975,7 +978,8 @@ struct Emitter {
         if (GraphicsVccWord(src)) return S(src);
         if (src<106 && state.pendingScalar[src]) { valid=false; return {}; }
         if (src < 106 && ((state.s[src]>=RootWord && state.s[src]<RootSampler) ||
-                          state.s[src]==Data || state.s[src]==Aligned16 || state.s[src]==BoundedOffset || state.s[src]==LoopInput ||
+                          state.s[src]==Data || state.s[src]==Unsigned16 || state.s[src]==Aligned16 ||
+                          state.s[src]==BoundedOffset || state.s[src]==LoopInput ||
                           state.s[src]==Zero || state.s[src]==Immediate ||
                           state.s[src]==CodeLow || state.s[src]==CodeHigh || state.s[src]==FirstCodeLow)) return S(src);
         if (src<106 && state.s[src]>=0) {

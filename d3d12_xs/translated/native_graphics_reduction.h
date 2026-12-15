@@ -29,6 +29,7 @@ static bool SelectedProgress(const compute_detail::rdna::Emitter& e,size_t edge)
             if (word.kind==Value::Bounded) return true;
             if (word.kind!=Value::Input) return false;
             src=word.source;
+            if (e.state.s[src]==compute_detail::rdna::Unsigned16) return true;
             if (e.state.s[src]==compute_detail::rdna::BoundedOffset)
                 return e.state.literals[src]<=65535;
         } else if (src<128 || src>192) return false;
@@ -174,15 +175,16 @@ static bool SelectedProgress(const compute_detail::rdna::Emitter& e,size_t edge)
 }
 
 // Bound a loop-invariant limit in the dominating scalar arms. Right
-// shifts give an upper bound. Each taken fallthrough after CMP_EQ with
-// the current minimum excludes one value. Equality latches need the
+// shifts give an upper bound. On the fallthrough of SCC1 a false
+// CMP_EQ can exclude the minimum, and a false CMP_LT_U32 establishes
+// an inclusive lower bound directly. Equality latches need the
 // initial counter strictly below that range to avoid a full DWORD wrap.
 inline bool SelectedLimit(PixelExecution::Emitter& e,const PixelFlow& flow,UINT counter,UINT limit,bool equal)
 {
     if (counter>=106 || limit>=106 || counter==limit) return false;
     const auto proves=[&](size_t pc) {
         UINT initial=UINT_MAX, lower=0, upper=UINT_MAX;
-        bool excludes=false;
+        UINT onMiss=0;
         while (pc<e.pc) {
             UINT w[3]{};
             const auto count=(std::min)(e.pc-pc,std::size(w));
@@ -192,12 +194,12 @@ inline bool SelectedLimit(PixelExecution::Emitter& e,const PixelFlow& flow,UINT 
             pc+=n;
             const UINT op=w[0], head=op>>16, tag=op>>23, dst=(op>>16)&127, a=op&255,b=(op>>8)&255;
             if (head==0xbf80 || head==0xbf8c) continue;
-            if (head==0xbf85 && excludes &&
+            if (head==0xbf85 && onMiss &&
                 std::any_of(flow.arms.begin(),flow.arms.end(),[&](const auto& branch) {
                     return !branch.alternate && branch.selectedStart==pc;
                 })) {
-                ++lower;
-                excludes=false;
+                lower=(std::max)(lower,onMiss);
+                onMiss=0;
                 continue;
             }
             if (!(op>>31) || op>>26==0x35) {
@@ -211,24 +213,28 @@ inline bool SelectedLimit(PixelExecution::Emitter& e,const PixelFlow& flow,UINT 
             }
             if (op>>26==0x3d) {
                 const UINT reg=(op>>6)&127, width=1u<<((op>>18)&7);
-                if (reg<=limit && limit<reg+width) { lower=0; upper=UINT_MAX; excludes=false; }
+                if (reg<=limit && limit<reg+width) { lower=0; upper=UINT_MAX; onMiss=0; }
                 if (reg<=counter && counter<reg+width) initial=UINT_MAX;
                 continue;
             }
             UINT value=0;
-            if (head==0xbf06) {
-                excludes=(a==limit && InlineBits(b,value) && value==lower) ||
-                         (b==limit && InlineBits(a,value) && value==lower);
+            if (head==0xbf06 || head==0xbf0a) {
+                onMiss=0;
+                if (head==0xbf0a) {
+                    if (a==limit && InlineBits(b,value)) onMiss=value;
+                } else if (lower!=UINT_MAX &&
+                    ((a==limit && InlineBits(b,value) && value==lower) ||
+                     (b==limit && InlineBits(a,value) && value==lower))) onMiss=lower+1;
                 continue;
             }
             if (tag==0x17d && b==3) {
                 if (dst>=106) return false;
-                if (dst==limit) { lower=0; upper=UINT_MAX; excludes=false; }
+                if (dst==limit) { lower=0; upper=UINT_MAX; onMiss=0; }
                 if (dst==counter && !InlineBits(a,initial)) initial=UINT_MAX;
                 continue;
             }
             if (tag!=0x100 && tag!=0x102 && tag!=0x110 && tag!=0x120) return false;
-            excludes=false;
+            onMiss=0;
             if (dst==counter) initial=UINT_MAX;
             if (dst==limit) {
                 lower=0;
@@ -251,7 +257,8 @@ inline bool SelectedLimit(PixelExecution::Emitter& e,const PixelFlow& flow,UINT 
 // descriptor and wait, and PixelFlow meets loop-carried definitions.
 inline bool PixelExecution::SelectedCounter(Emitter& e,size_t edge) const
 {
-    if (e.waveSize!=32 || armPartition!=UINT_MAX ||
+    const bool narrow=e.waveSize==32;
+    if ((!narrow && e.waveSize!=64) || armPartition!=UINT_MAX ||
         armSaveEnd || e.state.spills || e.pixelPaths.size()!=flow.arms.size()) return false;
     for (const auto& arm:flow.arms) if (!arm.selected) return false;
     bool unguardedVM=false;
@@ -264,7 +271,10 @@ inline bool PixelExecution::SelectedCounter(Emitter& e,size_t edge) const
     // A bit drain can issue image operations. Replayed VM words are
     // guarded against writes as well as reads until their actual wait.
     // Only the linear body below may carry other preheader VM results.
-    if (!unguardedVM && SelectedProgress(e,edge)) return true;
+    // VCC ballots, lane snapshots and bit drains use Wave32 identities.
+    // A linear DWORD induction loop with an SCC latch has no such
+    // dependency. Wave64 only admits that scalar proof below.
+    if (narrow && !unguardedVM && SelectedProgress(e,edge)) return true;
     UINT latch=0;
     if (!compute_detail::ReadPod(e.code,edge*4,latch) || latch>>16!=0xbf84) return false;
     std::bitset<106> written,increment,bounded,cleared;
@@ -310,6 +320,7 @@ inline bool PixelExecution::SelectedCounter(Emitter& e,size_t edge) const
             continue;
         }
         if (op>>26==0x3d) {
+            if (!narrow) return false;
             const UINT kind=(op>>18)&255, dst=(op>>6)&127;
             if (kind!=2 && kind!=3 && (kind<8 || kind>12)) return false;
             const UINT width=1u<<(kind>=8 ? kind-8 : kind);
@@ -326,6 +337,9 @@ inline bool PixelExecution::SelectedCounter(Emitter& e,size_t edge) const
             continue;
         }
         const UINT dst=(op>>16)&127, kind=op>>23;
+        // S_ADD_{U,I}32 and S_CSELECT_B32 write exactly one scalar
+        // word on both wave widths. Reject B64 pairs and mask updates.
+        if (!narrow && kind!=0x100 && kind!=0x102 && kind!=0x10a) return false;
         const bool ff1=(op&0xff80ff00u)==0xbe801300u;
         if (compared || dst>=106 || (!ff1 && kind!=0x100 && kind!=0x102 && kind!=0x107 && kind!=0x109 && kind!=0x10a &&
             kind!=0x10e && kind!=0x110 && kind!=0x112 && kind!=0x11e && kind!=0x120 &&
@@ -1034,6 +1048,7 @@ inline bool LowerPixelReductionBody(PixelExecution::Emitter& e,PixelExecution& p
             for (const auto target:ps.flow.destinations)
                 if (target>=start && target<e.pc) return false;
             ps.uniformEnd=e.pc;
+            ps.boundEnd=e.pc;
             return e.valid;
         }
         if ((op>>16)==0xbf8c && r.written.none()) {
@@ -1085,7 +1100,11 @@ inline bool LowerPixelReductionBody(PixelExecution::Emitter& e,PixelExecution& p
             const auto kind=r.kind==19 ? PixelCollective::Minimum : r.kind==20 ?
                 PixelCollective::Maximum : PixelCollective::BitOr;
             EmitPixelCollective(e,ps,kind,quad,r.source,r.dest,e.Mask(r.predicate));
-            e.state.s[r.dest]=compute_detail::rdna::Data;
+            // MAX_U32 and OR have zero as the inactive-lane identity.
+            // MIN_U32 uses all ones and cannot supply the same bound
+            // for an empty participating set.
+            e.state.s[r.dest]=kind!=PixelCollective::Minimum && ps.selectedU16[r.source] ?
+                compute_detail::rdna::Unsigned16 : compute_detail::rdna::Data;
             // The intermediate values vary across lanes. Invalidate
             // old parent facts too, since EXEC was temporarily full.
             for (UINT i=0;i<256;++i) if (r.written[i]) {
@@ -1095,6 +1114,7 @@ inline bool LowerPixelReductionBody(PixelExecution::Emitter& e,PixelExecution& p
                 e.state.v.reset(i);
                 e.quadSources.reset(i);
                 ps.selectedUniform.reset(i);
+                ps.selectedU16.reset(i);
                 ps.oppositeUniform.reset(i);
                 ps.incoming.reset(i);
                 ps.firstArm.reset(i);

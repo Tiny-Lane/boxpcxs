@@ -1293,6 +1293,10 @@ checks every trip, then combines consecutive identical bodies into a
 fixed-count HLSL loop only when temporary values stay inside the body.
 A selected scalar loop merges pending vector reads at its header. The
 preheader, back edges and exit all enforce waits before reads or overwrites.
+A DWORD counter with an SCC latch can use the same unsigned range proof
+on Wave32 and Wave64. Dominating equality and unsigned lower-bound tests
+constrain the limit. An equality latch also requires a starting value
+below the proven minimum. Lane votes retain their separate width checks.
 Large pixel programs share one EXEC guard across adjacent VGPR assignments
 after the last control-flow edit. Each other statement ends the group.
 A saved EXEC followed by CMPX can restore its direct parent without
@@ -1311,8 +1315,18 @@ raster wave partition. Quad operations carry helper contributions into and
 out of the host wave reduction during whole-quad execution. A non-helper
 reduction may also run inside a scalar arm when the vote is uniform for
 the participating lanes and the arm restores EXEC before its own exit.
+An inline logical right shift by at least 16 bits bounds the selected
+DWORDs. MAX_U32 and OR preserve this bound with zero as their neutral
+input. The scalar result can bound a strict unsigned loop comparison,
+without granting table alignment. A VGPR overwrite or a control-flow
+join ends the local input proof.
 In a selected Pixel Shader branch, a compact MAD or FMA with a literal
 factor or addend preserves agreement when both register inputs agree.
+Full-DWORD binary integer SDWA operations check the register bank of
+each operand before publishing wave or quad agreement. A conditional
+load bypass can replay an inline VGPR move only after proving the vote
+on every possible scalar comparison result. A later vote cannot use
+the previous value of the overwritten register.
 GET_LOD in partial EXEC requires a static resource and sampler and
 defined spatial coordinates at all four corners. The query runs before
 the lane guard and only active lanes receive the result.
