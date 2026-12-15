@@ -10,9 +10,11 @@ namespace pc_compat::translated_shader_cache {
 class StartupPrewarm {
 public:
     struct Status {
-        UINT total{}, finished{}, hits{}, failed{};
+        UINT total{}, finished{}, hits{}, failed{}, running{};
         ULONGLONG pausedMs{};
         bool held{};
+
+        UINT Waiting() const noexcept { return total-finished-running; }
     };
 
     bool Admit(ULONGLONG now) noexcept
@@ -34,6 +36,27 @@ public:
         else if (hit) ++status_.hits;
         if (++status_.finished==status_.total) drained_=now;
     }
+
+    // Count actual execution, not the pool size. A cache miss can requeue or
+    // join another owner, so end the scope before transition or publication.
+    class WorkerScope {
+    public:
+        explicit WorkerScope(StartupPrewarm* batch) noexcept : batch_(batch)
+        {
+            if (!batch_) return;
+            const std::lock_guard lock(batch_->mutex_);
+            ++batch_->status_.running;
+        }
+        WorkerScope(const WorkerScope&)=delete;
+        ~WorkerScope()
+        {
+            if (!batch_) return;
+            const std::lock_guard lock(batch_->mutex_);
+            --batch_->status_.running;
+        }
+    private:
+        StartupPrewarm* batch_;
+    };
 
     // A stream with borrowed input-layout data must be built synchronously.
     // It can keep the producer busy between two asynchronous submissions.

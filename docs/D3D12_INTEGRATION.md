@@ -996,7 +996,10 @@ and cached-blob requests wait for publication and propagate failures.
 The [startup counter](../d3d12_xs/translated/startup_prewarm.h) counts each
 accepted native background owner once through publication, including jobs
 already picked up by workers. The presenter shows completed, cached, compiled,
-pending and failed counts independently of the optional HUD. GameInput
+running, waiting and failed counts plus elapsed time independently of the
+optional HUD. Running counts owners inside a cache lookup or cold build.
+Waiting includes queued owners and those awaiting publication. A lookup
+that requeues or joins an existing job releases its running count. GameInput
 queries `BoxPcXsStartupInputHoldV1` and pauses script time during this batch.
 The first fenced Present starts the earliest possible three-second quiet
 interval. Synchronous graphics stream creation keeps the producer active

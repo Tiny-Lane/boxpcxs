@@ -1590,6 +1590,7 @@ struct AsyncPsoCompiler::Impl {
                 std::wstring resolvedColdKey;
                 HRESULT phase1Hr = E_FAIL;
                 try {
+                    StartupPrewarm::WorkerScope running(job->startupOwner ? &startupPrewarm : nullptr);
                     phase1Hr = job->phase1(
                         library.get(), pso, fromCache, fromDedup, coldCompile, resolvedColdKey);
                 } catch (const std::bad_alloc&) {
@@ -1750,7 +1751,11 @@ struct AsyncPsoCompiler::Impl {
             Pipeline pso;
             bool fromCache = false;
             bool fromDedup = false;
-            const HRESULT hr = ExecuteColdCompile(job->key, job->compile, pso, fromCache, fromDedup, &job->priority);
+            HRESULT hr;
+            {
+                StartupPrewarm::WorkerScope running(job->startupOwner ? &startupPrewarm : nullptr);
+                hr = ExecuteColdCompile(job->key, job->compile, pso, fromCache, fromDedup, &job->priority);
+            }
             job->executingThreadId.store(0u, std::memory_order_release);
             SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
             {

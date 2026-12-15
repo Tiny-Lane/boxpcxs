@@ -2653,8 +2653,21 @@ bool CheckSharedDemandOrder()
     StartupPrewarm progress;
     if (progress.Read(20).held || !progress.Admit(100) || !progress.Admit(101)) return false;
     progress.OnPresent(110);
+    {
+        StartupPrewarm::WorkerScope cold(&progress);
+        {
+            StartupPrewarm::WorkerScope lookup(&progress);
+            StartupPrewarm::WorkerScope unrelated(nullptr);
+            const auto busy=progress.Read(115);
+            if (busy.running!=2 || busy.Waiting()!=0 || busy.finished) return false;
+        }
+        // A requeued cache miss remains pending without occupying a worker.
+        const auto queued=progress.Read(120);
+        if (queued.running!=1 || queued.Waiting()!=1) return false;
+    }
     progress.Finish(150,true,true);
-    if (!progress.Read(4000).held) return false;
+    const auto pending=progress.Read(4000);
+    if (!pending.held || pending.running || pending.Waiting()!=1) return false;
     progress.Finish(4100,true,false);
     if (!progress.Admit(7099)) return false;
     progress.Finish(7200,false,false);

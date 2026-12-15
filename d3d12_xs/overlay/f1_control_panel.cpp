@@ -2164,8 +2164,11 @@ HRESULT F1ControlPanel::Render(ID3D12Device* device,
                 ImGui::SameLine();
                 ImGui::TextDisabled("  %u / %u",warmup.finished,warmup.total);
                 ImGui::ProgressBar(float(warmup.finished)/float(warmup.total),{-1.0f,0.0f});
-                ImGui::TextDisabled("Cached %u   Compiled %u   Pending %u",warmup.hits,
-                    warmup.finished-warmup.hits-warmup.failed,warmup.total-warmup.finished);
+                const auto seconds=warmup.pausedMs/1000;
+                ImGui::Text("Running %u   Waiting %u   %llu:%02llu",warmup.running,
+                    warmup.Waiting(),seconds/60,seconds%60);
+                ImGui::TextDisabled("Cached %u   Compiled %u",warmup.hits,
+                    warmup.finished-warmup.hits-warmup.failed);
                 if (warmup.failed)
                     ImGui::TextColored({1.0f,0.58f,0.36f,1.0f},"%u failed",warmup.failed);
                 ImGui::TextWrapped("Game input is paused during warmup.");
