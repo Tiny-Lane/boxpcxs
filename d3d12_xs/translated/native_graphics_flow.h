@@ -98,6 +98,11 @@ struct GraphicsWaveFlow {
     // Their outgoing PCs therefore live at function scope, by guard depth.
     size_t meshNextWords=0;
     bool meshVote=false;
+    // Reaching definitions within one VS basic block only. A table
+    // S_BUFFER_LOAD can supply a descriptor index, a scalar shift its
+    // byte offset and a ResourceHeap load the eight captured SRV words.
+    // Never infer agreement from a HeapWord register tag alone.
+    std::bitset<106> uniformHeapWords;
     struct SharedTail {
         Edge active;
         size_t restore;
@@ -1181,6 +1186,8 @@ struct GraphicsWaveFlow {
 
     bool Begin(Emitter& e)
     {
+        if (vertex && (narrowing || restore || partition || !Full() || latches.contains(e.pc) ||
+                       (!arms.empty() && e.pc>=arms.back().end))) uniformHeapWords.reset();
         if (narrowing || (!arms.empty() && e.pc>=arms.back().end))
             relativeKeyZeros.clear();
         if (vertex && !arms.empty() && e.pc>=arms.back().end)
@@ -1539,6 +1546,7 @@ struct GraphicsWaveFlow {
 
     bool Jump(Emitter& e, UINT op)
     {
+        uniformHeapWords.reset();
         relativeKeyZeros.clear();
         if (vertex) relativeIndices.fill({});
         SplitParkedPairs();
@@ -1886,6 +1894,7 @@ struct GraphicsWaveFlow {
             return;
         }
         for (UINT i=first;i<first+width && i<108;++i) {
+            if (i<106) uniformHeapWords.reset(i);
             if (i>=106) conditional.vote={};
             else {
                 for (auto& fact:conditional.facts) fact.valid.words.reset(i);
@@ -1908,8 +1917,32 @@ struct GraphicsWaveFlow {
     bool ObserveWrites(Emitter& e, UINT op)
     {
         const UINT family=op>>26, tag=op>>23;
-        if (family==0x3d) Invalidate((op>>6)&127,1u<<((op>>18)&7),true);
-        else if (family==0x36) {
+        if (family==0x3d) {
+            const UINT dst=(op>>6)&127, width=1u<<((op>>18)&7);
+            bool same=false;
+            if (vertex && Full() && !e.masked && dst+width<=106) {
+                using namespace compute_detail::rdna;
+                UINT arg=0;
+                if (!compute_detail::ReadPod(e.code,e.pc*4,arg)) return false;
+                const UINT base=(op&63)*2, selector=arg>>25, kind=(op>>18)&255;
+                // The ordinary decoder validates the table, byte address,
+                // SGPR availability and load width. Only a word from a
+                // fixed read-only table may start this proof. A waterfall
+                // with per-lane representatives bypasses ObserveWrites.
+                const bool table=base<106 && e.state.s[base]>=0 &&
+                    !(e.state.s[base]%8) && UINT(e.state.s[base])/8<e.out.views.size();
+                const bool heap=base<106 && e.state.s[base]==ResourceHeap;
+                // Numeric VS words are full-wave SALU or a proven
+                // READFIRSTLANE. Subset writes die in DiscardWrites.
+                const bool numeric=selector<106 && !e.state.pendingScalar[selector] &&
+                    (e.state.s[selector]==Data || e.state.s[selector]==Aligned16 ||
+                     e.state.s[selector]==Zero || e.state.s[selector]==Immediate);
+                same=(kind>=8 && kind<=12 && table && (selector==125 || numeric)) ||
+                     (kind==3 && heap && numeric && uniformHeapWords[selector]);
+            }
+            Invalidate(dst,width,true);
+            if (same) for (UINT i=dst;i<dst+width;++i) uniformHeapWords.set(i);
+        } else if (family==0x36) {
             const UINT kind=(op>>18)&255;
             if (op>>16==0xd8d4 || (kind>=54 && kind<=56)) {
                 UINT arg=0;
@@ -1998,19 +2031,43 @@ struct GraphicsWaveFlow {
     }
 
     // VADDR may alias VDATA. Capture address agreement before the normal
-    // MIMG decoder overwrites it. Only a fixed, read-only SRV can prove
-    // that all selected invocations obtain the same texel.
+    // MIMG decoder overwrites it. A vertex sample with an explicit mip
+    // has no implicit gradients. All address words (including the mip)
+    // and the SRV and sampler must agree across the participating lanes.
     bool UniformImageLoad(const Emitter& e,UINT op,UINT arg) const
     {
-        if (e.waveSize!=64 || (!Selected() && (!Full() || e.masked)) || !loops.empty() || partition ||
-            (op&~0x00040f3au)!=0xf0001000 || (arg&0x3fe00000)) return false;
+        if (e.waveSize!=64 || (!Selected() && (!Full() || e.masked)) || partition) return false;
+        const UINT opcode=op&~0xf3eu;
+        const bool sample=vertex && Full() && !e.masked &&
+            (opcode==0xf0900000 || opcode==0xf09c0000 || opcode==0xf11c0000);
         const UINT base=((arg>>16)&31)*4;
-        if (base+8>106 || e.state.s[base]<0 || e.state.s[base]%8) return false;
-        const UINT view=static_cast<UINT>(e.state.s[base])/8;
-        if (view>=e.out.views.size()) return false;
+        if (base+8>106) return false;
+        if (sample) {
+            // A waterfall's representative is lane-private. Here the
+            // descriptor comes from ordinary SALU/SMEM under full EXEC.
+            // The scalar-loop meet rechecks all inputs on every replay.
+            // Exclude joined handles and loops with per-lane exits.
+            using namespace compute_detail::rdna;
+            for (const auto& loop:loops)
+                if (loop.advance || loop.retired || loop.waveExit) return false;
+            const UINT sampler=((arg>>21)&31)*4;
+            if (sampler+4>106) return false;
+            const auto slot=e.state.s[sampler];
+            if (slot!=Zero && slot!=Immediate && !(slot>=HeapSampler && slot<RootWord)) return false;
+            const auto image=e.state.s[base];
+            if (image==Emitter::HeapWord(base,0,true)) {
+                for (UINT i=0;i<8;++i)
+                    if (!uniformHeapWords[base+i] ||
+                        e.state.descriptorDefined[base+i]!=e.state.descriptorDefined[base]) return false;
+            } else if (image<0 || image%8 || UINT(image)/8>=e.out.views.size()) return false;
+        } else if (!loops.empty() || (op&~0x00040f3au)!=0xf0001000 || (arg&0x3fe00000) ||
+                   e.state.s[base]<0 || e.state.s[base]%8 || UINT(e.state.s[base])/8>=e.out.views.size())
+            return false;
         for (const auto& shape:compute_detail::imageShapes) {
-            if (shape.dim!=((op>>3)&7) || shape.srv!=e.out.views[view].kind) continue;
-            const UINT count=(arg&0x40000000) ? (shape.coords+1)/2 : shape.coords+((op>>18)&1);
+            if (shape.dim!=((op>>3)&7)) continue;
+            if (!sample && shape.srv!=e.out.views[UINT(e.state.s[base])/8].kind) return false;
+            const UINT components=shape.coords+UINT(sample ? opcode==0xf0900000 : (op&0x40000)!=0);
+            const UINT count=(arg&0x40000000) ? (components+1)/2 : components;
             const bool nsa=(op&2)!=0;
             UINT extra=0;
             if (nsa && !compute_detail::ReadPod(e.code,e.pc*4+4,extra)) return false;
@@ -2838,7 +2895,23 @@ struct GraphicsWaveFlow {
                 }
             }
         }
+        if (vertex && Full() && !e.masked && head==0xcc20) {
+            // V_FMA_MIX_F32 writes a whole word. OP_SEL and OP_SEL_HI
+            // select fields within each source, never another lane. The
+            // MIXLO/HI variants retain half the old destination instead.
+            UINT arg=0;
+            if (!compute_detail::ReadPod(e.code,e.pc*4,arg)) return false;
+            const bool same=UniformWord(e,arg&511) && UniformWord(e,(arg>>9)&511) &&
+                            UniformWord(e,(arg>>18)&511);
+            if (!ObserveWrites(e,op) || !e.Vector(op) || !e.valid) return false;
+            if (same) e.state.uniform.set(op&255);
+            return true;
+        }
+        // Read the offset source before invalidating an aliased shift.
+        const bool scaled=vertex && tag==0x11e && a<106 && b>=128 && b<=192 &&
+                          dst<106 && uniformHeapWords[a];
         if (!ObserveWrites(e,op)) return false;
+        if (scaled) uniformHeapWords.set(dst);
         if (index.mask) relativeIndices[dst]=index;
         if (!vertex && !arms.empty() && loops.empty() && (op&0xfe01fe00u)==0x7e000200u &&
             (op&511)>128 && (op&511)<=208) {

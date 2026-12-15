@@ -1264,6 +1264,12 @@ reconvergence. A scalar conditional restores a borrowed parent register
 only when both edges copy back the same surviving definition.
 An integer texel load from a fixed SRV preserves wave uniformity when
 all address operands, including any mip, agree on every iteration.
+Within a complete pixel quad, a fixed read-only table can also preserve
+quad agreement through an integer fetch. Scalar loads and waits leave
+the participating VGPRs intact. Their outstanding reads still require
+the matching wait. For vertex sampling at an explicit mip, the proof
+includes every address word, the sampler and the complete SRV. A heap
+handle requires a uniform table index and an intact descriptor load.
 Pixel BCNT and bit scans accept numeric words and preserve the
 guest SCC rules without converting a raster predicate to a host ballot.
 Vertex and pixel programs can read the first active lane when the source
@@ -1350,6 +1356,14 @@ join ends the local input proof.
 In selected Wave32 whole-quad execution, FF1 of the intersection with
 raster coverage can produce an empty election. Subsequent READLANE data
 and its comparison stay restricted to that same coverage domain.
+On Wave64, paired MBCNT operations on all-ones masks may recover the
+quad corner if every consumer discards the higher lane bits before a
+branch or a side effect. A fixed lane read can reuse a dead predicate
+only after invalidating both words and protecting all EXEC saves.
+Scalar branches preserve a selected VCC vote through a join only when
+both paths retain the same selection. A signed ascending counter needs
+a nonnegative initial value, a bounded endpoint and a proven increment.
+Checked code addresses have distinct register tags from numeric bounds.
 A bounded scalar loop inside a narrowed EXEC still executes with an
 empty mask when no EXECZ branch skips it. Each trip requires proven
 constant operands, an unambiguous latch and a known SCC decision.

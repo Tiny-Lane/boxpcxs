@@ -47,7 +47,10 @@ enum Value : int {
     PartialImage = -17,
     // A reduced unsigned DWORD in [0,65535]. Unlike BoundedOffset it
     // proves neither alignment nor eligibility for a table access.
-    Unsigned16 = -25,
+    Unsigned16 = PartialImage-8,
+    // A checked GETPC pair carries address provenance. Its low word
+    // must never pass a numeric range test or survive as a scalar at a join.
+    CheckedCodeLow=Unsigned16-1, CheckedCodeHigh=CheckedCodeLow-1,
     HeapBuffer = ImageProgram::maxViews*8, HeapTexture = HeapBuffer+108,
     HeapTextureTail = HeapTexture+108, CodeLow=HeapTextureTail+108, CodeHigh,
     // A numeric low word awaiting a matching READFIRSTLANE of the high
@@ -60,11 +63,9 @@ enum Value : int {
     RootSamplerOffset=RootWord+1024, RootSampler=RootSamplerOffset+1024,
     // The four tagged words carry one byte offset selected at SMEM
     // issue. The actual sampler state is validated at dispatch.
-    DynamicSampler=RootSampler+4*1024,
-    // Negative tags stay outside the heap and spill ranges. This is an
-    // in-table GETPC plus a dynamic offset, not an exact scalar address.
-    CheckedCodeLow=-25, CheckedCodeHigh=-26
+    DynamicSampler=RootSampler+4*1024
 };
+static_assert(CheckedCodeHigh>Table && CheckedCodeLow!=Unsigned16);
 using ViewSet = std::bitset<ImageProgram::maxViews>;
 
 // Keep the offset bits separate from the PC base. At a CFG join a lane

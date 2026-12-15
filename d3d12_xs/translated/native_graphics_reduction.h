@@ -14,7 +14,7 @@ namespace pc_compat::native_shader {
 // nonzero input. XOR removes it, and comparing the old word with the
 // one-hot bit tests exactly whether the new word is zero. For zero,
 // FF1 returns -1 and the masked shift creates bit 31 for one extra trip.
-static bool SelectedProgress(const compute_detail::rdna::Emitter& e,size_t edge)
+static bool SelectedProgress(const compute_detail::rdna::Emitter& e,const PixelFlow& flow,size_t edge)
 {
     enum class Value { Unknown, Input, Index, Bit, Cleared, Next, Bounded };
     struct Word { Value kind=Value::Unknown; UINT source=0; };
@@ -47,6 +47,32 @@ static bool SelectedProgress(const compute_detail::rdna::Emitter& e,size_t edge)
         !compute_detail::ReadPod(e.code,(edge-1)*4,compare)) return false;
     const bool vote=latch>>16==0xbf86;
     const bool strict=!vote && compare>>16==0xbf08;
+    const bool signedGe=latch>>16==0xbf84 && compare>>16==0xbf03;
+    if (signedGe) {
+        // After the first latch the counter loses its constant tag.
+        // Recheck the dominating preheader on every pass. An incoming
+        // branch or a later write can invalidate the initialization.
+        if (!flow.Selected() || std::count(flow.destinations.begin(),flow.destinations.end(),e.pc)!=1)
+            return false;
+        bool boundedInitial=false;
+        const UINT reg=compare&255;
+        for (size_t pc=flow.arms.back().selectedStart;pc<e.pc;) {
+            UINT w[5]{};
+            const auto count=(std::min)(e.pc-pc,std::size(w));
+            std::memcpy(w,e.code.data()+pc*4,count*4);
+            const auto n=compute_detail::InstructionLength({w,count},0);
+            if (!n || n>count) return false;
+            if (std::find(flow.destinations.begin(),flow.destinations.end(),pc)!=flow.destinations.end())
+                boundedInitial=false;
+            compute_detail::ComputeSchedule::ScalarOperands({w,n},0,e.waveSize,
+                [&](UINT dst,UINT width){if (dst<=reg && reg<dst+width) boundedInitial=false;},[](UINT){});
+            UINT initial=0;
+            if ((w[0]&0xffffff00u)==(0xbe800300u|(reg<<16)))
+                boundedInitial=native_shader::InlineBits(w[0]&255,initial) && initial<=65535;
+            pc+=n;
+        }
+        if (!boundedInitial) return false;
+    }
     // The DWORD bit-set proof is independent of a Wave64 ballot.
     // A scalar obtained from a reduction or READFIRSTLANE need not
     // agree across two physical waves. Keep the VCCZ proof Wave32 only.
@@ -134,9 +160,11 @@ static bool SelectedProgress(const compute_detail::rdna::Emitter& e,size_t edge)
         const Word left=read(a),right=read(b);
         if (tag==0x17e) {
             if (!unconditional || vote) continue;
-            if (strict) {
+            if (strict || signedGe) {
                 // GT_U32 can only terminate if the upper endpoint is
                 // below UINT_MAX. A dynamic, unbounded word cannot prove it.
+                // GE_I32 starts nonnegative and reaches any 16-bit
+                // upper endpoint before the signed addition can overflow.
                 if (pc!=edge) continue;
                 return a<106 && left.kind==Value::Next && left.source==a && bounded(b);
             }
@@ -302,7 +330,7 @@ inline bool PixelExecution::SelectedCounter(Emitter& e,size_t edge) const
     // A bit drain can issue image operations. Replayed VM words are
     // guarded against writes as well as reads until their actual wait.
     // Only the linear body below may carry other preheader VM results.
-    if (!unguardedVM && SelectedProgress(e,edge)) return true;
+    if (!unguardedVM && SelectedProgress(e,flow,edge)) return true;
     UINT latch=0;
     if (!compute_detail::ReadPod(e.code,edge*4,latch) || latch>>16!=0xbf84) return false;
     std::bitset<106> written,increment,bounded,cleared;
@@ -726,7 +754,8 @@ inline bool PixelFirstLane(PixelExecution::Emitter& e,PixelExecution& ps,UINT op
     }
     if (op>>26==0x35 && ((op&0xff00) || e.pc>=end || e.Next()!=src)) return false;
     EmitPixelCollective(e,ps,PixelCollective::First,quad,src-256,dst,"active");
-    e.state.s[dst]=compute_detail::rdna::Data;
+    e.state.s[dst]=selected && ps.selectedU16[src-256] ?
+        compute_detail::rdna::Unsigned16 : compute_detail::rdna::Data;
     e.pixelParentPredicates.reset(pair);
     ps.selectedPredicates.reset(pair);
     ps.uniformEnd=e.pc;
@@ -1031,6 +1060,91 @@ inline std::optional<bool> PixelLaneStep(PixelExecution::Emitter& e,PixelExecuti
     } else if (family!=0x33 && family!=0x3c && family!=0x38 && family!=0x3a &&
                head!=0xbf80 && head!=0xbf8c) facts={};
     return {};
+}
+
+// A raster wave cannot promise all six bits of a guest Wave64 lane.
+// LO(-1,x) + HI(-1,lo) does recover x + lane modulo 2^32. Track the
+// bits that can differ when the quad is placed elsewhere in that wave.
+// Every consumer must discard those bits before an edge or side effect.
+inline bool PixelQuadPrefix(const PixelExecution::Emitter& e,PixelExecution& ps,UINT low)
+{
+    const size_t start=e.pc-1;
+    size_t high=SIZE_MAX;
+    std::array<UINT,256> unknown{};
+    std::bitset<256> live;
+    live.set(low);
+    unknown[low]=UINT_MAX; // Neither half alone preserves the corner.
+    for (size_t pc=start+2;pc<e.code.size()/4;) {
+        UINT words[3]{};
+        const auto count=(std::min)(e.code.size()/4-pc,std::size(words));
+        std::memcpy(words,e.code.data()+pc*4,count*4);
+        const auto n=compute_detail::InstructionLength({words,count},0);
+        if (!n || n>count) return false;
+        const UINT op=words[0],tag=op>>23,head=op>>16;
+        const auto here=pc;
+        pc+=n;
+        // Only scalar arithmetic with no EXEC destination may intervene.
+        if (head==0xbf80 || tag==0x17e || (tag>=0x163 && tag<=0x16e) ||
+            (((op>>16)&127)<106 && (tag==0x160 || (tag>=0x100 && tag<=0x115) ||
+                                     (tag==0x17d && ((op>>8)&255)==3)))) continue;
+        const bool ext=op>>26==0x35;
+        if ((op>>31) && !ext) return false;
+        const UINT compact=op>>25;
+        const UINT kind=ext ? head&1023 : compact==63 ? 384+((op>>9)&255) :
+                        compact==62 ? (op>>17)&255 : 256+compact;
+        const UINT dst=ext ? op&255 : (op>>17)&255;
+        const UINT a=(ext ? words[1] : op)&511;
+        const UINT b=ext ? (words[1]>>9)&511 : compact==63 ? 128 : 256+((op>>9)&255);
+        const UINT c=ext ? (words[1]>>18)&511 : 128;
+        // The ordinary decoder still validates all encodings, modifiers
+        // and scoreboard dependencies. Never infer a simple read from
+        // an SDWA/DPP extension or a relative source.
+        if (a==233 || a==234 || a==249 || a==250) return false;
+        if (kind==0x366) {
+            if (high!=SIZE_MAX || dst!=low || a!=193 || b!=256+low ||
+                (op&0xff00) || words[1]>>18) return false;
+            high=here;
+            unknown[dst]=~3u;
+            continue;
+        }
+        const auto bits=[&](UINT src){return src<256 ? 0u : unknown[src-256];};
+        const UINT left=bits(a),right=bits(b);
+        if (high==SIZE_MAX && (dst==low || left || right || bits(c))) return false;
+        UINT result=0;
+        if (kind==0x181 && !ext) result=left;
+        else if (kind==0x125 && !ext) {
+            // A carry can propagate upwards, never downwards.
+            const UINT changed=left|right;
+            result=changed|(0u-changed);
+        } else if ((kind==0x116 || kind==0x11b) && !ext) {
+            UINT value=0;
+            if (a==255) value=words[1];
+            else if (!InlineBits(a,value)) return false;
+            result=kind==0x116 ? right>>(value&31) : right&value;
+        } else if (kind==0x148 && ext && !(op&0xff00) && !(words[1]>>27)) {
+            UINT shift=0,width=0;
+            if (!InlineBits(b,shift) || !InlineBits(c,width)) return false;
+            result=(left>>(shift&31)) & ((1u<<(width&31))-1u);
+        } else {
+            // Only single-DWORD operations with explicit sources. CMP
+            // writes a predicate, so it cannot retire a numbered VGPR.
+            if (left || right || bits(c)) return false;
+            if ((!ext || dst<106) && kind>=0xc0 && kind<=0xcf) continue;
+            if (kind!=0x101 && kind!=0x103 && kind!=0x104 && kind!=0x105 && kind!=0x107 &&
+                kind!=0x11a && kind!=0x11c && kind!=0x11d && kind!=0x14b &&
+                !(kind>=0x185 && kind<=0x188)) return false;
+        }
+        unknown[dst]=result;
+        live.set(dst,result!=0);
+        if (live.none()) {
+            if (high==SIZE_MAX || (ps.join && ps.join<pc)) return false;
+            for (auto to:ps.flow.destinations) if (to>start && to<pc) return false;
+            ps.prefixHigh=high;
+            ps.usesQuadPrefix=true;
+            return true;
+        }
+    }
+    return false;
 }
 
 // A pixel predicate is one Boolean per invocation. Its guest DWORDs

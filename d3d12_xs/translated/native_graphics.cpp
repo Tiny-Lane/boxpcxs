@@ -238,7 +238,6 @@ struct PixelExports {
 // Word-valued SALU instructions can compute an SMEM address or inline
 // sampler state inside an EXEC arm. Mask operations are dispatched first.
 // A multiply, MOVK or bit reverse leaves the incoming SCC untouched.
-enum class ScalarEffect { None, Word, WordAndScc };
 ScalarEffect ScalarWordEffect(UINT op)
 {
     const UINT dst=(op>>16)&127;
@@ -250,13 +249,11 @@ ScalarEffect ScalarWordEffect(UINT op)
     if ((op&0xff80ff00)==0xbe800b00) return ScalarEffect::Word;
     if ((op&0xff80ff00)==0xbe800700) return ScalarEffect::WordAndScc;
     switch (op>>23) {
-    case 0x124: // S_BFM_B32 writes a word and preserves SCC.
-    case 0x126: case 0x135: case 0x160: case 0x170:
+    case 0x160: case 0x170:
         return ScalarEffect::Word;
-    case 0x102: case 0x103: case 0x106: case 0x107: case 0x108: case 0x109:
-    case 0x10e: case 0x110: case 0x11e: case 0x120: case 0x127: case 0x128: case 0x16f:
+    case 0x10e: case 0x110: case 0x16f:
         return ScalarEffect::WordAndScc;
-    default: return ScalarEffect::None;
+    default: return PixelExecution::InlineArithmeticEffect(op);
     }
 }
 
@@ -296,9 +293,29 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps,
     // CMPX narrows EXEC but cannot suppress a scalar immediate move.
     // Let the regular selected-word path check the destination pair,
     // including saved coverage and the local parent, before writing.
-    UINT immediate=0;
-    const bool scalarConstant=(op&0xff80ff00u)==0xbe800300u && ((op>>16)&127)<106 &&
-                              ((op&255)==255 || InlineBits(op&255,immediate));
+    const bool scalarConstant=PixelExecution::InlineLiteral(op);
+    if (ps && ps->scope==PixelExecution::Scope::Selected &&
+        (ps->inlineRestore || ps->inlineNarrow || ps->armPartition!=UINT_MAX) &&
+        PixelExecution::InlineArithmetic(op)) {
+        const UINT dst=(op>>16)&127, pair=e.waveSize==64 ? dst&~1u : dst;
+        if (!numeric(op&255) || !numeric((op>>8)&255) || pair==ps->subset ||
+            pair==ps->armPartition || (ps->inlineRestore && pair==(ps->inlineRestore&255)) ||
+            !ps->TemporaryWord(e,dst)) return false;
+        // Without an EXECZ bypass the result is visible after restoring
+        // EXEC, including when the final subset was empty. Within a scalar
+        // arm only members of its saved parent have valid numeric sources.
+        if (ps->join) {
+            if (ps->armPartition>=106 || !e.IsPredicate(ps->armPartition)) return false;
+            e.body+="if("+e.Mask(ps->armPartition)+"){\n";
+        }
+        if (!e.Instruction(op)) return false;
+        if (ps->join) {
+            e.body+="}\n";
+            if (ScalarWordEffect(op)==ScalarEffect::WordAndScc) ps->localCompare=true;
+            ps->uniformEnd=e.pc;
+        } else ps->temporaryScalars.reset(dst);
+        return e.valid;
+    }
     // WAITCNT retires memory regardless of EXEC. A narrowed post-kill
     // mask without an EXECZ edge still shares the issuing scoreboard.
     if (ps && (op>>16)==0xbf8c && !ps->nullPath) {
@@ -374,6 +391,8 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps,
                 const bool ok=e.Vector(op);
                 e.body+="}\n";
                 e.state.uniform.set(source-256,parent);
+                if (ok && ps->selectedU16[source-256] && e.state.s[dest]==compute_detail::rdna::Data)
+                    e.state.s[dest]=compute_detail::rdna::Unsigned16;
                 ps->uniformEnd=e.pc;
                 return ok && !e.exchange && !e.firstActive && !e.snapshots;
             }
@@ -417,7 +436,21 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps,
                 if (!ReadPod(e.code,e.pc*4,arg) || partial[arg&255]) return false;
                 const UINT pair=e.waveSize==64 ? dst&~1u : dst;
                 if (dst>=106 || pair==ps->survivors || pair==ps->expanded ||
-                    pair==ps->localSave || e.IsPredicate(pair)) return false;
+                    pair==ps->localSave) return false;
+                // A fixed lane may overwrite a dead comparison. Keep the
+                // restore words of every enclosing arm, and invalidate
+                // both halves of the old Boolean before publishing one
+                // numeric or descriptor word through the shared decoder.
+                if (e.IsPredicate(pair)) {
+                    if (!ps->CanSave(e,pair) || pair==ps->subset || pair==ps->armPartition ||
+                        pair==ps->releasedSave) return false;
+                    if (e.waveSize==64) e.state.s[dst^1]=compute_detail::rdna::Unknown;
+                    e.state.wholeMask[pair]=0;
+                    e.state.quadPredicates.reset(pair);
+                    e.pixelParentPredicates.reset(pair);
+                    ps->selectedPredicates.reset(pair);
+                    ps->flow.liveVotes.reset(pair);
+                }
                 if (selected && !ps->TemporaryWord(e,dst)) return false;
                 ps->saved[pair]=PixelExecution::Scope::Unknown;
                 ps->flow.uniform.reset(pair);
@@ -444,12 +477,21 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps,
             // A ballot needs its own layout proof, and a Wave64 can straddle
             // two host waves with no shared raster lane index.
             UINT arg=0;
-            if (!ps || e.waveSize!=32 || !ReadPod(e.code,e.pc*4,arg) || (arg&511)!=193)
+            if (!ps || !ReadPod(e.code,e.pc*4,arg) || (arg&511)!=193)
                 return false;
+            if (e.waveSize==64) {
+                if (kind==0x365) {
+                    if (ps->prefixHigh!=SIZE_MAX || !PixelQuadPrefix(e,*ps,op&255)) return false;
+                } else {
+                    if (ps->prefixHigh!=e.pc-1) return false;
+                    ps->prefixHigh=SIZE_MAX;
+                }
+            }
             ps->profile=PixelProfile::HelperWaves;
-            e.body+="{uint lane=WaveGetLaneIndex();\n";
-            // The shared decoder masks the lane to five bits, validates
-            // SRC1 and modifiers, and predicates the destination on EXEC.
+            e.body+=e.waveSize==64 ? "{uint lane=(WaveGetLaneIndex()&~3u)|pixelCorner;\n" :
+                                     "{uint lane=WaveGetLaneIndex();\n";
+            // The shared decoder computes each half, validates SRC1
+            // and modifiers, and predicates the destination on EXEC.
             if (!e.Vector(op)) return false;
             e.body+="}\n";
             return e.valid;
@@ -591,6 +633,13 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps,
             same&=ps->flow.uniform[pred];
             return true;
         });
+        // A varying predicate can choose different small values in each
+        // lane. READFIRSTLANE still has that range for every possible
+        // winner. An absolute/negate modifier can change the DWORD.
+        UINT choice=0,left=0,right=0;
+        const bool smallChoice=tracked && kind==0x101 && family==0x35 && !(op&0xff00) &&
+            ReadPod(e.code,e.pc*4,choice) && !(choice>>27) &&
+            InlineBits(choice&511,left) && InlineBits((choice>>9)&511,right) && (left|right)<=65535;
         // Three-input integer operations (including MED3 and BFE) and
         // CNDMASK can feed CMPX before a gradient. Account for every
         // input, including the selector, before overwriting an alias.
@@ -622,8 +671,8 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps,
             // Compact LSHRREV with an inline count writes the entire
             // DWORD. Other ALU definitions kill an aliased upper bound.
             UINT count=0;
-            ps->selectedU16.set(result,kind==0x116 && family!=0x35 &&
-                InlineBits(op&511,count) && (count&31)>=16);
+            ps->selectedU16.set(result,smallChoice || (kind==0x116 && family!=0x35 &&
+                InlineBits(op&511,count) && (count&31)>=16));
             ps->boundEnd=e.pc;
             ps->uniformEnd=e.pc;
         } else if (selected && kind<256) ps->uniformEnd=e.pc; // VCMP only writes a mask.
@@ -1425,6 +1474,15 @@ bool Lower(Program& program, Stage stage, Bytes container, Bytes psv, std::strin
     if (includeHelpers) source+="[WaveOpsIncludeHelperLanes]\n";
     if (execution.coveredCollective)
         e.body.insert(0,includeHelpers ? "bool rasterLane=!IsHelperLane();\n" : "bool rasterLane=true;\n");
+    if (execution.prefixHigh!=SIZE_MAX) return false;
+    if (execution.usesQuadPrefix) {
+        // Resolve corner identity before divergence, including helpers.
+        // Hardware wave numbering need not follow screen-space order.
+        e.body.insert(0,"uint pixelId=WaveGetLaneIndex();\n"
+                        "uint corner0=QuadReadLaneAt(pixelId,0),corner1=QuadReadLaneAt(pixelId,1),"
+                        "corner2=QuadReadLaneAt(pixelId,2);\n"
+                        "uint pixelCorner=pixelId==corner0?0u:pixelId==corner1?1u:pixelId==corner2?2u:3u;\n");
+    }
     if (pixel && outputs.earlyDepth) source+="[earlydepthstencil]\n";
     source+=mesh ? geometry.Entry(link,signature.payloadBytes!=0) : "void main("+args+")";
     const std::string_view opening=e.usesVccWords ?
