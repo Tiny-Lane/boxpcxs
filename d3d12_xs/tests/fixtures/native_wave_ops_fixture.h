@@ -426,6 +426,24 @@ bool CheckNativeAluWidths(const Reject& reject, const CheckPair& checkPair, UINT
     };
     if (!checkPair(dynamic(true),canary,37) || !checkPair(dynamic(false),canary,67)) return false;
 
+    // Select one nonzero lane per logical wave. Broadcast its word back
+    // across the physical wave boundary before lane zero writes it out.
+    // The tail of the 96-thread group has no second 32-lane half.
+    const auto elected=[](UINT threads, UINT lane, bool narrow=false) {
+        std::vector<UINT> words{
+            0xf4200506,0xfa000000,0xbf8cc07f,0x4a040006,0x360a00bf,
+            narrow ? 0xbe88037eu : 0xbe88047eu,0x7da40a80u|lane,0x7e2c0502,
+            narrow ? 0xbefe0308u : 0xbefe0408u,0x7da40a80
+        };
+        if (threads>64)
+            words.insert(words.end(),{0x7e060216,0x2c0a0084,0xe0701000,0x80040305});
+        else
+            words.insert(words.end(),{0x7e000214,0x7e020216,0xe0740000,0x80040000});
+        return TwoTableProgram(words,9,threads,0,0,0,1,6,narrow);
+    };
+    if (!checkPair(elected(32,17,true),canary,37) || !checkPair(elected(64,47),canary,67) ||
+        !checkPair(elected(96,7),27,91) || !checkPair(elected(128,47),67,131)) return false;
+
     // Exercise the generated source limit with a real data dependency.
     // Lane 0 increments its word while lane 1 retains the original SRV
     // value. READLANE must still see that value after all masked writes.

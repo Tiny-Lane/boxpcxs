@@ -504,15 +504,18 @@ bool Emitter::Branch(UINT op)
         std::string vote="scc";
         if (kind>=6 || !state.uniformScc) {
             reduces=true;
-            vote="vote"+LocalId();
+            // Keep the two uses of each ballot temporary short in large
+            // Compute control-flow graphs. Preserve graphics cache keys.
+            vote=(graphicsStage ? "vote" : "vt")+LocalId();
             const auto predicate=kind<6 ? "scc" : kind<8 ? "mask[106]" : "active";
             body+="bool "+vote+"=anyLane("+predicate+",lane);\n";
-            // The vote has already rendezvoused, even for parked waves.
-            // A literal target and the vote are safe to evaluate eagerly.
-            // Avoid two nested branches per PC update in DXC's CFG. Keep
-            // scalar-only and indexed block operands under their guards.
-            selectTarget=guardVote && blockData.empty() && sharedPc==SIZE_MAX;
         }
+        // Votes rendezvous even for parked waves. The compute prologue
+        // also initializes SCC before any PC guard, so a uniform SCC and
+        // a literal target can use the same branch-free update. Indexed
+        // targets must stay guarded because the block may be skipped.
+        selectTarget=guardVote && blockData.empty() && sharedPc==SIZE_MAX &&
+            (!graphicsStage || kind>=6 || !state.uniformScc);
         if (guardVote && !selectTarget) body += "if(jump<="+PcValue(pc-1)+") ";
         test = kind&1 ? vote : "!"+vote;
     } else if (kind!=2) return false;

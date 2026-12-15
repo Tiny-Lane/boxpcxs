@@ -587,7 +587,7 @@ bool groupAny(bool p,uint i) {
 }
 uint firstActiveWord(uint v,bool a,uint i) {
     uint2 m=guestMask(a,i);
-    uint k=m.x ? firstbitlow(m.x) : 32u+firstbitlow(m.y);
+    uint k=m.x ? firstbitlow(m.x) : (m.y ? 32u+firstbitlow(m.y) : 0u);
     // Parked waves must still rendezvous. Their result has no consumer.
     return pickWord(v,i,k);
 }
@@ -607,14 +607,28 @@ bool Emitter::AppendGroupHelpers()
     const UINT hostWaves=(threads+31)/32;
     const UINT voteWords=groupVote ? (pinned ? hostWaves : waves) : 0;
     const UINT ballotWords=ballots ? (pinned ? hostWaves : 2*waves) : 0;
-    if (localWords+snapshots*threads+voteWords+ballotWords+(exchange ? threads : 0)+
-        (firstActive ? waves+threads : 0)+UINT(groupLoop)>8192) {
+    // A single physical wave can read its first active lane directly.
+    // Only a split Wave64 needs one (ballot, value) pair per half.
+    const bool split=pinned && wave==64 && threads>32;
+    const UINT firstWords=!firstActive ? 0 : !pinned ? waves+threads : split ? 2*hostWaves : 0;
+    const UINT scratch=localWords+snapshots*threads+voteWords+ballotWords+
+                       (exchange ? threads : 0)+firstWords;
+    // anyLane finishes every read before returning. Reuse its slots at
+    // the group latch. Bound the fixed OR and keep the one-word latch
+    // when the allocation would otherwise displace guest LDS.
+    const bool compactLoop=groupLoop && pinned && hostWaves<=4 &&
+                           (groupVote || scratch+hostWaves<=8192);
+    const UINT loopWords=compactLoop ? (groupVote ? 0 : hostWaves) : UINT(groupLoop);
+    constexpr auto firstInWave=
+        "uint firstActiveWord(uint v,bool a,uint i){uint m=WaveActiveBallot(a).x;"
+        "return WaveReadLaneAt(v,select(m!=0u,uint(firstbitlow(m)),0u));}\n";
+    if (scratch+loopWords>8192) {
         // For pinned wave32 the loop latch alone can exceed a full LDS.
         // Only thread zero borrows a word. Every host wave, including
         // an incomplete last wave, contributes its live-lane vote once.
         // All readers finish before the original word is restored.
         if (pinned && wave==32 && groupLoop && localWords && !snapshots &&
-            !ballots && !exchange && !firstActive) {
+            !ballots && !exchange) {
             out.source="groupshared uint lds["+to_string(localWords)+"];\n";
             out.source+=R"(
 bool anyLane(bool p,uint i){return WaveActiveAnyTrue(p);}
@@ -633,6 +647,7 @@ bool groupAny(bool p,uint i) {
     return result;
 }
 )";
+            if (firstActive) out.source+=firstInWave;
             return true;
         }
         if (!pinned || wave!=64 || threads%64 || localWords<threads || snapshots) return false;
@@ -670,17 +685,35 @@ bool groupAny(bool p,uint i) {
         "GroupMemoryBarrierWithGroupSync();if(p)InterlockedOr(maskWords[w+(l>>5)],1u<<(l&31u));"
         "GroupMemoryBarrierWithGroupSync();uint2 m=uint2(maskWords[w],maskWords[w+1]);"
         "GroupMemoryBarrierWithGroupSync();return m;}\n";
-    if (groupLoop) out.source+=
+    if (compactLoop) {
+        if (!groupVote) out.source+="groupshared uint votes["+to_string(hostWaves)+"];\n";
+        out.source+="bool groupAny(bool a,uint i){bool b=WaveActiveAnyTrue(a);"
+            "if(WaveIsFirstLane())votes[i>>5]=uint(b);GroupMemoryBarrierWithGroupSync();"
+            "uint bits=votes[0]";
+        for (UINT j=1;j<hostWaves;++j) out.source+="|votes["+to_string(j)+"]";
+        out.source+=";GroupMemoryBarrierWithGroupSync();return bits!=0u;}\n";
+    } else if (groupLoop) out.source+=
         "groupshared uint running;bool groupAny(bool a,uint i){if(i==0)running=0;"
         "GroupMemoryBarrierWithGroupSync();if(a)InterlockedOr(running,1u);"
         "GroupMemoryBarrierWithGroupSync();bool b=running!=0;GroupMemoryBarrierWithGroupSync();return b;}\n";
     else if (runtimeLoop) out.source+="bool groupAny(bool a,uint i){return anyLane(a,i);}\n";
-    if (firstActive) out.source+="groupshared uint firstIndex["+to_string(waves)+"],"
+    // A READFIRSTLANE on an empty EXEC reads guest lane zero. Keep both
+    // wave intrinsics converged and select a real lane even for an empty
+    // half. The last low half may have no partner in a short group.
+    if (firstActive && split) out.source+="groupshared uint2 firstPairs["+to_string(hostWaves)+"];"
+        "uint firstActiveWord(uint v,bool a,uint i){uint m=WaveActiveBallot(a).x;"
+        "uint val=WaveReadLaneAt(v,select(m!=0u,uint(firstbitlow(m)),0u));"
+        "if(WaveIsFirstLane())firstPairs[i>>5]=uint2(m,val);GroupMemoryBarrierWithGroupSync();"
+        "uint w=(i>>6)*2u;uint2 lo=firstPairs[w],hi=firstPairs[min(w+1u,"+Bits(hostWaves-1)+")];"
+        "GroupMemoryBarrierWithGroupSync();return select((lo.x==0u)&(hi.x!=0u),hi.y,lo.y);}\n";
+    else if (firstActive && pinned) out.source+=firstInWave;
+    else if (firstActive) out.source+="groupshared uint firstIndex["+to_string(waves)+"],"
         "firstWords["+to_string(threads)+"];uint firstActiveWord(uint v,bool a,uint i){"
         "uint w=i/"+Bits(wave)+";if(i%"+Bits(wave)+"==0)firstIndex[w]=0xffffffffu;"
         "firstWords[i]=v;GroupMemoryBarrierWithGroupSync();if(a)InterlockedMin(firstIndex[w],i);"
-        "GroupMemoryBarrierWithGroupSync();uint k=firstIndex[w];uint x=0;if(k<"+Bits(threads)+")"
-        "x=firstWords[k];GroupMemoryBarrierWithGroupSync();return x;}\n";
+        "GroupMemoryBarrierWithGroupSync();uint k=firstIndex[w];"
+        "uint x=firstWords[k<"+Bits(threads)+"?k:w*"+Bits(wave)+"];"
+        "GroupMemoryBarrierWithGroupSync();return x;}\n";
     if (localWords) out.source+="groupshared uint lds["+to_string(localWords)+"];\n";
     return true;
 }

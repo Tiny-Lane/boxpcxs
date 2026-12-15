@@ -916,10 +916,14 @@ Each step carries its original PC, branch operands and register indices.
 The latch rewinds the step counter only after the wave votes. Both passes
 start from the original binding metadata and enforce the same size limits.
 Wave64 votes execute in order even for lanes waiting at a later target.
-After a collective vote has completed, a guarded update to a literal
-PC uses a value selection to avoid nested branches in DXC. Indexed
-targets, shared PCs and scalar-only conditions retain their control
-guards. The vote and its barriers remain outside the selection.
+After a collective vote or an initialized Compute SCC test, a guarded
+update to a literal PC uses a value selection to avoid nested branches
+in DXC. Indexed targets and shared PCs retain their control guards.
+The vote and its barriers remain outside the selection. With fixed
+32-lane host waves, READFIRSTLANE elects a lane in each half before
+sharing one ballot and one word per half of a split Wave64. Two group
+barriers protect publication and reuse, including a short final wave.
+Small group loop votes can reuse the completed wave vote storage.
 Direct heap kernels without guest writes require a lowered image check,
 complete view coverage and reflected metadata and fault resources. A
 descriptor fetch alone cannot establish this contract.

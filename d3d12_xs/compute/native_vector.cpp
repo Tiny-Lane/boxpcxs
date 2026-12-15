@@ -2135,7 +2135,9 @@ bool Emitter::Vector(UINT op, RelativeIndex relative)
             else {
                 EndBlock();
                 firstActive=true;
-                word="broadcast"+LocalId();
+                // Large kernels repeat this temporary on both sides of
+                // each PC guard. Keep the generated identifier compact.
+                word="rf"+LocalId();
                 body+="uint "+word+"=firstActiveWord("+first+",active&&jump<="+
                       PcValue(pc-1)+",lane);\n";
                 BeginBlock(pc-1);
