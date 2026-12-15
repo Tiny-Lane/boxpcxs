@@ -491,6 +491,7 @@ bool Emitter::Branch(UINT op)
         state=std::move(fall);
     }
     std::string test;
+    bool selectTarget=false;
     if (kind>=4 && kind<=9) {
         if (kind<6 && !state.scc) return false;
         if ((kind==6 || kind==7) && !IsPredicate(106)) return false;
@@ -506,13 +507,23 @@ bool Emitter::Branch(UINT op)
             vote="vote"+LocalId();
             const auto predicate=kind<6 ? "scc" : kind<8 ? "mask[106]" : "active";
             body+="bool "+vote+"=anyLane("+predicate+",lane);\n";
+            // The vote has already rendezvoused, even for parked waves.
+            // A literal target and the vote are safe to evaluate eagerly.
+            // Avoid two nested branches per PC update in DXC's CFG. Keep
+            // scalar-only and indexed block operands under their guards.
+            selectTarget=guardVote && blockData.empty() && sharedPc==SIZE_MAX;
         }
-        if (guardVote) body += "if(jump<="+PcValue(pc-1)+") ";
+        if (guardVote && !selectTarget) body += "if(jump<="+PcValue(pc-1)+") ";
         test = kind&1 ? vote : "!"+vote;
     } else if (kind!=2) return false;
     blockStart=pc;
-    if (!test.empty()) body += "if ("+test+") ";
-    body += "jump="+(blockData.empty() ? PcValue(target) : BlockArgument(UINT(target)))+";\n";
+    const auto destination=blockData.empty() ? PcValue(target) : BlockArgument(UINT(target));
+    if (selectTarget) {
+        body+="jump=select((jump<="+PcValue(pc-1)+")&("+test+"),"+destination+",jump);\n";
+    } else {
+        if (!test.empty()) body += "if ("+test+") ";
+        body += "jump="+destination+";\n";
+    }
     EndBlock();
     reachable = kind!=2;
     return true;
