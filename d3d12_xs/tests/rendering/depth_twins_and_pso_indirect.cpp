@@ -138,6 +138,151 @@ int RunUniformQuadSampleMask()
     return 0;
 }
 
+int RunMrtExplicitNullRtvs()
+{
+    using namespace pc_compat::d3d12_internal;
+    using namespace pc_compat::d3d12_internal::translated_gfx_detail;
+    using namespace pc_compat::test_fixtures;
+    using Microsoft::WRL::ComPtr;
+    using Bridge = pc_compat::ScarlettDescriptorBridge;
+    constexpr auto color = DXGI_FORMAT_R8G8B8A8_UNORM;
+    constexpr auto middleFormat = DXGI_FORMAT_R16G16B16A16_FLOAT;
+
+    ComPtr<ID3D12Device> device;
+    ComPtr<ID3D12RootSignature> root;
+    std::vector<uint8_t> vs, ps;
+    if (!CreateOracleD3D12Device(device) || !SerializeOracleRootSignature(device.Get(), {}, root) ||
+        !CompileTestHlsl("float4 main(uint i:SV_VertexID):SV_Position {"
+                         "return float4(float2((i<<1)&2,i&2)*float2(2,-2)+float2(-1,1),0,1); }",
+                         "mrt_hole_vs.hlsl", vs, "vs_5_0") ||
+        !CompileTestHlsl("float4 main():SV_Target2 { return float4(0,1,0,1); }",
+                         "mrt_hole_ps.hlsl", ps, "ps_5_0")) {
+        return ReturnTestBlocked("MRT null RTV oracle needs a D3D12 device and small desktop shaders");
+    }
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC desc{};
+    desc.pRootSignature = root.Get();
+    desc.VS = {vs.data(), vs.size()};
+    desc.PS = {ps.data(), ps.size()};
+    desc.SampleMask = UINT_MAX;
+    desc.SampleDesc = {1u, 0u};
+    desc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    desc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+    desc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+    desc.RasterizerState.DepthClipEnable = TRUE;
+    desc.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+    desc.BlendState.IndependentBlendEnable = TRUE;
+    for (auto& rt : desc.BlendState.RenderTarget) {
+        rt.SrcBlend = rt.SrcBlendAlpha = D3D12_BLEND_ONE;
+        rt.DestBlend = rt.DestBlendAlpha = D3D12_BLEND_ZERO;
+        rt.BlendOp = rt.BlendOpAlpha = D3D12_BLEND_OP_ADD;
+        rt.LogicOp = D3D12_LOGIC_OP_NOOP;
+    }
+    desc.BlendState.RenderTarget[2].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+    desc.NumRenderTargets = 3;
+    desc.RTVFormats[0] = desc.RTVFormats[2] = color;
+    desc.RTVFormats[1] = middleFormat;
+
+    ComPtr<ID3D12PipelineState> pso;
+    CommandQueueFixture queue;
+    if (FAILED(device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&pso))) ||
+        FAILED(queue.Initialize(device.Get())) || FAILED(queue.BeginRecording(pso.Get()))) {
+        return ReturnTestBlocked("MRT null RTV oracle could not build the calibrated desktop PSO/list");
+    }
+    auto bridge = std::make_shared<Bridge>(device.Get());
+    std::unique_ptr<Bridge::Heap> rtvHeap;
+    constexpr D3D12_DESCRIPTOR_HEAP_DESC heapDesc{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 6u};
+    if (FAILED(bridge->CreateHeap(heapDesc, {}, rtvHeap))) return kTestRcBlocked;
+    const UINT step = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+    const auto handle = [&](UINT slot) {
+        return D3D12_CPU_DESCRIPTOR_HANDLE{rtvHeap->CpuStart() + static_cast<SIZE_T>(slot) * step};
+    };
+
+    constexpr auto heap = HeapProps(D3D12_HEAP_TYPE_DEFAULT);
+    constexpr auto target = Texture2DDesc(4u, 4u, color, 1u, 1u, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+    std::array<ComPtr<ID3D12Resource>, 3u> rt;
+    for (UINT i = 0; i < rt.size(); ++i) {
+        if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &target,
+                D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&rt[i]))) ||
+            FAILED(bridge->CreateRenderTargetView(rt[i].Get(), nullptr, handle(i)))) return kTestRcBlocked;
+    }
+    D3D12_RENDER_TARGET_VIEW_DESC nullDesc{middleFormat, D3D12_RTV_DIMENSION_TEXTURE2D};
+    if (FAILED(bridge->CreateRenderTargetView(nullptr, &nullDesc, handle(3)))) return kTestRcBlocked;
+    nullDesc.Format = color;
+    if (FAILED(bridge->CreateRenderTargetView(nullptr, &nullDesc, handle(4)))) return kTestRcBlocked;
+
+    ComPtr<ID3D12GraphicsCommandList> native(queue.List());
+    std::unique_ptr<ScarlettCommandList, decltype(&ScarlettCommandList::Release)> list(
+        new ScarlettCommandList(std::move(native), queue.Allocator(), false, nullptr), &ScarlettCommandList::Release);
+    if (!list->stream.Initialize(GetScarlettCommandListVTable(true, true, false), 64u)) return kTestRcBlocked;
+    list->descriptors = bridge;
+
+    auto typed = pc_compat::translated_shader_cache::CloneGraphicsPlanWithFixedState({}, desc, false);
+    desc.RTVFormats[1] = DXGI_FORMAT_UNKNOWN;
+    auto unknown = pc_compat::translated_shader_cache::CloneGraphicsPlanWithFixedState({}, desc, false);
+    if (!typed || !unknown) return kTestRcBlocked;
+    const TranslatedGraphicsCommand draw{TranslatedGraphicsOperation::DrawInstanced, 3u, 1u, 0u, 0u, 0u};
+    const auto bindMiddle = [&](D3D12_CPU_DESCRIPTOR_HANDLE middle) {
+        const D3D12_CPU_DESCRIPTOR_HANDLE handles[]{handle(0), middle, handle(1)};
+        ScarlettCommandList::SetRenderTargetsX(list.get(), 3u, handles, FALSE, nullptr);
+        return SUCCEEDED(list->recordingStatus) && list->clearAttachments.count == 3u &&
+               list->clearAttachments.IsExplicitNullRtv(1u) == (middle.ptr == 0u);
+    };
+    const auto gate = [&](const auto& plan, bool expected, const char* label) {
+        TranslatedGraphicsReadyState ready{};
+        const char* reason = nullptr;
+        const bool accepted = PrepareTranslatedGraphicsState(*list, draw, plan, nullptr, ready, &reason);
+        if (accepted == expected &&
+            (expected || (reason && std::strcmp(reason, "skip=provider-rtv-format-mismatch") == 0))) return true;
+        std::fprintf(stderr, "FAIL: MRT %s accepted=%d reason=%s\n", label, accepted, reason ? reason : "none");
+        return false;
+    };
+    // Nonzero stale/mismatched slots are not silently replaced with a null.
+    const D3D12_CPU_DESCRIPTOR_HANDLE uninitialized[]{handle(0), handle(5), handle(1)};
+    if (SUCCEEDED(pc_compat::BindScarlettAttachments(*queue.List(), *bridge, uninitialized, nullptr,
+            list->clearResources, &list->clearAttachments, nullptr, &list->attachmentScratch))) {
+        std::puts("FAIL: MRT bound an uninitialized nonzero RTV slot");
+        return kTestRcFail;
+    }
+    if (!bindMiddle({}) || !gate(*unknown, true, "UNKNOWN PSO slot") ||
+        !gate(*typed, true, "explicit zero handle for typed PSO slot")) return kTestRcFail;
+    Bridge::CachedClearMetadata typedNull{};
+    if (!bridge->TryGetCachedClearMetadata(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, handle(3).ptr, typedNull) ||
+        typedNull.resource || typedNull.format != middleFormat || !typedNull.nativeHandle.ptr) {
+        std::puts("FAIL: MRT typed null RTV was not staged with its native format");
+        return kTestRcFail;
+    }
+    if (!bindMiddle(handle(2)) || !gate(*typed, false, "mismatched real RTV") ||
+        !bindMiddle(handle(4)) || !gate(*typed, false, "mismatched typed null RTV") ||
+        !bindMiddle(handle(3)) || !gate(*typed, true, "matching typed null RTV")) return kTestRcFail;
+    BindTranslatedOutputAndRasterState(*list, *typed);
+    if (FAILED(list->recordingStatus) ||
+        list->desktopGfxCache.boundRtvHandles[1].ptr != list->clearAttachments.color[1].handle.ptr) {
+        std::puts("FAIL: MRT replaced a compatible typed null RTV");
+        return kTestRcFail;
+    }
+    if (!bindMiddle({})) return kTestRcFail;
+    BindTranslatedOutputAndRasterState(*list, *typed);
+    if (FAILED(list->recordingStatus) || list->desktopGfxCache.boundRtvCount != 3u ||
+        !list->desktopGfxCache.boundRtvHandles[1].ptr || list->desktopGfxCache.boundRtvResources[1] != nullptr ||
+        list->desktopGfxCache.boundRtvResources[2] != rt[1].Get()) {
+        std::puts("FAIL: MRT explicit hole shifted or invalidated a later RTV");
+        return kTestRcFail;
+    }
+    auto* nativeList = queue.List();
+    const FLOAT clear[4]{0, 0, 0, 1};
+    nativeList->ClearRenderTargetView(list->desktopGfxCache.boundRtvHandles[2], clear, 0u, nullptr);
+    nativeList->SetGraphicsRootSignature(root.Get());
+    nativeList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    nativeList->DrawInstanced(3u, 1u, 0u, 0u);
+    list->RestoreTextureStates();
+    if (FAILED(queue.SubmitAndWait()) ||
+        !VerifyTextureSubresourceU32(queue, rt[1].Get(), 0u, 0xff00ff00u, "MRT RT2 after zero RTV1")) {
+        return kTestRcFail;
+    }
+    std::puts("PASS: MRT explicit/typed/UNKNOWN holes, incompatible bindings, and SV_Target2 readback");
+    return kTestRcPass;
+}
+
 // Shared fixture for GPU Compute Producer -> ExecuteIndirect -> Consumer oracles.
 struct IndirectComputeGpuFixture {
     using ComPtrDevice = Microsoft::WRL::ComPtr<ID3D12Device>;
@@ -2401,6 +2546,10 @@ void RegisterDepthTwinsAndPsoIndirectCases(std::vector<pc_compat::test_runner::C
 {
     using pc_compat::test_runner::kDepGpu;
 
+    cases.push_back(MakeCaseSpec(
+        "mrt-explicit-null-rtv", "rendering", "graphics", kDepGpu, true, true, false,
+        "MRT explicit/typed null hole keeps later output slots and rejects incompatible RTVs",
+        []() { return RunMrtExplicitNullRtvs(); }));
     cases.push_back(MakeCaseSpec(
         "quad-sample-mask", "rendering", "graphics", kDepGpu, true, true, false,
         "Uniform quad sample mask verification",

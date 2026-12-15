@@ -1108,6 +1108,37 @@ D3D12_CPU_DESCRIPTOR_HANDLE AcquireDeviceNullRtvHandle(
     return handle;
 }
 
+D3D12_CPU_DESCRIPTOR_HANDLE AcquireTypedNullRtvHandle(
+    ScarlettCommandList& list, UINT slot, DXGI_FORMAT format, bool msaa) noexcept
+{
+    ComPtr<ID3D12Device> devHold;
+    auto* dev = ResolveDesktopDevice(list, devHold);
+    if (!dev) return {};
+    auto& scratch = list.attachmentScratch;
+    if (!scratch.drawNullRtvHeap) {
+        const D3D12_DESCRIPTOR_HEAP_DESC heapDesc{
+            D3D12_DESCRIPTOR_HEAP_TYPE_RTV, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT,
+            D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0u};
+        if (FAILED(dev->CreateDescriptorHeap(
+                &heapDesc, IID_PPV_ARGS(scratch.drawNullRtvHeap.GetAddressOf()))) ||
+            !scratch.drawNullRtvHeap) return {};
+    }
+    const auto start = scratch.drawNullRtvHeap->GetCPUDescriptorHandleForHeapStart().ptr;
+    if (!start) return {};
+    const auto stride = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+    const D3D12_CPU_DESCRIPTOR_HANDLE handle{start + static_cast<SIZE_T>(slot) * stride};
+    const UINT bit = 1u << slot;
+    if (scratch.drawNullRtvFormats[slot] != format || ((scratch.drawNullRtvMsaaMask & bit) != 0u) != msaa) {
+        D3D12_RENDER_TARGET_VIEW_DESC desc{};
+        desc.Format = format;
+        desc.ViewDimension = msaa ? D3D12_RTV_DIMENSION_TEXTURE2DMS : D3D12_RTV_DIMENSION_TEXTURE2D;
+        dev->CreateRenderTargetView(nullptr, &desc, handle);
+        scratch.drawNullRtvFormats[slot] = format;
+        scratch.drawNullRtvMsaaMask = (scratch.drawNullRtvMsaaMask & ~bit) | (msaa ? bit : 0u);
+    }
+    return handle;
+}
+
 bool StageCanSampleDepthSrv(
     const cache::TranslatedStagePlan& stage,
     const cache::TranslatedGraphicsPlan& plan) noexcept
@@ -3354,7 +3385,7 @@ void BindTranslatedOutputAndRasterStateImpl(
         const UINT effectiveRtvCount = EffectivePlanRtvCount(plan);
         const UINT boundRtvCount = (std::min)(
             list.clearAttachments.count, static_cast<UINT>(D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT));
-        UINT bindRtvCount = (std::min)(list.clearAttachments.count, effectiveRtvCount);
+        const UINT bindRtvCount = (std::min)(list.clearAttachments.count, effectiveRtvCount);
         bool usedNullRtvPlaceholder = false;
         for (UINT i = 0u; i < bindRtvCount; ++i) {
             if (plan.rtvFormats[i] == DXGI_FORMAT_UNKNOWN) {
@@ -3366,38 +3397,11 @@ void BindTranslatedOutputAndRasterStateImpl(
                 continue;
             }
             const auto& att = list.clearAttachments.color[i];
-            rtvHandles[i] = ResolveBoundRtvHandle(list, i);
-            if (rtvHandles[i].ptr == 0u) {
+            if (list.clearAttachments.IsExplicitNullRtv(i)) {
                 usedNullRtvPlaceholder = true;
-                ComPtr<ID3D12Device> devHold;
-                if (ID3D12Device* dev = ResolveDesktopDevice(list, devHold)) {
-                    if (!list.attachmentScratch.rtvHeap) {
-                        const D3D12_DESCRIPTOR_HEAP_DESC heapDesc{
-                            D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
-                            D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT,
-                            D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
-                            0u};
-                        (void)dev->CreateDescriptorHeap(
-                            &heapDesc, IID_PPV_ARGS(list.attachmentScratch.rtvHeap.GetAddressOf()));
-                    }
-                    if (list.attachmentScratch.rtvHeap) {
-                        const auto start =
-                            list.attachmentScratch.rtvHeap->GetCPUDescriptorHandleForHeapStart().ptr;
-                        if (start != 0u) {
-                            const SIZE_T stride =
-                                dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
-                            const D3D12_CPU_DESCRIPTOR_HANDLE nullHandle{
-                                start + static_cast<SIZE_T>(i) * stride};
-                            D3D12_RENDER_TARGET_VIEW_DESC nullDesc{};
-                            nullDesc.Format = (plan.rtvFormats[i] != DXGI_FORMAT_UNKNOWN)
-                                ? plan.rtvFormats[i]
-                                : DXGI_FORMAT_R8G8B8A8_UNORM;
-                            nullDesc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
-                            dev->CreateRenderTargetView(nullptr, &nullDesc, nullHandle);
-                            rtvHandles[i] = nullHandle;
-                        }
-                    }
-                }
+                rtvHandles[i] = AcquireTypedNullRtvHandle(list, i, plan.rtvFormats[i], plan.sampleCount > 1u);
+            } else {
+                rtvHandles[i] = ResolveBoundRtvHandle(list, i);
             }
             if (att.resource) {
                 const auto& meta = QueryAttachmentMetaCached(list, att.resource.Get());
@@ -3411,9 +3415,6 @@ void BindTranslatedOutputAndRasterStateImpl(
                     return;
                 }
             }
-        }
-        while (bindRtvCount > 0u && rtvHandles[bindRtvCount - 1u].ptr == 0u) {
-            --bindRtvCount;
         }
         D3D12_CPU_DESCRIPTOR_HANDLE boundDsvHandle{};
         const D3D12_CPU_DESCRIPTOR_HANDLE* dsvPtr = nullptr;
@@ -4180,7 +4181,10 @@ bool PrepareTranslatedGraphicsState(
             }
         };
         for (UINT i = 0u; i < checkRtvCount; ++i) {
-            if (plan->rtvFormats[i] == DXGI_FORMAT_UNKNOWN) {
+            // Explicit guest holes get a typed null at recording time.
+            // Nonzero handles, including typed null RTVs, must match exactly.
+            if (plan->rtvFormats[i] == DXGI_FORMAT_UNKNOWN ||
+                list.clearAttachments.IsExplicitNullRtv(i)) {
                 continue;
             }
             const auto& att = list.clearAttachments.color[i];

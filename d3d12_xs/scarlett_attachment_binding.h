@@ -10,11 +10,23 @@ struct ScarlettBoundAttachments {
     std::array<ScarlettClearView, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT> color;
     ScarlettClearView depth;
     UINT count = 0;
+    // Only zero guest handles inside the successfully bound array qualify.
+    // Failed resolution or absent RTV metadata alone does not prove a hole.
+    UINT explicitNullRtvMask = 0u;
+
+    [[nodiscard]] bool IsExplicitNullRtv(UINT slot) const noexcept
+    {
+        return slot < count && slot < color.size() && (explicitNullRtvMask & (1u << slot)) != 0;
+    }
 };
 
 struct ScarlettAttachmentScratch {
     Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> rtvHeap;
     Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> dsvHeap;
+    // Translated typed nulls must not overwrite the title OM snapshots.
+    Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> drawNullRtvHeap;
+    std::array<DXGI_FORMAT, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT> drawNullRtvFormats{};
+    UINT drawNullRtvMsaaMask = 0u;
 };
 
 // CPU descriptors can be rewritten by another descriptor operation. Make
@@ -201,7 +213,9 @@ inline HRESULT BindScarlettAttachments(
             if (FAILED(hr)) {
                 return hr;
             }
-            if (scratch && attachments.color[i].format != DXGI_FORMAT_UNKNOWN) {
+            if (!targets[i].ptr) {
+                attachments.explicitNullRtvMask |= 1u << i;
+            } else if (scratch && attachments.color[i].format != DXGI_FORMAT_UNKNOWN) {
                 attachments.color[i].handle = rtHandles[i];
             }
         }

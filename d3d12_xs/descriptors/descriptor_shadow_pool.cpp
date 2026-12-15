@@ -1791,9 +1791,20 @@ HRESULT ScarlettDescriptorBridge::CreateRenderTargetView(ID3D12Resource* resourc
     const DXGI_FORMAT logicalFormat = (desc && desc->Format != DXGI_FORMAT_UNKNOWN)
         ? desc->Format : QueryScarlettOriginalResourceFormat(original);
     D3D12_RENDER_TARGET_VIEW_DESC reconciled{};
-    desc = ReconcileDesktopRtvDesc(*device_.Get(), original, desc, reconciled);
+    ScarlettViewReconcileResult reconcile{};
+    desc = ReconcileDesktopRtvDesc(*device_.Get(), original, desc, reconciled, DXGI_FORMAT_UNKNOWN, &reconcile);
     if (!resource && !desc) return E_INVALIDARG;
     ClearMetadata metadata = BuildRtvClearMetadata(resource, desc);
+    // A caller-created null texture RTV has a desktop format but no backing.
+    // Do not infer a format for failed unwraps, expired lazy views, or
+    // unsupported formats. The attachment binder uses this exact format.
+    if (!original && desc && !reconcile.unsupportedOnDevice &&
+        desc->Format != DXGI_FORMAT_UNKNOWN && !IsTypelessDxgiFormat(desc->Format) &&
+        desc->ViewDimension >= D3D12_RTV_DIMENSION_TEXTURE1D &&
+        desc->ViewDimension <= D3D12_RTV_DIMENSION_TEXTURE3D) {
+        metadata.format = desc->Format;
+        PopulateRtvClearSlice(metadata, *desc);
+    }
     if (logicalFormat != DXGI_FORMAT_UNKNOWN) metadata.logicalFormat = logicalFormat;
     return WriteClearView<&ID3D12Device::CreateRenderTargetView>(
         D3D12_DESCRIPTOR_HEAP_TYPE_RTV, dest, std::move(metadata), resource, desc);
