@@ -1238,7 +1238,13 @@ its predicate. DPP16 moves support full row and bank masks with quad-local
 broadcasts, exchanges and arbitrary four-corner selections in whole-quad
 execution. With partial EXEC, fetch-inactive reads need a definition
 at the first split for every source corner. With FI clear, an inactive
-source contributes zero. READLANE and WRITELANE before WQM preserve the
+source contributes zero. `LocalQuadArm(e)` also accepts a wave-uniform
+VCC vote (`selectedVote` with `flow.uniform[106]` and a defined
+predicate 106) as the whole-quad proof when `selectedQuads` is
+unavailable inside an open scalar selection; it still requires every
+enclosing parent to retain whole quads, an enclosing join, and no
+drain, exclusion, or enclosing loop.
+READLANE and WRITELANE before WQM preserve the
 availability of unrelated inputs. A sparse VGPR still requires a known
 lane to restore its word. Lane IDs identify the current corner through a quad read without
 assuming a particular host lane ordering. DPP issues no LGKM request.
@@ -1288,7 +1294,12 @@ complete quads. It cannot justify a wave-wide vote or first-lane read.
 Branch joins retain quad agreement when one incoming value is uniform
 across the wave and the other is uniform within the quad. Nested implicit
 samples require every enclosing selection to preserve complete quads
-or a proven coordinate snapshot at the split.
+or a proven coordinate snapshot at the split. Removing the former
+`flow.Selected()` early exit from `QuadOperands()` does not relax that
+rule: an open forward selection still resolves coordinates through its
+parent (`survivorInputs` for a Surviving parent, otherwise the first
+non-whole-quad parent entry or `quadEntry`), never from definitions
+made only inside the current arm.
 Wave32 and Wave64 descriptor partitions require matching mask widths
 through WREXEC and the final restore. Resource and sampler keys may be
 captured in either order. A key SGPR may be reused only after the SMEM
@@ -1319,7 +1330,10 @@ scalar read until a uniform vote excludes every undefined path.
 When two branches share a terminal MOV EXEC, each branch must prove its
 own save and restore. A guard that skips the shared suffix can use a
 local copy of its straight-line instructions. Incoming edges retain
-their entry points and GETPC uses the original addresses.
+their entry points and GETPC uses the original addresses. For GETPC
+inside a Selected EXECZ region with a join, the destination pair is
+held in temporary words written under `if(active)` and discarded at
+the join, like other selected words.
 Scheduling instructions that preserve EXEC and
 VGPRs retain a selected lane's uniform values. Waits still retire normally.
 Pixel loops with a shrinking EXEC preserve the last VGPR values of
@@ -1341,7 +1355,13 @@ below the proven minimum. Lane votes retain their separate width checks.
 Large pixel programs share one EXEC guard across adjacent VGPR assignments
 after the last control-flow edit. Each other statement ends the group.
 A saved EXEC followed by CMPX can restore its direct parent without
-an EXECZ bypass. A shrinking EXEC loop can exit when a unit counter
+an EXECZ bypass. `CanReacquireCoverage()` additionally requires that
+no drain, repeat, or inline restore is active, so coverage cannot be
+reacquired through a survivor-register MOV in those states. A scalar
+MOV to the survivor register is otherwise admitted only for source
+EXEC (126), or for a scalar constant when `HasSurvivorRestore(e)`
+holds.
+A shrinking EXEC loop can exit when a unit counter
 reaches an inclusive unsigned bound and the selected mask covers EXEC.
 Bounded repetitions can remove individual lanes from the remaining
 mask. Each exit contributes its own register state to the restore.
@@ -1369,7 +1389,10 @@ quad corner if every consumer discards the higher lane bits before a
 branch or a side effect. A fixed lane read can reuse a dead predicate
 only after invalidating both words and protecting all EXEC saves.
 Scalar branches preserve a selected VCC vote through a join only when
-both paths retain the same selection. A signed ascending counter needs
+both paths retain the same selection. A selected MOV to VCC (106/107)
+is likewise kept in temporary words under the active mask, clears both
+vote proofs, and cannot supply a wave vote after the join.
+A signed ascending counter needs
 a nonnegative initial value, a bounded endpoint and a proven increment.
 Checked code addresses have distinct register tags from numeric bounds.
 Numeric Wave64 VCC halves support independent bitwise operations and
@@ -1383,6 +1406,9 @@ empty mask when no EXECZ branch skips it. Each trip requires proven
 constant operands, an unambiguous latch and a known SCC decision.
 In a selected Pixel Shader branch, a compact MAD or FMA with a literal
 factor or addend preserves agreement when both register inputs agree.
+`CoverageInstruction` admits MAD kind `0x12b` under the same masked,
+non-exchange gates as kinds `0x181` and `0x101`–`0x127` in Empty,
+SurvivingSubset, and qualifying inline-live selected scopes.
 Full-DWORD binary integer SDWA operations check the register bank of
 each operand before publishing wave or quad agreement. A conditional
 load bypass can replay an inline VGPR move only after proving the vote
@@ -1392,7 +1418,10 @@ When two scalar guards share an alternative, each bypass executes its own
 register moves before the merge. Moving a shared continuation preserves
 incoming targets and the original GETPC addresses. An inner selected
 counter can run within a scalar loop only when its complete parent EXEC
-is restored before the enclosing latch. Wave64 exit masks require both
+is restored before the enclosing latch. Spill presence alone no longer
+rejects `SelectedCounter`; the enclosing loop latch instead requires
+identical spill state (`e.state.spills==entry.spills`) on entry and
+back edge. Wave64 exit masks require both
 words. A scalar READFIRSTLANE result leaves a same-numbered VGPR intact.
 An ordinary shrinking-mask loop can carry a pending scalar load only
 when its destination is disjoint from the saved masks and loop writes.
@@ -1424,7 +1453,18 @@ to each successor, preserving pending loads and sparse register spills.
 Both stages capture address agreement before an image load overwrites
 its coordinate registers. A comparison in a pair of
 fall-through EXEC partitions cannot replace the saved parent mask or
-pass its predicate into the opposite arm. Branch targets must land on instruction
+pass its predicate into the opposite arm. `RegisterInstruction` routes
+`ANDN2 EXEC, saved, EXEC` to `Complement` before generic `Exclude`
+when a live selection exists or no specialized Exclude owner (sibling
+kill, repeat, drain, or a selected-scope latch) claims it. In
+`Complement`, the `survivorArm` exception applies only after a kill
+with `beforeSelect==Surviving`, `src==survivors`, a live parent mask of
+Surviving scope, no drain, repeat, or inlineRestore and no other
+excluded, test, null, discarded, or retired-survivor state, no open
+flow, expanded, saved-subset, local-save, or inline-narrowing state,
+and no pending scalar source; the opposite arm is then the complement
+within the recorded survivor mask and closes no enclosing selection.
+Branch targets must land on instruction
 boundaries. This includes two crossing conditional branches with no
 unconditional jump. A selected scalar branch restores the incoming state
 on the second arm and predicates both arms on active lanes. A shared
@@ -1442,7 +1482,12 @@ uniform on the back edge. If a table descriptor word loses its identity
 at the latch, the compiler discards that fact at the header and lowers
 the loop again. A use before a fresh definition on every path is rejected.
 An EXECZ arm can load an image under its lane mask, but a descriptor
-defined only inside the arm cannot be used after the join. Guarded
+defined only inside the arm cannot be used after the join. Within such
+an arm, `SelectedMaskCopy` may relocate a static descriptor pair from
+a non-pending even source below 105 with consecutive tag words, as
+opaque tag words, to an even destination protected by `CanSave` and
+temporary-word allocation; the pair keeps its view tag for Buffer/Image
+validation and does not become numeric data. Guarded
 scalar loads and comparisons track the selected arm and its waits. Image
 atomics (typed 32-bit and paired 64-bit maximum) also execute in a
 Selected scope derived from Covered or Surviving lanes, including the

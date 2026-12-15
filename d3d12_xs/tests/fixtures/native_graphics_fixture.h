@@ -591,14 +591,16 @@ enum class NativeLinkCase {
     FlatMaskJoin, FlatMaskVarying, FlatMaskBypass, FlatMaskOverwrite,
     FlatSdwa, FlatSdwaLeft, FlatSdwaRight, FlatSdwaPartial,
     FlatCarry, FlatCarryLive, FlatCarryHigh, FlatCarryClobber, FlatCarryUv, FlatCarryBypass,
-    ScalarTable32, ScalarTable64, ScalarTableWrap, ScalarTableClobber
+    ScalarTable32, ScalarTable64, ScalarTableWrap, ScalarTableClobber,
+    UniformVoteSample32, PartialSample32
 };
 
 inline bool UsesSplitGradient(NativeLinkCase link)
 {
     using Case=NativeLinkCase;
     return link==Case::SplitGradient || link==Case::SplitChangedUV || link==Case::SplitPartialUV ||
-           link==Case::NestedSplitGradient || link==Case::NestedSplitPartial;
+           link==Case::NestedSplitGradient || link==Case::NestedSplitPartial ||
+           link==Case::UniformVoteSample32 || link==Case::PartialSample32;
 }
 
 inline bool UsesSelectedLod(NativeLinkCase link)
@@ -2559,6 +2561,21 @@ inline std::vector<uint8_t> NativeGraphicsShader(bool vertex, bool green, bool c
             if (link==Case::OverwrittenSave) ps[ps.size()-7]=0x8780026a;
             if (link==Case::EscapedMask) ps.insert(ps.end()-3,{0xd5010005,0x0009e480});
             if (link==Case::WaveScc) ps.insert(ps.end()-3,{0xbf840001,mov(4,128)});
+        } else if (link==Case::UniformVoteSample32 || link==Case::PartialSample32) {
+            // The agreeing CMPX retains every corner. A uniform
+            // V_CMP_EQ VCC,0,0 then votes inside that arm, UV is defined
+            // there, and the implicit-gradient sample runs inside the
+            // scalar VCC arm. The partial case selects with varying
+            // position.y and votes on that same varying word, so no
+            // corner outside the arm can supply v13/v14.
+            const bool partial=link==Case::PartialSample32;
+            ps.insert(ps.begin(),{0xbea8047e,0xbefe0a7e});
+            if (partial) ps.insert(ps.begin()+2,mov(12,257));
+            ps.insert(ps.end()-3,{mov(4,128),mov(5,128),0xbe94047e,
+                partial ? 0x7c2218f2u : 0x7da40880u,0xbf880008,
+                0xd402006a,partial ? 0x0001010cu : 0x00010080u,
+                mov(13,256),mov(14,257),0xbf860002,
+                0xf0800f08,0x0080040du,0xbf8c3f70,0xbefe0414,0x87fe287e});
         } else if (UsesSplitGradient(link)) {
             // Comparing v4=0 to zero retains all corners. In that case
             // the agreeing SCC edge can define both v13 and v14. The
@@ -2858,7 +2875,7 @@ inline std::vector<uint8_t> NativeGraphicsShader(bool vertex, bool green, bool c
             link==Case::InlineScalar32 || link==Case::OppositeScalar32) r[5]|=32;
         if (sample) r[5]|=(nested ? 13u : 12u)<<16; // optional resource heap in s12
         if (link==Case::PositionOnly || counter || nested || UsesSelectedLod(link) ||
-            link==Case::SplitPartialUV || link==Case::NestedSplitPartial ||
+            link==Case::SplitPartialUV || link==Case::NestedSplitPartial || link==Case::PartialSample32 ||
             link==Case::BiasVote || link==Case::BiasVarying ||
             UsesTexelVote(link)) {
             if (counter) r[5]|=10u<<16;
@@ -3868,7 +3885,8 @@ inline bool CheckNativeVaryings(void* device, auto create, ID3D12RootSignature* 
                       Case::NestedSharedTail, Case::NestedSharedWrongMask,
                       Case::DualSampler, Case::DualSamplerEarly, Case::DualResourceFirst,
                       Case::DualResourceLate, Case::DualReusedKey, Case::DualClobberedSampler,
-                      Case::DualUnaligned, Case::DualWrongRestore, Case::PositionOnly, Case::Multiple}) {
+                      Case::DualUnaligned, Case::DualWrongRestore, Case::PositionOnly,
+                      Case::UniformVoteSample32, Case::PartialSample32, Case::Multiple}) {
         bytes=base;
         auto* selectedRoot=(link==Case::IndexedCbv || link==Case::MissingCbvWait) ? withCbv.Get() : root;
         const bool sample=UsesPixelSampler(link);
@@ -4004,7 +4022,8 @@ inline bool CheckNativeVaryings(void* device, auto create, ID3D12RootSignature* 
                            link==Case::OppositeNarrowed || link==Case::OppositeVaryingFma ||
                            link==Case::MaskedImage || link==Case::SplitGradient ||
                            link==Case::SplitChangedUV || link==Case::NestedSplitGradient ||
-                           link==Case::SelectedLod || link==Case::SplitLod;
+                           link==Case::SelectedLod || link==Case::SplitLod ||
+                           link==Case::UniformVoteSample32;
         if (bytes != original || (valid ?
             FAILED(hr) || !pipeline || !CheckNativeColor(pipeline.Get(),selectedRoot,0,link,device) ||
             ((link==Case::DynamicSampler || link==Case::IndexedStructured || link==Case::VccOffset ||

@@ -1,6 +1,6 @@
 # D3D12 运行时问题与正确性审计
 
-> Shader 离线核查至 2026-12-15 的 `v41c`。实机证据按会话记录。性能设计见[架构优化报告](D3D12_ARCHITECTURE_OPTIMIZATION_20261209.md)，宽派发跨仓 ABI 见[专项设计](WIDE_DISPATCH_PLAN_20261209.md)，非 D3D12 跨仓边界见[系统架构审计](SYSTEM_ARCHITECTURE_AUDIT_20261210.md)。
+> Shader 离线核查至 2026-12-16 的 `v71`。实机证据按会话记录。性能设计见[架构优化报告](D3D12_ARCHITECTURE_OPTIMIZATION_20261209.md)，宽派发跨仓 ABI 见[专项设计](WIDE_DISPATCH_PLAN_20261209.md)，非 D3D12 跨仓边界见[系统架构审计](SYSTEM_ARCHITECTURE_AUDIT_20261210.md)。
 
 ## 1. 实机渲染与流式视觉故障
 
@@ -10,15 +10,21 @@
 
 [Compute 和 Graphics](../../d3d12_xs/core/device/device_pso_creation.cpp) 在查询[驱动库](../../d3d12_xs/translated/translated_pipeline_library.cpp)前需要真实宿主字节码。驱动库文件身份含兼容层模块摘要。LARP 的历史热启动包含预存 blob 和已编译阶段，不能据此推算本实现的冷启动耗时。冷、热启动都要使用相同模块和适配器，等到最后一个任务发布、同步流创建结束及静默三秒后的有效 Present，按实际解锁时间计。
 
-**离线与实机的验收口径。** `v41c` 对 19,061 条阶段输入逐条核对阶段、输入、生成源码和编译目标。变化项经 DXC 编译及签名校验，其余复用相同输入的已验证结果。Compute 绑定与编译 2,689/2,689，Mesh 6,685/6,685，Pixel 6,655/8,522，VS 1,162/1,165，合计 17,191/19,061（90.19%）。相对 `v38g` 新增 246 个 Pixel 和 6 个 VS，无已通过项回退。没有单独的 AS 语料。启动回放的两个真实 VS/PS 组合均通过 [ResolveNative](../../d3d12_xs/scarlett_pipeline_binding.h) 取得驱动 PSO，缓存数据分别为 3,426 和 3,554 字节。六种非法根签名仍被拒绝。阶段编译或 PSO 创建无法证明中间纹理及最终输出正确。仅清屏或仅提交 UI 的 Present 不计入 3D 帧率。
+**离线与实机的验收口径。** `v71` 对 19,061 条阶段输入逐条核对阶段、输入、生成源码和编译目标。变化项经 DXC 编译及签名校验，其余复用相同输入的已验证结果。Compute 绑定与编译 2,689/2,689，Mesh 6,685/6,685，Pixel 6,736/8,522，VS 1,162/1,165，合计 17,272/19,061（90.61%）。相对 `v38g` 新增 327 个 Pixel 和 6 个 VS，无已通过项回退；Pixel 阶段尚有 1,786 个图形案例未转译成功。没有单独的 AS 语料。启动回放的两个真实 VS/PS 组合均通过 [ResolveNative](../../d3d12_xs/scarlett_pipeline_binding.h) 取得驱动 PSO，缓存数据分别为 3,426 和 3,554 字节。六种非法根签名仍被拒绝。阶段编译或 PSO 创建无法证明中间纹理及最终输出正确。仅清屏或仅提交 UI 的 Present 不计入 3D 帧率。
 
-**Shader 回读。** `v41c` 的 `d3d12_xs_test` 普通进程与调试器下各通过 24/24，零跳过。代表性用例覆盖 VS/PS、Wave32/64、Compute、DispatchMesh 和 AS+MS。首次普通运行出现一次 `0xC0000005`，未留下可归因的异常栈。随后单独图形用例和完整复核均通过。调试器记录的 [UMA 受保护读取](../../d3d12_xs/uma_upload/uma_upload_memory.h) 在宽表用例内由异常处理器接管，不能据此判定先前退出原因。
+**Shader 回读。** `v71` 的 `d3d12_xs_test` 通过 24/24，零跳过（此前 `v41c` 普通进程与调试器下亦各通过 24/24）。代表性用例覆盖 VS/PS、Wave32/64、Compute、DispatchMesh 和 AS+MS。首次普通运行出现一次 `0xC0000005`，未留下可归因的异常栈。随后单独图形用例和完整复核均通过。调试器记录的 [UMA 受保护读取](../../d3d12_xs/uma_upload/uma_upload_memory.h) 在宽表用例内由异常处理器接管，不能据此判定先前退出原因。
 
 **Pixel 的可见影响。** 对照 LARP 参考目录的 90,851 条图形管线创建记录，其中 84,569 条带 Pixel。按阶段、容器摘要与图形状态还原全部 2,708 条历史请求键（含 230 个 quad 变体），2,084 条带 Pixel，去重后涉及 1,314 个 Pixel。其中 969 个已通过编译，345 个在生成源码前被拒，涉及 448 条历史请求。请求在 LARP 的 `ready` 首次调用时记录，早于驱动对象可用检查，不能外推当前标题的提交次数或绘制成功率。该映射只用于离线优先级分析。345 个未过的独立 Pixel 中，175 个同时含回边和隐式采样，132 个仅含回边，25 个仅含隐式采样，13 个两者都没有。
 
-**Pixel 阻塞分布。** 余下 1,867 个 Pixel 中，按完整指令流统计有 1,591 个带回边，1,534 个含 F080 隐式采样，1,364 个同时具备两种特征。这些特征存在重叠，不能相加或直接当作失败原因。仅当分歧前已定义四角坐标，或能证明整组走同一分支时才能取得[隐式梯度](../../d3d12_xs/compute/native_texture.cpp)。[选区与循环](../../d3d12_xs/translated/native_graphics_wave.h)仍要求守卫、跳转和退出时的 EXEC 保存相符。固定 LOD 和半波结果均不能代替缺失的四角或 Wave64 语义。
+**Pixel 阻塞分布。** 余下 1,786 个 Pixel 仍以带回边与含 F080 隐式采样两类特征的重叠为主。这些特征存在重叠，不能相加或直接当作失败原因。仅当分歧前已定义四角坐标，或能证明整组走同一分支时才能取得[隐式梯度](../../d3d12_xs/compute/native_texture.cpp)。[选区与循环](../../d3d12_xs/translated/native_graphics_wave.h)仍要求守卫、跳转和退出时的 EXEC 保存相符。固定 LOD 和半波结果均不能代替缺失的四角或 Wave64 语义。
 
-**VS 剩余三项。** 两项的描述符键随实例变化，分组结束后没有可用于整波的统一资源尺寸。另一项需要 Wave64 的最小值、最大值和按位或归约，结果参与后续 EXEC 和分支。在没有跨半波语义证明时继续拒绝。
+**BranchEmpty 跨臂路径不予保留。** 已证明仅放宽 [`BranchEmpty`](../../d3d12_xs/translated/native_graphics_wave.h) 的跨臂可达性后，下游 [`PixelPartition`](../../d3d12_xs/translated/native_graphics.cpp) 的入口门与 [`Exclude`](../../d3d12_xs/translated/native_graphics_wave.h) 仍阻断同一区间，净增为零，故不保留该路径。重开条件须同时给出 `PixelPartition` 入口门与 `Exclude` 状态机对同一 saved mask/partition 区间的一致证明，并以对应图形案例转译成功且离线 Pixel 计数增加、无已通过项回退为验收；仅证明 `BranchEmpty` 可达不关闭本条。
+
+**隐式梯度部分选择与 Swizzle FI 的不安全边界。** [`SelectedLoad`](../../d3d12_xs/translated/native_graphics_wave.h) 的隐式梯度分支、[`Swizzle`](../../d3d12_xs/translated/native_graphics_wave.h) 的 DPP FI 分支与 [`QuadOperands`](../../d3d12_xs/translated/native_graphics_wave.h)、[`LocalQuadArm`](../../d3d12_xs/translated/native_graphics_wave.h) 共同要求：不得仅以当前选择域（如 `flow.Selected()`、`selectedQuads` 或当前臂的 `e.state.v`）事实证明配对角已定义。须对每个 enclosing EXEC split 证明四角坐标在分歧前已定义，或 `LocalQuadArm(e)` 的 whole-quad 证明覆盖全部 parents，或 `QuadOperands()` 的 parent entry/`survivorInputs` 覆盖全部四角；FI 读取不活跃源时同样须满足 `WholeQuads()`、`LocalQuadArm(e)`、`e.quadSources` 或 `QuadOperands()` 的四角定义之一。验收须包含一个缺失配对角的部分选择用例仍被拒绝，以及四角完整用例通过转译；以当前域事实放行缺角用例即为回归。
+
+**UniformBranch 的 Prepare 交叉区间问题（bf82/bf84 localSave 组）。** [`PixelFlow::Prepare`](../../d3d12_xs/translated/native_graphics_wave.h) 对 `bf82` 与 `bf84`–`bf89` 边做交叉区间规范化，[`UniformBranch`](../../d3d12_xs/translated/native_graphics_wave.h) 在 `localSave!=UINT_MAX` 时要求两边共享同一 save、owning arm 在 bypass 前 restore EXEC 且继承记账一致；该组交叉区间目前缺少能同时证明单一 exit、EXECZ restore 边界与 `localSave` 继承一致的构造。验收须以 bf82/bf84 交叉且共享 `localSave` 的用例在 `Prepare` 后保留单一 exit 与 restore 边界、两边继承同一 `localSave` 为准，并以对应图形案例转译成功且离线计数无回退关闭；仅以 `Prepare` 的区间重排单独放行不算证明。
+
+**VS 剩余三项。** 两项的描述符键随实例变化，分组结束后没有可用于整波的统一资源尺寸，在跨类广播证明完成前继续拒绝。另一项的 Wave64 最小值、最大值和按位或归约已由 `LowerVertexReduction` 实现（准入完整、子集或一致 EXEC，归约区间须位于打开臂终点之前），其三段归约区间均已通过；该着色器随后在 `GraphicsWaveFlow` 的 `S_BRANCH` 臂处理处拒绝，仍未整例通过，故 VS 离线计数不变。关闭该项须以该着色器整例转译成功为验收。
 
 ### 1.1 手机屏幕/离屏 UI 内容无法渲染（P0）
 - **实机现象与遥测证据**：`play_performance_20261211_015652_130`（`577.78s`，`rec_fail=0, close_fail=0, gfxSkip=0, rtv_mismatch=0`）反馈游戏内手机屏幕内容无法正常显示；`alias_pool_telemetry` 记录 `pl=367(rt=178, nrt=189)`、**`vaRej=31`、`late=3/2`、`fb=33/35.7MB`**，且 `translated_3d_diag` 记录 **`aliasTwinCreated=0, aliasTwinCopied=0`**。
