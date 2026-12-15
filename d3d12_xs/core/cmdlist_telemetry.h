@@ -8,15 +8,8 @@
 #include <cstdint>
 #include <new>
 
-struct ID3D12PipelineState;
-
-namespace pc_compat::translated_shader_cache { struct TranslatedGraphicsPlan; }
-
 namespace pc_compat::d3d12_internal {
 struct ActivePassSharedState;
-struct ScarlettCommandList;
-enum class TranslatedGraphicsOperation : uint8_t;
-
 namespace cmdlist_telemetry {
 
 namespace shutdown_detail {
@@ -112,10 +105,6 @@ extern OpenListOptTelemetry g_openListOptTelemetry;
 bool IsPhaseProfileEnabledFast() noexcept;
 bool IsTraceListIdentityEnabledFast() noexcept;
 bool ShouldEmitHotDebugTrace() noexcept;
-void RecordQuadSampleMaskDraw(const ScarlettCommandList& list,
-    const translated_shader_cache::TranslatedGraphicsPlan& plan,
-    ID3D12PipelineState* pipeline, TranslatedGraphicsOperation operation, bool indirect,
-    void* caller) noexcept;
 
 void IncRecordingFailures(UINT slot, HRESULT hr) noexcept;
 void IncClearRtvs() noexcept;

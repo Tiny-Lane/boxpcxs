@@ -277,21 +277,6 @@ void AccumulateTranslatedComputePsoDropSample(
     bool indirect) noexcept;
 void FormatTranslatedComputeDropSummary(char* outBuf, size_t outBufSize) noexcept;
 
-inline UINT SanitizeSrvComponentMapping(UINT mapping) noexcept
-{
-    if ((mapping & ~0x1FFFu) != 0u ||
-        (mapping & D3D12_SHADER_COMPONENT_MAPPING_ALWAYS_SET_BIT_AVOIDING_ZEROMEM_MISTAKES) == 0u) {
-        return D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-    }
-    for (UINT lane = 0u; lane < 4u; ++lane) {
-        if (D3D12_DECODE_SHADER_4_COMPONENT_MAPPING(lane, mapping) >
-            D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_1) {
-            return D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-        }
-    }
-    return mapping;
-}
-
 inline UINT_PTR ResolveCallerRva(void* caller) noexcept
 {
     HMODULE module = nullptr;
@@ -1256,7 +1241,6 @@ struct TranslatedGraphicsCommand {
     UINT z;
     INT baseVertex = 0;
     UINT startInstance = 0;
-    void* caller = nullptr;
 };
 
 struct TranslatedGraphicsReadyState {
@@ -1931,7 +1915,7 @@ struct ScarlettCommandList {
     [[nodiscard]] bool TryRecordTranslatedGraphics(const TranslatedGraphicsCommand& command) noexcept;
     [[nodiscard]] bool TryRecordTranslatedExecuteIndirect(
         void* cmdSig, UINT maxCount, void* argBuffer, UINT64 argOffset,
-        void* countBuffer, UINT64 countOffset, void* caller = nullptr) noexcept;
+        void* countBuffer, UINT64 countOffset) noexcept;
     [[nodiscard]] bool TryRecordTranslatedIndirectCompute(
         ID3D12CommandSignature* cmdSig, UINT maxCount, ID3D12Resource* clampedArgs,
         UINT64 clampedArgOffset, ID3D12Resource* countBuf, UINT64 countOffset,
@@ -2000,7 +1984,7 @@ struct ScarlettCommandList {
     }
     // Call after any existing custom handler has declined a verified direct dispatch.
     [[nodiscard]] static bool TryDispatchTranslatedMesh(
-        ScarlettCommandList* self, UINT groupsX, UINT groupsY, UINT groupsZ, void* caller) noexcept;
+        ScarlettCommandList* self, UINT groupsX, UINT groupsY, UINT groupsZ) noexcept;
     std::shared_ptr<pc_compat::ScarlettIndirectClampPass> indirectClampPass;
     std::unique_ptr<pc_compat::ScarlettIndirectClampPass::ListScratch> indirectClampScratch;
     std::shared_ptr<pc_compat::ScarlettTranslatedPageDirectory> translatedPageDirectory;
@@ -2244,9 +2228,9 @@ struct ScarlettCommandList {
 
     static void STDMETHODCALLTYPE DrawIndexedInstancedX(
         ScarlettCommandList* self, UINT indexCount, UINT instanceCount,
-        UINT startIndex, INT baseVertex, UINT startInstance, void* caller);
+        UINT startIndex, INT baseVertex, UINT startInstance);
     static void STDMETHODCALLTYPE DrawInstancedX(ScarlettCommandList* self, UINT vertexCount, UINT instanceCount,
-                                                  UINT startVertex, UINT startInstance, void* caller);
+                                                  UINT startVertex, UINT startInstance);
     static void STDMETHODCALLTYPE SetVertexBuffersX(ScarlettCommandList* self, UINT first, UINT count,
                                                       const D3D12_VERTEX_BUFFER_VIEW* views);
     static void STDMETHODCALLTYPE SetDescriptorHeapsX(ScarlettCommandList* self, UINT count, void* const* heaps);

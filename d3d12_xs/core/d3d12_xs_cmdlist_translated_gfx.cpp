@@ -26,7 +26,6 @@
 #include <bit>
 #include <chrono>
 #include <climits>
-#include <cstdio>
 #include <memory>
 #include <new>
 
@@ -2179,100 +2178,6 @@ try
                 }
             }
             ApplyTableAliasAccess(state,access,snapshotBounds,tableMayAccessUav);
-        }
-    }
-    if (tableCount == 8u && TraceTranslatedGfxDrawsEnabled()) {
-        static std::array<std::atomic<bool>, 256u> traced{};
-        const auto& sha = state.plan.primarySha256;
-        if (!traced[sha[0]].exchange(true, std::memory_order_relaxed)) {
-            using Bridge = pc_compat::ScarlettDescriptorBridge;
-            std::array<Bridge::CpuMirrorToken, 8u> words{};
-            if (FastSehCopyCurrentProcessMemory(
-                    words.data(), reinterpret_cast<const void*>(static_cast<UINT_PTR>(titleHandle)),
-                    sizeof(words))) {
-                std::array<UINT, 8u> tags{};
-                for (size_t i = 0; i < words.size(); ++i) {
-                    tags[i] = words[i].magic == Bridge::kCpuMirrorTokenMagic
-                        ? words[i].kindAndGen & 0xFu : words[i].magic;
-                }
-                pc_compat::Trace(
-                    "[pc_compat][translated-packed-table] vs=%02X%02X%02X%02X ps=%02X%02X%02X%02X "
-                    "rt=%p slot=%u lease=%u tags=%X,%X,%X,%X,%X,%X,%X,%X",
-                    UINT{sha[0]}, UINT{sha[1]}, UINT{sha[2]}, UINT{sha[3]},
-                    UINT{state.plan.psSha256[0]}, UINT{state.plan.psSha256[1]},
-                    UINT{state.plan.psSha256[2]}, UINT{state.plan.psSha256[3]},
-                    static_cast<const void*>(state.list.clearAttachments.color[0].resource.Get()),
-                    out.heapIndex, lease ? 1u : 0u,
-                    tags[0], tags[1], tags[2], tags[3], tags[4], tags[5], tags[6], tags[7]);
-                for (UINT i = 0; i < static_cast<UINT>(words.size()); ++i) {
-                    const auto& token = words[i];
-                    if (token.magic != Bridge::kCpuMirrorTokenMagic) {
-                        continue;
-                    }
-                    if (tags[i] == Bridge::kCpuMirrorKindCbv) {
-                        std::array<uint32_t, 20u> block{};
-                        const bool read = token.cbv.titleSize >= 26u * 16u && FastSehCopyCurrentProcessMemory(
-                            block.data(), reinterpret_cast<const void*>(token.cbv.titleAddr + 21u * 16u),
-                            sizeof(block));
-                        pc_compat::Trace(
-                            "[pc_compat][translated-table-cbv] i=%u bytes=%u regs21_25=%u "
-                            "%08X,%08X,%08X,%08X diag=%08X,%08X,%08X,%08X",
-                            i, token.cbv.titleSize, read ? 1u : 0u,
-                            block[0], block[1], block[2], block[3],
-                            block[4], block[9], block[14], block[19]);
-                        continue;
-                    }
-                    D3D12_SHADER_RESOURCE_VIEW_DESC desc{};
-                    ComPtr<ID3D12Resource> res;
-                    state.list.descriptors->InspectCpuMirrorSrv(token, desc, res);
-                    if (!res) {
-                        continue;
-                    }
-                    const auto d = res->GetDesc();
-                    std::array<uint32_t, 4u> data{};
-                    if (desc.ViewDimension == D3D12_SRV_DIMENSION_BUFFER &&
-                        (desc.Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW) != 0 &&
-                        desc.Buffer.NumElements >= data.size()) {
-                        D3D12_HEAP_PROPERTIES props{};
-                        const UINT64 off = desc.Buffer.FirstElement * sizeof(DWORD);
-                        if (off <= d.Width && sizeof(data) <= d.Width - off &&
-                            SUCCEEDED(res->GetHeapProperties(&props, nullptr)) &&
-                            props.Type == D3D12_HEAP_TYPE_UPLOAD) {
-                            void* mapped = nullptr;
-                            const D3D12_RANGE readRange{static_cast<SIZE_T>(off), static_cast<SIZE_T>(off + sizeof(data))};
-                            if (SUCCEEDED(res->Map(0, &readRange, &mapped)) && mapped) {
-                                std::memcpy(data.data(), static_cast<const std::byte*>(mapped) + off, sizeof(data));
-                                const D3D12_RANGE noWrite{0, 0};
-                                res->Unmap(0, &noWrite);
-                            }
-                        }
-                        pc_compat::ScarlettResourceAddressRegistry::ResolvedEntry entry{};
-                        std::array<uint32_t, 4u> titleData{};
-                        if (state.list.resourceRegistry &&
-                            state.list.resourceRegistry->ResolveByNative(res.Get(), entry) &&
-                            entry.baseAddress && off <= entry.backingBytes &&
-                            sizeof(titleData) <= entry.backingBytes - off &&
-                            entry.baseAddress <= UINT64_MAX - off &&
-                            FastSehCopyCurrentProcessMemory(
-                                titleData.data(), reinterpret_cast<const void*>(entry.baseAddress + off),
-                                sizeof(titleData))) {
-                            pc_compat::Trace(
-                                "[pc_compat][translated-table-uma] i=%u bytes=%u va=%llX data=%08X,%08X,%08X,%08X",
-                                i, desc.Buffer.NumElements * 4u,
-                                static_cast<unsigned long long>(entry.baseAddress + off),
-                                titleData[0], titleData[1], titleData[2], titleData[3]);
-                        }
-                    }
-                    pc_compat::Trace(
-                        "[pc_compat][translated-table-srv] i=%u res=%p dim=%u fmt=%u size=%llux%u "
-                        "first=%llX data=%08X,%08X,%08X,%08X",
-                        i, static_cast<const void*>(res.Get()), static_cast<UINT>(desc.ViewDimension),
-                        static_cast<UINT>(desc.Format), static_cast<unsigned long long>(d.Width), d.Height,
-                        static_cast<unsigned long long>(desc.ViewDimension == D3D12_SRV_DIMENSION_BUFFER
-                            ? desc.Buffer.FirstElement : 0ull),
-                        data[0], data[1], data[2], data[3]);
-                }
-            }
         }
     }
     out.isSampler = type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER;
@@ -4991,8 +4896,6 @@ bool ScarlettCommandList::TryRecordTranslatedGraphics(const TranslatedGraphicsCo
     }
 
     CommitTranslatedGraphicsDrawSuccess(*this, targetRoot, mesh);
-    cmdlist_telemetry::RecordQuadSampleMaskDraw(
-        *this, plan, targetPso, command.operation, false, command.caller);
     if (resolvers.recordedUmaUploads) {
         desktopGfxCache.InvalidateOmAndOverlay();
     } else if (desktopGfxCache.omValid &&
@@ -5020,89 +4923,12 @@ bool ScarlettCommandList::TryRecordTranslatedGraphics(const TranslatedGraphicsCo
             desktopGfxCache.bindingsRetained = true;
         }
     }
-    if (TraceTranslatedGfxDrawsEnabled()) {
-        static std::atomic<UINT64> s_recordedDrawTraceCount{0ull};
-        if (s_recordedDrawTraceCount.load(std::memory_order_relaxed) < 16ull) {
-            const UINT64 sample = s_recordedDrawTraceCount.fetch_add(1ull, std::memory_order_relaxed) + 1ull;
-            if (sample <= 16ull) {
-                const DWORD savedErr = GetLastError();
-                const auto& rt0Att = clearAttachments.color[0];
-                ID3D12Resource* rt0Res = (clearAttachments.count > 0u) ? rt0Att.resource.Get() : nullptr;
-                UINT64 rt0W = 0ull;
-                UINT rt0H = 0u;
-                if (rt0Res) {
-                    const auto d = rt0Res->GetDesc();
-                    const UINT mip = (rt0Att.mipSlice < 32u) ? rt0Att.mipSlice : 0u;
-                    rt0W = (std::max)(UINT64{1}, d.Width >> mip);
-                    rt0H = (std::max)(UINT{1}, d.Height >> mip);
-                }
-                const auto& dsvAtt = clearAttachments.depth;
-                ID3D12Resource* dsvRes = dsvAtt.resource.Get();
-                D3D12_VIEWPORT vp{};
-                if (lastViewportCount > 0u) {
-                    vp = lastViewports[0];
-                } else if (!viewportStateSet &&
-                           rt0W > 0ull && rt0H > 0u) {
-                    vp = {0.0f, 0.0f, static_cast<float>(rt0W), static_cast<float>(rt0H), 0.0f, 1.0f};
-                }
-                D3D12_RECT sc{};
-                if (lastScissorCount > 0u) {
-                    sc = lastScissors[0];
-                } else if (!scissorStateSet &&
-                           rt0W > 0ull && rt0H > 0u) {
-                    sc = {0, 0, static_cast<LONG>(rt0W), static_cast<LONG>(rt0H)};
-                }
-                UINT64 firstTitleHandle = 0ull;
-                UINT firstResolvedIdx = 0u;
-                UINT firstTableCount = 0u;
-                if (resolvers.cachedTableCount > 0u) {
-                    firstTitleHandle = resolvers.cachedTables[0].titleHandle;
-                    firstResolvedIdx = resolvers.cachedTables[0].resolved.heapIndex;
-                    firstTableCount = resolvers.cachedTables[0].tableCount;
-                }
-                char line[512]{};
-                std::snprintf(
-                    line, sizeof(line),
-                    "[pc_compat][translated-gfx-draw] #%llu op=%u topo=%u->%u args=(%u,%u,%u) "
-                    "rt0=(%p,%u,%llux%u) dsv=(%p,%u) vp=(%.1f,%.1f,%.1f,%.1f) "
-                    "sc=(%ld,%ld,%ld,%ld) vbCount=%zu firstTable=(0x%llX,%u,%u) pso=%02X%02X%02X%02X",
-                    static_cast<unsigned long long>(sample),
-                    static_cast<UINT>(command.operation),
-                    static_cast<UINT>(topology),
-                    static_cast<UINT>(ready.topology),
-                    mesh ? command.x : effectiveDrawX,
-                    command.y,
-                    mesh ? command.z : effectiveDrawZ,
-                    static_cast<const void*>(rt0Res),
-                    static_cast<UINT>(rt0Res ? rt0Att.format : DXGI_FORMAT_UNKNOWN),
-                    static_cast<unsigned long long>(rt0W),
-                    rt0H,
-                    static_cast<const void*>(dsvRes),
-                    static_cast<UINT>(dsvRes ? dsvAtt.format : DXGI_FORMAT_UNKNOWN),
-                    static_cast<double>(vp.TopLeftX),
-                    static_cast<double>(vp.TopLeftY),
-                    static_cast<double>(vp.Width),
-                    static_cast<double>(vp.Height),
-                    sc.left, sc.top, sc.right, sc.bottom,
-                    ready.vertexBuffers.size(),
-                    static_cast<unsigned long long>(firstTitleHandle),
-                    firstResolvedIdx,
-                    firstTableCount,
-                    static_cast<UINT>(plan.primarySha256[0]),
-                    static_cast<UINT>(plan.primarySha256[1]),
-                    static_cast<UINT>(plan.primarySha256[2]),
-                    static_cast<UINT>(plan.primarySha256[3]));
-                OutputDebugStringA(line);
-                SetLastError(savedErr);
-            }
-        }
-    }
     return true;
 }
 
 void STDMETHODCALLTYPE ScarlettCommandList::DrawIndexedInstancedX(
     ScarlettCommandList* self, UINT indexCount, UINT instanceCount,
-    UINT startIndex, INT baseVertex, UINT startInstance, void* caller)
+    UINT startIndex, INT baseVertex, UINT startInstance)
 {
     if (FAILED(self->recordingStatus)) {
         return;
@@ -5116,7 +4942,7 @@ void STDMETHODCALLTYPE ScarlettCommandList::DrawIndexedInstancedX(
     if (!indexCount || !instanceCount) return;
     if (self->TryRecordTranslatedGraphics(
             {TranslatedGraphicsOperation::DrawIndexed, indexCount, instanceCount,
-             startIndex, baseVertex, startInstance, caller})) {
+             startIndex, baseVertex, startInstance})) {
         return;
     }
     if (SUCCEEDED(self->recordingStatus)) {
@@ -5127,7 +4953,7 @@ void STDMETHODCALLTYPE ScarlettCommandList::DrawIndexedInstancedX(
 
 void STDMETHODCALLTYPE ScarlettCommandList::DrawInstancedX(
     ScarlettCommandList* self, UINT vertexCount, UINT instanceCount,
-    UINT startVertex, UINT startInstance, void* caller)
+    UINT startVertex, UINT startInstance)
 {
     if (FAILED(self->recordingStatus)) {
         return;
@@ -5140,7 +4966,7 @@ void STDMETHODCALLTYPE ScarlettCommandList::DrawInstancedX(
     if (!vertexCount || !instanceCount) return;
     if (self->TryRecordTranslatedGraphics(
             {TranslatedGraphicsOperation::DrawInstanced, vertexCount, instanceCount,
-             startVertex, 0, startInstance, caller})) {
+             startVertex, 0, startInstance})) {
         return;
     }
     if (SUCCEEDED(self->recordingStatus)) {

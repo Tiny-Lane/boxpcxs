@@ -5,7 +5,6 @@
 #include "../binding/root_buffer_range.h"
 #include "../binding/translated_ia.h"
 #include "../cmdlist/cmdlist_core_internal.h"
-#include "../cmdlist_telemetry.h"
 #include "../../memory/scarlett_resource_pool_core.h"
 #include "../../scarlett_gpu_written_tracker.h"
 #include "../../scarlett_present_capture.h"
@@ -1460,7 +1459,7 @@ void ScarlettCommandList::FinalizeTranslatedIndirectScratch() noexcept
 
 bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
     void* cmdSig, UINT maxCount, void* argBuffer, UINT64 argOffset,
-    void* countBuffer, UINT64 countOffset, void* caller) noexcept
+    void* countBuffer, UINT64 countOffset) noexcept
 {
     GetPhaseProfileCounters().indirectRecordingAttempts.fetch_add(1ull);
     // Signature and buffer checks run before resolving the target. Preserve
@@ -1922,8 +1921,6 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
     }
 
     CommitTranslatedGraphicsDrawSuccess(*this, targetRoot, isMesh);
-    cmdlist_telemetry::RecordQuadSampleMaskDraw(
-        *this, plan, targetPso, synthCmd.operation, true, caller);
     if (isMesh) {
         g_translatedIndirectCounters.execDispatchMesh.fetch_add(1ull, std::memory_order_relaxed);
     } else if (isIndexed) {

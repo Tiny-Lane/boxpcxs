@@ -81,7 +81,6 @@ inline constexpr uint8_t kMinSyntheticRootSlot = 251u;
 inline constexpr uint8_t kFirstHwRtTlasRegister = 230u;
 inline constexpr uint8_t kLastHwRtTlasRegister = 241u;
 inline constexpr uint8_t kHwRtTriangleRegisterDelta = 12u;
-inline constexpr size_t kHwRtStaticTlasSlots = kLastHwRtTlasRegister - kFirstHwRtTlasRegister + 1u;
 inline constexpr uint8_t kSlotStridesRegister = 255u;
 inline constexpr uint8_t kSlotTableStridesRegister = 252u;
 inline constexpr uint8_t kSlotViewAddressesRegister = 251u;
@@ -127,18 +126,15 @@ inline constexpr uint32_t kMemoryFaultBufferDwords = 4096u;
 inline constexpr uint64_t kMemoryFaultBufferBytes =
     uint64_t{kMemoryFaultBufferDwords} * sizeof(uint32_t);
 
-// Shader plan feature bits.
+// Preserve feature bit positions used by PSO identity and shader plans.
 inline constexpr uint32_t kFeatSlotStrides       = 1u << 0u;
 inline constexpr uint32_t kFeatSlotTableStrides  = 1u << 1u;
 inline constexpr uint32_t kFeatSlotMemory        = 1u << 2u;
 inline constexpr uint32_t kFeatSpecialUserData   = 1u << 3u;
 inline constexpr uint32_t kFeatRootIndexedViews  = 1u << 4u;
 inline constexpr uint32_t kFeatDirectHeap        = 1u << 5u;
-inline constexpr uint32_t kFeatStaticSamplers    = 1u << 6u;
 inline constexpr uint32_t kFeatRootDescriptors   = 1u << 7u;
-inline constexpr uint32_t kFeatWaveOps           = 1u << 8u;
 inline constexpr uint32_t kFeatHalfViews         = pc_compat::kHalfViewsFeatureBit;
-inline constexpr uint32_t kFeatBvhEmptyBranch    = 1u << 10u;
 inline constexpr uint32_t kFeatPreciseDirectHeapClass = 1u << 11u;
 inline constexpr uint32_t kFeatDirectResourceHeapRead = 1u << 12u;
 inline constexpr uint32_t kFeatDirectResourceHeapUav  = 1u << 13u;
@@ -160,31 +156,6 @@ inline constexpr uint32_t kFeatBufferUavWrite                 = 1u << 25u;
 inline constexpr uint32_t kFeatTextureUavWrite                = 1u << 26u;
 inline constexpr uint32_t kUavWriteKindBits = kFeatBufferUavWrite | kFeatTextureUavWrite;
 inline constexpr uint32_t kHwRtQueryFeatures = kFeatHwRtRayQuery | kFeatHwRtDynamicTlas;
-// Explicit opt-in gates for kFeatSlotMemory and kFeatRootIndexedViews.
-// kFeatSlotMemory defaults ON (override with PC_COMPAT_D3D12_SLOT_MEMORY=0)
-// so translated shaders using the page directory run even while BVH writes are off.
-[[nodiscard]] inline bool SlotMemoryOptInEnabledByEnv() noexcept
-{
-    static const bool enabled = []() noexcept {
-        wchar_t value[8]{};
-        const DWORD len = GetEnvironmentVariableW(
-            L"PC_COMPAT_D3D12_SLOT_MEMORY", value, static_cast<DWORD>(std::size(value)));
-        return !(len == 1u && value[0] == L'0');
-    }();
-    return enabled;
-}
-
-// Only graphics recording implements the indexed-table binding transaction.
-// Keep the R137 GPU validation path opt-in while its coverage is incomplete.
-[[nodiscard]] inline bool GraphicsRootIndexedViewsEnabled() noexcept
-{
-    static const bool enabled = []() noexcept {
-        wchar_t value[2]{};
-        return GetEnvironmentVariableW(L"PC_COMPAT_D3D12_GRAPHICS_ROOT_INDEXED_VIEWS", value, 2u) == 1u &&
-               value[0] == L'1';
-    }();
-    return enabled;
-}
 
 // USER_BVH_EMPTY is a dispatch-wide opt-out, not proof about any specific
 // node address. The existing shader traversal handles absent pages with
@@ -969,7 +940,6 @@ inline bool SanitizeIntegerRtBlend(D3D12_BLEND_DESC& blend,
 // Single implementation lives in common/pc_compat_hash.h. These names are
 // compatibility aliases for existing detail:: callers outside this file.
 inline constexpr uint64_t kFnv1a64OffsetBasis = pc_compat::hash::kFnv1a64OffsetBasis;
-inline constexpr uint64_t kFnv1a64Prime = pc_compat::hash::kFnv1a64Prime;
 using pc_compat::hash::Fnv1a64Update;
 
 inline uint64_t HashInputLayout64(uint64_t h, const D3D12_INPUT_LAYOUT_DESC& layout) noexcept
@@ -1049,28 +1019,6 @@ inline uint32_t ReadU32(const uint8_t* p) noexcept
     uint32_t v = 0u;
     std::memcpy(&v, p, sizeof(v));
     return v;
-}
-
-// Returns the declared DXBC container length when valid, or fallbackLen otherwise.
-[[nodiscard]] inline size_t ResolveDxbcContainerLength(
-    const uint8_t* bytes, size_t bufferLength, bool* outValidDxbc = nullptr) noexcept
-{
-    if (outValidDxbc) {
-        *outValidDxbc = false;
-    }
-    if (!bytes || bufferLength < 32u) {
-        return bufferLength;
-    }
-    if (std::memcmp(bytes, "DXBC", 4u) == 0 && ReadU32(bytes + 20u) == 1u) {
-        const uint32_t containerSize = ReadU32(bytes + 24u);
-        if (containerSize >= 32u && containerSize <= bufferLength) {
-            if (outValidDxbc) {
-                *outValidDxbc = true;
-            }
-            return containerSize;
-        }
-    }
-    return bufferLength;
 }
 
 // Validates a DXBC/DXIL container part table and locates the payload of the first

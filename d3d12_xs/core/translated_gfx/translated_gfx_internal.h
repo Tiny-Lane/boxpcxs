@@ -236,7 +236,6 @@ void RecordTranslatedRtvMismatch(
     DXGI_FORMAT dsvBoundFmt,
     DXGI_FORMAT dsvPlanFmt,
     const std::array<uint8_t, 32>& psoSha) noexcept;
-bool TraceTranslatedGfxDrawsEnabled() noexcept;
 void TraceResult(const ScarlettCommandList& list, const TranslatedGraphicsCommand& command,
                  TraceKind kind, const char* reason, UINT64 a = 0, UINT64 b = 0) noexcept;
 void RecordTranslatedFrameDrawCounters(const ScarlettCommandList& list, bool isMesh) noexcept;

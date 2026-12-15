@@ -3003,7 +3003,7 @@ void STDMETHODCALLTYPE VTableDrawInstancedX(
 {
     PrepareWorkAndMarkDirtyFast(self, kDirtyIa | kDirtyDrawOrIndirect | kDirtyTransfers);
     return ScarlettCommandList::DrawInstancedX(
-        self, vertexCount, instanceCount, startVertex, startInstance, _ReturnAddress());
+        self, vertexCount, instanceCount, startVertex, startInstance);
 }
 
 void STDMETHODCALLTYPE VTableDrawIndexedInstancedX(
@@ -3012,7 +3012,7 @@ void STDMETHODCALLTYPE VTableDrawIndexedInstancedX(
 {
     PrepareWorkAndMarkDirtyFast(self, kDirtyIa | kDirtyDrawOrIndirect | kDirtyTransfers);
     return ScarlettCommandList::DrawIndexedInstancedX(
-        self, indexCount, instanceCount, startIndex, baseVertex, startInstance, _ReturnAddress());
+        self, indexCount, instanceCount, startIndex, baseVertex, startInstance);
 }
 
 void STDMETHODCALLTYPE VTableDispatchX(
@@ -3250,7 +3250,7 @@ void STDMETHODCALLTYPE VTableDispatchMesh(
     if (TryDispatchNativeDesktopMesh(self, groupsX, groupsY, groupsZ)) {
         return;
     }
-    if (ScarlettCommandList::TryDispatchTranslatedMesh(self, groupsX, groupsY, groupsZ, _ReturnAddress())) {
+    if (ScarlettCommandList::TryDispatchTranslatedMesh(self, groupsX, groupsY, groupsZ)) {
         return;
     }
     if (SUCCEEDED(self->recordingStatus)) {
@@ -3269,7 +3269,7 @@ void STDMETHODCALLTYPE VTableDispatchMeshX(
     // The translated mesh PSO path only accepts pipelines without an
     // amplification stage. Its direct dispatch uses the explicit group count.
     if (indirectArgs == 0ull &&
-        ScarlettCommandList::TryDispatchTranslatedMesh(self, groupsX, 1u, 1u, _ReturnAddress())) {
+        ScarlettCommandList::TryDispatchTranslatedMesh(self, groupsX, 1u, 1u)) {
         return;
     }
     if (SUCCEEDED(self->recordingStatus)) {
@@ -3373,7 +3373,7 @@ void STDMETHODCALLTYPE VTableExecuteIndirectX(
     }
     PrepareWorkAndMarkDirtyFast(self, kDirtyDrawOrIndirect | kDirtyTransfers);
     if (self->TryRecordTranslatedExecuteIndirect(
-            cmdSig, maxCount, argBuffer, argOffset, countBuffer, countOffset, _ReturnAddress())) {
+            cmdSig, maxCount, argBuffer, argOffset, countBuffer, countOffset)) {
         if (self->desktopGfxCache.cmdList != nullptr) {
             self->desktopGfxCache.InvalidatePso();
             self->desktopGfxCache.InvalidateHeapsAndRoot();
@@ -3837,14 +3837,14 @@ bool IsScarlettCommandListVTable(const void* vtable) noexcept
 }
 
 bool ScarlettCommandList::TryDispatchTranslatedMesh(
-    ScarlettCommandList* self, UINT groupsX, UINT groupsY, UINT groupsZ, void* caller) noexcept
+    ScarlettCommandList* self, UINT groupsX, UINT groupsY, UINT groupsZ) noexcept
 {
     if (!self || !self->desktop || self->closed || FAILED(self->recordingStatus)) {
         return false;
     }
     PrepareWorkAndMarkDirty(self, kDirtyDrawOrIndirect | kDirtyTransfers);
     return self->TryRecordTranslatedGraphics(
-        {TranslatedGraphicsOperation::DispatchMesh, groupsX, groupsY, groupsZ, 0, 0u, caller});
+        {TranslatedGraphicsOperation::DispatchMesh, groupsX, groupsY, groupsZ});
 }
 
 std::span<const ScarlettRecordedValueWait> RecordedCmdListValueWaits(const ScarlettCommandList* list) noexcept

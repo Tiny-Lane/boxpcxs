@@ -1560,20 +1560,6 @@ static void SyncTranslatedTableUmaTexturesImpl(
                 coherencyCache.UpdateDigestIfPresent(rawRes, 0ull, false, 0ull, 0ull, false, UINT_MAX);
                 noteClean(false);
             }
-            if (TraceTranslatedGfxDrawsEnabled()) {
-                static std::atomic<UINT64> s_umaSyncUploads{0ull};
-                const UINT64 seq = s_umaSyncUploads.fetch_add(1ull, std::memory_order_relaxed) + 1ull;
-                if (seq <= 16ull || (seq & (seq - 1ull)) == 0ull) {
-                    pc_compat::Trace(
-                        "[pc_compat][translated-uma-sync] #%llu res=%p reg=%u fmt=%u %llux%u "
-                        "bytes=%llu subres=%u va=0x%llX",
-                        static_cast<unsigned long long>(seq), static_cast<const void*>(rawRes),
-                        fromResourceRegistry ? 1u : 0u, static_cast<UINT>(nativeDesc.Format),
-                        static_cast<unsigned long long>(nativeDesc.Width), nativeDesc.Height,
-                        static_cast<unsigned long long>(checkBytes), uploadSubresources,
-                        static_cast<unsigned long long>(titleBaseAddr));
-                }
-            }
         } else if (uploadHr == S_FALSE && skipIfAllZero && uploadSubresources == totalSubresources) {
             // Verified all-zero CPU backing: record the exact all-zero digest (uploaded=false)
             // and mark clean for this command list / frame so we don't re-hash, re-scan, or
@@ -2190,18 +2176,6 @@ void RecordTranslatedRtvMismatch(
     dst.dsvPlanFmt = dpFmt;
     dst.psoPrefix = {psoSha[0], psoSha[1], psoSha[2], psoSha[3]};
     dst.hits = 1ull;
-}
-
-bool TraceTranslatedGfxDrawsEnabled() noexcept
-{
-    static const bool enabled = []() noexcept {
-        const DWORD savedErr = GetLastError();
-        wchar_t value[4]{};
-        const DWORD len = GetEnvironmentVariableW(L"PC_COMPAT_D3D12_TRACE_TRANSLATED_GFX", value, 4u);
-        SetLastError(savedErr);
-        return len == 1u && value[0] == L'1';
-    }();
-    return enabled;
 }
 
 void TraceResult(const ScarlettCommandList& list, const TranslatedGraphicsCommand& command,
