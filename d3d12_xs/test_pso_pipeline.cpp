@@ -583,6 +583,54 @@ bool CheckDecoupledSchedulerAndWarmLibrary(ID3D12Device* device, const std::vect
         return false;
     }
 
+    // A burst of long kernels may borrow two idle slots. Keep the
+    // fourth worker available for demand even before the gates open.
+    const auto checkCapacity = [&](const std::shared_ptr<TranslatedPipelineLibrary>& lib) {
+        std::mutex mutex;
+        std::condition_variable cv;
+        unsigned running = 0;
+        bool demand = false, release = false, expired = false;
+        AsyncPsoCompiler pool(lib, 4u, true);
+        auto submit = [&](unsigned id, bool urgent) {
+            PsoBuildPhaseCallbacks phases{};
+            phases.compileAndStore = [&, urgent](TranslatedPipelineLibrary*, ComPtr<ID3D12PipelineState>& result) {
+                std::unique_lock lock(mutex);
+                if (urgent) demand = true;
+                else ++running;
+                cv.notify_all();
+                if (!cv.wait_for(lock, std::chrono::seconds(10), [&] { return release; })) expired = true;
+                result = realPso;
+                return S_OK;
+            };
+            PsoBuildExecutionOptions options{};
+            options.priority = urgent ? PsoCompilePriority::High : PsoCompilePriority::BackgroundPrewarm;
+            options.isUrgentDemand = urgent;
+            options.isHeavyOrSlow = true;
+            options.shaderKeys.emplace_back()[0] = static_cast<uint8_t>(id);
+            // Scheduling gates have no persistent driver identity.
+            return SUCCEEDED(pool.SubmitPhased(std::wstring(kGraphicsPrewarmJobKeyPrefix) +
+                std::to_wstring(id), std::move(phases), options));
+        };
+        bool ok = true;
+        for (unsigned i = 0; i < 4; ++i) ok &= submit(i, false);
+        std::unique_lock lock(mutex);
+        ok = ok && cv.wait_for(lock, std::chrono::seconds(5), [&] { return running >= 3; });
+        lock.unlock();
+        ok = ok && submit(4, true);
+        lock.lock();
+        ok = ok && cv.wait_for(lock, std::chrono::seconds(5), [&] { return demand; }) && running == 3;
+        release = true;
+        lock.unlock();
+        cv.notify_all();
+        const auto shutdown = pool.Shutdown();
+        if (FAILED(shutdown) || !ok || expired) {
+            std::fprintf(stderr, "FAIL: background capacity warm=%u running=%u demand=%u expired=%u shutdown=%08lX\n",
+                         unsigned(lib->IsWarmLibrary()), running, unsigned(demand), unsigned(expired), shutdown);
+            return false;
+        }
+        return true;
+    };
+
     // Phase A: Cold library -> save a real PSO to disk -> verify 5-stage telemetry and
     // decoupled Cache-Load vs Cold-Compile lanes + executing worker priority boost.
     {
@@ -591,6 +639,7 @@ bool CheckDecoupledSchedulerAndWarmLibrary(ID3D12Device* device, const std::vect
             std::fprintf(stderr, "FAIL: fresh library status invalid or falsely marked warm\n");
             return false;
         }
+        if (!checkCapacity(coldLib)) return false;
         auto compiler = std::make_shared<AsyncPsoCompiler>(coldLib, 4u);
         if (!compiler->WorkerPoolTelemetry().slowThrottleActive) {
             std::fprintf(stderr, "FAIL: cold library should keep slow-PSO throttle active by default\n");
@@ -605,7 +654,7 @@ bool CheckDecoupledSchedulerAndWarmLibrary(ID3D12Device* device, const std::vect
         bool releaseCold = false;
         std::atomic<int> boostedPriority{THREAD_PRIORITY_IDLE};
 
-        const std::wstring coldKey = L"C_test_cold_blocking_job";
+        const std::wstring coldKey = std::wstring(kGraphicsPrewarmJobKeyPrefix) + L"blocking_job";
         PsoBuildPhaseCallbacks coldPhases{};
         coldPhases.prepare = [](TranslatedPipelineLibrary*) -> HRESULT {
             return S_OK;
@@ -643,6 +692,10 @@ bool CheckDecoupledSchedulerAndWarmLibrary(ID3D12Device* device, const std::vect
             }
         }
 
+        // Only a consumer promotion should affect the next prewarm.
+        if (coldLib->WasDemanded(coldKey) ||
+            !compiler->PriorityPromoteAtLeast(coldKey, PsoCompilePriority::High) ||
+            !coldLib->WasDemanded(coldKey)) return false;
         // Boost the executing ColdCompile worker and verify thread priority rises to NORMAL.
         compiler->BoostExecutingWorker(coldKey, true);
 
@@ -744,8 +797,60 @@ bool CheckDecoupledSchedulerAndWarmLibrary(ID3D12Device* device, const std::vect
                 L"PC_COMPAT_D3D12_PSOLIB_SHARDS", hadPrior ? prior.c_str() : nullptr);
         }
     } shardsEnv(L"2");
+    // The gate jobs deliberately miss. Use a separate reopen so their
+    // miss counters cannot change the serving-ratio test below.
+    {
+        auto reopened = std::make_shared<TranslatedPipelineLibrary>(device, tempDir.path, 0u, 0u, true);
+        if (!reopened->IsWarmCacheServing() || !checkCapacity(reopened)) return false;
+    }
+
     {
         auto warmLib = std::make_shared<TranslatedPipelineLibrary>(device, tempDir.path, 0u, 0u, true);
+        const std::wstring demandedKey = std::wstring(kGraphicsPrewarmJobKeyPrefix) + L"blocking_job";
+        if (!warmLib->WasDemanded(demandedKey) ||
+            warmLib->WasDemanded(L"C_test_fast_phase1_0")) return false;
+        // Submit two background jobs behind a single occupied worker.
+        // Reopening the library must reorder them without treating the
+        // scheduling hint as a successful native pipeline lookup.
+        {
+            std::mutex mutex;
+            std::condition_variable cv;
+            bool release = false, entered = false;
+            std::vector<unsigned> order;
+            AsyncPsoCompiler pool(warmLib, 1u, true);
+            auto submit = [&](const wchar_t* key, unsigned id) {
+                PsoBuildPhaseCallbacks phases{};
+                phases.compileAndStore = [&, id](TranslatedPipelineLibrary*, ComPtr<ID3D12PipelineState>& result) {
+                    std::unique_lock lock(mutex);
+                    if (!id) {
+                        entered = true;
+                        cv.notify_all();
+                        if (!cv.wait_for(lock, std::chrono::seconds(10), [&] { return release; })) return E_FAIL;
+                    }
+                    order.push_back(id);
+                    cv.notify_all();
+                    result = realPso;
+                    return S_OK;
+                };
+                PsoBuildExecutionOptions options{};
+                options.priority = PsoCompilePriority::BackgroundPrewarm;
+                return SUCCEEDED(pool.SubmitPhased(key, std::move(phases), options));
+            };
+            bool ok = submit(L"C_warm_gate", 0);
+            std::unique_lock lock(mutex);
+            ok = ok && cv.wait_for(lock, std::chrono::seconds(5), [&] { return entered; });
+            lock.unlock();
+            ok = ok && submit(L"C_test_fast_phase1_0", 1) && submit(demandedKey.c_str(), 2);
+            lock.lock();
+            release = true;
+            cv.notify_all();
+            ok = ok && cv.wait_for(lock, std::chrono::seconds(5), [&] { return order.size() == 3; });
+            lock.unlock();
+            if (FAILED(pool.Shutdown()) || !ok || order != std::vector<unsigned>{0, 2, 1}) {
+                std::fprintf(stderr, "FAIL: prewarm did not honor prior demand\n");
+                return false;
+            }
+        }
         if (FAILED(warmLib->Status()) || !warmLib->IsWarmLibrary() ||
             !warmLib->IsWarmCacheServing() || warmLib->LibraryShardCount() != 2u) {
             std::fprintf(stderr, "FAIL: warm .psolib reopen failed (hr=0x%08lX warm=%u serving=%u shards=%u)\n",
@@ -1302,6 +1407,28 @@ bool CheckFingerprintAndKeyParity()
         std::fprintf(stderr, "FAIL: stream descriptor fingerprints failed to distinguish MS/DS2/RS1/RS2 variants\n");
         return false;
     }
+    // Portable names follow content across allocations. The in-process
+    // fingerprint still protects the live root object passed to the driver.
+    const auto streamKey = [&](uintptr_t address, uint8_t rootByte, uint8_t asByte, UINT8 mask,
+                               bool samplers = false, bool truncate = false) {
+        auto stream = makeMeshStream(true, false, mask, true, D3D12_LINE_RASTERIZATION_MODE_ALIASED);
+        auto* root = reinterpret_cast<ID3D12RootSignature*>(address);
+        AppendStreamSubobjectRaw(stream, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, root);
+        AppendStreamSubobjectRaw(stream, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS,
+                                 D3D12_SHADER_BYTECODE{&asByte, sizeof(asByte)});
+        if (truncate) stream.pop_back();
+        const D3D12_PIPELINE_STATE_STREAM_DESC desc{stream.size(), stream.data()};
+        uint64_t fp = 0;
+        auto key = TranslatedPipelineLibrary::GraphicsStreamKey(desc, root, {&rootByte, 1}, samplers, fp);
+        if (!key.empty() && fp != fpStream(stream)) return std::wstring{};
+        return key;
+    };
+    const auto stable = streamKey(0x8000, 1, 2, 3);
+    if (stable.empty() || stable != streamKey(0x9000, 1, 2, 3) ||
+        stable == streamKey(0x8000, 4, 2, 3) || stable == streamKey(0x8000, 1, 4, 3) ||
+        stable == streamKey(0x8000, 1, 2, 4) ||
+        CanUseDiskLibraryForPsoCacheKey(streamKey(0x8000, 1, 2, 3, true), true) ||
+        !streamKey(0x8000, 1, 2, 3, false, true).empty()) return false;
 
     // 4. Padding-bytes immunity in FingerprintStreamDesc for BLEND, DEPTH_STENCIL1, and DEPTH_STENCIL2.
     auto buildPaddedStream = [&](uint8_t padFill) {
@@ -1923,6 +2050,54 @@ bool CheckGraphicsFourPhasePipeline(ID3D12Device* device)
         MakeMinimalGraphicsDesc(root.Get(), vsBytecode, psBytecode, DXGI_FORMAT_R16G16B16A16_FLOAT);
     const D3D12_GRAPHICS_PIPELINE_STATE_DESC descSrgb =
         MakeMinimalGraphicsDesc(root.Get(), vsBytecode, psBytecode, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB);
+
+    {
+        // Exercise the same stream load/create/store path as the runtime,
+        // including a second library instance for an actual disk load.
+        TempDirGuard streams;
+        ComPtr<ID3D12Device2> dev2;
+        if (streams.path.empty() || !rootBlob || FAILED(device->QueryInterface(IID_PPV_ARGS(&dev2)))) return false;
+        std::vector<uint8_t> bytes;
+        AppendStreamSubobjectRaw(bytes, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, root.Get());
+        AppendStreamSubobjectRaw(bytes, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS, descUnorm.VS);
+        AppendStreamSubobjectRaw(bytes, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, descUnorm.PS);
+        AppendStreamSubobjectRaw(bytes, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, descUnorm.DepthStencilState);
+        AppendStreamSubobjectRaw(bytes, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY, descUnorm.PrimitiveTopologyType);
+        D3D12_RT_FORMAT_ARRAY targets{};
+        targets.NumRenderTargets = 1;
+        targets.RTFormats[0] = descUnorm.RTVFormats[0];
+        AppendStreamSubobjectRaw(bytes, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, targets);
+        const D3D12_PIPELINE_STATE_STREAM_DESC stream{bytes.size(), bytes.data()};
+        uint64_t fingerprint = 0;
+        const auto key = TranslatedPipelineLibrary::GraphicsStreamKey(stream, root.Get(), *rootBlob, false, fingerprint);
+        if (key.empty()) return false;
+        for (bool warm : {false, true}) {
+            TranslatedPipelineLibrary library(device, streams.path);
+            ComPtr<ID3D12PipelineState> first, second;
+            if (library.IsWarmLibrary() != warm ||
+                FAILED(library.CreateGraphicsStream(dev2.Get(), stream, key, fingerprint, first)) ||
+                library.Telemetry().loadedCount != (warm ? 1u : 0u) ||
+                FAILED(library.CreateGraphicsStream(dev2.Get(), stream, key, fingerprint, second)) ||
+                !first || first.Get() != second.Get() || library.Telemetry().lazyDedupHitCount != 1u ||
+                FAILED(library.SaveIfDirty(true))) {
+                std::fprintf(stderr, "FAIL: graphics stream %s lookup or dedup\n", warm ? "warm" : "cold");
+                return false;
+            }
+            pc_compat::scarlett_pipeline::GraphicsPipelineRegistry registry;
+            ComPtr<ID3D12PipelineState> views[2];
+            for (auto& view : views) {
+                if (FAILED(pc_compat::scarlett_pipeline::GraphicsPipelineView::Create(
+                        registry, first.Get(), root.Get(), root.Get(), IID_PPV_ARGS(&view), 0,
+                        std::make_shared<TranslatedGraphicsPlan>()))) return false;
+            }
+            const GUID marker{0x4dc8163f, 0x2d4b, 0x4518, {0x84,0x54,0xce,0x8e,0x66,0x1c,0x56,0x88}};
+            UINT size = 0;
+            if (FAILED(views[0]->SetPrivateData(marker, sizeof(fingerprint), &fingerprint)) ||
+                FAILED(views[0]->GetPrivateData(marker, &size, nullptr)) || size != sizeof(fingerprint) ||
+                views[1]->GetPrivateData(marker, &size, nullptr) != DXGI_ERROR_NOT_FOUND ||
+                first->GetPrivateData(marker, &size, nullptr) != DXGI_ERROR_NOT_FOUND) return false;
+        }
+    }
 
     const uint64_t fpUnorm = TranslatedPipelineLibrary::FingerprintGraphicsDesc(descUnorm);
     const uint64_t fpFp16 = TranslatedPipelineLibrary::FingerprintGraphicsDesc(descFp16);

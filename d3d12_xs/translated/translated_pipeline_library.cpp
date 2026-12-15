@@ -4,6 +4,7 @@
 #include "pipeline_cache_file.h"
 #include "../scarlett_pipeline_binding.h"
 #include "../../common/pc_compat_config.h"
+#include "../../common/sha256.h"
 #include "../../common/win32_file_path.h"
 #include "../../debug_trace.h"
 
@@ -19,6 +20,7 @@
 #include <memory>
 #include <mutex>
 #include <new>
+#include <set>
 #include <shared_mutex>
 #include <string_view>
 #include <thread>
@@ -513,9 +515,91 @@ constexpr size_t AlignUpPtr(size_t value, size_t alignment) noexcept
     return (value + alignment - 1u) & ~(alignment - 1u);
 }
 
+// One typed walk serves both the process-local fingerprint (including the
+// root object) and the portable library name. The latter replaces every
+// pointer with its contents, including variable-length semantic names.
+struct StreamFingerprint {
+    uint64_t value = detail::kFnv1a64OffsetBasis;
+    ID3D12RootSignature* root = nullptr;
+    bool sawRoot = false;
+    std::vector<uint8_t> bytes;
+
+    template<class T>
+    void Append(const T& field)
+    {
+        static_assert(!std::is_pointer_v<T>);
+        const auto* p = reinterpret_cast<const uint8_t*>(&field);
+        bytes.insert(bytes.end(), p, p + sizeof(T));
+    }
+
+    void Semantic(const char* name)
+    {
+        const size_t length = name ? std::strlen(name) + 1u : 0u;
+        Append(length);
+        if (length) bytes.insert(bytes.end(), name, name + length);
+    }
+
+    template<class T>
+    bool AppendPayload(const std::byte* payload)
+    {
+        T data{};
+        std::memcpy(&data, payload, sizeof(data));
+        if constexpr (std::is_same_v<T, ID3D12RootSignature*>) {
+            if (sawRoot || data != root) return false;
+            sawRoot = true; // The serialized root digest prefixes the key.
+        } else if constexpr (std::is_same_v<T, D3D12_SHADER_BYTECODE>) {
+            if (data.BytecodeLength && !data.pShaderBytecode) return false;
+            Append(data.BytecodeLength);
+            if (data.BytecodeLength) Append(ComputeSha256Array(data.pShaderBytecode, data.BytecodeLength));
+        } else if constexpr (std::is_same_v<T, D3D12_INPUT_LAYOUT_DESC>) {
+            if (data.NumElements > D3D12_IA_VERTEX_INPUT_STRUCTURE_ELEMENT_COUNT ||
+                (data.NumElements && !data.pInputElementDescs)) return false;
+            Append(data.NumElements);
+            for (UINT i = 0; i < data.NumElements; ++i) {
+                const auto& e = data.pInputElementDescs[i];
+                if (!e.SemanticName) return false;
+                Semantic(e.SemanticName);
+                Append(e.SemanticIndex); Append(e.Format); Append(e.InputSlot);
+                Append(e.AlignedByteOffset); Append(e.InputSlotClass); Append(e.InstanceDataStepRate);
+            }
+        } else if constexpr (std::is_same_v<T, D3D12_STREAM_OUTPUT_DESC>) {
+            if ((data.NumEntries && !data.pSODeclaration) || (data.NumStrides && !data.pBufferStrides) ||
+                data.NumStrides > D3D12_SO_BUFFER_SLOT_COUNT || data.NumEntries > D3D12_SO_OUTPUT_COMPONENT_COUNT)
+                return false;
+            Append(data.NumEntries);
+            for (UINT i = 0; i < data.NumEntries; ++i) {
+                const auto& e = data.pSODeclaration[i];
+                Append(e.Stream); Semantic(e.SemanticName); Append(e.SemanticIndex);
+                Append(e.StartComponent); Append(e.ComponentCount); Append(e.OutputSlot);
+            }
+            Append(data.NumStrides);
+            for (UINT i = 0; i < data.NumStrides; ++i) Append(data.pBufferStrides[i]);
+            Append(data.RasterizedStream);
+        } else if constexpr (std::is_same_v<T, D3D12_VIEW_INSTANCING_DESC>) {
+            if ((data.ViewInstanceCount && !data.pViewInstanceLocations) ||
+                data.ViewInstanceCount > D3D12_MAX_VIEW_INSTANCE_COUNT) return false;
+            Append(data.ViewInstanceCount); Append(data.Flags);
+            for (UINT i = 0; i < data.ViewInstanceCount; ++i) Append(data.pViewInstanceLocations[i]);
+        } else if constexpr (std::is_same_v<T, D3D12_DEPTH_STENCIL_DESC2>) {
+            Append(data.DepthEnable); Append(data.DepthWriteMask); Append(data.DepthFunc);
+            Append(data.StencilEnable);
+            for (const auto* face : {&data.FrontFace, &data.BackFace}) {
+                Append(face->StencilFailOp); Append(face->StencilDepthFailOp);
+                Append(face->StencilPassOp); Append(face->StencilFunc);
+                Append(face->StencilReadMask); Append(face->StencilWriteMask);
+            }
+            Append(data.DepthBoundsTestEnable);
+        } else if constexpr (!std::is_same_v<T, D3D12_CACHED_PIPELINE_STATE>) {
+            Append(detail::CanonicalGraphicsFixedStateBytes(data));
+        }
+        // Translated stages cannot use the guest's cached driver blob.
+        return !std::is_same_v<T, D3D12_CACHED_PIPELINE_STATE>;
+    }
+};
+
 template <typename T>
 bool AdvanceStreamSubobject(const std::byte* base, size_t totalBytes, size_t& offset,
-                            uint64_t& hash) noexcept
+                            StreamFingerprint& fingerprint)
 {
     const size_t payloadOff = AlignUpPtr(sizeof(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE), alignof(T));
     const size_t step = AlignUpPtr(payloadOff + sizeof(T), alignof(void*));
@@ -523,6 +607,8 @@ bool AdvanceStreamSubobject(const std::byte* base, size_t totalBytes, size_t& of
         return false;
     }
     const std::byte* payload = base + offset + payloadOff;
+    if (fingerprint.root && !fingerprint.AppendPayload<T>(payload)) return false;
+    auto& hash = fingerprint.value;
     if constexpr (std::is_same_v<T, D3D12_SHADER_BYTECODE>) {
         D3D12_SHADER_BYTECODE bc{};
         std::memcpy(&bc, payload, sizeof(bc));
@@ -621,6 +707,69 @@ struct TranslatedPipelineLibrary::Impl {
     HRESULT status = E_INVALIDARG;
     bool staticSamplerDiskCacheAllowed = false;
     bool warmOnDisk = false;
+    // Keep only hashes of creation keys which actually blocked a consumer.
+    // Unlike a driver blob these hints are portable across builds: a stale
+    // entry or hash collision can only change speculative scheduling order.
+    static constexpr size_t maxHints = 8192;
+    std::mutex hintMutex;
+    std::set<uint64_t> demanded;
+    size_t savedHints = 0;
+    std::filesystem::path hintPath;
+
+    void ReadHints() noexcept
+    try {
+        hintPath = path.parent_path() / L"pipeline-demand.keys";
+        FileHandle file;
+        file.value = CreateFileW(hintPath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
+                                 nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        LARGE_INTEGER size{};
+        if (file.value == INVALID_HANDLE_VALUE || !GetFileSizeEx(file.value, &size) ||
+            size.QuadPart < 16 || uint64_t(size.QuadPart) > (maxHints + 1) * sizeof(uint64_t) ||
+            size.QuadPart % sizeof(uint64_t)) return;
+        std::vector<uint64_t> data(static_cast<size_t>(size.QuadPart) / sizeof(uint64_t));
+        DWORD bytes = 0;
+        if (!ReadFile(file.value, data.data(), size.LowPart, &bytes, nullptr) || bytes != size.LowPart ||
+            data.back() != hash::Fnv1a64Bytes(reinterpret_cast<const std::byte*>(data.data()),
+                                             bytes - sizeof(uint64_t))) return;
+        demanded.insert(data.begin(), data.end() - 1);
+        savedHints = demanded.size();
+    } catch (...) {
+        hintPath.clear();
+    }
+
+    // Runs under saveMutex and the existing exclusive directory lease.
+    // Never hold hintMutex across file I/O.
+    void SaveHints() noexcept
+    try {
+        if (hintPath.empty()) return;
+        std::vector<uint64_t> data;
+        {
+            const std::lock_guard lock(hintMutex);
+            if (savedHints == demanded.size()) return;
+            data.assign(demanded.begin(), demanded.end());
+        }
+        data.push_back(hash::Fnv1a64Bytes(reinterpret_cast<const std::byte*>(data.data()),
+                                         data.size() * sizeof(uint64_t)));
+        TemporaryFile temp;
+        temp.path = hintPath;
+        temp.path += L"." + std::to_wstring(GetCurrentProcessId()) + L".tmp";
+        {
+            FileHandle file;
+            file.value = CreateFileW(temp.path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+                                     FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (file.value == INVALID_HANDLE_VALUE) return;
+            temp.ownsFile = true;
+            const auto length = static_cast<DWORD>(data.size() * sizeof(uint64_t));
+            DWORD written = 0;
+            if (!WriteFile(file.value, data.data(), length, &written, nullptr) || written != length) return;
+        }
+        if (SUCCEEDED(PublishSnapshot(temp.path, hintPath))) {
+            temp.ownsFile = false;
+            savedHints = data.size() - 1;
+        }
+    } catch (...) {
+        // Native library publication is independent of advisory history.
+    }
     struct LazyReadOnlyShard {
         std::atomic<ID3D12PipelineLibrary1*> ptr{nullptr};
         std::atomic<bool> failed{false};
@@ -758,6 +907,7 @@ struct TranslatedPipelineLibrary::Impl {
         }
         lastLibraryUseMs.store(GetTickCount64(), std::memory_order_relaxed);
         if (openExisting && !path.empty()) {
+            if (diskMode == DiskMode::Normal) ReadHints();
             status = OpenSnapshot(path, snapshot);
             if (FAILED(status)) {
                 return;
@@ -1430,6 +1580,7 @@ struct TranslatedPipelineLibrary::Impl {
         }
         TemporaryFile temp;
         PipelineCacheHeader saved = header;
+        if (diskMode == DiskMode::Normal) SaveHints();
         uint64_t writtenGeneration = 0;
         std::error_code dirError;
         std::filesystem::create_directories(path.parent_path(), dirError);
@@ -1571,6 +1722,25 @@ TranslatedPipelineLibrary::TranslatedPipelineLibrary(
 }
 
 TranslatedPipelineLibrary::~TranslatedPipelineLibrary() { SaveIfDirty(true); }
+
+bool TranslatedPipelineLibrary::WasDemanded(std::wstring_view key) const noexcept
+{
+    if (impl_->hintPath.empty()) return false;
+    const std::lock_guard lock(impl_->hintMutex);
+    return impl_->demanded.contains(hash::Fnv1a64Bytes(
+        reinterpret_cast<const std::byte*>(key.data()), key.size() * sizeof(wchar_t)));
+}
+
+void TranslatedPipelineLibrary::NoteDemand(std::wstring_view key) noexcept
+try {
+    if (impl_->hintPath.empty() || impl_->writerStatus != S_OK || key.empty()) return;
+    const std::lock_guard lock(impl_->hintMutex);
+    if (impl_->demanded.size() < Impl::maxHints)
+        impl_->demanded.insert(hash::Fnv1a64Bytes(
+            reinterpret_cast<const std::byte*>(key.data()), key.size() * sizeof(wchar_t)));
+} catch (...) {
+    // Allocation pressure must never block a real demand.
+}
 HRESULT TranslatedPipelineLibrary::Status() const noexcept { return impl_->status; }
 const std::filesystem::path& TranslatedPipelineLibrary::Path() const noexcept { return impl_->path; }
 bool TranslatedPipelineLibrary::CanPersistToDisk() const noexcept { return impl_->writerStatus == S_OK; }
@@ -1639,22 +1809,21 @@ uint64_t TranslatedPipelineLibrary::FingerprintGraphicsDesc(
     return FinalizeFingerprint(h);
 }
 
-uint64_t TranslatedPipelineLibrary::FingerprintStreamDesc(
-    const D3D12_PIPELINE_STATE_STREAM_DESC& desc) noexcept
+static uint64_t FingerprintStream(const D3D12_PIPELINE_STATE_STREAM_DESC& desc, StreamFingerprint& h)
 {
-    uint64_t h = detail::kFnv1a64OffsetBasis;
     const uint8_t tag = 'S';
-    h = detail::Fnv1a64Update(h, &tag, sizeof(tag));
-    h = detail::Fnv1a64Update(h, &desc.SizeInBytes, sizeof(desc.SizeInBytes));
+    h.value = detail::Fnv1a64Update(h.value, &tag, sizeof(tag));
+    h.value = detail::Fnv1a64Update(h.value, &desc.SizeInBytes, sizeof(desc.SizeInBytes));
     if (!desc.pPipelineStateSubobjectStream || desc.SizeInBytes == 0u) {
-        return FinalizeFingerprint(h);
+        return h.root ? 0ull : FinalizeFingerprint(h.value);
     }
     const auto* base = static_cast<const std::byte*>(desc.pPipelineStateSubobjectStream);
     size_t offset = 0u;
     while (offset + sizeof(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE) <= desc.SizeInBytes) {
         D3D12_PIPELINE_STATE_SUBOBJECT_TYPE type{};
         std::memcpy(&type, base + offset, sizeof(type));
-        h = detail::Fnv1a64Update(h, &type, sizeof(type));
+        h.value = detail::Fnv1a64Update(h.value, &type, sizeof(type));
+        if (h.root) h.Append(type);
         bool ok = false;
         switch (type) {
         case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE:        ok = AdvanceStreamSubobject<ID3D12RootSignature*>(base, desc.SizeInBytes, offset, h); break;
@@ -1688,11 +1857,58 @@ uint64_t TranslatedPipelineLibrary::FingerprintStreamDesc(
         default: break;
         }
         if (!ok) {
-            h = detail::Fnv1a64Update(h, base + offset, desc.SizeInBytes - offset);
+            if (h.root) return 0ull;
+            h.value = detail::Fnv1a64Update(h.value, base + offset, desc.SizeInBytes - offset);
             break;
         }
     }
-    return FinalizeFingerprint(h);
+    if (h.root && (!h.sawRoot || offset != desc.SizeInBytes)) return 0ull;
+    return FinalizeFingerprint(h.value);
+}
+
+uint64_t TranslatedPipelineLibrary::FingerprintStreamDesc(
+    const D3D12_PIPELINE_STATE_STREAM_DESC& desc) noexcept
+{
+    StreamFingerprint h;
+    return FingerprintStream(desc, h);
+}
+
+std::wstring TranslatedPipelineLibrary::GraphicsStreamKey(
+    const D3D12_PIPELINE_STATE_STREAM_DESC& desc, ID3D12RootSignature* root,
+    std::span<const uint8_t> serializedRoot, bool staticSamplers, uint64_t& fingerprint) noexcept
+try {
+    fingerprint = 0;
+    if (!root || serializedRoot.empty()) return {};
+    StreamFingerprint h;
+    h.root = root;
+    h.bytes.reserve(desc.SizeInBytes + 32);
+    h.Append(ComputeSha256Array(serializedRoot.data(), serializedRoot.size()));
+    const auto live = FingerprintStream(desc, h);
+    if (!live) return {};
+    // Stage tags, GS variants and fixed state are all in the SHA-256 input.
+    const auto digest = ComputeSha256Array(h.bytes.data(), h.bytes.size());
+    auto key = BuildUnifiedGraphicsPsoCacheKey(L'S', digest, 0, false, 0, staticSamplers, root, false);
+    fingerprint = live;
+    return key;
+} catch (...) {
+    return {};
+}
+
+HRESULT TranslatedPipelineLibrary::CreateGraphicsStream(
+    ID3D12Device2* device, const D3D12_PIPELINE_STATE_STREAM_DESC& desc, const std::wstring& key,
+    uint64_t fingerprint, ComPtr<ID3D12PipelineState>& out) noexcept
+{
+    out.Reset();
+    if (!device || key.empty() || !fingerprint) return E_INVALIDARG;
+    if (TryLoadPipelineWithFingerprint(key.c_str(), desc, fingerprint, IID_PPV_ARGS(out.GetAddressOf())) == S_OK &&
+        out) return S_OK;
+    const auto hr = device->CreatePipelineState(&desc, IID_PPV_ARGS(out.ReleaseAndGetAddressOf()));
+    if (FAILED(hr) || !out) {
+        out.Reset();
+        return FAILED(hr) ? hr : E_FAIL;
+    }
+    (void)StorePipelineWithFingerprint(key.c_str(), out.Get(), fingerprint);
+    return hr;
 }
 
 HRESULT TranslatedPipelineLibrary::TryLoadCompute(const wchar_t* name,

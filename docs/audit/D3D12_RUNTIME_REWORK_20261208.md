@@ -4,7 +4,7 @@
 
 ## 1. 实机渲染与流式视觉故障
 
-**当前首要阻塞**　标题启动时，[图形管线创建](../../d3d12_xs/core/device/device_pso_creation.cpp)在调用线程执行 `GraphicsStages::Prepare`。当[图形转译](../../d3d12_xs/translated/native_graphics.cpp)未命中阶段缓存时，该线程会等待同键任务或直接进入 DXC。随后 `CreateHostPipeline` 同步调用驱动。后台 Compute 队列的剩余长度无法衡量这些图形请求的进度。核对启动耗时需分别检查同步创建栈、后台队列、实际库命中和首个有效 3D 提交。
+**当前首要阻塞**　标题启动时，[图形管线创建](../../d3d12_xs/core/device/device_pso_creation.cpp)在调用线程执行 `GraphicsStages::Prepare`。当[图形转译](../../d3d12_xs/translated/native_graphics.cpp)未命中阶段缓存时，该线程会等待同键任务或直接进入 DXC。单节点转译流在链接后用实际主机根签名和 DXIL 查询统一管线库，未命中时同步创建驱动对象。即使磁盘库已加载，仍需准备完整阶段字节码。后台 Compute 队列的剩余长度无法衡量图形请求进度。核对启动耗时需分别检查同步创建栈、后台队列、实际库命中和首个有效 3D 提交。
 
 [像素控制流](../../d3d12_xs/translated/native_graphics_wave.h)仍会拒绝无法证明四角坐标有效的隐式采样、未匹配的 EXEC 恢复和无法证明进度的回边。计算程序还存在绑定、指令、写入及源码大小拒绝。离线阶段编译通过后，需继续验证链接、资源绑定和 GPU 输出。客机可能在调用命令列表前读取 PSO 缓存块，因此必须追踪创建失败到消费点。只清屏或仅提交 UI 的 Present 不计入 3D 帧率。
 

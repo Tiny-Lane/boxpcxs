@@ -701,6 +701,7 @@ struct AsyncPsoCompiler::Impl {
         bool inspectOnly = false;
         bool isScreenPass = false;
         bool heavyOrSlow = false;
+        bool previouslyDemanded = false;
         bool urgentDemand = false;
         // DXC admission observes promotions without taking the scheduler mutex.
         std::atomic<PsoCompilePriority> priority{PsoCompilePriority::Normal};
@@ -867,8 +868,9 @@ struct AsyncPsoCompiler::Impl {
 
     [[nodiscard]] bool ShouldThrottleSlowLocked() const noexcept
     {
-        // Lift background throttling only once the library serves warm hits.
-        return !(library && library->IsWarmCacheServing());
+        // Driver-only work can use the warm library immediately. A pending
+        // source compile still needs DXC before a driver lookup is possible.
+        return !coldBackgroundSlowQueue.empty() || !(library && library->IsWarmCacheServing());
     }
 
     void RefreshMemoryPressureLocked(Clock::time_point now) noexcept
@@ -931,7 +933,7 @@ struct AsyncPsoCompiler::Impl {
         if (job.priority == PsoCompilePriority::Normal) {
             return job.activeWaiters > 0u ? QueueId::ColdNormalWait : QueueId::ColdNormal;
         }
-        if (job.heavyOrSlow && ShouldThrottleSlowLocked()) {
+        if (job.heavyOrSlow && (!job.shaderKeys.empty() || ShouldThrottleSlowLocked())) {
             return QueueId::ColdBackgroundSlow;
         }
         return QueueId::ColdBackground;
@@ -940,7 +942,14 @@ struct AsyncPsoCompiler::Impl {
     void EnqueueJobLocked(const std::shared_ptr<Job>& job, QueueId targetId, bool toFront)
     {
         auto& q = QueueForId(targetId);
-        if (toFront) {
+        if (job->previouslyDemanded && !toFront &&
+            (targetId == QueueId::ColdBackground || targetId == QueueId::ColdBackgroundSlow)) {
+            // Preserve creation order within the previously blocked set.
+            // These jobs still yield to demand and can be cancelled.
+            const auto position = std::find_if(q.begin(), q.end(),
+                [](const auto& queued) { return !queued->previouslyDemanded; });
+            job->position = q.insert(position, job);
+        } else if (toFront) {
             q.push_front(job);
             job->position = q.begin();
         } else {
@@ -1324,8 +1333,19 @@ struct AsyncPsoCompiler::Impl {
                 : coldCap;
             if (activeColdBackgroundWorkers < bgCap) {
                 const bool allowHeavyBg = CanStartHeavyColdLocked(false);
-                std::shared_ptr<Job> j = popCold(coldBackgroundQueue, allowHeavyBg, true);
-                if (!j && allowHeavyBg) {
+                std::shared_ptr<Job> j;
+                if (allowHeavyBg && !coldBackgroundSlowQueue.empty() &&
+                    coldBackgroundSlowQueue.front()->previouslyDemanded)
+                    j = popCold(coldBackgroundSlowQueue, true, true);
+                if (!j) j = popCold(coldBackgroundQueue, allowHeavyBg, true);
+                // The slow lane protects short compiles during the startup
+                // burst. Once only long kernels remain, lend it idle slots
+                // but keep one worker free for a first draw or dispatch.
+                // Reevaluate on every pop, including after a promotion.
+                const bool idleCapacity = !foregroundBusy && !moderateMemoryPressure &&
+                    coldBackgroundQueue.empty() && TotalCacheQueueDepthLocked() == 0u &&
+                    activeColdWorkers + 1u < coldCap;
+                if (!j && (allowHeavyBg || idleCapacity)) {
                     j = popCold(coldBackgroundSlowQueue, true, true);
                 }
                 if (j) {
@@ -1901,6 +1921,8 @@ struct AsyncPsoCompiler::Impl {
                 job->priority = options.priority;
                 job->isScreenPass = isHigh;
                 job->heavyOrSlow = options.isHeavyOrSlow;
+                job->previouslyDemanded = library && options.priority == PsoCompilePriority::BackgroundPrewarm &&
+                                          library->WasDemanded(job->submitKey);
                 job->shaderKeys = options.shaderKeys;
                 job->urgentDemand = isUrgent;
                 job->activeWaiters = wantWait ? 1u : 0u;
@@ -2225,6 +2247,9 @@ struct AsyncPsoCompiler::Impl {
                 return false;
             }
             auto& job = *target;
+            if (library && minPriority == PsoCompilePriority::High &&
+                job.priority == PsoCompilePriority::BackgroundPrewarm)
+                library->NoteDemand(job.submitKey);
             if (minPriority > job.priority) {
                 job.priority = minPriority;
             }

@@ -280,6 +280,9 @@ public:
     HRESULT PublishPrewarmSnapshot() noexcept;
     [[nodiscard]] PipelineLibraryTelemetry Telemetry() const noexcept;
     [[nodiscard]] bool IsWarmLibrary() const noexcept;
+    // Scheduling hints only. A prior wait never supplies a shader or PSO.
+    [[nodiscard]] bool WasDemanded(std::wstring_view key) const noexcept;
+    void NoteDemand(std::wstring_view key) noexcept;
     [[nodiscard]] bool IsWarmCacheServing() const noexcept;
     // Configured shard count for this library; telemetry reports the
     // materialized count as materializedLibraryShardCount.
@@ -333,6 +336,14 @@ public:
         const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc) noexcept;
     [[nodiscard]] static uint64_t FingerprintStreamDesc(
         const D3D12_PIPELINE_STATE_STREAM_DESC& desc) noexcept;
+    // The stream must contain the supplied host root. A nonempty name is
+    // paired with the live descriptor fingerprint used by TryLoadPipeline.
+    [[nodiscard]] static std::wstring GraphicsStreamKey(
+        const D3D12_PIPELINE_STATE_STREAM_DESC& desc, ID3D12RootSignature* root,
+        std::span<const uint8_t> serializedRoot, bool staticSamplers, uint64_t& fingerprint) noexcept;
+    HRESULT CreateGraphicsStream(ID3D12Device2* device, const D3D12_PIPELINE_STATE_STREAM_DESC& desc,
+        const std::wstring& key, uint64_t fingerprint,
+        Microsoft::WRL::ComPtr<ID3D12PipelineState>& out) noexcept;
 
     void RecordQueueWaitUs(uint64_t elapsedUs) noexcept;
     void RecordPrepareUs(uint64_t elapsedUs) noexcept;

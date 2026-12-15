@@ -1306,7 +1306,7 @@ try {
     // Different streams routinely share a stage. A hash chooses a bucket,
     // but reuse requires equal stage, consumer packing and guest bytes.
     // No caller pointer, root, PSO or device is retained by this cache.
-    static std::array<GraphicsStageBucket, 1024> buckets;
+    static std::array<GraphicsStageBucket, GraphicsStageBucket::bucketCount> buckets;
     const std::string_view bytes(static_cast<const char*>(bc.pShaderBytecode), bc.BytecodeLength);
     auto& bucket = buckets[std::hash<std::string_view>{}(bytes) % buckets.size()];
     if (const auto hit=bucket.Find(stage,bytes,consumerFlatRows)) {

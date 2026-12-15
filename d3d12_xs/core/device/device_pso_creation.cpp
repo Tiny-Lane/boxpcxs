@@ -512,9 +512,12 @@ HRESULT QueueComputePipeline(
     // queued prewarms, publishing the cancellation to all their waiters.
     PsoBuildExecutionOptions options{};
     options.priority = PsoCompilePriority::BackgroundPrewarm;
+    // Two PSOs with distinct roots can share a DXC owner. Leave the
+    // second one queued instead of occupying a worker waiting on it.
+    options.shaderKeys.push_back(build->sourceDigest);
     // A large register program can occupy DXC and the driver for minutes.
     // Classify by original HLSL size, never compressed storage size. The
-    // shared scheduler limits speculative heavy work on a cold library,
+    // shared scheduler limits speculative DXC work even on a warm library,
     // but dispatch promotion still bypasses that limit.
     constexpr size_t largeSourceBytes = 512u * 1024u;
     options.isHeavyOrSlow = (build->unpacked ? build->unpacked : input.source.size()) >= largeSourceBytes;
@@ -967,6 +970,7 @@ static_assert(static_cast<UINT>(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER2)
 // request. Keep it alive through every driver attempt, including OOM retry.
 struct GraphicsStages {
     ComPtr<ID3D12RootSignature> hostRoot;
+    std::shared_ptr<const std::vector<uint8_t>> hostRootBytes;
     native_shader::HostCode vertex, pixel, amplification;
     native_shader::GraphicsSignature vertexIO, pixelIO, amplificationIO;
     std::shared_ptr<const translated_shader_cache::TranslatedGraphicsPlan> plan;
@@ -1185,12 +1189,9 @@ struct GraphicsStages {
             }
             original.NumParameters=static_cast<UINT>(params.size());
             original.pParameters=params.data();
-            // Go through the content-addressed intern cache so identical
-            // extended roots share one COM object (and one fingerprint);
-            // the returned serialized blob is intentionally not retained.
-            std::shared_ptr<const std::vector<uint8_t>> serializedBlob;
+            // Retain the exact extended root through stream lookup and creation.
             const HRESULT internHr = translated_shader_cache::InternTranslatedRootSignature(
-                device->desktop.Get(), desc, hostRoot, serializedBlob);
+                device->desktop.Get(), desc, hostRoot, hostRootBytes);
             return SUCCEEDED(internHr) && hostRoot != nullptr;
         };
         switch (desc.Version) {
@@ -1946,6 +1947,32 @@ HRESULT CreateHostPipeline(ScarlettDevice* self, const char* method, void* calle
         stages.desktopMesh && stages.desktop && !stages.Translated());
 }
 
+std::wstring TranslatedStreamKey(ScarlettDevice* device, const TranslatedScarlettSubobjectStream& stream,
+    const D3D12_PIPELINE_STATE_STREAM_DESC& desc, uint64_t& fingerprint) noexcept
+{
+    // A root with unprimed static samplers is process-scoped even if no
+    // translated stage references the sampler. Inspect the full host root.
+    const auto& stages = stream.stages;
+    auto* root = stages.hostRoot ? stages.hostRoot.Get() : stream.rootSignature;
+    const auto record = stages.hostRoot ? nullptr : device_detail::LookupRootSignatureFastRecord(device, root);
+    const auto* bytes = stages.hostRoot ? stages.hostRootBytes.get() : (record ? &record->bytes : nullptr);
+    const auto deserialize = Runtime().createVersionedRootSignatureDeserializer;
+    ComPtr<ID3D12VersionedRootSignatureDeserializer> decoder;
+    if (!bytes || !deserialize || FAILED(deserialize(bytes->data(), bytes->size(), IID_PPV_ARGS(&decoder))) ||
+        !decoder) return {};
+    const auto* layout = decoder->GetUnconvertedRootSignatureDesc();
+    if (!layout) return {};
+    UINT samplers;
+    switch (layout->Version) {
+    case D3D_ROOT_SIGNATURE_VERSION_1_0: samplers = layout->Desc_1_0.NumStaticSamplers; break;
+    case D3D_ROOT_SIGNATURE_VERSION_1_1: samplers = layout->Desc_1_1.NumStaticSamplers; break;
+    case D3D_ROOT_SIGNATURE_VERSION_1_2: samplers = layout->Desc_1_2.NumStaticSamplers; break;
+    default: return {};
+    }
+    return translated_shader_cache::TranslatedPipelineLibrary::GraphicsStreamKey(
+        desc, root, *bytes, samplers != 0, fingerprint);
+}
+
 HRESULT CreateNativeScarlettPipelineStream(
     ScarlettDevice* self,
     const D3D12_PIPELINE_STATE_STREAM_DESC& stream,
@@ -1966,10 +1993,26 @@ HRESULT CreateNativeScarlettPipelineStream(
 
     const D3D12_PIPELINE_STATE_STREAM_DESC desktopStream{
         translated.desktopBytes.size(), translated.desktopBytes.data()};
+    // Only a translated title view can isolate private data from a shared
+    // driver PSO. Every request still owns its validated plan and root.
+    std::shared_ptr<translated_shader_cache::TranslatedPipelineLibrary> library;
+    std::wstring key;
+    uint64_t fingerprint = 0;
+    if (self->pipelineRegistry && translated.stages.Translated() && !translated.hasComputeShader &&
+        dev2->GetNodeCount() == 1u) {
+        const auto fast = device_detail::GetOrCreateDeviceFastStateShared(self);
+        if (fast && fast->psoState) library = fast->psoState->EnsureLibrary(dev2.Get());
+        if (library) key = TranslatedStreamKey(self, translated, desktopStream, fingerprint);
+    }
     return CreateHostPipeline(self, "CreateGraphicsStreamX(translated_stream)", callerAddr,
         iid, out, !translated.hasComputeShader, translated.rootSignature, translated.renderFlags,translated.stages,
         [&](REFIID id, void** result) {
-            return dev2->CreatePipelineState(&desktopStream, id, result);
+            if (key.empty()) return dev2->CreatePipelineState(&desktopStream, id, result);
+            ComPtr<ID3D12PipelineState> pipeline;
+            const HRESULT hr = library->CreateGraphicsStream(
+                dev2.Get(), desktopStream, key, fingerprint, pipeline);
+            if (SUCCEEDED(hr)) *result = pipeline.Detach();
+            return hr;
         });
 }
 

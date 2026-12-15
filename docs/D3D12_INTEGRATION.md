@@ -243,7 +243,17 @@ native identity.
 
 The [compute proxy](../d3d12_xs/core/device/device_pso_creation.cpp) retains the original descriptor from creation through final release. For an accepted asynchronous request, `GetComputeDesc` and `GetDevice` are available immediately. Methods requiring the native pipeline wait for publication and propagate compilation failures. Queue admission alone does not count as a successful driver creation.
 
-Native requests without preparation, cache lookup or rekeying enter the compile queue directly. When a promoted compile and pending loads compete for the same workers, the scheduler alternates between them and keeps the cold concurrency limit. Compute sources of at least 512 KiB before compression use the existing slow background queue while the library is cold. Dispatch demand promotes these jobs to the urgent queue. Large HLSL inputs are compressed in memory until a worker verifies and compiles them. Producers wait at the 512 MiB queue limit. The explicit mask for node zero shares the implicit default on a single-node device.
+Native requests without preparation, cache lookup or rekeying enter the compile queue directly. When a promoted compile and pending loads compete for the same workers, the scheduler alternates between them and keeps the cold concurrency limit. Compute sources of at least 512 KiB before compression use the slow background queue even when the driver library is warm. Dispatch demand promotes these jobs to the urgent queue. Large HLSL inputs are compressed in memory until a worker verifies and compiles them. Producers wait at the 512 MiB queue limit. The explicit mask for node zero shares the implicit default on a single-node device.
+
+Compute prewarm reserves the digest of the uncompressed source independently
+of the root-specific PSO key. Large kernels can borrow
+idle capacity after the short and lookup queues drain. This leaves one
+worker for demand and stops under memory pressure. A consumer promoting
+a background job records its submission-key digest in `pipeline-demand.keys`
+beside the library. The next launch gives those submissions earlier turns
+within background work. They remain cancellable until demanded again.
+The file contains up to 8,192 scheduling hashes and a checksum. It cannot
+supply a shader, establish a cache hit or bypass validation.
 
 The worker that starts a cold compile owns the reservation for each supplied
 stage key until that compile ends. Cache hits, failures during preparation
@@ -870,12 +880,18 @@ the original graphics register declarations. The standard graphics descriptor
 [stage preparation and linkage checks](../d3d12_xs/core/device/device_pso_creation.cpp).
 Replacing any stage discards the caller's cached driver blob on the
 private copy. Desktop-only stages keep their original cache.
+On a single node the translated graphics stream queries the shared
+pipeline library after synchronous stage preparation and linkage.
+The key covers the serialized host root, stage bytecode, fixed state
+and pointed-to layout contents. Unprimed static samplers restrict reuse
+to the process. Guest views retain separate names and private data.
+A driver hit still requires the DXIL for the host stream.
 
 The [internal DXBC helpers](../d3d12_xs/translated/translated_runtime_helpers.h)
 reuse at most 64 compiled passes per process, matching source bytes, source
 name, entry, profile, flags and ordered macro definitions. The first use
-requires the system compiler. Only the native pipeline library persists
-between runs. Runner children discard the retired shader directory setting.
+requires the system compiler. Compiled shaders stay in memory. The native
+library persists driver PSOs alongside the scheduling hints described above.
 
 Scarlett PSO topology 19 requires a signature-compatible rectangle
 geometry shader and disabled face culling. Topology 32 requires quad
@@ -893,8 +909,8 @@ when requested and compatible with those exports. At an EXEC split the
 untouched complement can reuse a uniform VGPR from the parent until another
 selection or reconvergence invalidates that proof.
 The bounded stage cache compares the full guest container, stage and
-consumer flat-row mask for a VS or MS. Each
-bucket shares a 32 KiB bytecode budget across four entries and evicts
+consumer flat-row mask for a VS or MS. Each of 256 buckets shares
+512 KiB of guest and DXIL bytes across at most 64 entries and evicts
 the least recently used entry first. It reuses successful translations
 and deterministic unsupported results.
 Linkage, root and target checks run for each PSO. The compiled blobs

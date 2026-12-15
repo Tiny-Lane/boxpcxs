@@ -17,11 +17,16 @@
 
 namespace pc_compat::native_shader {
 
-// One bucket of the graphics frontend cache. Share the four slots' byte
-// budget so a large stage can displace several small ones without raising
-// the bound. Immutable hits stay alive past eviction and outside the lock.
+// Share the stage byte budget within each shard. Large PS and MS containers
+// can exceed 256 KiB together with their DXIL. Keeping them resident avoids
+// repeating lowering and DXC when later streams reuse the same material.
+// Immutable hits stay alive past eviction and outside the lock.
 class GraphicsStageBucket {
 public:
+    static constexpr size_t bucketCount = 256;
+    static constexpr size_t budget = (128u << 20) / bucketCount;
+    static constexpr size_t slots = 64;
+
     struct Entry {
         Stage stage;
         UINT consumerFlatRows;
@@ -61,7 +66,6 @@ public:
     }
 
 private:
-    static constexpr size_t slots = 4, budget = 32 * 1024;
     std::mutex mutex_;
     std::array<Hit, slots> entries_{};
     size_t used_ = 0, retained_ = 0;

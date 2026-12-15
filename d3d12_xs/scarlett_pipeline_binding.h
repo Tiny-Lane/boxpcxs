@@ -1380,6 +1380,9 @@ public:
             return createHr;
         }
         auto* identity = static_cast<ID3D12PipelineState*>(view);
+        // Distinct title identities can share one translated driver PSO.
+        // Private objects and names must have the title view's lifetime.
+        view->localPrivateData_ = bool(translatedPlan);
         const HRESULT hr = registry.RegisterCreatedPipeline(identity, nativePipeline, titleRoot, nativeRoot,
             view->registration_, psoRenderFlags,
             std::move(translatedPlan), createdAsNativeDesktopMesh);
@@ -1477,7 +1480,7 @@ public:
 
     HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID guid, UINT* size, void* data) override
     {
-        if (desktop_) {
+        if (desktop_ && !localPrivateData_) {
             return desktop_->GetPrivateData(guid, size, data);
         }
         if (!size) {
@@ -1527,7 +1530,7 @@ public:
 
     HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID guid, UINT size, const void* data) override
     {
-        if (desktop_) {
+        if (desktop_ && !localPrivateData_) {
             return desktop_->SetPrivateData(guid, size, data);
         }
         if (size > 0u && !data) {
@@ -1556,7 +1559,7 @@ public:
 
     HRESULT STDMETHODCALLTYPE SetPrivateDataInterface(REFGUID guid, const IUnknown* data) override
     {
-        if (desktop_) {
+        if (desktop_ && !localPrivateData_) {
             return desktop_->SetPrivateDataInterface(guid, data);
         }
         try {
@@ -1577,7 +1580,7 @@ public:
 
     HRESULT STDMETHODCALLTYPE SetName(LPCWSTR name) override
     {
-        if (desktop_) {
+        if (desktop_ && !localPrivateData_) {
             return desktop_->SetName(name);
         }
         static constexpr GUID kDebugObjectNameW = {
@@ -1678,6 +1681,7 @@ private:
     Microsoft::WRL::ComPtr<ID3D12PipelineState> desktop_;
     Microsoft::WRL::ComPtr<ID3D12Device> device_;
     GraphicsPipelineRegistry::Registration registration_;
+    bool localPrivateData_ = false;
     mutable std::mutex privateDataMutex_;
     std::vector<PrivateDataEntry> privateData_;
 };
