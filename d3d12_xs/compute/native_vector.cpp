@@ -2037,7 +2037,7 @@ bool Emitter::Vector(UINT op, RelativeIndex relative)
     // uniformity on the resolved operands before a destination aliases one.
     const bool uniformInputs = (!masked || pixelUniformScope) && uniform(source0) &&
         (single || uniform(source1)) &&
-        (kind!=0x140 && kind!=0x141 && (kind<0x144 || kind>0x147) &&
+        ((kind<0x140 || kind>0x147) &&
          kind!=0x14b && kind!=0x151 && kind!=0x154 && kind!=0x157 || uniform(c)) &&
         (kind!=0x106 && kind!=0x11f && kind!=0x12b || state.uniform[dst]);
     // Only ordinary, unconditionally issued per-lane ALU writes reach
@@ -2237,6 +2237,9 @@ bool Emitter::Vector(UINT op, RelativeIndex relative)
             if (product<=UINT_MAX) maximum=static_cast<UINT>(product);
         }
         Put(dst,expr,true);
+        // MAD_I24/U24 also reads a full DWORD addend, possibly the old
+        // destination. Use the pre-write proof for all three operands.
+        if (uniformInputs && state.v[dst]) state.uniform.set(dst);
         if (maximum!=UINT_MAX) {
             codeFacts->v[dst].bits=CodeIndexRange::Cover(maximum);
             codeFacts->v[dst].maximum=maximum;

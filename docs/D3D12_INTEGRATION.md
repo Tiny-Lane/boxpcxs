@@ -1255,9 +1255,12 @@ participation selects SM 6.7 and WaveOpsIncludeHelperLanes. The minimum
 profile participates in the compiler key and the PSO owner checks wave
 and shader-model support. A host wave cannot supply votes for a guest
 wave spanning multiple host waves.
-A straight-line live pixel path can spill a scalar into a fixed guest
-lane and recover it after SGPR reuse. A different lane or a snapshot
-whose definition does not dominate the read cannot supply the value.
+A pixel path can spill a scalar into a fixed guest lane and recover it
+after SGPR reuse. A scalar branch retains a slot at its join only when
+both inputs carry the same snapshot. Root words and fixed sampler
+components retain their original identities. Sampling still checks
+the complete descriptor. A different lane or a snapshot whose
+definition does not dominate the read cannot supply the value.
 For vertex and mesh programs, an exact complementary partition may use
 an untouched inactive lane's incoming uniform value. The proof ends at
 reconvergence. A scalar conditional restores a borrowed parent register
@@ -1314,12 +1317,17 @@ contribute to the intersection of bypass states. A wait in that arm
 retires reads only on paths that execute it. A zero guard can defer a
 scalar read until a uniform vote excludes every undefined path.
 When two branches share a terminal MOV EXEC, each branch must prove its
-own save and restore. Scheduling instructions that preserve EXEC and
+own save and restore. A guard that skips the shared suffix can use a
+local copy of its straight-line instructions. Incoming edges retain
+their entry points and GETPC uses the original addresses.
+Scheduling instructions that preserve EXEC and
 VGPRs retain a selected lane's uniform values. Waits still retire normally.
 Pixel loops with a shrinking EXEC preserve the last VGPR values of
 exiting lanes. A nested equality exit can advance one VGPR by one
-modulo 2^32 if the other operand is invariant. Ordered exits must
-prove progress before wraparound. Fixed descriptor reloads must pass binding and wait checks
+modulo 2^32 if the other operand is invariant. A signed GE exit can carry
+the next index in another VGPR when every iteration copies and advances
+it unconditionally. No child selection may overwrite the limit or bypass
+the step. Fixed descriptor reloads must pass binding and wait checks
 on each trip. Loop-local scalars cannot escape. Selected fixed-trip SCC
 loops use the same bounded expansion as compute programs. The emitter
 checks every trip, then combines consecutive identical bodies into a
@@ -1364,6 +1372,12 @@ Scalar branches preserve a selected VCC vote through a join only when
 both paths retain the same selection. A signed ascending counter needs
 a nonnegative initial value, a bounded endpoint and a proven increment.
 Checked code addresses have distinct register tags from numeric bounds.
+Numeric Wave64 VCC halves support independent bitwise operations and
+shifts. A write to either word invalidates the old vote. After a kill,
+both compact and extended carry instructions require a surviving EXEC
+restore and a valid incoming predicate when they consume a carry.
+For 24-bit multiply-add, wave agreement includes the full-width addend
+before any aliased destination is overwritten.
 A bounded scalar loop inside a narrowed EXEC still executes with an
 empty mask when no EXECZ branch skips it. Each trip requires proven
 constant operands, an unambiguous latch and a known SCC decision.

@@ -135,8 +135,7 @@ bool Emitter::ScalarBinary(UINT op)
     const bool logic64=kind>=15 && kind<=29 && (kind&1);
     // A graphics invocation can retain the actual DWORD written by
     // SALU. It cannot reconstruct a previous ballot from its own lane.
-    const bool graphicsWord=graphicsStage && (dst==106 || (waveSize==64 && dst==107)) &&
-                            (kind==2 || kind==3 || kind==38 || kind==53);
+    const bool graphicsWord=GraphicsVccBinary(op);
     if (graphicsWord && state.pendingScalar[dst]) return false;
     const bool numericVcc=graphicsWord || (CanWriteVccWord(*this,dst) &&
         (kind==2 || kind==3 || kind==30 || kind==32 || preservesScc ||

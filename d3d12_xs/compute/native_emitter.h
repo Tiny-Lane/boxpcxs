@@ -968,6 +968,17 @@ struct Emitter {
         out.guestMemory=out.registerFaults=true;
         return true;
     }
+    // B32 logic on Wave64 writes just one half of VCC. On Wave32
+    // the same opcodes may combine lane predicates instead. Keep that
+    // dispatch on the mask path. NumericWord checks both source tags.
+    bool GraphicsVccBinary(UINT op) const
+    {
+        const UINT dst=(op>>16)&127,tag=op>>23;
+        if (!graphicsStage || (dst!=106 && !(waveSize==64 && dst==107))) return false;
+        return tag==0x102 || tag==0x103 || tag==0x126 || tag==0x135 ||
+               (pixelShader && (tag==0x11e || tag==0x120 ||
+                   (waveSize==64 && tag>=0x10e && tag<=0x11c && !(tag&1))));
+    }
     bool GraphicsVccWord(UINT src) const
     {
         return graphicsStage && usesVccWords && (src==106 || (waveSize==64 && src==107)) &&

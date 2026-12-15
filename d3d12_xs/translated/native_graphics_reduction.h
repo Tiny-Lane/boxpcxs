@@ -1185,6 +1185,19 @@ inline bool SameParkedMask(const PixelExecution::Emitter& e, size_t start, size_
     return start==end;
 }
 
+// Reserve one disjoint range for sparse pixel identities. The shared
+// decoder owns static views below it and numeric snapshots above it.
+inline const PixelExecution::ParkedWord* PixelLaneSlot(const PixelExecution::Emitter& e,
+                                                       const PixelExecution& ps,UINT pos)
+{
+    using namespace compute_detail::rdna;
+    if (!e.state.spills) return nullptr;
+    const auto it=e.state.spills->find(pos);
+    if (it==e.state.spills->end() || it->second<HeapBuffer) return nullptr;
+    const UINT id=UINT(it->second-HeapBuffer);
+    return id<ps.parkedWords.size() ? &ps.parkedWords[id] : nullptr;
+}
+
 inline std::optional<bool> ParkPixelMask(PixelExecution::Emitter& e,PixelExecution& ps,UINT op,
                                           const std::array<UINT,256>& partial)
 {
@@ -1199,22 +1212,13 @@ inline std::optional<bool> ParkPixelMask(PixelExecution::Emitter& e,PixelExecuti
     if (reg>=106 || (!write && src<256)) return {};
     if (partial[vg] || e.state.PendingVector(vg) || e.state.pendingScalar[reg]) return false;
     const UINT key=vg*64+lane-128;
-    // The shared spill map uses [0, HeapBuffer) for static views and
-    // values above DynamicSampler for pixel scalar temporaries.
-    const auto slot=[&](UINT pos) -> const PixelExecution::ParkedMask* {
-        if (!e.state.spills) return nullptr;
-        const auto it=e.state.spills->find(pos);
-        if (it==e.state.spills->end() || it->second<HeapBuffer) return nullptr;
-        const UINT id=UINT(it->second-HeapBuffer);
-        return id<ps.parkedMasks.size() ? &ps.parkedMasks[id] : nullptr;
-    };
     if (write) {
         if (!e.IsPredicate(pair)) return {};
         if (vg<2 || (wide && e.state.pendingScalar[reg^1]) ||
-            ps.parkedMasks.size()>=DynamicSampler-HeapBuffer) return false;
+            ps.parkedWords.size()>=DynamicSampler-HeapBuffer) return false;
         const auto role=ps.Mask(e,pair);
-        const auto id=ps.parkedMasks.size();
-        ps.parkedMasks.push_back({e.pc-1,reg,role});
+        const auto id=ps.parkedWords.size();
+        ps.parkedWords.push_back({e.pc-1,reg,role,Predicate});
         e.body+="bool parkedMask"+std::to_string(id)+"="+e.Mask(pair);
         if (role==Scope::Covered) {
             // The original covered EXEC cannot pick up helper lanes
@@ -1228,8 +1232,11 @@ inline std::optional<bool> ParkPixelMask(PixelExecution::Emitter& e,PixelExecuti
         ++e.pc;
         return e.valid;
     }
-    const auto* value=slot(key);
-    if (!value) return {};
+    const auto* value=PixelLaneSlot(e,ps,key);
+    if (!value || value->identity!=Predicate) return {};
+    // The saved EXEC role is not part of the scalar arm's State meet.
+    // A sibling could have a different mask in the same SGPR pair.
+    if (!ps.flow.arms.empty()) return false;
     if (!ps.CanSave(e,pair) || (wide && (value->source&1)!=(reg&1))) return false;
     ++e.pc;
     if (wide) {
@@ -1241,8 +1248,9 @@ inline std::optional<bool> ParkPixelMask(PixelExecution::Emitter& e,PixelExecuti
         const UINT arg2=e.Next(),vg2=arg2&255,lane2=(arg2>>9)&511;
         if (!e.valid || arg2>>18 || !(arg2&256) || lane2<128 || lane2>=192 ||
             partial[vg2] || e.state.PendingVector(vg2)) return false;
-        const auto* other=slot(vg2*64+lane2-128);
-        if (!other || other->source!=(value->source^1) || other->scope!=value->scope ||
+        const auto* other=PixelLaneSlot(e,ps,vg2*64+lane2-128);
+        if (!other || other->identity!=Predicate || other->source!=(value->source^1) ||
+            other->scope!=value->scope ||
             !SameParkedMask(e,(std::min)(value->pc,other->pc)+2,(std::max)(value->pc,other->pc),
                             value->source&~1u)) return false;
     }
@@ -1256,7 +1264,50 @@ inline std::optional<bool> ParkPixelMask(PixelExecution::Emitter& e,PixelExecuti
     ps.flow.uniform.reset(pair);
     ps.flow.liveVotes.reset(pair);
     ps.selectedCopies.reset(pair);
-    e.body+=e.Mask(pair)+"=parkedMask"+std::to_string(value-ps.parkedMasks.data())+";\n";
+    e.body+=e.Mask(pair)+"=parkedMask"+std::to_string(value-ps.parkedWords.data())+";\n";
+    return e.valid;
+}
+
+// The root DWORD, its proven sampler stride, and a fixed or root-selected
+// sampler component have immutable identities for a draw. None can be
+// replaced by the current contents of the original SGPR. Keep dynamically
+// computed heap offsets out: those need an actual captured selector.
+inline std::optional<bool> ParkPixelBinding(PixelExecution::Emitter& e,PixelExecution& ps,
+                                             UINT op,UINT arg)
+{
+    using namespace compute_detail::rdna;
+    const bool write=op>>16==0xd761;
+    const UINT src=arg&511,dst=op&255,lane=(arg>>9)&511;
+    const UINT reg=write ? src : dst,vg=write ? dst : src&255;
+    if (reg>=106 || (!write && src<256)) return {};
+    const UINT key=vg*64+lane-128;
+    if (write) {
+        const int tag=e.state.s[reg];
+        if (tag<HeapSampler || tag>=DynamicSampler) return {};
+        if (ps.parkedWords.size()>=DynamicSampler-HeapBuffer) return false;
+        e.RequireIdentity(reg,1);
+        e.state.EditSpills()[key]=HeapBuffer+int(ps.parkedWords.size());
+        ps.parkedWords.push_back({e.pc-1,reg,PixelExecution::Scope::Unknown,tag});
+        e.DefineVector(vg,false,true);
+    } else {
+        const auto* word=PixelLaneSlot(e,ps,key);
+        if (!word) return {};
+        const int tag=word->identity;
+        if (tag<HeapSampler || tag>=DynamicSampler) return false;
+        if (tag>=RootWord && tag<RootSampler) {
+            const bool scaled=tag>=RootSamplerOffset;
+            const UINT index=UINT(tag-(scaled ? RootSamplerOffset : RootWord));
+            e.body+=e.S(reg)+"=root"+std::to_string(index/32)+"_"+std::to_string(index%32)+
+                    (scaled ? "<<4u;\n" : ";\n");
+        } else if (tag<RootWord && (tag-HeapSampler)%4==0) {
+            // A later sampler join uses the selector stored at word 0.
+            e.body+=e.S(reg)+"="+e.Bits(UINT(tag-HeapSampler)/4)+";\n";
+        }
+        // SampleImage validates all four component identities together.
+        e.state.s[reg]=tag;
+        e.state.descriptorDefined[reg]=e.pc+1;
+    }
+    ++e.pc;
     return e.valid;
 }
 

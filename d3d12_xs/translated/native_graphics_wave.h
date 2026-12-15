@@ -1,6 +1,6 @@
 #pragma once
 
-#include "native_graphics_io.h"
+#include "native_graphics_flow.h"
 
 namespace pc_compat::native_shader {
 
@@ -177,6 +177,43 @@ struct PixelRegion {
         return false;
     }
 
+    // A guard skips a straight-line suffix shared by two arms (for
+    // example MOV EXEC after two different loops). Give the first arm
+    // its own suffix before S_BRANCH. A branch into the suffix keeps
+    // its exact entry, including a bypass landing on S_BRANCH itself.
+    static bool CopyExit(std::vector<UINT>& code,const Edges& edges,const std::vector<bool>& boundary,
+                         size_t split,size_t branch,size_t join,size_t target,size_t budget,Schedule& schedule)
+    {
+        const size_t count=target-join;
+        if (count>budget-code.size() || target-branch>32768) return false;
+        const auto next=edges.lower_bound(join);
+        if (next!=edges.end() && next->first<target) return false;
+        for (size_t pc=join;pc<target;++pc)
+            if (boundary[pc] && (code[pc]==0xbf810000 || code[pc]>>26==0x3e)) return false;
+        // Incoming edges to the old S_BRANCH must execute the suffix.
+        // All original addresses after it, including the other arm's
+        // copy of the suffix, move by the insertion length.
+        const auto delta=[&](size_t from,size_t to) {
+            // The jump itself and its new target both move by count.
+            if (from==branch) return int64_t(target-branch-1);
+            const auto move=[&](size_t pc){return pc<=branch ? pc : pc+count;};
+            const bool local=from>=split && from<branch && to>=join && to<=target;
+            const size_t dest=local ? branch+(to-join) : move(to);
+            return int64_t(dest)-int64_t(move(from))-1;
+        };
+        for (const auto& [from,to]:edges) {
+            const auto distance=delta(from,to);
+            if (distance<-32768 || distance>32767) return false;
+        }
+        for (const auto& [from,to]:edges)
+            code[from]=(code[from]&0xffff0000u)|static_cast<uint16_t>(delta(from,to));
+        const Schedule::GraphicsCopy ranges[]{{join,target,0}};
+        schedule.RelocateGraphics(branch,branch+1,count+1,ranges);
+        const std::vector<UINT> copy(code.begin()+join,code.begin()+target);
+        code.insert(code.begin()+branch,copy.begin(),copy.end());
+        return true;
+    }
+
     // An inner scalar guard crosses the enclosing ELSE to reach J.
     // A preceding S_BRANCH to J is an equivalent local target even
     // when an empty-wave terminal lies between the two arms. If the
@@ -189,9 +226,13 @@ struct PixelRegion {
         for (auto it=edges.lower_bound(split);it!=edges.begin();) {
             const auto [guard,other]=*--it;
             const UINT outer=code[guard]>>16;
-            if (outer<0xbf84 || outer>0xbf87 || other<=split+2 || other>=target ||
-                !boundary[other-1] || code[other-1]>>16!=0xbf82) continue;
-            const auto branch=other-1, join=edges.at(branch);
+            if (outer<0xbf84 || outer>0xbf87 || other<=split+2 || other>=target) continue;
+            // An EXP_NULL terminal may separate the first arm's jump
+            // from the ELSE. Leave it in place for EmptyTerminal to
+            // verify, including the survivor mask and the exact END.
+            const auto [branch,join]=*std::prev(edges.lower_bound(other));
+            if (branch<=split || code[branch]>>16!=0xbf82 ||
+                (branch+1!=other && (!boundary[other-1] || code[other-1]!=0xbf810000))) continue;
             // An empty-coverage branch also lands just after S_BRANCH.
             // Its block terminates with EXP_NULL/END instead of entering
             // a sibling of this split. Let EmptyTerminal keep that edge.
@@ -208,9 +249,14 @@ struct PixelRegion {
                 code[split]=(head<<16)|UINT(branch-split-1);
                 return true;
             }
+            if (join<target) {
+                if (join>other && CopyExit(code,edges,boundary,split,branch,join,target,budget,schedule))
+                    return true;
+                continue;
+            }
             // No fallthrough, extra predecessor or side exit may be
             // lost. MoveArm checks all incoming edges before mutation.
-            if (join<target || code.size()>=budget || !boundary[target-1] ||
+            if (code.size()>=budget || !boundary[target-1] ||
                 code[target-1]>>16!=0xbf82) continue;
             const auto next=edges.lower_bound(target);
             if (next!=edges.end() && next->first<join) continue;
@@ -1434,12 +1480,13 @@ struct PixelExecution {
     enum class Scope : uint8_t { Unknown, Covered, Quad, Selected, Surviving, LiveQuad,
                                  Empty, ParentCoverage, SurvivingSubset };
     Scope scope=Scope::Covered, beforeSelect=Scope::Unknown;
-    struct ParkedMask {
+    struct ParkedWord {
         size_t pc;
         UINT source;
         Scope scope;
+        int identity;
     };
-    std::vector<ParkedMask> parkedMasks;
+    std::vector<ParkedWord> parkedWords;
     size_t prefixHigh=SIZE_MAX; // Only this HI can finish the proven LO.
     bool usesQuadPrefix=false;
     std::array<Scope,107> saved{};
@@ -2846,6 +2893,32 @@ struct PixelExecution {
         return true;
     }
 
+    // Inline CMPX can reuse one EXEC save many times before a later
+    // loop consumes a separate copy. Recover only copies that survived
+    // the entire predicated interval, including explicit predicate and
+    // carry destinations. EXECZ children have their own snapshots.
+    PixelFlow::Predicates RestoredCopies(const Emitter& e) const
+    {
+        auto copies=restCopies & selectedPredicates;
+        if (!narrowedAt || !join || flow.Selected() || subset>=106 || narrowedAt>=e.pc) return {};
+        copies.reset(subset);
+        for (size_t pc=narrowedAt;copies.any() && pc<e.pc-1;) {
+            UINT words[5]{};
+            const auto count=(std::min)(e.pc-1-pc,std::size(words));
+            std::memcpy(words,e.code.data()+pc*4,count*4);
+            const auto n=compute_detail::InstructionLength({words,count},0);
+            const UINT op=words[0];
+            if (!n || n>count || ((op>>31) && op>>26!=0x35 && op>>16!=0xbf80 &&
+                                   op>>16!=0xbf8c)) return {};
+            compute_detail::ComputeSchedule::ScalarOperands({words,n},0,e.waveSize,
+                [&](UINT dst,UINT width) {
+                    for (UINT i=dst;i<dst+width && i<106;++i) copies.reset(e.waveSize==64 ? i&~1u : i);
+                },[](UINT){});
+            pc+=n;
+        }
+        return copies;
+    }
+
     bool Move(Emitter& e, UINT op)
     {
         if (!flow.arms.empty() && flow.arms.back().inheritedSave!=UINT_MAX) return false;
@@ -2937,10 +3010,10 @@ struct PixelExecution {
             if (!parents.empty()) parents.back().partition=restPartition;
             selectedCoverage=false;
             e.body+="active="+e.Mask(src)+";\n";
+            selectedCopies=RestoredCopies(e);
             subset=UINT_MAX;
             saved[src]=Scope::Unknown;
             selectedVote=false;
-            selectedCopies.reset();
             RestoreParentVotes(e);
             return true;
         }
@@ -2961,7 +3034,10 @@ struct PixelExecution {
             // that can widen EXEC. FinishSelection invalidates it.
             selectedPredicates.set(dst);
             liveParents.reset(dst);
-            selectedCopies.set(dst,!flow.Selected() && flow.loops.empty());
+            // Within an enclosing full-EXEC scalar loop these aliases
+            // are valid only until this selection returns to its parent.
+            selectedCopies.set(dst,!flow.Selected() && (flow.loops.empty() ||
+                (join && !MaskedLoop() && flow.loops.back().scalar && join<flow.loops.back().end)));
             flow.uniform.reset(dst);
             e.DefinePredicate(dst);
             e.body+=e.Mask(dst)+"=active;\n";
@@ -3417,6 +3493,7 @@ struct PixelExecution {
                 if (!parents.empty()) parents.back().partition=restPartition;
                 parents.push_back({src,join,std::move(bypass),incoming,incomingPacked,incomingZero,
                                    restFirst,temporaryScalars,selectedPredicates,localCompare});
+                parents.back().copies=RestoredCopies(e);
                 parents.back().wholeQuads=restQuads;
                 parents.back().quad=incomingQuad;
                 parents.back().quadEntry=quadEntry;
@@ -3688,8 +3765,9 @@ struct PixelExecution {
         return true;
     }
 
-    // A lane counter exits by equality after a unit increment. Exactly
-    // one operand advances modulo 2^32, the other must remain invariant.
+    // A lane counter exits by equality or by a signed GE comparison.
+    // Exactly one operand advances modulo 2^32. Signed GE must advance
+    // the left operand, which eventually reaches INT_MAX.
     // Forward votes can guard independent arithmetic and explicit reads,
     // but not the increment, EXEC save or exit compare. SelectedBranch
     // checks the vote and the regular decoder still verifies each access.
@@ -3697,11 +3775,25 @@ struct PixelExecution {
     {
         const UINT left=narrowing&255, right=(narrowing>>9)&255;
         if (left==right) return false;
-        bool advanced=false, compared=false, savedExec=false;
-        size_t bypassEnd=0;
+        const bool signedGe=((narrowing>>17)&255)==0x96;
+        bool advanced=false, compared=false, narrowed=false, opposite=false;
+        UINT execSave=UINT_MAX, carry=UINT_MAX;
+        std::bitset<256> written;
+        size_t bypassEnd=0, restoreAt=0;
+        const bool wide=e.waveSize==64;
+        const auto scalarWrite=[&](UINT dst,bool predicate) {
+            const UINT pair=wide ? dst&~1u : dst;
+            if (dst>106 || (dst==106 && !predicate) || (wide && predicate && (dst&1)) ||
+                pair==loop.remaining || pair==execSave || pair==localSave || pair==outerSave)
+                return false;
+            for (const auto& frame:parents) if (pair==frame.mask) return false;
+            loop.writes.set(dst);
+            if (wide && predicate) loop.writes.set(dst+1);
+            return true;
+        };
         for (size_t pc=e.pc;pc<loop.edge-1;) {
-            UINT words[2]{};
-            const auto count=(std::min)(size_t(2),loop.edge-1-pc);
+            UINT words[5]{};
+            const auto count=(std::min)(std::size(words),loop.edge-1-pc);
             std::memcpy(words,e.code.data()+pc*4,count*4);
             const auto n=compute_detail::InstructionLength({words,count},0);
             if (!n || n>loop.edge-1-pc) return false;
@@ -3709,17 +3801,46 @@ struct PixelExecution {
             const UINT op=words[0], tag=op>>25, src=op&511;
             if (op>>16==0xbf80) continue;
             if (compared) return false;
-            const bool unconditional=pc-n>=bypassEnd;
+            const bool unconditional=pc-n>=bypassEnd && !narrowed;
             if (op==narrowing) {
-                if (!advanced || !savedExec || !unconditional) return false;
+                if (!advanced || execSave!=loop.parent || !unconditional) return false;
                 compared=true;
                 continue;
             }
             if (op>>16==0xbf8c || op==0x7e000000) continue;
-            const bool wide=e.waveSize==64;
+            // A branchless CMPX (with optional complement) or an
+            // EXECZ-guarded child can perform independent lane work.
+            // Its restore must precede the next unconditional update.
+            if (op>>8==(wide ? 0xbefe04u : 0xbefe03u)) {
+                if (!narrowed || (op&255)!=execSave || (restoreAt && restoreAt!=pc-n)) return false;
+                narrowed=opposite=false;
+                execSave=UINT_MAX;
+                restoreAt=0;
+                continue;
+            }
+            if (op>>8==(wide ? 0x8afe7eu : 0x8a7e7eu)) {
+                if (!narrowed || opposite || restoreAt || (op&255)!=execSave) return false;
+                opposite=true;
+                continue;
+            }
+            if (op>>16==0xbf88) {
+                const auto delta=static_cast<int16_t>(op);
+                if (!narrowed || restoreAt || delta<=0 || pc+delta>=loop.edge-1) return false;
+                restoreAt=pc+delta;
+                continue;
+            }
+            if (tag==62 || (op>>26==0x35 && ((op>>16)&1023)<256)) {
+                const UINT kind=tag==62 ? (op>>17)&255 : (op>>16)&1023;
+                if (tag==62 && (src==249 || src==250 || src==233 || src==234)) return false;
+                if (kind&16) {
+                    if (execSave==UINT_MAX || !unconditional) return false;
+                    narrowed=true;
+                } else if (!scalarWrite(tag==62 ? 106 : op&255,true)) return false;
+                continue;
+            }
             if ((op>>17)==(0xbf86u>>1)) {
                 const auto delta=static_cast<int16_t>(op);
-                if (delta<=0 || pc+delta>=loop.edge-1) return false;
+                if (narrowed || delta<=0 || pc+delta>=loop.edge-1) return false;
                 bypassEnd=(std::max)(bypassEnd,pc+static_cast<size_t>(delta));
                 continue;
             }
@@ -3732,16 +3853,15 @@ struct PixelExecution {
                 if (wide) loop.writes.set(107);
                 continue;
             }
-            const bool save=op==((wide ? 0xbe80047eu : 0xbe80037eu)|(loop.parent<<16));
+            const bool save=(op&0xff80ffffu)==(wide ? 0xbe80047eu : 0xbe80037eu);
             if (save || op>>23==0x160 || (op&0xff80ff00u)==0xbe800300u ||
                 (op&0xff80ff00u)==0xbe800b00u) {
-                if (save && !unconditional) return false;
-                const UINT dst=(op>>16)&127, pair=wide ? dst&~1u : dst;
-                if (dst>=106 || pair==loop.remaining || (savedExec && pair==loop.parent)) return false;
-                for (const auto& frame:parents) if (pair==frame.mask) return false;
-                if (save) savedExec=true;
-                loop.writes.set(dst);
-                if (wide && save) loop.writes.set(dst+1);
+                const UINT dst=(op>>16)&127;
+                if (dst>=106 || !scalarWrite(dst,save)) return false;
+                if (save) {
+                    if (!unconditional || execSave!=UINT_MAX) return false;
+                    execSave=dst;
+                }
                 continue;
             }
             UINT dst=(op>>17)&255, width=1;
@@ -3749,15 +3869,35 @@ struct PixelExecution {
             else if ((op&~0xf3eu)==0xf0900000u || (op&~0xf3eu)==0xf09c0000u) {
                 dst=(words[1]>>8)&255;
                 width=std::popcount((op>>8)&15u);
-            } else if (op>>16==0xd54b || (op>>16>=0xd503 && op>>16<=0xd505) ||
+            } else if (op>>16==0xd54b || op>>16==0xd501 || (op>>16>=0xd503 && op>>16<=0xd505) ||
                        op>>16==0xd507 || op>>16==0xd508) dst=op&255;
-            else if ((tag!=3 && tag!=4 && tag!=5 && tag!=7 && tag!=8 && tag!=31 && tag!=37 &&
-                      tag!=43 && (tag!=63 || (((op>>9)&255)!=1 && ((op>>9)&255)!=0x2a))) ||
-                     src==249 || src==250 || src==233 || src==234) return false;
-            if ((left>=dst && left<dst+width) || (right>=dst && right<dst+width)) {
-                if (!unconditional || advanced || tag!=37 || src!=129 || ((op>>9)&255)!=dst) return false;
-                advanced=true;
+            else if (tag==63) {
+                const auto savedPc=e.pc;
+                e.pc=pc-n+1;
+                const auto any=[](UINT){return true;};
+                const bool single=GraphicsWaveFlow::UniformAlu(e,op,any,any);
+                e.pc=savedPc;
+                if (!single) return false;
+            } else if ((tag!=1 && tag!=3 && tag!=4 && tag!=5 && tag!=7 && tag!=8 &&
+                        tag!=31 && tag!=37 && tag!=43) ||
+                       src==249 || src==250 || src==233 || src==234) return false;
+            if (dst+width>256) return false;
+            const auto writes=[&](UINT v){return v>=dst && v<dst+width;};
+            const bool step=unconditional && tag==37 && src==129;
+            if (writes(left) || writes(right)) {
+                if (!unconditional || advanced || carry!=UINT_MAX || (signedGe && dst!=left)) return false;
+                // An out-of-place add at the tail feeds a MOV at the
+                // next header. Require the incoming word unchanged up to
+                // that MOV and the new word unchanged after the add.
+                if (signedGe && (op&0xfe01fe00u)==0x7e000200u && src>=256 &&
+                    src-256!=left && src-256!=right && !written[src-256]) carry=src-256;
+                else if (step && ((op>>9)&255)==dst) advanced=true;
+                else return false;
+            } else if (writes(carry)) {
+                if (advanced) return false;
+                if (step && ((op>>9)&255)==left) advanced=true;
             }
+            for (UINT i=dst;i<dst+width;++i) written.set(i);
         }
         if (!compared) return false;
         // No scalar value carried from the prologue can justify a
@@ -3787,8 +3927,13 @@ struct PixelExecution {
             localSave==savedParent && (beforeSelect==Scope::Quad || beforeSelect==Scope::LiveQuad) &&
             (drain ? drain->armEnd==flow.arms.back().end && outerSave==UINT_MAX :
                      outerSave<106 && mask<106 && (outerSave==mask || localCopies[mask]));
+        // A counted child may run within the same outer scalar trip
+        // as its parent EXECZ. Check the whole chain at entry and latch.
+        const bool enclosed=counted && flow.Open() && !flow.Selected() &&
+            !flow.loops.empty() && !MaskedLoop() && !repeat && outerSave==UINT_MAX &&
+            PixelCollectiveRegion(e,*this,beforeSelect==Scope::Quad,true);
         if ((selected && (!bypass || !CanNest() || survivors!=UINT_MAX || firstArm.any())) ||
-            (flow.Open() && !arm) || (drain && bool(drain->armEnd)!=arm) ||
+            (flow.Open() && !arm && !enclosed) || (drain && bool(drain->armEnd)!=arm) ||
             (!counted && !parents.empty()) || outstanding.any() ||
             ((selected || arm) && e.state.pendingScalar.any()) || e.state.spills || mask>=106 ||
             mask!=((op>>16)&127) || ((op>>8)&255)!=126 || mask==survivors ||
@@ -3813,8 +3958,9 @@ struct PixelExecution {
             if (!compute_detail::ReadPod(e.code,i*4,gap) || gap>>16!=0xbf80) return false;
         }
         if (counted) {
+            const UINT kind=(narrowing>>17)&255;
             if ((narrowing>>25)!=62 || (narrowing&511)<256 ||
-                ((narrowing>>17)&255)!=0xd2 || !restCopies[parent]) return false;
+                (kind!=0xd2 && kind!=0x96) || !restCopies[parent]) return false;
             for (UINT i=0;i<256;++i) if (e.state.PendingVector(i)) return false;
         } else if (selected) {
             UINT save=0;

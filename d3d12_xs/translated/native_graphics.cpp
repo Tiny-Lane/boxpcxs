@@ -241,11 +241,7 @@ struct PixelExports {
 ScalarEffect ScalarWordEffect(UINT op)
 {
     const UINT dst=(op>>16)&127;
-    if (dst>=106) {
-        if (dst<=107 && (op>>23==0x126 || op>>23==0x135)) return ScalarEffect::Word;
-        if (dst<=107 && (op>>23==0x102 || op>>23==0x103)) return ScalarEffect::WordAndScc;
-        return ScalarEffect::None;
-    }
+    if (dst>=106) return ScalarEffect::None;
     if ((op&0xff80ff00)==0xbe800b00) return ScalarEffect::Word;
     if ((op&0xff80ff00)==0xbe800700) return ScalarEffect::WordAndScc;
     switch (op>>23) {
@@ -328,7 +324,9 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps,
     const UINT compact=op>>25, unary=(op>>9)&255;
     const bool compare=compact==62 && !(op&0x200000);
     const bool saveExec=(op&0xff80ffffu)==(e.waveSize==64 ? 0xbe80047eu : 0xbe80037eu);
-    const bool arithmetic=(compact>=1 && compact<=0x27) || (compact>=0x2b && compact<=0x2d) ||
+    // Include compact ADDC/SUBB/SUBBREV. Their incoming VCC must
+    // reach the same carry checks as the explicit VOP3B form below.
+    const bool arithmetic=(compact>=1 && compact<=0x2d) ||
         (compact==63 && (op&511)!=250 && (unary==1 || (unary>=5 && unary<=0x3b)));
     if (ps && ps->survivors!=UINT_MAX && !ps->Live() && !ps->join && ps->parents.empty() &&
         !((vector || family==0x33 || scalarConstant || (saveExec && ps->CanNarrowInline())) &&
@@ -407,12 +405,25 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps,
             }
         }
         if (kind==0x360 || kind==0x361) {
-            // Lane saves ignore EXEC, but scalar bypasses must meet
-            // their sparse definitions. No local can cross an actual
-            // HLSL branch or a repeated region.
-            if (!ps || ps->flow.Open() || ps->outstanding.any() || ps->drain || ps->repeat ||
-                (!selected && ((e.masked && !ps->Live()) || ps->join || !ps->parents.empty())))
-                return false;
+            // A fixed spill read inside a scalar arm uses the reaching
+            // slot, not a physical lane. Alternate swaps the incoming
+            // state, and State::Merge retains only identical spill tags.
+            // A local snapshot has a fresh token, so cannot escape its
+            // HLSL block. Do not carry these tokens through loop replay.
+            if (!ps || !ps->flow.loops.empty() || ps->outstanding.any() ||
+                ps->drain || ps->repeat) return false;
+            UINT arg=0;
+            if (!ReadPod(e.code,e.pc*4,arg)) return false;
+            const UINT lane=(arg>>9)&511;
+            if (lane<128 || lane>=128+e.waveSize) return false;
+            // WRITELANE ignores EXEC even between CMPX and EXECZ. Only
+            // a reaching scalar may be saved there, with no intervening
+            // scalar bypass or narrower child selection.
+            const bool inlineWrite=kind==0x361 && e.masked && !ps->join &&
+                ps->scope==PixelExecution::Scope::Selected && ps->parents.empty() &&
+                !ps->flow.Open() && !ps->inlineNarrow;
+            if (!selected && !inlineWrite && ((e.masked && !ps->Live()) || ps->join ||
+                !ps->parents.empty())) return false;
             const UINT dst=op&255;
             if (kind==0x361) {
                 // Barycentrics and unfinished VINTRP pairs live outside
@@ -420,9 +431,12 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps,
                 if (dst<2 || partial[dst]) return false;
                 // No pre-split definition may resurrect the old VGPR
                 // when a sibling restores its incoming register set.
-                if (selected && (e.state.v[dst] || ps->incoming[dst] || ps->firstArm[dst] ||
+                if ((selected || inlineWrite) && (e.state.v[dst] || ps->incoming[dst] || ps->firstArm[dst] ||
                     ps->restIncoming[dst] || std::any_of(ps->parents.begin(),ps->parents.end(),
                         [dst](const auto& p){return p.incoming[dst] || p.first[dst];}))) return false;
+                if (std::any_of(ps->flow.arms.begin(),ps->flow.arms.end(),
+                    [dst](const auto& arm){return arm.incoming.v[dst] || arm.helperInputs[dst];}))
+                    return false;
                 e.quadSources.reset(dst);
                 ps->quadEntry.reset(dst);
                 ps->survivorInputs.reset(dst);
@@ -432,8 +446,7 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps,
             if (kind==0x360) {
                 // P1 invalidates a previous spill before P2 publishes its
                 // numeric result through Put and clears the spill map.
-                UINT arg=0;
-                if (!ReadPod(e.code,e.pc*4,arg) || partial[arg&255]) return false;
+                if (partial[arg&255]) return false;
                 const UINT pair=e.waveSize==64 ? dst&~1u : dst;
                 if (dst>=106 || pair==ps->survivors || pair==ps->expanded ||
                     pair==ps->localSave) return false;
@@ -442,8 +455,11 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps,
                 // both halves of the old Boolean before publishing one
                 // numeric or descriptor word through the shared decoder.
                 if (e.IsPredicate(pair)) {
-                    if (!ps->CanSave(e,pair) || pair==ps->subset || pair==ps->armPartition ||
-                        pair==ps->releasedSave) return false;
+                    if (!ps->CanSave(e,pair) || pair==ps->subset || pair==ps->armPartition)
+                        return false;
+                    // MOV EXEC has already consumed this alias. Retire
+                    // its identity just as a subsequent MOV to it does.
+                    if (pair==ps->releasedSave) ps->releasedSave=UINT_MAX;
                     if (e.waveSize==64) e.state.s[dst^1]=compute_detail::rdna::Unknown;
                     e.state.wholeMask[pair]=0;
                     e.state.quadPredicates.reset(pair);
@@ -460,14 +476,13 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps,
             // A selected scalar could have been assigned only to one
             // side of a previous EXEC split. Only a parked predicate
             // can be restored as a whole mask across those boundaries.
-            if (selected && kind==0x361) {
-                UINT arg=0;
-                if (!ReadPod(e.code,e.pc*4,arg)) return false;
+            if ((selected || inlineWrite) && kind==0x361) {
                 const UINT reg=arg&511;
                 if (reg>=106 || ps->temporaryScalars[reg] ||
                     std::any_of(ps->parents.begin(),ps->parents.end(),
                         [reg](const auto& p){return p.scalars[reg];})) return false;
             }
+            if (const auto handled=ParkPixelBinding(e,*ps,op,arg)) return *handled;
             return e.Vector(op);
         }
         if (kind==0x365 || kind==0x366) {
@@ -550,10 +565,14 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps,
                 // Its mask already includes active, and FinishSelection
                 // retires it before either a complement or a restore.
                 // Keep all saved EXEC identities out of the write set.
+                // A post-discard CMPX may predicate a multiword add.
+                // Like VCMP, its carry is valid only inside this EXEC.
+                // HasSurvivorRestore proves the parent independently of
+                // VCC. The destination checks below protect that save.
                 if (!ps->join && !ps->inlineRestore &&
                     (ps->scope!=PixelExecution::Scope::Selected || !ps->parents.empty() ||
                      (ps->survivors!=UINT_MAX && !ps->LiveSelection() &&
-                      !(kind<256 && ps->HasSurvivorRestore(e))))) return false;
+                      !ps->HasSurvivorRestore(e)))) return false;
                 // VOP2 and VOP3B snapshot carry-in first. The shared
                 // decoder writes active && carry to the predicate and
                 // predicates the VGPR write separately. Neither output
@@ -682,14 +701,14 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps,
     // decoded site through each transformation, including tail copies.
     const bool getPc=(op&0xff80ffffu)==0xbe801f00u;
     const UINT salu=op>>23;
-    if (ps && ((op>>16)&127)>=106 && ScalarWordEffect(op)!=ScalarEffect::None) {
+    if (ps && e.GraphicsVccBinary(op)) {
         // A selected write cannot escape to helper or bypass lanes.
         // Keep VCC ballots and coverage saves distinct from raw words.
         if (ps->survivors==106 || ps->expanded==106 || ps->localSave==106) return false;
         ps->flow.execVote=false;
         ps->selectedVote=false;
         if (e.masked && !ps->Live())
-            return ps->SelectedWord(e,op,ScalarWordEffect(op)==ScalarEffect::WordAndScc,true);
+            return ps->SelectedWord(e,op,salu!=0x126 && salu!=0x135,true);
         if (ps->join) return false;
         ps->saved[106]=PixelExecution::Scope::Unknown;
         ps->liveParents.reset(106);
@@ -935,7 +954,7 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps,
     // alignment, complete range and vmcnt before exposing a result.
     if (!ps && (op&~0x000c0fffu)==0xdc308000) return e.GlobalCodeLoad(op);
     if (family==0x3d || family==0x38 || family==0x3a ||
-        (!ps && (op>>8)==0xbefd03) || ScalarWordEffect(op)!=ScalarEffect::None ||
+        (!ps && ((op>>8)==0xbefd03 || e.GraphicsVccBinary(op))) || ScalarWordEffect(op)!=ScalarEffect::None ||
         ((op&0xff80ff00)==0xbe800400 && e.RootWordAt(op&255,0)) ||
         ((op&0xff80ff00)==0xbe801d00 && e.RootWordAt((op>>16)&127,1)) ||
         (family==0x3c && ((op&0x1000) || !ps || !e.masked)) ||
