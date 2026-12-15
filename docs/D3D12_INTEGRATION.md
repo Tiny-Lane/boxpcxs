@@ -1006,6 +1006,12 @@ Unprimed static samplers restrict reuse to the process. Each guest view
 retains its own names and private data. Draw, ExecuteIndirect, residency
 and cached-blob requests wait for publication and propagate failures.
 
+The native device uses a shared pool for cache loads, compilation and PSO
+creation. It uses half the physical cores of the processor group, with a
+minimum of one and a maximum of eight workers. Hosts with at most 16 GiB
+of RAM use at most four. An explicit lower worker limit takes precedence.
+The existing pressure checks continue to restrict cold work.
+
 The [startup counter](../d3d12_xs/translated/startup_prewarm.h) counts each
 accepted native background owner once through publication, including jobs
 already picked up by workers. The presenter shows completed, cached, compiled,
@@ -1019,7 +1025,12 @@ interval. Synchronous graphics stream creation keeps the producer active
 between enqueue bursts. A later fenced Present confirms all owners have
 finished and no stream submission interrupted the quiet interval. Neither
 input polling nor a long pause on a loading frame can release the hold.
-PSO telemetry reports this same snapshot and paused time. Subsequent
+PSO telemetry reports this same snapshot and paused time. The startup
+worker totals split at the first native library lookup. Stage time includes
+source unpacking, DXC, validation, shared-stage waits and key generation.
+Pipeline time includes lookup, driver creation and storage. Both include
+completed callbacks on cache hits. Failure counts use the same boundary.
+Simultaneous workers contribute overlapping time. Subsequent
 streaming jobs cannot freeze gameplay again. A failed job is terminal for
 progress and remains an error for its consumers.
 
@@ -1331,6 +1342,12 @@ each operand before publishing wave or quad agreement. A conditional
 load bypass can replay an inline VGPR move only after proving the vote
 on every possible scalar comparison result. A later vote cannot use
 the previous value of the overwritten register.
+When two scalar guards share an alternative, each bypass executes its own
+register moves before the merge. Moving a shared continuation preserves
+incoming targets and the original GETPC addresses. An inner selected
+counter can run within a scalar loop only when its complete parent EXEC
+is restored before the enclosing latch. Wave64 exit masks require both
+words. A scalar READFIRSTLANE result leaves a same-numbered VGPR intact.
 GET_LOD in partial EXEC requires a static resource and sampler and
 defined spatial coordinates at all four corners. The query runs before
 the lane guard and only active lanes receive the result.
@@ -1403,6 +1420,10 @@ fault UAV. Quad helpers supply derivatives without publishing faults.
 Implicit samples under narrowed EXEC require defined whole-quad
 coordinates before computing gradients. Bitwise combinations of masks
 that agree within each quad preserve that property in whole-quad scope.
+Paired shifts require agreement for both words and the shift count.
+Carry propagation also checks the incoming predicate. A sample through
+a single proven sampler can preserve agreement when all coordinates and
+the bias agree. A varying interpolant mixed into a coordinate ends it.
 At an EXECZ join a fully selected quad can replace a wave constant with a
 quad constant only if both incoming values are defined. Pending loads
 still require their original waits. Direct and indirect draws use
