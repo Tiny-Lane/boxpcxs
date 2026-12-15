@@ -1010,9 +1010,20 @@ HRESULT HeldQueueHub::WaitForRetained(
             UINT64 blockedWaitCur = 0ull;
             UINT64 blockedQueuePtr = sync_diag::Ptr(queue);
             for (const auto& [candidate, state] : queues_) {
-                if (!state || (queue && candidate != queue) || state->ops.empty()) continue;
-                const auto& front = state->ops.front();
+                if (!state || (queue && candidate != queue) || !matches(*state)) continue;
+                // Name the queue actually retaining this object. Its head
+                // can block the matching packet even if the head uses a
+                // different allocator or command list.
                 blockedQueuePtr = sync_diag::Ptr(candidate);
+                if (state->inFlight) {
+                    blockedKind = static_cast<UINT64>(state->inFlight->kind);
+                    blockedWaitAddr = sync_diag::Ptr(state->inFlight->fence.Get());
+                    blockedWaitRef = state->inFlight->fenceValue;
+                    if (state->inFlight->fence) blockedWaitCur = state->inFlight->fence->GetCompletedValue();
+                    break;
+                }
+                if (state->ops.empty()) break;
+                const auto& front = state->ops.front();
                 blockedKind = static_cast<UINT64>(front.kind);
                 if (!front.waits.empty()) {
                     blockedWaitAddr = front.waits.front().resolvedAddress;

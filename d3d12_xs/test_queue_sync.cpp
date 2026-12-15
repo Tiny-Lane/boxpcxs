@@ -612,7 +612,7 @@ static bool TestDeferredAddressProgress(ID3D12Device* desktop, bool directSignal
 // This checks the live title ABI recorder with ordinary bounded copies and
 // already-satisfied conditions. It inspects the resulting segments but never
 // submits a command list or calls a GPU wait.
-static bool TestRecordedWaitPrefix()
+static bool TestRecordedWaitPrefix(UINT creationFlags)
 {
     using pc_compat::d3d12_internal::ScarlettCommandList;
     using namespace pc_compat::test_fixtures;
@@ -638,7 +638,7 @@ static bool TestRecordedWaitPrefix()
         reinterpret_cast<void**>(device.GetAddressOf())))) return false;
 
     const auto* vt = *reinterpret_cast<const FARPROC* const*>(device.Get());
-    const ScarlettCommandListDesc listDesc{D3D12_COMMAND_LIST_TYPE_DIRECT, 6u, 1u, 0u};
+    const ScarlettCommandListDesc listDesc{D3D12_COMMAND_LIST_TYPE_DIRECT, creationFlags, 1u, 0u};
     const auto uploadHeap = HeapProps(D3D12_HEAP_TYPE_UPLOAD);
     const auto readbackHeap = HeapProps(D3D12_HEAP_TYPE_READBACK);
     const auto bufferDesc = BufferDesc(256u);
@@ -656,6 +656,7 @@ static bool TestRecordedWaitPrefix()
             D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(readback.GetAddressOf())))) return false;
 
     auto* const recorded = reinterpret_cast<ScarlettCommandList*>(list.Get());
+    if (recorded->standardView != (creationFlags == 0u) || !recorded->pipelineRegistry) return false;
     const auto* cl = *reinterpret_cast<const FARPROC* const*>(list.Get());
     const auto wait32 = std::bit_cast<Wait32>(cl[0x248 / sizeof(FARPROC)]);
     const auto wait64 = std::bit_cast<Wait64>(cl[0x250 / sizeof(FARPROC)]);
@@ -695,6 +696,7 @@ static bool TestRecordedWaitPrefix()
         UINT_PTR address;
         UINT flags;
         HRESULT expected;
+        bool external = false;
     };
     const WaitCase cases[] = {
         {true, 0u, addr, 0u, E_INVALIDARG},
@@ -706,6 +708,8 @@ static bool TestRecordedWaitPrefix()
         {false, static_cast<UINT>(D3D12_COMPARISON_FUNC_EQUAL), addr + 1u, 0u, E_INVALIDARG},
         {true, static_cast<UINT>(D3D12_COMPARISON_FUNC_ALWAYS), 0, 0u, E_INVALIDARG},
         {true, static_cast<UINT>(D3D12_COMPARISON_FUNC_ALWAYS), addr, 0u, S_OK},
+        {true, static_cast<UINT>(D3D12_COMPARISON_FUNC_EQUAL), addr, 0u, DXGI_ERROR_UNSUPPORTED, true},
+        {false, static_cast<UINT>(D3D12_COMPARISON_FUNC_ALWAYS), addr, 0u, S_OK, true},
     };
     for (const auto& current : cases) {
         ComPtr<IUnknown> caseList;
@@ -715,6 +719,10 @@ static bool TestRecordedWaitPrefix()
             FAILED(std::bit_cast<CreateList>(vt[0x248 / sizeof(FARPROC)])(device.Get(), &listDesc,
                 caseAlloc.Get(), nullptr, __uuidof(ID3D12GraphicsCommandList),
                 reinterpret_cast<void**>(caseList.GetAddressOf())))) return false;
+        ComPtr<ID3D12GraphicsCommandList> nativeView;
+        if (current.external && FAILED(caseList->QueryInterface(
+                pc_compat::kScarlettNativeCommandListUnwrapIid,
+                reinterpret_cast<void**>(nativeView.GetAddressOf())))) return false;
         const auto* caseVtable = *reinterpret_cast<const FARPROC* const*>(caseList.Get());
         if (current.is64) {
             std::bit_cast<Wait64>(caseVtable[0x250 / sizeof(FARPROC)])(
@@ -725,6 +733,8 @@ static bool TestRecordedWaitPrefix()
         }
         if (std::bit_cast<Close>(caseVtable[0x48 / sizeof(FARPROC)])(caseList.Get()) !=
             current.expected) return false;
+        if (!reinterpret_cast<const ScarlettCommandList*>(caseList.Get())->recordingPrefixes.empty())
+            return false;
     }
     return true;
 }
@@ -1596,9 +1606,9 @@ int main(int argc, char** argv)
                  "FAIL: title signal blocked or overtook publication");
          }},
         {"recorded_wait_prefix", "fence", nullptr, kDepGpu, true, false, false,
-         "Ordinary Xbox copies stay before their address waits; adjacent waits share a segment",
+         "Ordinary copies stay before their waits on both guest recording ABIs; external state is not replayed",
          [](const CaseContext&) {
-             return RunBoolCase(TestRecordedWaitPrefix(),
+             return RunBoolCase(TestRecordedWaitPrefix(6u) && TestRecordedWaitPrefix(0u),
                  "PASS: ordinary work is sealed before its address wait",
                  "FAIL: address wait changed the command segmentation");
          }},

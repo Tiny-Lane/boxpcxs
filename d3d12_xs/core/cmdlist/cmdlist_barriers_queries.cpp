@@ -1356,13 +1356,17 @@ HRESULT RecordValueWait(ScarlettCommandList* self, UINT_PTR address, UINT compar
     // Address waits gate a host segment. Seal an observable Xbox prefix before
     // appending this wait so queue scheduling never gates an earlier copy,
     // draw or dispatch on a condition that originally followed it.
-    // Raw standard/native recording state and open native queries cannot be
-    // replayed by this path. Do not widen the existing value-write split there.
-    const bool hasReplayableWork = !self->standardView &&
-        !self->externalNativeUsedInRecording && side->openNativeQueries == 0u &&
-        ((side->dirtyFlags & kDirtyNativeSegmentWork) != 0u || side->pendingBarrierCount != 0u ||
-         self->textureStates.HasTrackedResources());
-    if (self->desktop && (!side->recordedValueWrites.empty() || hasReplayableWork)) {
+    const bool needsPrefix = !side->recordedValueWrites.empty() ||
+        (side->dirtyFlags & kDirtyNativeSegmentWork) != 0u || side->pendingBarrierCount != 0u ||
+        self->textureStates.HasTrackedResources();
+    // A caller who took the native list may have untracked work. Do not
+    // move the wait to the start, or restore only a subset of its state.
+    if (self->externalNativeUsedInRecording ||
+        (needsPrefix && UsesNativeOnlyStandardRecording(self))) {
+        return DXGI_ERROR_UNSUPPORTED;
+    }
+    if (side->openNativeQueries != 0u) return DXGI_ERROR_INVALID_CALL;
+    if (self->desktop && needsPrefix) {
         const HRESULT hr = SealValuePrefix(self, *side);
         if (FAILED(hr)) return hr;
     }

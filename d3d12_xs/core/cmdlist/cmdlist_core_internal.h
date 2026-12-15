@@ -24,6 +24,12 @@
 
 namespace pc_compat::d3d12_internal::cmdlist_core_detail {
 
+// The standard ABI is also used by wrappers with replayable guest bindings.
+inline bool UsesNativeOnlyStandardRecording(const ScarlettCommandList* list) noexcept
+{
+    return list && list->standardView && !list->pipelineRegistry && !list->computeRegistry;
+}
+
 inline constexpr uint32_t kDirtyGraphicsRootC32 = 1u << 0u;
 inline constexpr uint32_t kDirtyCompute         = 1u << 1u;
 inline constexpr uint32_t kDirtyGraphicsRec     = 1u << 2u;

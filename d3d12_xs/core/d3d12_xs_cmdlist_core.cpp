@@ -1739,11 +1739,6 @@ constexpr UINT kScarlettResetFlagsKnownMask =
     kScarlettResetFlagDontSyncOnClear |
     kScarlettResetFlagDontSyncOnCopy;
 
-bool UsesNativeOnlyStandardRecording(const ScarlettCommandList* self) noexcept
-{
-    return self != nullptr && self->standardView && !self->pipelineRegistry && !self->computeRegistry;
-}
-
 ID3D12PipelineState* UnwrapCommandListPipelineState(ID3D12PipelineState* pipeline) noexcept
 {
     ID3D12Pageable* graphicsNative = nullptr;
