@@ -36,6 +36,17 @@ public:
         if (++status_.finished==status_.total) drained_=now;
     }
 
+    // The title publishes pipelines in bursts, interleaved with synchronous
+    // creation. An empty worker pool before the first frame cannot certify
+    // that the bootstrap batch was submitted.
+    void FirstPresent(ULONGLONG now) noexcept
+    {
+        const std::lock_guard lock(mutex_);
+        if (presented_) return;
+        presented_=true;
+        if (status_.held && status_.total==status_.finished) drained_=now;
+    }
+
     Status Read(ULONGLONG now=GetTickCount64()) noexcept
     {
         const std::lock_guard lock(mutex_);
@@ -50,7 +61,7 @@ private:
         // Creation comes in bursts. Use the same quiet period as LARP.
         // Polling from input also releases the hold when Present is idle.
         constexpr ULONGLONG quietMs=3000;
-        if (status_.total==status_.finished && now>=drained_+quietMs) {
+        if (presented_ && status_.total==status_.finished && now>=drained_+quietMs) {
             status_.held=false;
             now=drained_+quietMs;
         }
@@ -59,6 +70,7 @@ private:
 
     std::mutex mutex_;
     Status status_{};
+    bool presented_{};
     ULONGLONG start_{}, drained_{};
 };
 

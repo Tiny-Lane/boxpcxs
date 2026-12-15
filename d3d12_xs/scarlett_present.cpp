@@ -4,6 +4,7 @@
 #include <utility>
 
 #include "scarlett_present_capture.h"
+#include "translated/startup_prewarm.h"
 #include "scarlett_resource_proxy.h"
 #include "../common/pc_compat_config.h"
 
@@ -452,6 +453,10 @@ HRESULT ScarlettPresenter::Present(
     GetScarlettPresentTimingProfile().RecordPresent(
         is3dFrame, waitTicks, waitBlocked, callTicks, QueryPerfFreqCachedPresenter());
     copySlotIndex_ = (copySlotIndex_ + 1u) % kCopySlotCount;
+    // A fenced first submission ends the pre-frame gap even when DXGI
+    // cannot display it (e.g. an occluded window).
+    if (!presentCount_)
+        translated_shader_cache::startupPrewarm.FirstPresent(GetTickCount64());
     ++presentCount_;
     if (submittedPlaneMask && present == S_OK) {
         *submittedPlaneMask = (source0 ? 1u : 0u) | (source1 ? 2u : 0u);

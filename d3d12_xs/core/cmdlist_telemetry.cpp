@@ -13,6 +13,7 @@
 #include "../translated/translated_indirect_clamp.h"
 #include "../translated/translated_pipeline_library.h"
 #include "../translated/translated_root_signature_cache.h"
+#include "../translated/startup_prewarm.h"
 #include "uma/uma_buffer_refresh.h"
 #include "../../common/pc_compat_config.h"
 #include "../../common/phase_profile_clock.h"
@@ -919,6 +920,7 @@ private:
                 pc_compat::translated_shader_cache::PipelineLibraryTelemetry libTel{};
                 pc_compat::translated_shader_cache::PsoWorkerPoolTelemetry poolTel{};
                 if (pc_compat::translated_shader_cache::SnapshotPrimaryPsoTelemetry(libTel, poolTel)) {
+                    const auto startup=translated_shader_cache::startupPrewarm.Read();
                     const auto internTel =
                         pc_compat::translated_shader_cache::SnapshotTranslationCacheTelemetry();
                     appendFmt(std::snprintf(line, sizeof(line),
@@ -927,7 +929,8 @@ private:
                         "mem(lim=%u commit=%u mod=%u) slowThr=%u boost=%llu defer=%llu "
                         "hits(load=%llu dedup=%llu store=%llu miss=%llu coalesced=%llu) dedupActive=%llu "
                         "intern(rsHit=%llu rsMiss=%llu rsEnt=%llu) "
-                        "stageUs(queue=%llu/%llu/%llu prep=%llu/%llu/%llu cache=%llu/%llu/%llu cold=%llu/%llu/%llu memThr=%llu/%llu/%llu)\n",
+                        "stageUs(queue=%llu/%llu/%llu prep=%llu/%llu/%llu cache=%llu/%llu/%llu cold=%llu/%llu/%llu memThr=%llu/%llu/%llu) "
+                        "startup(held=%u finished=%u total=%u hits=%u failed=%u pausedMs=%llu)\n",
                         libTel.warmOnDisk ? 1u : 0u, libTel.warmCacheServing ? 1u : 0u, libTel.materializedLibraryShardCount,
                         poolTel.cacheLoadWorkers, poolTel.coldCompileWorkers, poolTel.screenWorkers,
                         poolTel.cacheQueueDepth, poolTel.coldQueueDepth, poolTel.screenQueueDepth,
@@ -941,7 +944,9 @@ private:
                         ull(libTel.prepare.count), ull(libTel.prepare.totalUs), ull(libTel.prepare.maxUs),
                         ull(libTel.cacheLoad.count), ull(libTel.cacheLoad.totalUs), ull(libTel.cacheLoad.maxUs),
                         ull(libTel.coldCompile.count), ull(libTel.coldCompile.totalUs), ull(libTel.coldCompile.maxUs),
-                        ull(libTel.memoryThrottle.count), ull(libTel.memoryThrottle.totalUs), ull(libTel.memoryThrottle.maxUs)));
+                        ull(libTel.memoryThrottle.count), ull(libTel.memoryThrottle.totalUs), ull(libTel.memoryThrottle.maxUs),
+                        startup.held ? 1u : 0u, startup.finished, startup.total, startup.hits, startup.failed,
+                        ull(startup.pausedMs)));
                 }
                 UINT64 gfxIdx = 0ull, gfxInst = 0ull, gfxMesh = 0ull, gfxNoOv = 0ull;
                 pc_compat::translated_gfx::TranslatedGraphicsSkipBreakdown gfxBk{};

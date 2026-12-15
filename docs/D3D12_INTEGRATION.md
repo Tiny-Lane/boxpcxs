@@ -990,7 +990,10 @@ accepted native background owner once through publication, including jobs
 already picked up by workers. The presenter shows completed, cached, compiled,
 pending and failed counts independently of the optional HUD. GameInput
 queries `BoxPcXsStartupInputHoldV1` and pauses script time during this batch.
-Three continuous seconds without pending work end the hold. Subsequent
+The first fenced Present starts the earliest possible three-second quiet
+interval. A drained queue during synchronous creation before the first
+frame cannot end the hold. All owners must remain finished throughout the
+interval. The PSO telemetry reports this same snapshot and paused time. Subsequent
 streaming jobs cannot freeze gameplay again. A failed job is terminal for
 progress and remains an error for its consumers.
 

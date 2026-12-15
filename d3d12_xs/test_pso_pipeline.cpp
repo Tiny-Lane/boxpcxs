@@ -2651,6 +2651,7 @@ bool CheckSharedDemandOrder()
     // A popped job is still outstanding, a cache hit counts exactly once,
     // and a second burst during the quiet interval resets the deadline.
     StartupPrewarm progress;
+    progress.FirstPresent(10);
     if (progress.Read(20).held || !progress.Admit(100) || !progress.Admit(101)) return false;
     progress.Finish(150,true,true);
     if (!progress.Read(4000).held) return false;
@@ -2662,6 +2663,16 @@ bool CheckSharedDemandOrder()
     if (done.held || done.total!=3 || done.finished!=3 || done.hits!=1 || done.failed!=1 ||
         done.pausedMs!=10100 || progress.Admit(10300) || progress.Read(10400).pausedMs!=10100)
         return false;
+    // Initial empty gaps must not retire a batch before the first frame.
+    StartupPrewarm bootstrap;
+    if (!bootstrap.Admit(50)) return false;
+    bootstrap.Finish(60,true,false);
+    if (!bootstrap.Read(5000).held || !bootstrap.Admit(6000)) return false;
+    bootstrap.Finish(7000,true,true);
+    bootstrap.FirstPresent(13000);
+    bootstrap.FirstPresent(14500);
+    if (!bootstrap.Read(15999).held || bootstrap.Read(16000).held ||
+        bootstrap.Read(18000).pausedMs!=15950) return false;
     pc_compat::scarlett_pipeline::GraphicsPipelineRegistry registry;
     ComPtr<ID3D12PipelineState> pipeline;
     if (FAILED(pc_compat::scarlett_pipeline::GraphicsPipelineView::CreatePending(
