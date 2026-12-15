@@ -2577,9 +2577,16 @@ bool CheckCoalescedFollowerPromotesOwner()
         phase.tryLoad = miss;
         phase.compileAndStore = [&, i](TranslatedPipelineLibrary*, ComPtr<ID3D12PipelineState>& out) {
             std::unique_lock guard(lock);
+            // A compiler waiting for a DXC slot must observe late promotion
+            // through the same job, even after it left the scheduler queue.
+            const auto* context = pso_internal::g_activeCompileOutcome;
+            const auto* priority = context ? context->priority : nullptr;
+            good = good && priority && priority->load() == PsoCompilePriority::Normal;
             entered[i] = true;
             changed.notify_all();
             changed.wait(guard, [&] { return release[i]; });
+            good = good && priority &&
+                priority->load() == (i == 0 ? PsoCompilePriority::High : PsoCompilePriority::Normal);
             out = pending;
             return S_OK;
         };
@@ -2593,6 +2600,7 @@ bool CheckCoalescedFollowerPromotesOwner()
         return changed.wait_for(guard, std::chrono::seconds(5), predicate);
     };
     if (!wait([&] { return entered[0] && entered[1]; })) return false;
+    if (!compiler.PriorityPromoteAtLeast(L"test_cold_gate_0", PsoCompilePriority::High)) return false;
 
     constexpr unsigned kEarlierNormal = 0u, kOwner = 1u, kFollower = 2u;
     const std::wstring canon = L"C_test_canonical_after_coalescence";

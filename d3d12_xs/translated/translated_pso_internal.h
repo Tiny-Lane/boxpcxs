@@ -2,6 +2,7 @@
 
 #include "translated_pipeline_library.h"
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -35,9 +36,11 @@ struct ActiveCompileOutcome {
     bool resolvedFromCache = false;
     bool resolvedFromDedup = false;
     const TranslatedPipelineLibrary* storedLibrary = nullptr;
+    // Borrowed from the executing job until its synchronous callback returns.
+    const std::atomic<PsoCompilePriority>* priority = nullptr;
 };
 
-extern thread_local ActiveCompileOutcome* g_activeCompileOutcome;
+inline thread_local ActiveCompileOutcome* g_activeCompileOutcome = nullptr;
 
 [[nodiscard]] uint64_t ElapsedUs(Clock::time_point start) noexcept;
 [[nodiscard]] bool IsHostRamLimited() noexcept;

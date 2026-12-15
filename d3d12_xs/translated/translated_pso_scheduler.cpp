@@ -34,8 +34,6 @@ namespace pc_compat::translated_shader_cache {
 
 namespace pso_internal {
 
-thread_local ActiveCompileOutcome* g_activeCompileOutcome = nullptr;
-
 namespace {
 
 std::atomic<uint32_t> g_activeColdPsoCompiles{0u};
@@ -704,7 +702,8 @@ struct AsyncPsoCompiler::Impl {
         bool isScreenPass = false;
         bool heavyOrSlow = false;
         bool urgentDemand = false;
-        PsoCompilePriority priority = PsoCompilePriority::Normal;
+        // DXC admission observes promotions without taking the scheduler mutex.
+        std::atomic<PsoCompilePriority> priority{PsoCompilePriority::Normal};
         uint32_t activeWaiters = 0u;
         Clock::time_point enqueuedAt{};
         std::atomic<DWORD> executingThreadId{0u};
@@ -1347,13 +1346,15 @@ struct AsyncPsoCompiler::Impl {
         const ColdCompileFn& compile,
         Pipeline& pso,
         bool& outFromCache,
-        bool& outFromDedup) noexcept
+        bool& outFromDedup,
+        const std::atomic<PsoCompilePriority>* priority = nullptr) noexcept
     {
         outFromCache = false;
         outFromDedup = false;
         const auto start = Clock::now();
         HRESULT hr = E_FAIL;
         pso_internal::ActiveCompileOutcome outcome{};
+        outcome.priority = priority;
         pso_internal::ActiveCompileOutcome* const prevOutcome = pso_internal::g_activeCompileOutcome;
         pso_internal::g_activeCompileOutcome = &outcome;
         struct OutcomeResetGuard {
@@ -1577,8 +1578,8 @@ struct AsyncPsoCompiler::Impl {
                                         jobs.erase(selfIt);
                                     }
                                     job->compile = nullptr;
-                                    if (job->priority > existing->priority) {
-                                        existing->priority = job->priority;
+                                    if (job->priority.load() > existing->priority.load()) {
+                                        existing->priority = job->priority.load();
                                     }
                                     if (job->isScreenPass) {
                                         existing->isScreenPass = true;
@@ -1694,7 +1695,7 @@ struct AsyncPsoCompiler::Impl {
             Pipeline pso;
             bool fromCache = false;
             bool fromDedup = false;
-            const HRESULT hr = ExecuteColdCompile(job->key, job->compile, pso, fromCache, fromDedup);
+            const HRESULT hr = ExecuteColdCompile(job->key, job->compile, pso, fromCache, fromDedup, &job->priority);
             job->executingThreadId.store(0u, std::memory_order_release);
             SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
             {

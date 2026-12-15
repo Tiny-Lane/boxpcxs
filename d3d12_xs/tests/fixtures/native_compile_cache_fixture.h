@@ -60,6 +60,36 @@ inline bool TestNativeCompileCache()
         bucket.Publish(Stage::Vertex, "fifth", {}, UINT_MAX, {});
         if (bucket.Find(Stage::Vertex, "second") || !bucket.Find(Stage::Vertex, "first")) return false;
     }
+    {
+        // Exercise handoff order independently of OS thread wake timing.
+        using Admission = native_shader::NativeCompileAdmission;
+        using Priority = Admission::Priority;
+        std::atomic<Priority> background{Priority::BackgroundPrewarm}, promoted{Priority::BackgroundPrewarm};
+        std::atomic<bool> single{false}, joined{false};
+        Admission slots;
+        for (unsigned i = 0; i < 8; ++i) {
+            Admission::Request active{nullptr, single};
+            if (!slots.Acquire(active)) return false;
+        }
+        Admission::Request oldest{&background, single}, dispatch{&promoted, single},
+            shared{&background, joined}, graphics{nullptr, single}, next{nullptr, single};
+        if (slots.Acquire(oldest) || slots.Acquire(dispatch) || slots.Acquire(shared) ||
+            slots.Acquire(graphics)) return false;
+        promoted = Priority::High;
+        slots.Release();
+        if (!dispatch.granted || oldest.granted || shared.granted || graphics.granted) return false;
+        joined = true;
+        slots.Release();
+        if (!shared.granted || oldest.granted || graphics.granted) return false;
+        slots.Release();
+        if (!graphics.granted || oldest.granted || slots.Acquire(next)) return false;
+        // Further foreground arrivals cannot starve the oldest prewarm.
+        slots.Release();
+        if (!oldest.granted || next.granted) return false;
+        slots.Release();
+        if (!next.granted) return false;
+        for (unsigned i = 0; i < 8; ++i) slots.Release();
+    }
     NativeCompileCache<> cache;
     std::mutex gate;
     std::condition_variable wake;

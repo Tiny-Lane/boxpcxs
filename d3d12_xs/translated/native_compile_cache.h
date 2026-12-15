@@ -1,6 +1,7 @@
 #pragma once
 
 #include "native_program.h"
+#include "translated_pso_internal.h"
 
 #include <algorithm>
 #include <array>
@@ -77,6 +78,67 @@ private:
     }
 };
 
+// Admission runs under the cache mutex. Transfer a free slot to a specific
+// waiting owner before unlocking, so a stream of new misses cannot barge in.
+class NativeCompileAdmission {
+public:
+    using Priority = translated_shader_cache::PsoCompilePriority;
+    struct Request {
+        const std::atomic<Priority>* priority;
+        const std::atomic<bool>& joined;
+        Request* next = nullptr;
+        std::atomic<bool> granted{false};
+
+        bool Foreground() const noexcept
+        {
+            return !priority || priority->load(std::memory_order_relaxed) != Priority::BackgroundPrewarm ||
+                   joined.load(std::memory_order_relaxed);
+        }
+    };
+
+    bool Acquire(Request& request) noexcept
+    {
+        if (active_ < limit) {
+            ++active_;
+            return true;
+        }
+        *tail_ = &request;
+        tail_ = &request.next;
+        return false;
+    }
+
+    void Release() noexcept
+    {
+        if (!head_) {
+            --active_;
+            bypasses_ = 0;
+            return;
+        }
+        // Check demand at handoff, including dispatches that promoted an
+        // already queued job. After three overtakes the oldest owner wins.
+        auto** selected = &head_;
+        if (bypasses_ < 3) {
+            for (auto** p = &head_; *p; p = &(*p)->next) {
+                if ((*p)->Foreground()) { selected = p; break; }
+            }
+        }
+        bypasses_ = selected == &head_ ? 0 : bypasses_ + 1;
+        auto* owner = *selected;
+        *selected = owner->next;
+        if (!*selected) tail_ = selected;
+        // The owner must reacquire the cache mutex to publish the result,
+        // so its stack request remains alive until this notification returns.
+        owner->granted.store(true, std::memory_order_release);
+        owner->granted.notify_one();
+    }
+
+private:
+    static constexpr unsigned limit = 8;
+    unsigned active_ = 0, bypasses_ = 0;
+    Request* head_ = nullptr;
+    Request** tail_ = &head_;
+};
+
 // Only validated DXIL is shared. Every caller still checks its own root,
 // bindings and pipeline state. Compilation runs on the requesting thread.
 template<class SourceHash = std::hash<std::string>>
@@ -97,17 +159,17 @@ class NativeCompileCache {
         HRESULT status = E_FAIL;
         uint64_t lastUse = 0;
         std::atomic<bool> complete{false};
+        std::atomic<bool> joined{false};
     };
 
     static constexpr size_t kCapacity = 128;
-    static constexpr unsigned kMaxCompilers = 8;
     std::mutex mutex_;
-    std::condition_variable compilerAvailable_, spaceAvailable_;
+    std::condition_variable spaceAvailable_;
+    NativeCompileAdmission admission_;
     // The second field orders colliding sources by admission. A reader
     // can resume after the last inspected job even if it was evicted.
     std::map<std::pair<Key, uint64_t>, std::shared_ptr<Result>> entries_;
     uint64_t clock_ = 0;
-    unsigned active_ = 0;
 
     // Queued and compiling keys are pinned. Never detach a live job to
     // admit a miss, since that would allow a second owner for the same key.
@@ -188,6 +250,8 @@ public:
                 }
                 // Only this key's owner can publish the immutable result.
                 // Duplicates need not reacquire the map lock to consume it.
+                if (!job->complete.load(std::memory_order_acquire))
+                    job->joined.store(true, std::memory_order_relaxed);
                 job->complete.wait(false, std::memory_order_acquire);
                 out = job->code;
                 return job->status;
@@ -199,23 +263,20 @@ public:
         // Publish the key before waiting for a compiler slot. Duplicates
         // can join a queued request without reserving another slot.
         const auto job = std::make_shared<Result>(std::move(source));
+        const auto* context = translated_shader_cache::pso_internal::g_activeCompileOutcome;
+        NativeCompileAdmission::Request request{context ? context->priority : nullptr, job->joined};
         const auto owner = entries_.emplace(std::pair{key, ++clock_}, job).first;
-        if (active_ == kMaxCompilers && !retired.empty()) {
-            // A queued key must not pin the evicted HLSL/DXIL while waiting.
-            lock.unlock();
-            retired = {};
-            lock.lock();
-        }
-        compilerAvailable_.wait(lock, [&] { return active_ < kMaxCompilers; });
-        ++active_;
+        const bool admitted = admission_.Acquire(request);
         lock.unlock();
+        // A queued key must not pin the evicted HLSL/DXIL while waiting.
         retired = {};
+        if (!admitted) request.granted.wait(false, std::memory_order_acquire);
 
         // No cache mutex spans SDK initialization, DXC execution or validation.
         const HRESULT hr = Build(key, job->source, compiler, out);
 
         lock.lock();
-        --active_;
+        admission_.Release();
         job->status = hr;
         job->code = out;
         job->lastUse = ++clock_;
@@ -223,7 +284,6 @@ public:
         const bool full = entries_.size() == kCapacity;
         if (FAILED(hr)) retired = entries_.extract(owner);
         lock.unlock();
-        compilerAvailable_.notify_one();
         job->complete.notify_all();
         // Only a cache entirely pinned by queued/running keys can have
         // admission waiters. They must recheck for both hits and space.
