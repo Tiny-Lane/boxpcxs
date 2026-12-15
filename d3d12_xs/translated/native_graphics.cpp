@@ -19,6 +19,7 @@ namespace pc_compat::native_shader {
 // original guest PC of every moved GETPC, including copies in a loop.
 bool GraphicsWaveFlow::OrderVertexBlocks(Emitter& e,std::vector<UINT>& words,size_t firstEnd)
 {
+    const size_t budget=words.size()*3;
     for (UINT pass=0;pass<24;++pass) {
         PixelRegion::Edges edges;
         std::vector<bool> boundary(words.size());
@@ -29,8 +30,7 @@ bool GraphicsWaveFlow::OrderVertexBlocks(Emitter& e,std::vector<UINT>& words,siz
             boundary[i]=true;
             const UINT op=words[i],head=op>>16;
             if (op==0xbf810000) {
-                if (i==firstEnd && furthest<=i) return true;
-                if (i>firstEnd && furthest<=i) break;
+                if (i>=firstEnd && furthest<=i) break;
             }
             if (head==0xbf82 || (head>=0xbf84 && head<=0xbf89)) {
                 const auto to=int64_t(i+n)+static_cast<int16_t>(op);
@@ -41,6 +41,43 @@ bool GraphicsWaveFlow::OrderVertexBlocks(Emitter& e,std::vector<UINT>& words,siz
             i+=n;
         }
         for (const auto& [from,to]:edges) if (!boundary[to]) return false;
+        if (furthest<=firstEnd) {
+            // A negative S_BRANCH can reach a shared straight-line
+            // successor, not a loop. Copy it at the second edge only
+            // when its sole exit jumps over that edge to the join.
+            // Decode the copy normally with the second incoming state.
+            bool copiedTail=false;
+            for (const auto& [back,start]:edges) {
+                if (start>=back || words[back]>>16!=0xbf82) continue;
+                const auto edge=edges.lower_bound(start);
+                if (edge==edges.end() || edge->first>=back || edge->first==start ||
+                    words[edge->first]>>16!=0xbf82) continue;
+                const auto [jump,join]=*edge;
+                const auto count=jump-start;
+                if (join<=back || join>firstEnd || words.size()+count>budget ||
+                    !std::all_of(words.begin()+back+1,words.begin()+join,
+                                 [](UINT op){return op==0xbf800000;})) continue;
+                const auto move=[&](size_t pc){return pc<join ? pc : pc-(join-back)+count;};
+                for (const auto& [from,to]:edges) if (from!=back) {
+                    // No outside predecessor may enter the elided
+                    // scheduling gap, or branch into a copied literal.
+                    if (to>back && to<join) return false;
+                    const auto delta=int64_t(move(to))-int64_t(move(from))-1;
+                    if (delta<-32768 || delta>32767) return false;
+                    words[from]=(words[from]&0xffff0000u)|static_cast<uint16_t>(delta);
+                }
+                const PixelRegion::Schedule::GraphicsCopy range[]{ {start,jump,0} };
+                e.schedule.RelocateGraphics(back,join,count,range);
+                std::vector<UINT> tail(words.begin()+start,words.begin()+jump);
+                words.erase(words.begin()+back,words.begin()+join);
+                words.insert(words.begin()+back,tail.begin(),tail.end());
+                firstEnd=move(firstEnd);
+                copiedTail=true;
+                break;
+            }
+            if (copiedTail) continue;
+            return true;
+        }
         const auto previous=words.size();
         if (PixelRegion::FoldColdArm(words,edges,boundary,firstEnd,e.schedule)) {
             // The shared scalar transform inserts the cold payload

@@ -547,7 +547,8 @@ enum class NativeLinkCase {
     NestedSplitGradient, NestedSplitPartial, KillSibling, KillWrongSubset, KillWrongCoverage,
     RepeatExit64, RepeatStaleHigh64, RepeatMissingValue64, RepeatWrongMask64,
     RepeatTwoExits, RepeatWrongUpdate, RepeatWrongLatch, RepeatOverwriteVcc,
-    InlineAncestor, InlineAncestorClobber, InlineAncestorMissing
+    InlineAncestor, InlineAncestorClobber, InlineAncestorMissing,
+    RepeatTopTest, RepeatBadUpdate, RepeatBadRestore, PendingRelative, ScalarOffset
 };
 
 inline bool UsesSplitGradient(NativeLinkCase link)
@@ -587,7 +588,9 @@ inline bool UsesVertexBufferTable(NativeLinkCase link)
            link==NativeLinkCase::VccOffsetPredicate ||
            link==NativeLinkCase::RelativeHole || link==NativeLinkCase::RelativeUnproven ||
            link==NativeLinkCase::RelativeWrongMask || link==NativeLinkCase::RelativeWideMask ||
-           link==NativeLinkCase::IndexedStructured || link==NativeLinkCase::VaryingFirstLane ||
+           link==NativeLinkCase::IndexedStructured || link==NativeLinkCase::PendingRelative ||
+           link==NativeLinkCase::ScalarOffset ||
+           link==NativeLinkCase::VaryingFirstLane ||
            link==NativeLinkCase::VaryingFirstVote ||
            link==NativeLinkCase::VaryingBufferIndex || link==NativeLinkCase::InvalidStride;
 }
@@ -864,11 +867,28 @@ inline std::vector<uint8_t> NativeGraphicsShader(bool vertex, bool green, bool c
             vs.insert(vs.end(),{mov(7,129),mov(8,131),0xbe8c047e,
                 0xbf060505,0x858e807e,0xbe8e240e,0xbefc0305,0x7e108706,
                 0x89fe0e7e,0xbf89fff9,0xbefe040c,0x4a000108,0x4a0000c3});
+        }
+        if (link==Case::IndexedStructured || link==Case::PendingRelative) {
             // The same selector under a subset EXEC can reach v10 past
-            // the uninitialized v9. Only selected vertices consume v11.
+            // the uninitialized or pending v9. The second draw selects
+            // v9 and must fault before the later VM wait can retire it.
+            if (link==Case::PendingRelative)
+                vs.insert(vs.end(),{mov(7,129),mov(8,131),0xe0302000,0x80000907});
             vs.insert(vs.end(),{mov(10,129),0xbe90047e,0x7dac0081,0xbf88000b,
                 0xbe8c047e,0xbf060505,0x858e807e,0xbe8e240e,0xbefc0305,0x7e168706,
                 0x89fe0e7e,0xbf89fff9,0xbefe040c,0x4a00010b,0x4a0000c3,0xbefe0410});
+            if (link==Case::PendingRelative) vs.push_back(0xbf8c3f70);
+        }
+        if (link==Case::ScalarOffset) {
+            // On bias=2 the backward edge reuses the other arm's GETPC.
+            // It must still point at the original three-word table. The
+            // second draw's bias=3 must fault before s14 is overwritten.
+            vs.insert(vs.end(),{0xbf068205,0xbf85000c});
+            vertexTablePc=vs.size();
+            vs.insert(vs.end(),{0xbe8c1f00,0x800cff0c,0u,0x820d800d,
+                0x8f0e8205,0x910f9f0e,0x800e0c0e,0x820f0d0f,
+                0xf4000387,0xfa000000,0xbf8cc07f,0xbf820002,
+                0xbf82fff3,0xbf800000,0x4a00000e,0x4a0000c2});
         }
         if (link==Case::VccOffset) {
             // The signed variable index feeds both halves of a GETPC
@@ -1136,6 +1156,18 @@ inline std::vector<uint8_t> NativeGraphicsShader(bool vertex, bool green, bool c
                     0xbe98047e,0x7c2208f0,0xbe9a047e,0x7c220af0,mov(missing ? 18 : 6,242),
                     link==Case::InlineAncestorClobber ? 0xbe990380u : 0xbf800000u,
                     0xbefe0418,mov(6,missing ? 274 : 262),0xbefe0414});
+            }
+            if (link>=Case::RepeatTopTest && link<=Case::RepeatBadRestore) {
+                // Test the limit before each body. Retired pixels keep
+                // one, while the cold arm must see both 1/8 increments
+                // carried by the backedge and return to the same save.
+                ps.insert(ps.end()-3,{mov(19,128),0xbe94047e,0x7da40c80,0xbf880012,
+                    0xbe98047e,0xbe9a047e,0xbe960380,0xbf820002,
+                    0x87fe1a1c,mov(19,link==Case::RepeatBadUpdate ? 277 : 276),
+                    0x81168116,0xbf028216,0xbf85000d,0x062826ff,0x3e000000,
+                    0xbe9c047e,0x7c2208f0,mov(18,242),0x8a9a7e1a,0xbf85fff4,
+                    link==Case::RepeatBadRestore ? 0xbefe041au : 0xbefe0418u,
+                    mov(6,274),0xbefe0414});
             }
             if (link==Case::ScalarBits || link==Case::ScalarBallot || link==Case::ScalarMissingCarry) {
                 // Both high words must be one: (~0 + 1) carries and
@@ -2078,6 +2110,8 @@ inline std::vector<uint8_t> NativeGraphicsShader(bool vertex, bool green, bool c
         words.push_back(0xbf810000);
     }
     const auto executableSize=words.size();
+    if (!vertex && link>=Case::RepeatTopTest && link<=Case::RepeatBadRestore)
+        words.insert(words.end(),{mov(18,275),0xbf82fff8,0xbf810000});
     if (vertex && vertexTablePc) {
         words[vertexTablePc+2]=UINT((words.size()+2-(vertexTablePc+1))*4);
         words.insert(words.end(),{0xbf810000,3u,5u,7u,2u,0xbf810000});
@@ -2507,7 +2541,8 @@ inline bool CheckNativeColor(ID3D12PipelineState* pipeline, ID3D12RootSignature*
 {
     const bool sparse=link==NativeLinkCase::SparseTargets;
     const bool sample=UsesPixelSampler(link);
-    const bool structured=link==NativeLinkCase::IndexedStructured || link==NativeLinkCase::VccOffset;
+    const bool structured=link==NativeLinkCase::IndexedStructured || link==NativeLinkCase::VccOffset ||
+                          link==NativeLinkCase::PendingRelative || link==NativeLinkCase::ScalarOffset;
     const bool typedHeap=link==NativeLinkCase::TypedHeap || UsesPixelPartition(link);
     const bool rootSrv=UsesVertexRootSrv(link);
     const bool max64=link==NativeLinkCase::ImageMax64;
@@ -2689,6 +2724,7 @@ inline bool CheckNativeColor(ID3D12PipelineState* pipeline, ID3D12RootSignature*
                         link==NativeLinkCase::RepeatExit64 && x>=4 ? unit(8) :
                         link==NativeLinkCase::RepeatTwoExits ? (x>=4 ? 255 : y>=4 ? unit(4) : 0) :
                         link==NativeLinkCase::InlineAncestor && x>=4 && y>=4 ? 255 :
+                        link==NativeLinkCase::RepeatTopTest ? (x>=4 ? 255 : unit(4)) :
                         link==NativeLinkCase::ReduceMin32 && x>=4 ? unit(3) :
                         link==NativeLinkCase::ReduceMax32 && x>=4 ? unit(6) :
                         (link==NativeLinkCase::ReduceOr32 || link==NativeLinkCase::ReduceBranch32 ||
@@ -2906,7 +2942,9 @@ inline bool CheckNativeVaryings(void* device, auto create, ID3D12RootSignature* 
                       Case::RepeatExit64, Case::RepeatStaleHigh64, Case::RepeatMissingValue64, Case::RepeatWrongMask64,
                       Case::RepeatTwoExits, Case::RepeatWrongUpdate, Case::RepeatWrongLatch,
                       Case::RepeatOverwriteVcc, Case::InlineAncestor, Case::InlineAncestorClobber, Case::InlineAncestorMissing,
-                      Case::IndexedStructured, Case::VaryingFirstLane, Case::VaryingBufferIndex, Case::InvalidStride,
+                      Case::RepeatTopTest, Case::RepeatBadUpdate, Case::RepeatBadRestore,
+                      Case::IndexedStructured, Case::PendingRelative, Case::ScalarOffset,
+                      Case::VaryingFirstLane, Case::VaryingBufferIndex, Case::InvalidStride,
                       Case::VaryingFirstVote,
                       Case::VccOffset, Case::VccOffsetNoWait, Case::VccOffsetPredicate, Case::PixelVccWord, Case::PixelVccStale,
                       Case::RelativeHole, Case::RelativeUnproven, Case::RelativeWrongMask, Case::RelativeWideMask,
@@ -3018,7 +3056,8 @@ inline bool CheckNativeVaryings(void* device, auto create, ID3D12RootSignature* 
                            link==Case::RootSampler || link==Case::VertexSamplerGroup ||
                            link==Case::VertexSampleNeighbor || link==Case::DynamicSampler ||
                            link==Case::StaticAndHeap || link==Case::BiasVote || link==Case::TexelVote || link==Case::SpillImage || link==Case::IndexedStructured ||
-                           link==Case::VccOffset || link==Case::PixelVccWord || link==Case::SelectedVccWord ||
+                           link==Case::VccOffset || link==Case::PendingRelative || link==Case::ScalarOffset ||
+                           link==Case::PixelVccWord || link==Case::SelectedVccWord ||
                            link==Case::TypedHeap || link==Case::PixelCounter || link==Case::ImageCounter ||
                            link==Case::SelectedCounter || link==Case::CoveredCounter ||
                            link==Case::NullCounter || link==Case::NullCounterLate ||
@@ -3048,7 +3087,7 @@ inline bool CheckNativeVaryings(void* device, auto create, ID3D12RootSignature* 
                            link==Case::LiveIf || link==Case::LiveElse || link==Case::LiveCross ||
                            link==Case::ScalarBits || link==Case::NestedScc ||
                            link==Case::StaticScc || link==Case::RepeatExit64 || link==Case::RepeatTwoExits ||
-                           link==Case::InlineAncestor ||
+                           link==Case::InlineAncestor || link==Case::RepeatTopTest ||
                            link==Case::DualSampler || link==Case::DualSamplerEarly ||
                            link==Case::DualResourceFirst || link==Case::DualResourceLate || link==Case::DualReusedKey ||
                            link==Case::SelectedCompare || link==Case::InlineCompare || link==Case::SplitDefinition ||
@@ -3069,7 +3108,8 @@ inline bool CheckNativeVaryings(void* device, auto create, ID3D12RootSignature* 
                            link==Case::SelectedLod || link==Case::SplitLod;
         if (bytes != original || (valid ?
             FAILED(hr) || !pipeline || !CheckNativeColor(pipeline.Get(),selectedRoot,0,link,device) ||
-            ((link==Case::DynamicSampler || link==Case::IndexedStructured || link==Case::VccOffset) &&
+            ((link==Case::DynamicSampler || link==Case::IndexedStructured || link==Case::VccOffset ||
+              link==Case::PendingRelative || link==Case::ScalarOffset) &&
              !CheckNativeColor(pipeline.Get(),selectedRoot,0,link,device,false,0,true)) :
             hr != DXGI_ERROR_UNSUPPORTED || pipeline)) {
             std::fprintf(stderr,"FAIL: multi-row linkage case %u hr=0x%08lX\n",unsigned(link),hr);

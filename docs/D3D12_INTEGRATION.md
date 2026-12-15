@@ -979,9 +979,14 @@ The same checks apply when a color-exporting pixel shader runs without
 color attachments. Its discard, depth and UAV effects still execute.
 
 Vertex M0 indexing can address a contiguous defined prefix. An undefined
-in-file index faults before publication. A dynamic GETPC table load checks
+in-file index faults before publication. A checked vertex selection omits
+pending VMEM results from the value expression. Selecting one faults and
+does not retire the pending load. A dynamic GETPC table load checks
 both words of the signed offset and carry chain, alignment and the entire
-read range. These checks require a vertex-visible fault UAV.
+read range. Scalar loads also require a counted table, a matching ADD
+and ADDC pair and full EXEC. Shared straight-line successors retain
+original GETPC addresses when placed after a second incoming edge.
+These checks require a vertex-visible fault UAV.
 
 Mesh shaders can declare read-only table entries that no instruction
 loads. Omitting one from the access plan requires the complete physical

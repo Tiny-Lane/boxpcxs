@@ -140,7 +140,9 @@ bool Emitter::ScalarLoad(UINT op)
     if (fixed) offset+=addend;
     if (offset%4) return false;
     const bool indexedCode=graphicsStage && state.s[base]==IndexedCodeLow;
-    if (kind<=4 && (state.s[base]==CodeLow || indexedCode) && state.s[base+1]==CodeHigh) {
+    const bool checkedCode=!vertexFaultExit.empty() && state.s[base]==CheckedCodeLow &&
+                           state.s[base+1]==CheckedCodeHigh;
+    if (kind<=4 && (checkedCode || ((state.s[base]==CodeLow || indexedCode) && state.s[base+1]==CodeHigh))) {
         const UINT width=1u<<kind;
         if (!fixed || !schedule.tableStart || dst+width>106 ||
             dst%(std::min)(width,4u) || state.pendingScalar[base] || state.pendingScalar[base+1])
@@ -148,7 +150,18 @@ bool Emitter::ScalarLoad(UINT op)
         for (UINT i=0;i<width;++i) if (state.pendingScalar[dst+i]) return false;
         const auto first=schedule.tableStart, count=program.code.size()/4-first;
         if (!count || count>4096) return false;
-        if (graphicsStage) {
+        if (checkedCode) {
+            // Only full EXEC can report a scalar fault using the
+            // invocation-local exit. Validate the entire byte span
+            // before reading anything, including an aliased destination.
+            UINT words=0;
+            if (masked || offset || pc>=0x1000000u ||
+                state.descriptorDefined[base]+1!=state.descriptorDefined[base+1] ||
+                !ReadPod(program.code,(first-1)*4,words) || words<width || words>count) return false;
+            const auto low=S(base);
+            CheckVertexRead(S(base+1)+"!=0u||("+low+"&3u)!=0u||"+low+"<"+Bits(UINT(first*4))+
+                            "||"+low+">"+Bits(UINT((first+words-width)*4)),Bits(0xf8000000u|UINT(pc-2)));
+        } else if (graphicsStage) {
             // Graphics has no recovery path for a malformed code pointer.
             // Prove the complete read is in the counted data, including
             // its final DWORD. Neither padding nor the terminator is data.
@@ -164,7 +177,7 @@ bool Emitter::ScalarLoad(UINT op)
         // LARP code_smem/code_dword, each component clamps separately
         // after adding its own displacement in 32-bit byte arithmetic.
         readsCode=true;
-        const auto pointer=indexedCode ? S(base) : Read(base,0);
+        const auto pointer=indexedCode || checkedCode ? S(base) : Read(base,0);
         body+="{uint rel="+pointer+"+"+Bits(offset)+"-"+Bits(UINT(first*4))+";\n";
         for (UINT i=0;i<width;++i) {
             body+=S(dst+i)+"=codeWords[min((rel+"+Bits(4*i)+")>>2,"+Bits(UINT(count-1))+")];\n";

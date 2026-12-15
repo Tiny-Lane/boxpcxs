@@ -103,14 +103,22 @@ struct PixelRegion {
     static bool FoldColdArm(std::vector<UINT>& code,const Edges& edges,
                             const std::vector<bool>& boundary,size_t firstEnd,Schedule& schedule)
     {
+        // An early EXP_NULL can terminate the empty coverage arm before
+        // a live arm. The latter has its own terminal. Walk the ordered
+        // split points once and never move a return across its local END.
+        size_t terminal=firstEnd;
         for (const auto& [split,start]:edges) {
             const UINT head=code[split]>>16;
-            if (split>=firstEnd || start<=firstEnd || head<0xbf84 || head>0xbf87 ||
+            while (terminal<=split) {
+                do { ++terminal; } while (terminal<code.size() &&
+                    (!boundary[terminal] || code[terminal]!=0xbf810000));
+            }
+            if (start<=terminal || head<0xbf84 || head>0xbf87 ||
                 !boundary[start-1] || (code[start-1]!=0xbf810000 && code[start-1]>>16!=0xbf82))
                 continue;
             const auto jump=edges.lower_bound(start);
             if (jump==edges.end() || code[jump->first]>>16!=0xbf82 ||
-                jump->second<=split || jump->second>firstEnd) continue;
+                jump->second<=split || jump->second>terminal) continue;
             const auto [last,join]=*jump;
             const bool alternate=join!=split+1;
             const size_t count=last-start+unsigned(alternate);
@@ -1344,6 +1352,8 @@ struct PixelExecution {
                     if (!move) return false;
                 } else if (pc==exhausted) {
                     if (op>>16!=0xbf82 || pc+1+(op&65535)!=target) return false;
+                } else if (pc==test) {
+                    if ((op>>17)!=(0xbf84u>>1) || pc+(op&65535)!=exhausted) return false;
                 } else if (entry && pc>leave+1 && test==SIZE_MAX &&
                            (op>>17)==(0xbf84u>>1)) {
                     // The scalar limit bypasses the rest of this trip.
@@ -1361,7 +1371,8 @@ struct PixelExecution {
                             if (intersected) return false;
                             intersected=true;
                         } else if (pc!=header) return false;
-                    } else if (op>>16!=0xbf80 && op>>23!=0x17e &&
+                        else if (leave+1==edge) intersected=true;
+                    } else if (!(pc<entry && move) && op>>16!=0xbf80 && op>>23!=0x17e &&
                                op>>23!=0x102 && op>>23!=0x100) return false;
                 } else if (op>>31==0) {
                     if ((op&511)==250 || (op&511)==233 || (op&511)==234 ||
@@ -3261,7 +3272,7 @@ struct PixelExecution {
         const UINT mask=op&255;
         const size_t leave=e.pc-1;
         if (scope!=Scope::Selected || join!=repeat->exit || parents.size()!=repeat->depth ||
-            !e.pixelRepeat || flow.Open() || outstanding.any() || drain || survivors!=UINT_MAX ||
+            !e.pixelRepeat || flow.Open() || outstanding.any() || drain ||
             e.state.pendingScalar.any() || mask>=106 || mask!=((op>>16)&127) ||
             ((op>>8)&255)!=126 || mask==subset || subset>=106 || Mask(e,subset)!=Scope::Selected ||
             narrowedAt<=repeat->header || narrowedAt>leave || !e.IsPredicate(mask) ||
@@ -3272,7 +3283,8 @@ struct PixelExecution {
         const bool back=repeat->entry && leave+1==repeat->edge;
         if (!e.valid) return false;
         if (back) {
-            if (!repeat->retired || mask!=repeat->remaining || branch>>16!=0xbf85 ||
+            if ((!repeat->retired && leave!=repeat->leaveAt) ||
+                mask!=repeat->remaining || branch>>16!=0xbf85 ||
                 target!=repeat->header || ++e.staticPasses[e.pc]>64 ||
                 (e.expandedWords+=e.pc-target)>262144) return false;
         } else if (branch>>16!=0xbf84 || static_cast<int16_t>(branch)<=0) return false;
@@ -3280,6 +3292,11 @@ struct PixelExecution {
             if (!repeat->CheckMasks(e,leave,mask,target)) return false;
         } else if (leave!=repeat->leaveAt || mask!=repeat->remaining ||
                    target!=repeat->restoreAt) return false;
+        // A post-discard loop can lose work lanes but must never
+        // change the helper-free mask used by the final export.
+        if (survivors!=UINT_MAX && (!LiveSelection() || retiredSurvivors || survivors>=106 ||
+            Mask(e,survivors)!=Scope::Surviving || repeat->writes[survivors] ||
+            (e.waveSize==64 && repeat->writes[survivors+1]))) return false;
         if (!e.Instruction(op)) return false;
         // SCC0 here means that no lane remains. Predicating the rest
         // on (saved EXEC & remaining) implements that exit even when
@@ -3652,6 +3669,26 @@ struct PixelExecution {
     {
         const auto distance=static_cast<int16_t>(op);
         const bool scalar=(op>>17)==(0xbf84u>>1);
+        if (repeat && repeat->entry && repeat->test==SIZE_MAX && scalar && distance>0 &&
+            !flow.Open() && !repeat->retired && e.pc+distance<repeat->edge) {
+            // A top-tested loop has no earlier lane exit to establish
+            // the common restore. Derive it from the exhaustion arm and
+            // require the latch to drain the very same saved selection.
+            UINT jump=0;
+            const size_t end=e.pc+distance-1;
+            if (compute_detail::ReadPod(e.code,end*4,jump) && jump>>16==0xbf82 &&
+                static_cast<int16_t>(jump)>0 && end+1+(jump&65535)>repeat->edge) {
+                UINT remove=0;
+                const auto latch=repeat->edge-1;
+                if (!compute_detail::ReadPod(e.code,latch*4,remove) ||
+                    remove>>23!=(e.waveSize==64 ? 0x115u : 0x114u) ||
+                    (remove&255)>=106 || ((remove>>8)&255)!=126 ||
+                    ((remove>>16)&127)!=(remove&255)) return false;
+                repeat->test=e.pc-1;
+                repeat->exhausted=end;
+                if (!repeat->CheckMasks(e,latch,remove&255,end+1+(jump&65535))) return false;
+            }
+        }
         if (repeat && repeat->entry && e.pc-1==repeat->test) {
             // Resolve the limit from the actual scalar induction state
             // each time. Unknown conditions are not static iterations.

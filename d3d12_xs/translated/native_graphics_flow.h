@@ -448,6 +448,7 @@ struct GraphicsWaveFlow {
         if (words.empty() || code.size()%4) return false;
         std::memcpy(words.data(),code.data(),code.size());
         size_t lastTarget=0;
+        bool backwardsJump=false;
         for (size_t i=0;i<words.size();) {
             const auto length=compute_detail::InstructionLength(words,i);
             if (!length || length>words.size()-i) return false;
@@ -456,8 +457,9 @@ struct GraphicsWaveFlow {
             // instructions. Only visit a later block with a decoded
             // incoming edge. Keep program.code intact for GETPC loads.
             if (words[i]==0xbf810000) {
-                if (lastTarget>i || (!vertex && ordered.empty() && OrderSharedSuccessor(e,words,i))) {
-                    if (lastTarget>i && (!vertex || !ordered.empty() || !OrderVertexBlocks(e,words,i)))
+                const bool reorder=lastTarget>i || (vertex && ordered.empty() && backwardsJump);
+                if (reorder || (!vertex && ordered.empty() && OrderSharedSuccessor(e,words,i))) {
+                    if (reorder && (!vertex || !ordered.empty() || !OrderVertexBlocks(e,words,i)))
                         return false;
                     ordered=std::move(words);
                     code={reinterpret_cast<const uint8_t*>(ordered.data()),ordered.size()*sizeof(UINT)};
@@ -473,6 +475,7 @@ struct GraphicsWaveFlow {
             const UINT head=words[i]>>16;
             if (head==0xbf82 || (head>=0xbf84 && head<=0xbf89)) {
                 const auto delta=static_cast<int16_t>(words[i]);
+                if (head==0xbf82 && delta<0) backwardsJump=true;
                 if (delta>=0) lastTarget=(std::max)(lastTarget,i+length+size_t(delta));
                 if (head==0xbf88 && delta>0) execExits.emplace(i,i+length+size_t(delta));
                 if (head==0xbf82 && delta>0) directJumps.emplace(i,i+length+size_t(delta));

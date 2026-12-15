@@ -370,7 +370,7 @@ bool Emitter::ScalarBinary(UINT op)
         const bool address=subtract ? fromLeft :
             (fromLeft || (b<106 && state.s[b]==tag));
         int knownCarry=-1;
-        bool indexed=false;
+        bool indexed=false, checked=false;
         if (address) {
             const UINT base=CodeWord(fromLeft ? a : b);
             const UINT index=fromLeft ? b : a;
@@ -382,6 +382,20 @@ bool Emitter::ScalarBinary(UINT op)
             const UINT carryIn=UINT((kind==4 || kind==5) && state.knownScc==1);
             const bool exact=base!=UINT_MAX && state.Constant(fromLeft ? b : a,literal,delta) &&
                 (kind<=1 || state.knownScc>=0);
+            // Preserve a dynamic VS code address separately from an
+            // unknown or malformed constant. Only a numeric displacement
+            // added to an aligned counted table can start this pair.
+            if (!vertexFaultExit.empty() && schedule.tableStart && !exact && !indexed &&
+                index<106 && state.s[index]==Data) {
+                UINT words=0;
+                if (kind==0 && !(dst&1) && !(base&3) && base/4>=schedule.tableStart &&
+                    ReadPod(program.code,(schedule.tableStart-1)*4,words) &&
+                    base/4-schedule.tableStart<words) checked=true;
+                // ADDC consumes the carry that the preceding ADD set.
+                // An unrelated high word or a stale SCC is not a pair.
+                if (kind==4 && (dst&1) && !base && state.s[dst-1]==CheckedCodeLow &&
+                    state.descriptorDefined[dst-1]+1==pc) checked=true;
+            }
             const UINT64 result=subtract ? UINT64{base}-delta-carryIn :
                 UINT64{base}+delta+carryIn;
             state.literals[dst]=indexed ? base+state.literals[index] :
@@ -397,7 +411,8 @@ bool Emitter::ScalarBinary(UINT op)
             body+="{uint a="+left+",b="+right+",c="+(kind==5 ? "uint(scc)" : "0u")+
                   ";scc=a<b||(a-b)<c;"+S(dst)+"=a-b-c;}\n";
         }
-        state.s[dst]=indexed ? IndexedCodeLow : address ? tag : Data;
+        state.s[dst]=checked ? (kind==0 ? CheckedCodeLow : CheckedCodeHigh) :
+                     indexed ? IndexedCodeLow : address ? tag : Data;
         state.scc=state.uniformScc=true;
         state.knownScc=knownCarry;
         return valid;

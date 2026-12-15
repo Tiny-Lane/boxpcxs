@@ -57,7 +57,10 @@ enum Value : int {
     RootSamplerOffset=RootWord+1024, RootSampler=RootSamplerOffset+1024,
     // The four tagged words carry one byte offset selected at SMEM
     // issue. The actual sampler state is validated at dispatch.
-    DynamicSampler=RootSampler+4*1024
+    DynamicSampler=RootSampler+4*1024,
+    // Negative tags stay outside the heap and spill ranges. This is an
+    // in-table GETPC plus a dynamic offset, not an exact scalar address.
+    CheckedCodeLow=-25, CheckedCodeHigh=-26
 };
 using ViewSet = std::bitset<ImageProgram::maxViews>;
 

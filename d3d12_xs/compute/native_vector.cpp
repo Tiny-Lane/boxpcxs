@@ -1462,11 +1462,11 @@ bool Emitter::Vector(UINT op, RelativeIndex relative)
                 // select a register. Keep Read() and all wait checks
                 // for the remaining leaves, including VGPR0 on OOB.
                 if (((i-base)&relative.mask)!=relative.bits) { ++i; continue; }
-                // A mesh waterfall selects one leaf per active lane.
-                // Do not read an outstanding VMEM result or an undefined
-                // word even speculatively. Preserve the wait for later
-                // users. Spills and LDS dependencies still reject below.
-                if (((checkMesh || sparseVertex) && missing(i)) || (checkMesh && state.pendingBuffer[i])) {
+                // A checked waterfall selects one leaf per active lane.
+                // Keep outstanding VMEM out of the expression entirely.
+                // Selecting it faults before publication and the original
+                // wait is still required before any subsequent use.
+                if ((checkMesh || sparseVertex) && (missing(i) || state.pendingBuffer[i])) {
                     if (state.pendingLocal[i] || state.HasSpill(i) || state.opaque[i]) return false;
                     if (!holes.empty()) holes+="||";
                     holes+="m0=="+Bits(i-base);
