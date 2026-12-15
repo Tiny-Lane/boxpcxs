@@ -27,6 +27,7 @@
 #include "test_common_runner.h"
 #include "tests/fixtures/buffer_readback_fixture.h"
 #include "tests/fixtures/guard_clock_fixture.h"
+#include "tests/fixtures/uma_upload_cache_fixture.h"
 #include "tests/resources/c04_sparse_cross_queue_oracles.h"
 #include "tests/resources/p06_aux_queue_overlap_oracles.h"
 #include "translated/translated_runtime_helpers.h"
@@ -9713,6 +9714,16 @@ std::vector<CaseSpec> BuildCaseRegistry()
     cases.push_back(makeGpu("uma-upload-replacement-accounting",
         "Upload replacement retirement and cache insertion failure preserve staging accounting",
         [](ID3D12Device& dev) { return RunUmaUploadReplacementAccountingOracle(dev); }));
+    cases.push_back(makeGpu("uma-va-upload-coherency",
+        "VA-keyed UMA upload snapshots replace after interior edits and reuse unchanged bytes",
+        [](ID3D12Device& dev) {
+            const auto resolver = ScarlettSrvBackingResolver::Create(&dev, nullptr);
+            CHECK(resolver);
+            return test_fixtures::CheckUmaVaUploadCoherency(
+                [&](const void* src, UINT64 bytes, ComPtr<ID3D12Resource>& out) {
+                    return UploadBufferCacheTestAccess::GetUpload(*resolver, src, bytes, out);
+                });
+        }));
     cases.push_back(makeGpu("sparse-geometry-gpu", "P0-M3 sparse geometry GPU readback & T02 four-gate retirement/idle clock",
         [](ID3D12Device& dev) { return RunSparseGeometryGpuOracle(dev); }));
     cases.push_back(CaseSpec{

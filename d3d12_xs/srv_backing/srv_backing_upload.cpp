@@ -690,12 +690,13 @@ HRESULT ScarlettSrvBackingResolver::GetOrCreateUploadBuffer(
         }
     }
 
-    const bool fullDigest = key.physical || (copyBytes <= 256ull * 1024ull);
+    // Boundary samples can reject a hit, but a stable VA can have interior
+    // writes outside every sample. Validate the full copied span before reuse.
     uint64_t digestLo = 0ull, digestHi = 0ull;
     bool hasDigest = false;
     if (buffer && cachedHasDigest && cachedCopyBytes == copyBytes &&
         CheckUploadBufBoundaryUnchanged(buffer.Get(), titleAddr, copyBytes)) {
-        hasDigest = srv_backing::SafeHashUmaBytes128(titleAddr, copyBytes, fullDigest, digestLo, digestHi);
+        hasDigest = srv_backing::SafeHashUmaBytes128(titleAddr, copyBytes, /*fullHash=*/true, digestLo, digestHi);
         if (key.physical && (!hasDigest || !mappingCurrent())) return retryUnshared();
         if (hasDigest && cachedDigestLo == digestLo && cachedDigestHi == digestHi) {
             out = std::move(buffer);
@@ -741,18 +742,12 @@ HRESULT ScarlettSrvBackingResolver::GetOrCreateUploadBuffer(
             }
         }
         if (dstBytes) {
-            bool copied = true;
-            if (key.physical) {
-                copied = srv_backing::SafeHashUmaBytes128(titleAddr, copyBytes, true, digestLo, digestHi, dstBytes);
-                hasDigest = copied;
-                if (copied && allocBytes > copyBytes) std::memset(dstBytes + copyBytes, 0, static_cast<size_t>(allocBytes - copyBytes));
-            } else {
-                hasDigest = srv_backing::SafeHashUmaBytes128(titleAddr, copyBytes, fullDigest, digestLo, digestHi, dstBytes);
-                if (hasDigest) {
-                    if (allocBytes > copyBytes) std::memset(dstBytes + copyBytes, 0, static_cast<size_t>(allocBytes - copyBytes));
-                } else {
-                    srv_backing::CopyUmaBytesWithPageFallback(titleAddr, dstBytes, copyBytes, allocBytes);
-                }
+            hasDigest = srv_backing::SafeHashUmaBytes128(
+                titleAddr, copyBytes, /*fullHash=*/true, digestLo, digestHi, dstBytes);
+            if (hasDigest) {
+                if (allocBytes > copyBytes) std::memset(dstBytes + copyBytes, 0, static_cast<size_t>(allocBytes - copyBytes));
+            } else if (!key.physical) {
+                srv_backing::CopyUmaBytesWithPageFallback(titleAddr, dstBytes, copyBytes, allocBytes);
             }
             if (hasDigest && copyBytes > 4096ull) {
                 hasNewBoundary = ReadUploadBufBoundaryWordsSeh(titleAddr, copyBytes, newHead, newMid, newTail);
@@ -761,7 +756,7 @@ HRESULT ScarlettSrvBackingResolver::GetOrCreateUploadBuffer(
                 const D3D12_RANGE written{0, static_cast<SIZE_T>(allocBytes)};
                 created->Unmap(0, &written);
             }
-            copiedOk = copied && mappingCurrent();
+            copiedOk = (hasDigest || !key.physical) && mappingCurrent();
         }
     }
     if (!copiedOk) {
