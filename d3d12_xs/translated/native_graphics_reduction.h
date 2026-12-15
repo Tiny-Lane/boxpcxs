@@ -689,6 +689,58 @@ inline bool PixelFirstLane(PixelExecution::Emitter& e,PixelExecution& ps,UINT op
     return e.valid;
 }
 
+// Track only dominating low-half definitions. Writes from a single
+// branch can destroy agreement but cannot establish it for the join.
+// The regular decoder still checks the high-half merge and both reads.
+inline void PixelHalfStep(PixelExecution::Emitter& e,PixelExecution& ps,UINT op)
+{
+    auto& low=ps.quadLow;
+    const UINT src=op&255;
+    const bool narrow=(op&0xfe01ff00u)==0x7e001500u && !e.masked && !ps.flow.Open() &&
+        ps.scope==PixelExecution::Scope::Quad && ps.WholeQuads() && e.state.v[src] &&
+        !e.state.PendingVector(src) && (e.state.quadUniform[src] || e.state.uniform[src]);
+    if (!narrow && low.none()) return;
+    const auto at=e.pc-1;
+    // VINTRP is decoded outside RegisterInstruction. Invalidate its
+    // destination and discard all facts on any other gap or replay.
+    while (low.any() && ps.quadLowEnd<at) {
+        UINT word=0;
+        if (!compute_detail::ReadPod(e.code,ps.quadLowEnd*4,word) || word>>26!=0x32) break;
+        low.reset((word>>18)&255);
+        ++ps.quadLowEnd;
+    }
+    if (ps.quadLowEnd!=at) low.reset();
+    UINT words[5]{};
+    const auto count=(std::min)(std::size(words),e.code.size()/4-at);
+    std::memcpy(words,e.code.data()+at*4,count*4);
+    const auto length=compute_detail::InstructionLength({words,count},0);
+    if (!length || length>count || compute_detail::RelativeVector(op)) {
+        low.reset();
+        return;
+    }
+    ps.quadLowEnd=at+length;
+    const UINT family=op>>26;
+    const bool compare=op>>25==62 || (family==0x35 && ((op>>16)&1023)<256);
+    if (op>>30==2 || family==0x3d || compare) {
+        if (op>>16>=0xbf82 && op>>16<=0xbf89 && (op&0x8000)) low.reset();
+        return; // SALU, SMEM and vector comparisons have no VGPR destination.
+    }
+    // Reuse the graphics single-result ALU decoder for write width.
+    // A move to vN must not destroy a low-half fact on vN+1. Unknown
+    // VALU may write a pair, VMEM up to four components plus status.
+    const auto forget=[&](UINT dst,UINT width) {
+        for (UINT i=0;i<width && dst+i<256;++i) low.reset(dst+i);
+    };
+    if (!(op>>31) || family==0x35 || family==0x33) {
+        const UINT dst=op>>31 ? op&255 : (op>>17)&255;
+        const auto any=[](UINT){return true;};
+        const bool single=narrow || GraphicsWaveFlow::UniformAlu(e,op,any,any);
+        forget(dst,single ? 1 : 2);
+        if (narrow) low.set(dst);
+    } else if (family==0x3c || family==0x38 || family==0x3a) forget((words[1]>>8)&255,5);
+    else low.reset();
+}
+
 // Carry pixel mask provenance through scheduling gaps, independent of
 // the VGPR being exchanged. A scalar overwrite, branch or EXEC transition
 // ends the affected proof. The ordinary decoder checks every instruction.

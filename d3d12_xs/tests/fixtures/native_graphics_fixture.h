@@ -548,7 +548,13 @@ enum class NativeLinkCase {
     RepeatExit64, RepeatStaleHigh64, RepeatMissingValue64, RepeatWrongMask64,
     RepeatTwoExits, RepeatWrongUpdate, RepeatWrongLatch, RepeatOverwriteVcc,
     InlineAncestor, InlineAncestorClobber, InlineAncestorMissing,
-    RepeatTopTest, RepeatBadUpdate, RepeatBadRestore, PendingRelative, ScalarOffset
+    RepeatTopTest, RepeatBadUpdate, RepeatBadRestore, PendingRelative, ScalarOffset,
+    ArmDrain, ArmDrainNoLimit, ArmDrainClobber, ArmDrainMissingZero,
+    RepeatGuard, RepeatGuardEscape,
+    FlatHalf, FlatHalfClobbered, FlatHalfWhole, FlatHalfSave,
+    ColdPredicated, ColdPredicatedWrong, LiveCoverage, LiveCoverageBypass, LiveCoverageUnknown, LiveCoverageEscape,
+    SelectedDrain32, SelectedDrainClobber32,
+    FlatHalfVop3, FlatHalfHigh, LiveTopTest, LiveTopEnd, FlatHalfHeapClobber
 };
 
 inline bool UsesSplitGradient(NativeLinkCase link)
@@ -653,12 +659,20 @@ inline bool UsesSharedTail(NativeLinkCase link)
     return link==NativeLinkCase::NestedSharedTail || link==NativeLinkCase::NestedSharedWrongMask;
 }
 
+inline bool UsesExtendedFlatHalf(NativeLinkCase link)
+{
+    using Case=NativeLinkCase;
+    return link==Case::FlatHalfVop3 || link==Case::FlatHalfHigh || link==Case::FlatHalfHeapClobber;
+}
+
 inline bool UsesFlatGradient(NativeLinkCase link)
 {
     return link==NativeLinkCase::NestedFlat || link==NativeLinkCase::NestedFlatOverwrite ||
            link==NativeLinkCase::NestedFlatJoin || UsesLiveGradient(link) || UsesSharedTail(link) ||
            link==NativeLinkCase::FlatSelector || link==NativeLinkCase::FlatSelectorClobbered ||
-           link==NativeLinkCase::FlatSaveExec;
+           link==NativeLinkCase::FlatSaveExec || link==NativeLinkCase::FlatHalf ||
+           link==NativeLinkCase::FlatHalfClobbered || link==NativeLinkCase::FlatHalfWhole ||
+           link==NativeLinkCase::FlatHalfSave || UsesExtendedFlatHalf(link);
 }
 
 inline bool UsesNestedTexture(NativeLinkCase link)
@@ -736,9 +750,13 @@ inline std::vector<uint8_t> NativeGraphicsShader(bool vertex, bool green, bool c
     const bool kill=link==Case::Discard32 || link==Case::Discard64 || link==Case::InvalidEmptyPath ||
                     secondKill || vote;
     const bool liveSplit=link>=Case::LiveSplit32 && link<=Case::LiveStaleParent;
-    const bool liveBranch=link>=Case::LiveIf && link<=Case::LiveEscapesArm;
+    const bool liveTop=link==Case::LiveTopTest || link==Case::LiveTopEnd;
+    const bool liveBranch=liveTop || (link>=Case::LiveIf && link<=Case::LiveEscapesArm);
+    const bool liveCoverage=link>=Case::LiveCoverage && link<=Case::LiveCoverageEscape;
+    const bool selectedDrain=link==Case::SelectedDrain32 || link==Case::SelectedDrainClobber32;
     const bool killSibling=link==Case::KillSibling || link==Case::KillWrongSubset || link==Case::KillWrongCoverage;
-    const bool reenter=killSibling || liveSplit || liveBranch || link==Case::ReenterQuad32 || link==Case::ReenterQuad64 ||
+    const bool reenter=killSibling || liveSplit || liveBranch || liveCoverage ||
+                       link==Case::ReenterQuad32 || link==Case::ReenterQuad64 ||
                        link==Case::LiveBallot32 ||
                        link==Case::UnprovenHelpers || link==Case::QuadBeforeCoverage ||
                        link==Case::LiveQuadVarying || link==Case::DppQuad || link==Case::DppPartialBank ||
@@ -1157,7 +1175,38 @@ inline std::vector<uint8_t> NativeGraphicsShader(bool vertex, bool green, bool c
                     link==Case::InlineAncestorClobber ? 0xbe990380u : 0xbf800000u,
                     0xbefe0418,mov(6,missing ? 274 : 262),0xbefe0414});
             }
-            if (link>=Case::RepeatTopTest && link<=Case::RepeatBadRestore) {
+            if (selectedDrain || (link>=Case::ArmDrain && link<=Case::ArmDrainMissingZero)) {
+                // Two local EXEC copies survive the inner EXECZ. Left
+                // pixels keep counter zero, right pixels increment twice.
+                // At UINT_MAX the strict unsigned test must be false,
+                // including lanes bypassing the selected CSELECT.
+                // Run the same loop under a selected Wave32 interval.
+                // A NOP preserves both saves; a write to the exit copy
+                // in this gap invalidates the entire drain.
+                if (selectedDrain) ps.insert(ps.end()-3,{0xbe8c037e,0x7da40c80,0xbf88001a});
+                else ps.insert(ps.end()-3,{0xbe8c047e,0xbefe0a7e,0xbf068080,0xbf84001a});
+                ps.insert(ps.end()-3,{selectedDrain ? 0xbe98037eu : 0xbe98047eu,
+                    selectedDrain ? 0xbe9a037eu : 0xbe9a047eu,0xbe960380,0xbf820002,
+                    selectedDrain ? 0x877e181cu : 0x87fe181cu,
+                    0x81168116,mov(18,22),mov(19,link==Case::ArmDrainMissingZero ? 193 : 128),
+                    0x7c0208f0,selectedDrain ? 0xbe9e3c6au : 0xbe9e246au,0xbf880003,
+                    link==Case::ArmDrainNoLimit ? 0xbf0916c1u : 0xbf081682u,
+                    0x851480c1,mov(19,20),selectedDrain ? 0xbefe031eu : 0xbefe041eu,
+                    0xd4c20000,0x000226c1,selectedDrain ? 0x8900c100u : 0x8980c100u,
+                    selectedDrain ? 0xbe9c3c00u : 0xbe9c2400u,
+                    link==Case::ArmDrainClobber ? 0xbe990380u :
+                    link==Case::SelectedDrainClobber32 ? 0xbe9a0380u : 0xbf800000u,
+                    selectedDrain ? 0x8a187e18u : 0x8a987e18u,
+                    0xbf85ffee,selectedDrain ? 0xbefe031au : 0xbefe041au,
+                    0x7e0c0d12,0x100c0cff,0x3e000000,selectedDrain ? 0xbefe030cu : 0x87fe0c7eu});
+            }
+            if ((link>=Case::RepeatTopTest && link<=Case::RepeatBadRestore) ||
+                link==Case::RepeatGuard || link==Case::RepeatGuardEscape) {
+                // The scalar bypass must skip the local save and its
+                // restore together. Landing on MOV EXEC leaks the save.
+                if (link==Case::RepeatGuard || link==Case::RepeatGuardEscape)
+                    ps.insert(ps.end()-3,{0xbf068080,
+                        link==Case::RepeatGuard ? 0xbf840017u : 0xbf840016u});
                 // Test the limit before each body. Retired pixels keep
                 // one, while the cold arm must see both 1/8 increments
                 // carried by the backedge and return to the same save.
@@ -1336,6 +1385,13 @@ inline std::vector<uint8_t> NativeGraphicsShader(bool vertex, bool green, bool c
                 // The scalar bypass reaches P1 without initializing M0.
                 ps.insert(ps.begin(),{0xbf068080,0xbf850001});
             }
+            if (link==Case::ColdPredicated || link==Case::ColdPredicatedWrong) {
+                // The taken cold block after END tests Y, while the hot
+                // path tests X. Both enter the same predicated blue write
+                // or bypass it directly to the restore of s[10:11].
+                ps.insert(ps.end()-3,{0xbf068080,0xbf850008,0xbe8a047e,0x7c2208f0,
+                    0xbf880001,mov(6,242),0xbefe040a});
+            }
             if (link==Case::CoverageDiamond || link==Case::CoverageMismatch) {
                 // The same coverage must reach the export on both
                 // edges, even when the scalar condition is constant.
@@ -1459,6 +1515,18 @@ inline std::vector<uint8_t> NativeGraphicsShader(bool vertex, bool green, bool c
                     0xd402006a,0x00010080,wide ? 0x87ea6a7eu : 0x876a6a7eu,0xbf860003,
                     0xd8d480b1,0x06000004,0xbf8cc07f,
                     link==Case::QuadBeforeCoverage ? 0xbf800000u : restore});
+                if (liveCoverage) {
+                    // Both scalar paths leave WQM and must initialize
+                    // alpha. The first also predicates MOV/FMAC/MOV
+                    // on Y without EXECZ before restoring its live mask.
+                    ps.erase(ps.begin()+start+7,ps.end()-3);
+                    ps.insert(ps.end()-3,{mov(20,242),0xbf068080,0xbf840009,
+                        restore,mov(22,242),0xbe8e047e,0x7c220af0,mov(23,262),0x562e28f2,mov(6,279),
+                        link==Case::LiveCoverageEscape ? 0xbefe040au : 0xbefe040eu,0xbf820002,
+                        link==Case::LiveCoverageBypass ? 0xbf800000u : restore,
+                        mov(link==Case::LiveCoverageUnknown ? 23 : 22,242),mov(7,278)});
+                    ps[start+4]=0xbf840000u|UINT(ps.size()-start-5);
+                }
                 if (killSibling) {
                     // Split the live quads by green. The lower half
                     // drops positive red and the opposing arm drops all
@@ -1553,6 +1621,14 @@ inline std::vector<uint8_t> NativeGraphicsShader(bool vertex, bool green, bool c
                         ps.insert(ps.end()-5,{0xbf068080,0xbf840004,0xbf068080,0xbf840003});
                         ps.insert(ps.end()-4,{0xbf820001,mov(6,128)});
                     }
+                    if (liveTop) {
+                        // The empty wave has already returned. Skip INC
+                        // on entry, then add one eighth of blue twice.
+                        // An END inside the update cannot be rotated.
+                        ps.insert(ps.end()-3,{mov(6,128),0xbe940380,0xbf820001,
+                            link==Case::LiveTopEnd ? 0xbf810000u : 0x81148114u,
+                            0xbf068214,0xbf850003,0x060c0cff,0x3e000000,0xbf82fffa});
+                    }
                 } else ps.insert(ps.end(),{restore,wide ? 0xbefe040cu : 0xbefe030cu,0xf8001890,0u,0xbf810000});
             }
             if (kill) {
@@ -1646,6 +1722,9 @@ inline std::vector<uint8_t> NativeGraphicsShader(bool vertex, bool green, bool c
             // Nested EXECZ normally limits the second sample to rows
             // 1..6. v13 must exist before the first partial selection.
             const bool flat=UsesFlatGradient(link);
+            const bool extendedHalf=UsesExtendedFlatHalf(link);
+            const bool halfFlat=extendedHalf || link==Case::FlatHalf || link==Case::FlatHalfClobbered ||
+                                link==Case::FlatHalfWhole || link==Case::FlatHalfSave;
             const bool shared=link==Case::SharedQuadGradient || link==Case::SharedPartialGradient;
             const bool voteNsa=link==Case::NestedVoteNsa || link==Case::NestedVaryingNsa;
             const bool outer=link==Case::NestedUniformOuter || link==Case::NestedOuterOverwrite || shared || voteNsa;
@@ -1683,7 +1762,12 @@ inline std::vector<uint8_t> NativeGraphicsShader(bool vertex, bool green, bool c
                 // P0.x is zero for this triangle. Read the primitive mask
                 // before s13 becomes the high word of the sampler heap.
                 ps.insert(ps.begin()+2,{0xbefc030d,0xc8320802});
-                if (link==Case::FlatSelector || link==Case::FlatSelectorClobbered) {
+                if (halfFlat) {
+                    // v15 keeps a varying position in its high half.
+                    // Only v15.lo is a converted copy of flat P0.x.
+                    ps.insert(ps.end()-3,{mov(15,259),0x7e1e150cu});
+                    if (link==Case::FlatHalfClobbered) ps.insert(ps.end()-3,mov(15,259));
+                } else if (link==Case::FlatSelector || link==Case::FlatSelectorClobbered) {
                     // One scalar edge retains P0.x and the other writes
                     // a wave constant. Both agree inside a quad. Only VCC
                     // carries that fact into CNDMASK of two constants.
@@ -1715,11 +1799,22 @@ inline std::vector<uint8_t> NativeGraphicsShader(bool vertex, bool green, bool c
                 0xf0800208,0x0086060d,0xbea63a26,0xbf89fff5,
                 link==Case::NestedWrongRestore ? 0xbefe0422u : 0xbefe0424u,
                 0xbf8c3f70,0xbefe0422,0xbefe0420,0x87fe287e});
-            if (link==Case::FlatSaveExec) {
+            // CMPX_EQ_F16 preserves every corner needed for v13.
+            // CMPX_EQ_U32 also observes the unproven high half.
+            if (halfFlat) ps[setup+3]=link==Case::FlatHalfWhole ? 0x7da41e80u : 0x7db41e80u;
+            if (link==Case::FlatSaveExec || link==Case::FlatHalfSave) {
                 // The VCMP itself is flat, but need not agree between
                 // primitives. SAVEEXEC consumes it before v13 exists.
-                ps[setup+2]=0x7d841880;
+                ps[setup+2]=halfFlat ? 0x7d941e80u : 0x7d841880u;
                 ps[setup+3]=0xbea0246a;
+            } else if (extendedHalf) {
+                // The predicate can use s[20:21]. Writing s[22:23]
+                // destroys the heap address required by the later SMEM.
+                // OP_SEL[1] independently selects the varying v15.hi.
+                const UINT mask=link==Case::FlatHalfHeapClobber ? 22u : 20u;
+                ps[setup+2]=(link==Case::FlatHalfHigh ? 0xd4ca1000u : 0xd4ca0000u)|mask;
+                ps[setup+3]=0x00021e80;
+                ps.insert(ps.begin()+setup+4,0xbea02400u|mask);
             }
             if (voteNsa) {
                 // Define U after VCMP + AND_SAVEEXEC. Only a complete
@@ -2110,7 +2205,11 @@ inline std::vector<uint8_t> NativeGraphicsShader(bool vertex, bool green, bool c
         words.push_back(0xbf810000);
     }
     const auto executableSize=words.size();
-    if (!vertex && link>=Case::RepeatTopTest && link<=Case::RepeatBadRestore)
+    if (!vertex && (link==Case::ColdPredicated || link==Case::ColdPredicatedWrong))
+        words.insert(words.end(),{0x7c020af0,link==Case::ColdPredicated ? 0xbe8a246au : 0xbe8c246au,
+            0xbf88fff9,0xbf82fff7,0xbf810000});
+    if (!vertex && ((link>=Case::RepeatTopTest && link<=Case::RepeatBadRestore) ||
+                    link==Case::RepeatGuard || link==Case::RepeatGuardEscape))
         words.insert(words.end(),{mov(18,275),0xbf82fff8,0xbf810000});
     if (vertex && vertexTablePc) {
         words[vertexTablePc+2]=UINT((words.size()+2-(vertexTablePc+1))*4);
@@ -2139,7 +2238,7 @@ inline std::vector<uint8_t> NativeGraphicsShader(bool vertex, bool green, bool c
         }
     }
     if (!vertex) {
-        if (link==Case::Loop32 || link==Case::ScalarMask32 || UsesLoopCarry(link) || reduce32 ||
+        if (link==Case::Loop32 || link==Case::ScalarMask32 || UsesLoopCarry(link) || reduce32 || selectedDrain ||
             link==Case::FirstQuad32 || link==Case::FirstCovered32 || link==Case::FirstGuard32 ||
             link==Case::FirstGuardWrong32 || link==Case::FirstParent32) r[5]|=32;
         if (sample) r[5]|=(nested ? 13u : 12u)<<16; // optional resource heap in s12
@@ -2715,16 +2814,22 @@ inline bool CheckNativeColor(ID3D12PipelineState* pipeline, ID3D12RootSignature*
         const auto unit = [](int value) { return std::clamp((value*255+8)/16,0,255); };
         const bool split=link==NativeLinkCase::LiveSplit32 || link==NativeLinkCase::LiveSplit64;
         const bool reenter=split || link==NativeLinkCase::LiveIf || link==NativeLinkCase::LiveElse ||
-                           link==NativeLinkCase::LiveCross ||
+                           link==NativeLinkCase::LiveCross || link==NativeLinkCase::LiveCoverage ||
+                           link==NativeLinkCase::LiveTopTest ||
                            link==NativeLinkCase::ReenterQuad32 || link==NativeLinkCase::ReenterQuad64 ||
                            link==NativeLinkCase::LiveBallot32 ||
                            link==NativeLinkCase::DppQuad || link==NativeLinkCase::DppLiveVote ||
                            link==NativeLinkCase::LiveSpill || link==NativeLinkCase::LiveQuadVarying;
         const UINT blue=UsesPixelPartition(link) ? unit(y>=4 && x<4 ? 4 : 10) :
+                        link==NativeLinkCase::LiveTopTest ? unit(4) :
+                        (link==NativeLinkCase::ColdPredicated || link==NativeLinkCase::LiveCoverage) ?
+                            (y>=4 ? 255 : 0) :
                         link==NativeLinkCase::RepeatExit64 && x>=4 ? unit(8) :
                         link==NativeLinkCase::RepeatTwoExits ? (x>=4 ? 255 : y>=4 ? unit(4) : 0) :
                         link==NativeLinkCase::InlineAncestor && x>=4 && y>=4 ? 255 :
-                        link==NativeLinkCase::RepeatTopTest ? (x>=4 ? 255 : unit(4)) :
+                        (link==NativeLinkCase::RepeatTopTest || link==NativeLinkCase::RepeatGuard) ?
+                            (x>=4 ? 255 : unit(4)) :
+                        (link==NativeLinkCase::ArmDrain || link==NativeLinkCase::SelectedDrain32) && x>=4 ? unit(4) :
                         link==NativeLinkCase::ReduceMin32 && x>=4 ? unit(3) :
                         link==NativeLinkCase::ReduceMax32 && x>=4 ? unit(6) :
                         (link==NativeLinkCase::ReduceOr32 || link==NativeLinkCase::ReduceBranch32 ||
@@ -2943,6 +3048,12 @@ inline bool CheckNativeVaryings(void* device, auto create, ID3D12RootSignature* 
                       Case::RepeatTwoExits, Case::RepeatWrongUpdate, Case::RepeatWrongLatch,
                       Case::RepeatOverwriteVcc, Case::InlineAncestor, Case::InlineAncestorClobber, Case::InlineAncestorMissing,
                       Case::RepeatTopTest, Case::RepeatBadUpdate, Case::RepeatBadRestore,
+                      Case::ArmDrain, Case::ArmDrainNoLimit, Case::ArmDrainClobber, Case::ArmDrainMissingZero,
+                      Case::RepeatGuard, Case::RepeatGuardEscape,
+                      Case::SelectedDrain32, Case::SelectedDrainClobber32,
+                      Case::LiveTopTest, Case::LiveTopEnd,
+                      Case::ColdPredicated, Case::ColdPredicatedWrong, Case::LiveCoverage,
+                      Case::LiveCoverageBypass, Case::LiveCoverageUnknown, Case::LiveCoverageEscape,
                       Case::IndexedStructured, Case::PendingRelative, Case::ScalarOffset,
                       Case::VaryingFirstLane, Case::VaryingBufferIndex, Case::InvalidStride,
                       Case::VaryingFirstVote,
@@ -3002,6 +3113,8 @@ inline bool CheckNativeVaryings(void* device, auto create, ID3D12RootSignature* 
                       Case::CrossPartition, Case::CrossPartitionEntry, Case::CrossPartitionVaryingHigh,
                       Case::NestedMissingGradient, Case::NestedFlat, Case::NestedFlatOverwrite, Case::NestedFlatJoin,
                       Case::FlatSelector, Case::FlatSelectorClobbered, Case::FlatSaveExec,
+                      Case::FlatHalf, Case::FlatHalfClobbered, Case::FlatHalfWhole, Case::FlatHalfSave,
+                      Case::FlatHalfVop3, Case::FlatHalfHigh, Case::FlatHalfHeapClobber,
                       Case::NestedLiveFlat, Case::NestedLiveVarying,
                       Case::NestedSharedTail, Case::NestedSharedWrongMask,
                       Case::DualSampler, Case::DualSamplerEarly, Case::DualResourceFirst,
@@ -3087,13 +3200,16 @@ inline bool CheckNativeVaryings(void* device, auto create, ID3D12RootSignature* 
                            link==Case::LiveIf || link==Case::LiveElse || link==Case::LiveCross ||
                            link==Case::ScalarBits || link==Case::NestedScc ||
                            link==Case::StaticScc || link==Case::RepeatExit64 || link==Case::RepeatTwoExits ||
-                           link==Case::InlineAncestor || link==Case::RepeatTopTest ||
+                           link==Case::InlineAncestor || link==Case::RepeatTopTest || link==Case::ArmDrain ||
+                           link==Case::RepeatGuard || link==Case::ColdPredicated || link==Case::LiveCoverage ||
+                           link==Case::SelectedDrain32 || link==Case::LiveTopTest ||
                            link==Case::DualSampler || link==Case::DualSamplerEarly ||
                            link==Case::DualResourceFirst || link==Case::DualResourceLate || link==Case::DualReusedKey ||
                            link==Case::SelectedCompare || link==Case::InlineCompare || link==Case::SplitDefinition ||
                            link==Case::CoverageDiamond ||
                            link==Case::NestedTexture || link==Case::NestedFlat || link==Case::NestedLiveFlat ||
-                           link==Case::FlatSelector || link==Case::FlatSaveExec ||
+                           link==Case::FlatSelector || link==Case::FlatSaveExec || link==Case::FlatHalf ||
+                           link==Case::FlatHalfSave || link==Case::FlatHalfVop3 ||
                            link==Case::SharedQuadGradient || link==Case::CrossPartition ||
                            link==Case::NestedDimensions || link==Case::NestedVoteNsa ||
                            link==Case::NestedSharedTail || link==Case::NestedUniformOuter || link==Case::Loop32 ||

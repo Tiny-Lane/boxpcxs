@@ -504,13 +504,19 @@ struct GraphicsLinkage {
         return result;
     }
 
-    std::string PixelInputs(compute_detail::rdna::Emitter& e) const
+    std::string PixelInputs(compute_detail::rdna::Emitter& e,bool conservativeDepth) const
     {
         // Reserve register zero on both sides of the rasterizer. A PS
         // reading only position can then share a VS/MS that also writes
         // user parameters. Only SPI-enabled components enter guest VGPRs.
         std::string parameters;
-        if (rows || (address&0xf00)) parameters="float4 pos:SV_Position";
+        if (rows || (address&0xf00)) {
+            // DXIL requires screen-linear centroid position for a pixel-
+            // frequency conservative depth export. Do not force per-sample
+            // invocation or change interpolation of any user parameters.
+            if (conservativeDepth) parameters="noperspective centroid ";
+            parameters+="float4 pos:SV_Position";
+        }
         if (rows) parameters+=","+Parameters(false);
         UINT next = (address & 2) ? 2 : 0;
         if (address & 0xf00) {

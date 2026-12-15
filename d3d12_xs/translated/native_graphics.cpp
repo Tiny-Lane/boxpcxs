@@ -280,8 +280,10 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps,
     // in WQM. Selected writes can never claim that wider fact.
     e.pixelUniformScope=ps && ps->Live();
     const bool vector=!(op>>31) || family==0x35;
-    if (ps)
+    if (ps) {
+        PixelHalfStep(e,*ps,op);
         if (const auto handled=PixelLaneStep(e,*ps,op,partial)) return *handled;
+    }
     // A relative zero S_BRANCH falls through, preserving VCC and EXEC.
     if (ps && op==0xbf820000) return true;
     // Scheduling hints preserve both pending wait ages and EXEC.
@@ -302,11 +304,15 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps,
         if (ps->outstanding.any()) ps->Wait(e,op);
         return e.Instruction(op);
     }
-    // SAVEEXEC may predicate full-width ALU and scalar literals
-    // without EXECZ. A fresh saved survivor is required throughout.
+    // An inline narrowing need not have EXECZ. Compact arithmetic,
+    // including FMAC's implicit accumulator, obeys the same saved EXEC
+    // as VOP3. Exclude carry writers, comparisons and lane operations.
+    const UINT compact=op>>25, unary=(op>>9)&255;
+    const bool arithmetic=(compact>=1 && compact<=0x27) || (compact>=0x2b && compact<=0x2d) ||
+        (compact==63 && (op&511)!=250 && (unary==1 || (unary>=5 && unary<=0x3b)));
     if (ps && ps->survivors!=UINT_MAX && !ps->Live() && !ps->join && ps->parents.empty() &&
         !((vector || family==0x33 || scalarConstant) && ps->LiveSelection()) &&
-        !((family==0x35 || family==0x33 || scalarConstant) && ps->HasSurvivorRestore(e))) {
+        !((family==0x35 || family==0x33 || arithmetic || scalarConstant) && ps->HasSurvivorRestore(e))) {
         const bool wide=e.waveSize==64;
         if ((op>>16)==0xbf80) return true;
         // The empty-wave epilogue may still retire earlier memory
@@ -504,8 +510,7 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps,
             if (!e.masked && ps->WholeQuads() && !ps->flow.uniform[dst] &&
                 PixelFlow::CompareAgrees(e,op,kind,[&](UINT src) {
                     if (src<256) return numeric(src);
-                    return e.state.v[src-256] &&
-                           (e.state.uniform[src-256] || e.state.quadUniform[src-256]);
+                    return ps->QuadCompareSource(e,op,kind,src-256);
                 })) quadPredicate=dst;
             ps->saved[dst]=PixelExecution::Scope::Unknown;
             ps->liveParents.reset(dst);
@@ -779,7 +784,8 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps,
             ((op&255)==126 || ((op>>16)&127)==126)) return ps->Move(e,op);
         if (op==(wide ? 0xbefe0a7eu : 0xbefe097eu)) return allowScopeChange && ps->Expand(e);
         if ((op>>16)==(wide ? 0x87feu : 0x877eu))
-            return (allowScopeChange || ps->survivors==UINT_MAX) && ps->Intersect(e,op);
+            return (allowScopeChange || ps->survivors==UINT_MAX ||
+                    ps->scope==PixelExecution::Scope::LiveQuad) && ps->Intersect(e,op);
         if (e.masked && (!ps->Live() || family==0x3c) && (op>>16)!=0xbf8c && (op>>16)!=0xbf80) {
             // Copies and carry chains may consume a selected numeric
             // result. Keep descriptor identities and mask words out of
@@ -1076,7 +1082,7 @@ bool Lower(Program& program, Stage stage, Bytes container, Bytes psv, std::strin
         if (!geometry.Prepare(e,psv) || !payload.Prepare(e,psv,source,signature.payloadBytes)) return false;
     } else {
         if (link.rows && !execution.InitParameter(e,flags)) return false;
-        args=link.PixelInputs(e);
+        args=link.PixelInputs(e,outputs.depthKind==67 || outputs.depthKind==68);
         if (link.barycentrics) execution.profile=PixelProfile::Barycentrics;
     }
     using HalfMode=GraphicsLinkage::HalfMode;
