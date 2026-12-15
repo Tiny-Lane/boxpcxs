@@ -246,9 +246,12 @@ The [compute proxy](../d3d12_xs/core/device/device_pso_creation.cpp) retains the
 Native requests without preparation, cache lookup or rekeying enter the compile queue directly. When a promoted compile and pending loads compete for the same workers, the scheduler alternates between them and keeps the cold concurrency limit. Compute sources of at least 512 KiB before compression use the slow background queue even when the driver library is warm. Dispatch demand promotes these jobs to the urgent queue. Large HLSL inputs are compressed in memory until a worker verifies and compiles them. Producers wait at the 512 MiB queue limit. The explicit mask for node zero shares the implicit default on a single-node device.
 
 Compute prewarm reserves the digest of the uncompressed source independently
-of the root-specific PSO key. Large kernels can borrow
-idle capacity after the short and lookup queues drain. This leaves one
-worker for demand and stops under memory pressure. A consumer promoting
+of the root-specific PSO key. During the initial input hold one worker
+can start a long kernel alongside short jobs. The slow queue favors
+larger sources within a bounded window and limits overtaking. When only
+slow jobs remain they can use the remaining workers. After startup one
+worker stays available for demand. Memory pressure and foreground work
+take priority over this scheduling policy. A consumer promoting
 a background job records its submission-key digest in `pipeline-demand.keys`
 beside the library. The first direct or indirect dispatch also records
 the digest if the pipeline finished before a consumer had to wait.

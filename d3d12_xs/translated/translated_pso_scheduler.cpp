@@ -1145,6 +1145,11 @@ struct AsyncPsoCompiler::Impl {
         constexpr size_t kMaxDeferScan = 256u;
         size_t scanned = 0u;
         auto first = q.end(), best = q.end();
+        // One long-running owner can otherwise hold the input gate long
+        // after the short queue drains. Apply longest-first only inside
+        // the startup slow lane, retaining the existing starvation bound.
+        const bool longestFirst=&q==&coldBackgroundSlowQueue && q.front()->startupOwner &&
+            !moderateMemoryPressure && !commitPressure;
         for (auto it = q.begin(); it != q.end() && scanned < kMaxDeferScan; ++it, ++scanned) {
             const Job& candidate = **it;
             if (!allowHeavy && candidate.heavyOrSlow) {
@@ -1176,7 +1181,8 @@ struct AsyncPsoCompiler::Impl {
             if (first == q.end()) {
                 if (candidate.overtakes >= 7u) return it;
                 first = best = it;
-            } else if (candidate.nativeSourceBytes < (*best)->nativeSourceBytes) {
+            } else if (longestFirst ? candidate.nativeSourceBytes > (*best)->nativeSourceBytes :
+                                     candidate.nativeSourceBytes < (*best)->nativeSourceBytes) {
                 best = it;
             }
             if (scanned >= 31u) break;
@@ -1355,17 +1361,23 @@ struct AsyncPsoCompiler::Impl {
             if (activeColdBackgroundWorkers < bgCap) {
                 const bool allowHeavyBg = CanStartHeavyColdLocked(false);
                 std::shared_ptr<Job> j;
+                const bool startupSlow=!foregroundBusy && !moderateMemoryPressure &&
+                    !coldBackgroundSlowQueue.empty() && coldBackgroundSlowQueue.front()->startupOwner;
+                // Run one slow owner alongside short compiles during the
+                // initial hold. A previous foreground miss keeps priority.
+                const bool startLong=startupSlow && !activeColdHeavyWorkers && coldCap>1 &&
+                    (coldBackgroundQueue.empty() || !coldBackgroundQueue.front()->previouslyDemanded);
                 if (allowHeavyBg && !coldBackgroundSlowQueue.empty() &&
-                    coldBackgroundSlowQueue.front()->previouslyDemanded)
+                    (coldBackgroundSlowQueue.front()->previouslyDemanded || startLong))
                     j = popCold(coldBackgroundSlowQueue, true, true);
                 if (!j) j = popCold(coldBackgroundQueue, allowHeavyBg, true);
                 // The slow lane protects short compiles during the startup
                 // burst. Once only long kernels remain, lend it idle slots
-                // but keep one worker free for a first draw or dispatch.
+                // but reserve one worker for demand once input is enabled.
                 // Reevaluate on every pop, including after a promotion.
                 const bool idleCapacity = !foregroundBusy && !moderateMemoryPressure &&
                     coldBackgroundQueue.empty() && TotalCacheQueueDepthLocked() == 0u &&
-                    activeColdWorkers + 1u < coldCap;
+                    activeColdWorkers + (startupSlow ? 0u : 1u) < coldCap;
                 if (!j && (allowHeavyBg || idleCapacity)) {
                     j = popCold(coldBackgroundSlowQueue, true, true);
                 }
