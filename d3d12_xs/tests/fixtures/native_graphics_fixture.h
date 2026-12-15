@@ -557,7 +557,9 @@ enum class NativeLinkCase {
     FlatHalfVop3, FlatHalfHigh, LiveTopTest, LiveTopEnd, FlatHalfHeapClobber,
     LiveMaskNot, LiveMaskClobber, SurvivorLiteral, SurvivorStale, SelectedMux, SelectedMuxMissing,
     FixedScalarRaw, ReleasedMask, ReleasedMaskStale, LiveChild, LiveChildStale,
-    PixelPrefix32, PixelPrefixMask32, PixelPrefix64
+    PixelPrefix32, PixelPrefixMask32, PixelPrefix64,
+    LiveSharedExit, LivePrivateExit, LivePrivateBypass, LivePrivateUndefined,
+    AlternateExit, AlternateContinue, AlternateUndefined
 };
 
 inline bool UsesSplitGradient(NativeLinkCase link)
@@ -761,7 +763,8 @@ inline std::vector<uint8_t> NativeGraphicsShader(bool vertex, bool green, bool c
     const bool killSibling=link==Case::KillSibling || link==Case::KillWrongSubset || link==Case::KillWrongCoverage;
     const bool liveMask=link==Case::LiveMaskNot || link==Case::LiveMaskClobber;
     const bool liveChild=link==Case::LiveChild || link==Case::LiveChildStale;
-    const bool reenter=killSibling || liveSplit || liveBranch || liveCoverage || liveMask || liveChild ||
+    const bool liveExit=link>=Case::LiveSharedExit && link<=Case::LivePrivateUndefined;
+    const bool reenter=killSibling || liveSplit || liveBranch || liveCoverage || liveMask || liveChild || liveExit ||
                        link==Case::ReenterQuad32 || link==Case::ReenterQuad64 ||
                        link==Case::LiveBallot32 ||
                        link==Case::UnprovenHelpers || link==Case::QuadBeforeCoverage ||
@@ -1356,6 +1359,15 @@ inline std::vector<uint8_t> NativeGraphicsShader(bool vertex, bool green, bool c
                 if (link==Case::ReduceOr32 || link==Case::ReduceBranchWqm) ps.insert(ps.end()-3,0x877e0c7e);
                 if (link==Case::ReduceEscapedScalar) ps.insert(ps.end()-3,mov(6,1));
             }
+            if (link>=Case::AlternateExit && link<=Case::AlternateUndefined) {
+                // The first arm must execute its continuation (blue=0).
+                // The second leaves blue=1 by jumping over both the last
+                // write in its own arm and the first arm's continuation.
+                ps.insert(ps.end()-3,{mov(22,242),0xbf068080,
+                    link==Case::AlternateContinue ? 0xbf840002u : 0xbf850002u,
+                    mov(22,242),0xbf820004,0xbf068080,0xbf850003,mov(22,128),0xbf820001,
+                    mov(22,link==Case::AlternateUndefined ? 279 : 128),mov(6,278)});
+            }
             if (link==Case::NestedScc || link==Case::NestedStale) {
                 // Even when the outer branch has a known SCC, the
                 // loop must establish its own condition on every trip.
@@ -1663,7 +1675,24 @@ inline std::vector<uint8_t> NativeGraphicsShader(bool vertex, bool green, bool c
                     if (changed) ps.insert(ps.end()-8,{0xd4020012,0x00020a80});
                     if (voteAgain) ps.insert(ps.end()-4,{0x87ea127e,0xbf870001,mov(6,128)});
                 }
-                if (liveBranch) {
+                if (liveExit) {
+                    // A scalar guard in the first arm jumps across a
+                    // sibling containing the empty-wave terminal. It
+                    // reaches either the shared export path directly or
+                    // a private blue definition just before that path.
+                    const bool shared=link==Case::LiveSharedExit;
+                    const UINT extra=shared ? 0u : 1u;
+                    ps.erase(ps.begin()+start+7,ps.end()-3);
+                    ps[start+4]=0xbf84000d;
+                    ps.insert(ps.end()-3,{mov(22,shared ? 242 : 128),0xbf068080,0xbf840004,
+                        0xbf068080,link==Case::LivePrivateBypass ? 0xbf84000du : 0xbf85000du,
+                        mov(22,128),0xbf82000bu+extra,
+                        0xbf068080,0xbf840007,mov(22,128),0xbf820007u+extra,
+                        restore,0xbefe040c,0xf8001890,0u,0xbf810000,
+                        mov(22,128),0xbf820000u+extra});
+                    if (!shared) ps.insert(ps.end()-3,mov(22,link==Case::LivePrivateUndefined ? 279 : 242));
+                    ps.insert(ps.end()-3,{mov(6,278),restore});
+                } else if (liveBranch) {
                     // Both empty edges land on the single null block
                     // between IF and ELSE. Live lanes must jump over it.
                     ps[start+4]=0xbf84001a;
@@ -2355,7 +2384,8 @@ inline std::vector<uint8_t> NativeGraphicsShader(bool vertex, bool green, bool c
             patches[92]=0;
         }
         if (kill || reenter || UsesLiveGradient(link)) {
-            if (!liveBranch) patches[0]-=reenter ? 5u : 4u;
+            // Both layouts put EXP_NULL before the final live export.
+            if (!liveBranch && !liveExit) patches[0]-=reenter ? 5u : 4u;
             io[0x138/4]=0x50;
             if (kill32) r[5]|=32;
         }
@@ -2895,12 +2925,16 @@ inline bool CheckNativeColor(ID3D12PipelineState* pipeline, ID3D12RootSignature*
         const bool reenter=split || link==NativeLinkCase::LiveIf || link==NativeLinkCase::LiveElse ||
                            link==NativeLinkCase::LiveCross || link==NativeLinkCase::LiveCoverage ||
                            link==NativeLinkCase::LiveTopTest || link==NativeLinkCase::LiveMaskNot ||
-                           link==NativeLinkCase::LiveChild ||
+                           link==NativeLinkCase::LiveChild || link==NativeLinkCase::LiveSharedExit ||
+                           link==NativeLinkCase::LivePrivateExit || link==NativeLinkCase::LivePrivateBypass ||
                            link==NativeLinkCase::ReenterQuad32 || link==NativeLinkCase::ReenterQuad64 ||
                            link==NativeLinkCase::LiveBallot32 ||
                            link==NativeLinkCase::DppQuad || link==NativeLinkCase::DppLiveVote ||
                            link==NativeLinkCase::LiveSpill || link==NativeLinkCase::LiveQuadVarying;
         const UINT blue=UsesPixelPartition(link) ? unit(y>=4 && x<4 ? 4 : 10) :
+                        link==NativeLinkCase::LiveSharedExit || link==NativeLinkCase::LivePrivateExit ||
+                        link==NativeLinkCase::AlternateExit ? 255 :
+                        link==NativeLinkCase::LivePrivateBypass ? 0 :
                         (link==NativeLinkCase::ReleasedMask ||
                          (link==NativeLinkCase::LiveChild && x==2)) && y>=4 ? 255 :
                         link==NativeLinkCase::SurvivorLiteral || (link==NativeLinkCase::LiveMaskNot && y>=4) ? 255 :
@@ -3159,6 +3193,8 @@ inline bool CheckNativeVaryings(void* device, auto create, ID3D12RootSignature* 
                       Case::LiveMaskNot, Case::LiveMaskClobber, Case::SurvivorLiteral,
                       Case::SurvivorStale, Case::SelectedMux, Case::SelectedMuxMissing,
                       Case::ReleasedMask, Case::ReleasedMaskStale, Case::LiveChild, Case::LiveChildStale,
+                      Case::LiveSharedExit, Case::LivePrivateExit, Case::LivePrivateBypass, Case::LivePrivateUndefined,
+                      Case::AlternateExit, Case::AlternateContinue, Case::AlternateUndefined,
                       Case::ColdPredicated, Case::ColdPredicatedWrong, Case::LiveCoverage,
                       Case::LiveCoverageBypass, Case::LiveCoverageUnknown, Case::LiveCoverageEscape,
                       Case::IndexedStructured, Case::PendingRelative, Case::ScalarOffset, Case::FixedScalarRaw,
@@ -3315,6 +3351,8 @@ inline bool CheckNativeVaryings(void* device, auto create, ID3D12RootSignature* 
                            link==Case::SelectedDrain32 || link==Case::LiveTopTest ||
                            link==Case::LiveMaskNot || link==Case::SurvivorLiteral || link==Case::SelectedMux ||
                            link==Case::ReleasedMask || link==Case::LiveChild ||
+                           link==Case::LiveSharedExit || link==Case::LivePrivateExit || link==Case::LivePrivateBypass ||
+                           link==Case::AlternateExit || link==Case::AlternateContinue ||
                            link==Case::DualSampler || link==Case::DualSamplerEarly ||
                            link==Case::DualResourceFirst || link==Case::DualResourceLate || link==Case::DualReusedKey ||
                            link==Case::SelectedCompare || link==Case::InlineCompare || link==Case::SplitDefinition ||

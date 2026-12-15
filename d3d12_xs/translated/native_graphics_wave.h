@@ -95,6 +95,44 @@ struct PixelRegion {
     }
 
     using Edges=std::map<size_t,size_t>;
+    // Place the taken arm [start,last) beside its guard, inverting
+    // the guard to skip it. A cold arm ends with a return jump that
+    // is replaced here. A private tail falls through at last==after.
+    // Preserve both the actual branch targets and original GETPC sites.
+    static bool MoveArm(std::vector<UINT>& code,const Edges& edges,const std::vector<bool>& boundary,
+                        size_t split,size_t start,size_t last,size_t after,size_t join,Schedule& schedule)
+    {
+        const bool alternate=join!=split+1;
+        const size_t count=last-start+unsigned(alternate);
+        if (!count || count>32767 || join-split-1>32767) return false;
+        for (size_t i=start;i<last;++i)
+            if (boundary[i] && (code[i]==0xbf810000 || code[i]>>26==0x3e)) return false;
+        const auto relocate=[&](size_t pc) {
+            if (pc<=split) return pc;
+            if (pc>=start && pc<last) return split+1+(pc-start);
+            return pc<start ? pc+count : pc-(after-start)+count;
+        };
+        const auto replaced=[&](size_t pc){return pc==split || (last<after && pc==last);};
+        for (const auto& [from,to]:edges) {
+            if (replaced(from)) continue;
+            if (to>=start && to<after) return false;
+            const auto delta=int64_t(relocate(to))-int64_t(relocate(from))-1;
+            if (delta<-32768 || delta>32767) return false;
+        }
+        for (const auto& [from,to]:edges) if (!replaced(from)) {
+            const auto delta=int64_t(relocate(to))-int64_t(relocate(from))-1;
+            code[from]=(code[from]&0xffff0000u)|static_cast<uint16_t>(delta);
+        }
+        std::vector<UINT> arm(code.begin()+start,code.begin()+last);
+        if (alternate) arm.push_back(0xbf820000u|UINT(join-split-1));
+        code[split]=(((code[split]>>16)^1u)<<16)|UINT(count);
+        const Schedule::GraphicsCopy ranges[]{{start,last,0},{split+1,start,count}};
+        schedule.RelocateGraphics(split+1,after,count+(start-split-1),ranges);
+        code.erase(code.begin()+start,code.begin()+after);
+        code.insert(code.begin()+split+1,arm.begin(),arm.end());
+        return true;
+    }
+
     // Acyclic cold arms can be laid out beyond the normal and null
     // exports. Move a single-entry cold arm beside its split
     // and invert the conditional. Its backward S_BRANCH then becomes
@@ -127,12 +165,6 @@ struct PixelRegion {
             if (jump==edges.end() || code[jump->first]>>16!=0xbf82 ||
                 jump->second<=split || jump->second>terminal) continue;
             const auto [last,join]=*jump;
-            const bool alternate=join!=split+1;
-            const size_t count=last-start+unsigned(alternate);
-            if (!count || count>32767 || join-split-1>32767) continue;
-            bool valid=true;
-            for (size_t i=start;i<last;++i)
-                if (boundary[i] && (code[i]==0xbf810000 || code[i]>>26==0x3e)) valid=false;
             // The final guard END after an unconditional return has
             // no fallthrough predecessor. Retire it only if it too has
             // no incoming edge and only alignment words follow it.
@@ -140,29 +172,99 @@ struct PixelRegion {
             if (after<code.size() && code[after]==0xbf810000 &&
                 std::all_of(code.begin()+after+1,code.end(),[](UINT op){return op==0xbf9f0000;}))
                 ++after;
-            const auto relocate=[&](size_t pc) {
-                if (pc<=split) return pc;
-                if (pc>=start && pc<last) return split+1+(pc-start);
-                return pc<start ? pc+count : pc-(after-start)+count;
-            };
+            if (MoveArm(code,edges,boundary,split,start,last,after,join,schedule)) return true;
+        }
+        return false;
+    }
+
+    // An inner scalar guard crosses the enclosing ELSE to reach J.
+    // A preceding S_BRANCH to J is an equivalent local target even
+    // when an empty-wave terminal lies between the two arms. If the
+    // taken edge has private work before J, keep it on that edge only.
+    static bool FoldExit(std::vector<UINT>& code,const Edges& edges,const std::vector<bool>& boundary,
+                         size_t split,size_t target,size_t budget,Schedule& schedule)
+    {
+        const UINT head=code[split]>>16;
+        if (head<0xbf84 || head>0xbf87) return false;
+        for (auto it=edges.lower_bound(split);it!=edges.begin();) {
+            const auto [guard,other]=*--it;
+            const UINT outer=code[guard]>>16;
+            if (outer<0xbf84 || outer>0xbf87 || other<=split+2 || other>=target ||
+                !boundary[other-1] || code[other-1]>>16!=0xbf82) continue;
+            const auto branch=other-1, join=edges.at(branch);
+            // An empty-coverage branch also lands just after S_BRANCH.
+            // Its block terminates with EXP_NULL/END instead of entering
+            // a sibling of this split. Let EmptyTerminal keep that edge.
+            const auto sibling=edges.lower_bound(other);
+            const size_t stop=sibling==edges.end() ? target : (std::min)(target,sibling->first);
+            bool terminal=false;
+            for (size_t pc=other;pc<stop;++pc)
+                if (boundary[pc] && (code[pc]>>26==0x3e || code[pc]==0xbf810000)) {
+                    terminal=true;
+                    break;
+                }
+            if (terminal) continue;
+            if (join==target) {
+                code[split]=(head<<16)|UINT(branch-split-1);
+                return true;
+            }
+            // No fallthrough, extra predecessor or side exit may be
+            // lost. MoveArm checks all incoming edges before mutation.
+            if (join<target || code.size()>=budget || !boundary[target-1] ||
+                code[target-1]>>16!=0xbf82) continue;
+            const auto next=edges.lower_bound(target);
+            if (next!=edges.end() && next->first<join) continue;
+            if (MoveArm(code,edges,boundary,split,target,join,join,branch,schedule)) return true;
+        }
+        return false;
+    }
+
+    // A second arm can itself jump over the continuation of the first:
+    //   if P goto B; A; jump J; B: ... if Q goto Y; ... jump Y; J: ...
+    // Put B first so J follows A, without copying or entering either arm.
+    // Require each arm to be closed apart from its own forward exit.
+    static bool RotateAlternate(std::vector<UINT>& code,const Edges& edges,
+                                const std::vector<bool>& boundary,size_t split,size_t target,
+                                Schedule& schedule)
+    {
+        const UINT head=code[split]>>16;
+        if (head<0xbf84 || head>0xbf87) return false;
+        for (auto it=edges.lower_bound(split);it!=edges.begin();) {
+            const auto [jump,join]=*--it;
+            if (code[jump]>>16!=0xbf82 || join<=split+2 || join>=target ||
+                !boundary[join-1] || code[join-1]>>16!=0xbf82 || edges.at(join-1)!=target) continue;
+            const auto guard=std::find_if(edges.begin(),it,[&](const auto& edge) {
+                const UINT kind=code[edge.first]>>16;
+                return edge.second==jump+1 && kind>=0xbf84 && kind<=0xbf87;
+            });
+            if (guard==it) continue;
+            const auto start=guard->first+1, second=jump+1, span=join-second;
+            if (span>32767 || target-start-span>32767) continue;
+            bool closed=true;
             for (const auto& [from,to]:edges) {
-                if (from==split || from==last) continue;
-                if (to>=start && to<after) { valid=false; break; }
-                const auto delta=int64_t(relocate(to))-int64_t(relocate(from))-1;
-                if (delta<-32768 || delta>32767) { valid=false; break; }
+                if (from==start-1 || from==jump || from==join-1 || from==split) continue;
+                if (from<start || from>=join) {
+                    if (to>=start && to<join) closed=false;
+                } else if (from<second ? to<start || to>=second : to<second || to>=join)
+                    closed=false;
+                if (!closed) break;
             }
-            if (!valid) continue;
-            for (const auto& [from,to]:edges) if (from!=split && from!=last) {
-                const auto delta=int64_t(relocate(to))-int64_t(relocate(from))-1;
-                code[from]=(code[from]&0xffff0000u)|static_cast<uint16_t>(delta);
-            }
-            std::vector<UINT> cold(code.begin()+start,code.begin()+last);
-            if (alternate) cold.push_back(0xbf820000u|UINT(join-split-1));
-            code[split]=((head^1u)<<16)|UINT(count);
-            const Schedule::GraphicsCopy ranges[]{{start,last,0},{split+1,start,count}};
-            schedule.RelocateGraphics(split+1,after,count+(start-split-1),ranges);
-            code.erase(code.begin()+start,code.begin()+after);
-            code.insert(code.begin()+split+1,cold.begin(),cold.end());
+            if (!closed) continue;
+            for (size_t i=start;i<join;++i)
+                if (boundary[i] && (code[i]==0xbf810000 || code[i]>>26==0x3e)) {
+                    closed=false;
+                    break;
+                }
+            if (!closed) continue;
+            // Q now reaches the same exit through B's final jump. All
+            // interior branches keep both endpoints in their own block.
+            code[split]=(head<<16)|UINT(join-2-split);
+            code[start-1]=(((code[start-1]>>16)^1u)<<16)|UINT(span);
+            code[join-1]=0xbf820000u|UINT(target-start-span);
+            code[jump]=0xbf820000u;
+            const Schedule::GraphicsCopy ranges[]{{second,join,0},{start,second,span}};
+            schedule.RelocateGraphics(start,join,join-start,ranges);
+            std::rotate(code.begin()+start,code.begin()+second,code.begin()+join);
             return true;
         }
         return false;
@@ -539,24 +641,16 @@ struct PixelFlow {
                 // and an earlier taken edge. Preserve the EXECZ restore
                 // boundary and let the region builder prove a single exit.
                 const bool execJoin=branch==0xbf88;
-                if (branch>0xbf88 || target<=at+1 ||
-                    (!execJoin && target>firstEnd && (!earlyNull || at<=firstEnd))) continue;
+                if (branch>0xbf88 || target<=at+1) continue;
                 // EXECZ may cross a scalar diamond only when it jumps
                 // directly to a decoded MOV EXEC, never to a literal.
                 if (execJoin && words[target]>>8!=0xbefe03 && words[target]>>8!=0xbefe04) continue;
-                size_t start=at, exit=target, sharedExit=SIZE_MAX;
+                size_t start=at, exit=target;
                 bool shared=false;
                 for (const auto& [from,to]:edges) {
                     if (from>=at) break;
                     const UINT head=words[from]>>16;
                     if (head<0xbf84 || head>0xbf87 || to<=at || to>=target) continue;
-                    // A guard inside the first arm may branch directly
-                    // to the common exit instead of its final S_BRANCH.
-                    // The latter is an equivalent join even if a cycle
-                    // prevents duplicating the surrounding region.
-                    if (branch>=0xbf84 && branch<=0xbf87 && to>at+2 &&
-                        boundary[to-1] && words[to-1]>>16==0xbf82 &&
-                        edges.at(to-1)==target) sharedExit=to-1;
                     // A single edge to the word after S_BRANCH is an
                     // ordinary else. Multiple guards can share that same
                     // else. Give each guard its own incoming register state
@@ -565,7 +659,14 @@ struct PixelFlow {
                     if (start==at) start=from;
                     if (shared) break;
                 }
-                if (!shared) continue;
+                if (!shared) {
+                    changed=PixelRegion::RotateAlternate(words,edges,boundary,at,target,e.schedule);
+                    if (changed) break;
+                    continue;
+                }
+                const auto foldExit=[&] {
+                    return PixelRegion::FoldExit(words,edges,boundary,at,target,budget,e.schedule);
+                };
                 for (auto it=edges.lower_bound(start);it!=edges.end() && it->first<exit;++it)
                     exit=(std::max)(exit,it->second);
                 if (execJoin) {
@@ -576,7 +677,12 @@ struct PixelFlow {
                     exit=target+1;
                 }
                 if (execJoin || exit>firstEnd) {
-                    if (!execJoin && (!earlyNull || start<=firstEnd)) continue;
+                    if (!execJoin && (!earlyNull || start<=firstEnd)) {
+                        // A shared exit does not copy the EXP_NULL arm.
+                        changed=foldExit();
+                        if (changed) break;
+                        continue;
+                    }
                     bool terminal=false;
                     for (size_t pc=start;pc<exit;++pc)
                         if (boundary[pc] && (words[pc]==0xbf810000 || words[pc]>>26==0x3e)) {
@@ -588,12 +694,9 @@ struct PixelFlow {
                 PixelRegion region{words,{}, {},(std::min)(4*(exit-start),budget-words.size()+exit-start),
                                    e.schedule.tableStart!=0,{}};
                 if (!region.Build(edges,start,exit)) {
-                    if (sharedExit==SIZE_MAX) continue;
-                    // The displacement only shrinks. No instructions
-                    // move and all other predecessors keep their PCs.
-                    words[at]=(branch<<16)|UINT(sharedExit-at-1);
-                    changed=true;
-                    break;
+                    changed=foldExit();
+                    if (changed) break;
+                    continue;
                 }
                 const auto& copy=region.result;
                 if (words.size()-(exit-start)+copy.size()>budget) return false;
