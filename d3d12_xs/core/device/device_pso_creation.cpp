@@ -512,6 +512,12 @@ HRESULT QueueComputePipeline(
     // queued prewarms, publishing the cancellation to all their waiters.
     PsoBuildExecutionOptions options{};
     options.priority = PsoCompilePriority::BackgroundPrewarm;
+    // A large register program can occupy DXC and the driver for minutes.
+    // Classify by original HLSL size, never compressed storage size. The
+    // shared scheduler limits speculative heavy work on a cold library,
+    // but dispatch promotion still bypasses that limit.
+    constexpr size_t largeSourceBytes = 512u * 1024u;
+    options.isHeavyOrSlow = (build->unpacked ? build->unpacked : input.source.size()) >= largeSourceBytes;
     return compiler->SubmitPhased(std::move(key), std::move(phases), options);
 }
 
