@@ -554,7 +554,8 @@ enum class NativeLinkCase {
     FlatHalf, FlatHalfClobbered, FlatHalfWhole, FlatHalfSave,
     ColdPredicated, ColdPredicatedWrong, LiveCoverage, LiveCoverageBypass, LiveCoverageUnknown, LiveCoverageEscape,
     SelectedDrain32, SelectedDrainClobber32,
-    FlatHalfVop3, FlatHalfHigh, LiveTopTest, LiveTopEnd, FlatHalfHeapClobber
+    FlatHalfVop3, FlatHalfHigh, LiveTopTest, LiveTopEnd, FlatHalfHeapClobber,
+    LiveMaskNot, LiveMaskClobber, SurvivorLiteral, SurvivorStale, SelectedMux, SelectedMuxMissing
 };
 
 inline bool UsesSplitGradient(NativeLinkCase link)
@@ -747,7 +748,8 @@ inline std::vector<uint8_t> NativeGraphicsShader(bool vertex, bool green, bool c
                           link==Case::BadDiscardTarget || link==Case::LostSurvivors;
     const bool vote=link==Case::VoteKeep || link==Case::VoteRemove ||
                     link==Case::VoteVarying || link==Case::VoteOutside;
-    const bool kill=link==Case::Discard32 || link==Case::Discard64 || link==Case::InvalidEmptyPath ||
+    const bool survivorLiteral=link==Case::SurvivorLiteral || link==Case::SurvivorStale;
+    const bool kill=survivorLiteral || link==Case::Discard32 || link==Case::Discard64 || link==Case::InvalidEmptyPath ||
                     secondKill || vote;
     const bool liveSplit=link>=Case::LiveSplit32 && link<=Case::LiveStaleParent;
     const bool liveTop=link==Case::LiveTopTest || link==Case::LiveTopEnd;
@@ -755,7 +757,8 @@ inline std::vector<uint8_t> NativeGraphicsShader(bool vertex, bool green, bool c
     const bool liveCoverage=link>=Case::LiveCoverage && link<=Case::LiveCoverageEscape;
     const bool selectedDrain=link==Case::SelectedDrain32 || link==Case::SelectedDrainClobber32;
     const bool killSibling=link==Case::KillSibling || link==Case::KillWrongSubset || link==Case::KillWrongCoverage;
-    const bool reenter=killSibling || liveSplit || liveBranch || liveCoverage ||
+    const bool liveMask=link==Case::LiveMaskNot || link==Case::LiveMaskClobber;
+    const bool reenter=killSibling || liveSplit || liveBranch || liveCoverage || liveMask ||
                        link==Case::ReenterQuad32 || link==Case::ReenterQuad64 ||
                        link==Case::LiveBallot32 ||
                        link==Case::UnprovenHelpers || link==Case::QuadBeforeCoverage ||
@@ -1406,6 +1409,14 @@ inline std::vector<uint8_t> NativeGraphicsShader(bool vertex, bool green, bool c
                     mov(link==Case::MissingFirst ? 11 : 10,242),0x8afe7e08,0xbf880001,
                     mov(link==Case::MissingSecond ? 11 : 10,128),0xbefe0408,mov(6,266)});
             }
+            if (link==Case::SelectedMux || link==Case::SelectedMuxMissing) {
+                // A uniform comparison chooses one for all selected
+                // pixels. The explicit predicate must actually exist.
+                ps.insert(ps.end()-3,{0xbe88047e,0x7c2208ff,0x3e800000,0xbf880006,
+                    0xd4020010,0x00010080,0xd5010014,
+                    link==Case::SelectedMuxMissing ? 0x0049e480u : 0x0041e480u,
+                    0x7e020514,mov(6,1),0xbefe0408});
+            }
             if (link==Case::SelectedCompare || link==Case::SelectedOverwrite) {
                 // Compare the top byte of interpolated green against s2.
                 // SDWA writes its result to s[2:3] after reading s2=0.
@@ -1515,6 +1526,16 @@ inline std::vector<uint8_t> NativeGraphicsShader(bool vertex, bool green, bool c
                     0xd402006a,0x00010080,wide ? 0x87ea6a7eu : 0x876a6a7eu,0xbf860003,
                     0xd8d480b1,0x06000004,0xbf8cc07f,
                     link==Case::QuadBeforeCoverage ? 0xbf800000u : restore});
+                if (liveMask) {
+                    // An inverted predicate supplies blue on the lower
+                    // half. It cannot replace the live coverage pair.
+                    ps[start+4]+=8;
+                    ps[start+14]+=8;
+                    ps[start+18]+=8;
+                    ps.insert(ps.end()-4,{0xbe8e047e,0x7c220af0,0xd4020010,0x00010080,
+                        link==Case::LiveMaskClobber ? 0x898cc110u : 0x8990c110u,
+                        0xd5010006,0x004100f2,0xbefe040e});
+                }
                 if (liveCoverage) {
                     // Both scalar paths leave WQM and must initialize
                     // alpha. The first also predicates MOV/FMAC/MOV
@@ -1641,6 +1662,13 @@ inline std::vector<uint8_t> NativeGraphicsShader(bool vertex, bool green, bool c
                     wide ? 0x8a887e08u : 0x8a087e08u,
                     nested ? 0xbf840015u : secondKill ? 0xbf84000du : vote ? 0xbf84000fu : 0xbf840004u,
                     nested ? 0x87fe087eu : wide ? 0x87fe080au : 0x877e080au});
+                if (survivorLiteral) {
+                    // Reuse the old low word after narrowing to survivors.
+                    // Only the separate empty-wave edge still owns s8:s9.
+                    ps[ps.size()-5]+=4;
+                    ps.insert(ps.end()-3,{0xbe8803ff,0x3f800000,mov(6,8),
+                        link==Case::SurvivorStale ? 0xbefe0408u : 0xbf800000u});
+                }
                 if (vote) {
                     // For the bottom half, a uniform v11 chooses blue
                     // or discard. The upper half must keep the gradient.
@@ -2815,12 +2843,13 @@ inline bool CheckNativeColor(ID3D12PipelineState* pipeline, ID3D12RootSignature*
         const bool split=link==NativeLinkCase::LiveSplit32 || link==NativeLinkCase::LiveSplit64;
         const bool reenter=split || link==NativeLinkCase::LiveIf || link==NativeLinkCase::LiveElse ||
                            link==NativeLinkCase::LiveCross || link==NativeLinkCase::LiveCoverage ||
-                           link==NativeLinkCase::LiveTopTest ||
+                           link==NativeLinkCase::LiveTopTest || link==NativeLinkCase::LiveMaskNot ||
                            link==NativeLinkCase::ReenterQuad32 || link==NativeLinkCase::ReenterQuad64 ||
                            link==NativeLinkCase::LiveBallot32 ||
                            link==NativeLinkCase::DppQuad || link==NativeLinkCase::DppLiveVote ||
                            link==NativeLinkCase::LiveSpill || link==NativeLinkCase::LiveQuadVarying;
         const UINT blue=UsesPixelPartition(link) ? unit(y>=4 && x<4 ? 4 : 10) :
+                        link==NativeLinkCase::SurvivorLiteral || (link==NativeLinkCase::LiveMaskNot && y>=4) ? 255 :
                         link==NativeLinkCase::LiveTopTest ? unit(4) :
                         (link==NativeLinkCase::ColdPredicated || link==NativeLinkCase::LiveCoverage) ?
                             (y>=4 ? 255 : 0) :
@@ -2847,7 +2876,8 @@ inline bool CheckNativeColor(ID3D12PipelineState* pipeline, ID3D12RootSignature*
                         // above 1/4 is x=3; SDWA reads this lane directly.
                         (link==NativeLinkCase::LoopInterpolation ||
                          (link==NativeLinkCase::MaskedInterpolation && 4*int(x)-6>4)) ? unit(2*y+1) :
-                        (link==NativeLinkCase::SelectedCompare || link==NativeLinkCase::InlineCompare ||
+                        (link==NativeLinkCase::SelectedCompare || link==NativeLinkCase::SelectedMux ||
+                         link==NativeLinkCase::InlineCompare ||
                          link==NativeLinkCase::SplitDefinition) &&
                             4*int(x)-6>4 ? 255 :
                         (link==NativeLinkCase::VoteKeep || link==NativeLinkCase::VoteVarying) && y>=4 ? 255 : 0;
@@ -2869,6 +2899,7 @@ inline bool CheckNativeColor(ID3D12PipelineState* pipeline, ID3D12RootSignature*
         const bool killed=link==NativeLinkCase::KillSibling ? (x>=2 || y<4) :
                           secondKill ? (x>=3 || y>=4) :
                           (link==NativeLinkCase::Discard32 || link==NativeLinkCase::Discard64 ||
+                           link==NativeLinkCase::SurvivorLiteral ||
                            link==NativeLinkCase::VoteKeep || link==NativeLinkCase::VoteVarying ||
                            link==NativeLinkCase::DppLiveVarying || reenter) && x>=3;
         const bool selectedRows=y<7 && (y>0 || link==NativeLinkCase::NestedUniformOuter ||
@@ -3052,6 +3083,8 @@ inline bool CheckNativeVaryings(void* device, auto create, ID3D12RootSignature* 
                       Case::RepeatGuard, Case::RepeatGuardEscape,
                       Case::SelectedDrain32, Case::SelectedDrainClobber32,
                       Case::LiveTopTest, Case::LiveTopEnd,
+                      Case::LiveMaskNot, Case::LiveMaskClobber, Case::SurvivorLiteral,
+                      Case::SurvivorStale, Case::SelectedMux, Case::SelectedMuxMissing,
                       Case::ColdPredicated, Case::ColdPredicatedWrong, Case::LiveCoverage,
                       Case::LiveCoverageBypass, Case::LiveCoverageUnknown, Case::LiveCoverageEscape,
                       Case::IndexedStructured, Case::PendingRelative, Case::ScalarOffset,
@@ -3203,6 +3236,7 @@ inline bool CheckNativeVaryings(void* device, auto create, ID3D12RootSignature* 
                            link==Case::InlineAncestor || link==Case::RepeatTopTest || link==Case::ArmDrain ||
                            link==Case::RepeatGuard || link==Case::ColdPredicated || link==Case::LiveCoverage ||
                            link==Case::SelectedDrain32 || link==Case::LiveTopTest ||
+                           link==Case::LiveMaskNot || link==Case::SurvivorLiteral || link==Case::SelectedMux ||
                            link==Case::DualSampler || link==Case::DualSamplerEarly ||
                            link==Case::DualResourceFirst || link==Case::DualResourceLate || link==Case::DualReusedKey ||
                            link==Case::SelectedCompare || link==Case::InlineCompare || link==Case::SplitDefinition ||

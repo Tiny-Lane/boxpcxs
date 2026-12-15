@@ -312,6 +312,7 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps,
         (compact==63 && (op&511)!=250 && (unary==1 || (unary>=5 && unary<=0x3b)));
     if (ps && ps->survivors!=UINT_MAX && !ps->Live() && !ps->join && ps->parents.empty() &&
         !((vector || family==0x33 || scalarConstant) && ps->LiveSelection()) &&
+        !ps->InlineMask(e,op) &&
         !((family==0x35 || family==0x33 || arithmetic || scalarConstant) && ps->HasSurvivorRestore(e))) {
         const bool wide=e.waveSize==64;
         if ((op>>16)==0xbf80) return true;
@@ -527,7 +528,13 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps,
         const bool tracked=selected && GraphicsWaveFlow::UniformAlu(e,op,[&](UINT src) {
             same&=src>=256 ? e.state.uniform[src-256] || ps->selectedUniform[src-256] : numeric(src);
             return true;
-        },[](UINT){return false;});
+        },[&](UINT pred) {
+            // CNDMASK agrees across this EXEC only if both alternatives
+            // and its actual selector agree. A varying predicate still
+            // defines a known destination, but kills that VGPR's proof.
+            same&=ps->flow.uniform[pred];
+            return true;
+        });
         // Wave-uniform inputs agree inside each quad too. A flat operand
         // still limits the result to the quad, including when a numeric
         // SGPR supplies one of the factors of a MAD or a bit-field mask.
@@ -747,6 +754,20 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps,
         }
         if ((op&0xff80ff00)==0xbe800300) {
             const UINT src=op&255, dst=(op>>16)&127;
+            const UINT pair=wide ? dst&~1u : dst;
+            // After the final coverage intersection, EXEC itself holds
+            // every surviving lane. A literal can reuse either half of
+            // the obsolete save. Never let that SGPR restore EXEC or
+            // guard another kill unless Move explicitly reacquires it.
+            if (scalarConstant && pair==ps->survivors && ps->CanReacquireCoverage()) {
+                if (e.state.pendingScalar[dst] || !e.Instruction(op) || !e.valid) return false;
+                ps->saved[pair]=PixelExecution::Scope::Unknown;
+                ps->liveParents.reset(pair);
+                ps->flow.uniform.reset(pair);
+                ps->flow.liveVotes.reset(pair);
+                ps->retiredSurvivors=true;
+                return true;
+            }
             // Only the selected literal path below visits TemporaryWord
             // and invalidates the old mask identity before the write.
             if (dst==ps->survivors && !(scalarConstant && ps->HasSurvivorRestore(e))) return false;

@@ -1494,15 +1494,23 @@ struct PixelExecution {
         const bool wide=e.waveSize==64;
         const UINT kind=op>>23, dst=(op>>16)&127;
         if ((kind&1)!=UINT(wide) || ((kind|1u)!=0x10f && (kind|1u)!=0x111 && (kind|1u)!=0x113) ||
-            scope!=Scope::Selected || join || survivors!=UINT_MAX || !parents.empty() ||
-            (!inlineRestore && !CanNarrowInline()) || dst>106 ||
-            dst==subset || dst==localSave || dst==expanded || Mask(e,dst)!=Scope::Unknown)
+            scope!=Scope::Selected || join || !parents.empty() || dst>106 ||
+            dst==survivors || dst==subset || dst==localSave || dst==outerSave ||
+            dst==expanded || Mask(e,dst)!=Scope::Unknown)
             return false;
+        if (survivors!=UINT_MAX) {
+            // The original coverage and the live quad save both remain
+            // owned by the enclosing selection. Boolean logic may touch
+            // only ordinary mask temporaries until EXEC is restored.
+            if (!LiveSelection() || retiredSurvivors || Mask(e,survivors)!=Scope::Surviving)
+                return false;
+        } else if (!inlineRestore && !CanNarrowInline()) return false;
         const auto ready=[&](UINT src) {
-            return e.IsPredicate(src) && !e.state.pendingScalar[src] &&
-                   (!wide || !e.state.pendingScalar[src+1]);
+            return src==128 || src==193 || (e.IsPredicate(src) && !e.state.pendingScalar[src] &&
+                   (!wide || !e.state.pendingScalar[src+1]));
         };
-        return ready(op&255) && ready((op>>8)&255);
+        const UINT a=op&255, b=(op>>8)&255;
+        return (e.IsPredicate(a) || e.IsPredicate(b)) && ready(a) && ready(b);
     }
 
     bool Begin(Emitter& e)
