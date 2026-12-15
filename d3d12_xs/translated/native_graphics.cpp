@@ -738,7 +738,7 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps,
                 }
                 ps->saved[dst]=PixelExecution::Scope::Unknown;
                 ps->selectedCopies.reset(dst);
-                if (!ps->flow.MaskOperation(e,op)) return false;
+                if (!ps->flow.MaskOperation(e,op,!e.masked && ps->WholeQuads())) return false;
                 // Neither operand changes the current EXEC or a VGPR.
                 if (ps->join) ps->uniformEnd=e.pc;
                 return true;
@@ -950,23 +950,7 @@ bool PixelPartition(Emitter& e, PixelExecution& ps, GraphicsWaveFlow& wave, size
             continue;
         }
         if (op>>16==0xd54e) {
-            // ALIGNBIT can consume the split extent without a subsequent
-            // MIMG. Both words must belong to this class's keyed SRV.
-            // Vector validates the shift and DimensionWord rejects reads
-            // of address, format or tiling bits. The VGPR may escape,
-            // but the next class still needs its original key.
-            const UINT base=group.descriptor,dst=op&255;
-            UINT arg=0;
-            if (!group.selected || group.read || group.drained || group.samplerKey!=UINT_MAX ||
-                dst==group.key || e.state.PendingVector(dst) || base>98 || !ReadPod(e.code,e.pc*4,arg) ||
-                (arg&511)-base>=8 || ((arg>>9)&511)-base>=8 ||
-                ((arg>>18)&511)-128u>64 || !e.HeapImage(base) || !e.Vector(op) ||
-                !e.valid || e.pc>edge) return false;
-            // SMEM has no image dimension. Include typed integer views in
-            // measureImage even if no texture instruction specializes it.
-            for (const auto& shape:compute_detail::imageShapes)
-                e.out.directTextureLoadMask|=1u<<shape.dim;
-            group.read=true;
+            if (!group.ReadImageExtent(e,op)) return false;
             op=e.Next();
             continue;
         }

@@ -1190,6 +1190,11 @@ Arbitrary numeric lane exchange still requires a proven guest lane mapping.
 For a pure mask calculation, a bypass can avoid reading an undefined
 scalar only when every possible comparison result forces the same
 outgoing branch. Temporary masks and SCC cannot escape that bypass.
+An intervening VGPR zero write is retained on both paths when the
+bypassing edge already carries a defined zero and has no outstanding
+write. Interleaved scalar continuations may be regrouped only when each
+instruction belongs to a single arm before the shared exit. All branches
+and original GETPC locations follow the moved ranges.
 Pixel paths that re-enter whole-quad mode require a proven helper-lane
 state and restore live coverage before export. Between kills, a live quad
 may split into opposite predicated ALU arms using a fresh copy of its
@@ -1378,7 +1383,11 @@ uses the same per-command snapshot of sampler classes as compute. Only
 a covered invocation reports a bad index or filter through the shared
 fault UAV. Quad helpers supply derivatives without publishing faults.
 Implicit samples under narrowed EXEC require defined whole-quad
-coordinates before computing gradients. Direct and indirect draws use
+coordinates before computing gradients. Bitwise combinations of masks
+that agree within each quad preserve that property in whole-quad scope.
+At an EXECZ join a fully selected quad can replace a wave constant with a
+quad constant only if both incoming values are defined. Pending loads
+still require their original waits. Direct and indirect draws use
 the same validation and keep the upload alive through retirement.
 At an implicit sample inside a divergent scalar branch, all four lanes
 must have ready coordinates on entry. The emitter reconverges at the
@@ -1391,6 +1400,9 @@ A varying READFIRSTLANE elects the lowest participating guest lane in
 each supported partition. Covered pixel votes exclude helpers and use
 the SM 6.7 helper-aware path for broadcast. A local uniformity proof
 expires when the selected EXEC scope changes.
+Vertex and pixel partitions can extract a split texture extent with
+ALIGNBIT from the current waited descriptor. A vertex scalar bitfield
+result can escape the partition only with a uniform resource key.
 Indirect commands that change root
 arguments require additional validation and are rejected on this path.
 

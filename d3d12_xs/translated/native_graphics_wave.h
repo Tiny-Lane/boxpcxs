@@ -219,6 +219,78 @@ struct PixelRegion {
         return false;
     }
 
+    // Continuations of two scalar arms can alternate several times
+    // before a common exit. Assign each reachable instruction to its
+    // unique incoming arm. Sorting whole runs then preserves fallthrough
+    // and never duplicates a descriptor load, ballot or register write.
+    static bool GroupContinuations(std::vector<UINT>& code,const Edges& edges,
+                                   const std::vector<bool>& boundary,size_t start,
+                                   size_t second,size_t target,Schedule& schedule)
+    {
+        size_t exit=target;
+        for (auto it=edges.lower_bound(start);it!=edges.end() && it->first<exit;++it)
+            exit=(std::max)(exit,it->second);
+        // A short diamond with one continuation uses RotateAlternate.
+        // With this bound every internal signed branch still fits.
+        if (exit==target || exit-start>32767) return false;
+        for (const auto& [from,to]:edges) {
+            if (from>=start && from<exit) {
+                if (to<start) return false;
+            } else if (from!=start-1 && to>=start && to<exit) return false;
+        }
+        std::vector<uint8_t> owners(exit-start);
+        std::vector<size_t> work;
+        for (const auto root:{start,second}) {
+            const uint8_t arm=root==start ? 1 : 2;
+            work.push_back(root);
+            while (!work.empty()) {
+                size_t pc=work.back();
+                work.pop_back();
+                while (pc<exit) {
+                    if (owners[pc-start]) {
+                        if (owners[pc-start]!=arm) return false;
+                        break;
+                    }
+                    const UINT op=code[pc];
+                    if (op==0xbf810000 || op>>26==0x3e) return false;
+                    const auto edge=edges.find(pc);
+                    if (edge!=edges.end()) work.push_back(edge->second);
+                    do { owners[pc++-start]=arm; } while (pc<exit && !boundary[pc]);
+                    if (op>>16==0xbf82) break;
+                }
+            }
+        }
+        // A possible fallthrough to exit must stay last. Only decoded
+        // unreachable padding may accompany the preceding transfer.
+        for (size_t i=0;i<owners.size();++i) if (!owners[i]) {
+            if (!i || !boundary[start+i] || code[start+i]!=0xbf800000) return false;
+            owners[i]=owners[i-1];
+        }
+        if (owners.back()!=2) return false;
+        std::vector<Schedule::GraphicsCopy> runs;
+        std::vector<UINT> ordered;
+        std::vector<size_t> offset(owners.size()+1);
+        offset.back()=owners.size();
+        ordered.reserve(owners.size());
+        for (UINT arm=1;arm<=2;++arm) {
+            for (size_t i=0;i<owners.size();++i) if (owners[i]==arm) {
+                offset[i]=ordered.size();
+                if (!i || owners[i-1]!=arm) runs.push_back({start+i,start+i,ordered.size()});
+                ++runs.back().end;
+                ordered.push_back(code[start+i]);
+            }
+        }
+        if (runs.size()<=2) return false;
+        for (auto it=edges.lower_bound(start);it!=edges.end() && it->first<exit;++it) {
+            const size_t from=offset[it->first-start], to=offset[it->second-start];
+            ordered[from]=(code[it->first]&0xffff0000u)|static_cast<uint16_t>(int64_t(to)-int64_t(from)-1);
+        }
+        code[start-1]=(code[start-1]&0xffff0000u)|UINT(offset[second-start]);
+        schedule.RelocateGraphics(start,exit,ordered.size(),runs);
+        std::copy(ordered.begin(),ordered.end(),code.begin()+start);
+        return true;
+    }
+
     // A second arm can itself jump over the continuation of the first:
     //   if P goto B; A; jump J; B: ... if Q goto Y; ... jump Y; J: ...
     // Put B first so J follows A, without copying or entering either arm.
@@ -256,6 +328,7 @@ struct PixelRegion {
                     break;
                 }
             if (!closed) continue;
+            if (GroupContinuations(code,edges,boundary,start,second,target,schedule)) return true;
             // Q now reaches the same exit through B's final jump. All
             // interior branches keep both endpoints in their own block.
             code[split]=(head<<16)|UINT(join-2-split);
@@ -526,6 +599,9 @@ struct PixelFlow {
         // Whole-quad definitions on the completed edge before dropping
         // its helpers. State::v also contains later covered-only writes.
         std::bitset<256> helperInputs;
+        // A sentinel can be reset after its comparison on both edges.
+        // Keep the bypass write inside the original scalar decision.
+        std::string bypassMoves;
     };
     std::vector<Arm> arms;
     std::map<size_t,size_t> latches;
@@ -761,6 +837,7 @@ struct PixelFlow {
         std::array<Truth,107> masks{};
         Predicates written;
         std::bitset<106> laneWords;
+        std::string moves;
         bool missing=false, scoped=false, knownCompare=false;
         const bool wide=e.waveSize==64;
         const auto read=[&](UINT r) {
@@ -801,8 +878,19 @@ struct PixelFlow {
                 }
                 bypass.scc=bypass.uniformScc=false;
                 bypass.knownScc=-1;
+                arm.bypassMoves+=moves;
                 arm.end=end;
                 return true;
+            }
+            if ((op&0xfe01ffffu)==0x7e000280u) {
+                // V_MOV_B32 of inline integer zero. A reset is transparent
+                // to this proof only on an edge already holding that value.
+                // The loaded edge still decodes the actual write normally.
+                const UINT reg=(op>>17)&255;
+                if (e.masked || !knownCompare || !bypass.v[reg] || !bypass.zero[reg] ||
+                    bypass.PendingVector(reg) || bypass.HasSpill(reg)) return false;
+                moves+=e.V(reg)+"="+e.Bits(0)+";\n";
+                continue;
             }
             if ((op&0xfe01ff00u)==0x7e000500u) {
                 // READFIRSTLANE is an arbitrary word on this edge. The
@@ -898,6 +986,7 @@ struct PixelFlow {
                 *selected&=arm.selectedWords & e.state.v;
                 e.pixelPaths.pop_back();
             }
+            if (!arm.bypassMoves.empty()) e.body+="}else{\n"+arm.bypassMoves;
             arms.pop_back();
             e.body+="}\n";
         }
@@ -1001,7 +1090,7 @@ struct PixelFlow {
         if (dst==106 && e.pixelUniformScope) execVote=true;
     }
 
-    bool MaskOperation(Emitter& e, UINT op)
+    bool MaskOperation(Emitter& e, UINT op, bool whole)
     {
         const UINT a=op&255, b=(op>>8)&255, dst=(op>>16)&127, kind=(op>>23)&127;
         // A bitwise combination of lane predicates need not be uniform.
@@ -1014,8 +1103,16 @@ struct PixelFlow {
         // pairs, including temporaries that do not alias VCC.
         if ((kind|1u)==11 && (!e.state.scc || !e.state.uniformScc)) return false;
         const bool same=(a>=126 || uniform[a]) && (b>=126 || uniform[b]);
+        // Boolean operations on two quad-constant masks preserve quad
+        // agreement, even when the result varies between primitives.
+        // Snapshot both sources before an aliased VCC/SGPR write.
+        const auto flat=[&](UINT src) {
+            return src>=126 || uniform[src] || e.state.quadPredicates[src];
+        };
+        const bool quad=whole && !same && (kind|1u)!=11 && flat(a) && flat(b);
         if (!e.Instruction(op) || !e.IsPredicate(dst)) return false;
         uniform.set(dst,same);
+        if (quad) e.state.quadPredicates.set(dst);
         // Restriction to this EXEC and agreement on that EXEC are
         // independent. A nonuniform restricted VCC needs a real ballot.
         const bool qualified=((kind|1u)==15 && (a==126 || b==126)) ||
@@ -1067,6 +1164,7 @@ struct PixelFlow {
             auto& inner=arms.back();
             auto& outer=arms[arms.size()-2];
             if (inner.alternate || outer.alternate || inner.selected || outer.selected ||
+                !inner.bypassMoves.empty() || !outer.bypassMoves.empty() ||
                 outer.restored || inner.restored || outer.split>e.body.size() ||
                 inner.rounding!=outer.rounding) return false;
             const auto flag="reached"+std::to_string(e.temp++);
@@ -1077,7 +1175,8 @@ struct PixelFlow {
             outer.conditions&=inner.conditions;
             arms.pop_back();
         }
-        if (arms.empty() || arms.back().alternate || arms.back().end!=e.pc ||
+        if (arms.empty() || arms.back().alternate || !arms.back().bypassMoves.empty() ||
+            arms.back().end!=e.pc ||
             target<=e.pc || target>=e.code.size()/4 ||
             (arms.size()>1 && target>arms[arms.size()-2].end) ||
             (!loops.empty() && target>loops.back().end)) return false;
@@ -1820,7 +1919,19 @@ struct PixelExecution {
                 // which intersects them with the opposite partition at
                 // restore. Scalar identities and wait ages still merge.
                 const auto selected=e.state.v;
+                // A narrowing cannot change a predicate untouched on
+                // both edges. Every predicate definition invalidates
+                // the old proof before publishing a new one.
+                const auto predicates=e.state.quadPredicates & bypass->quadPredicates;
+                // A whole quad may keep a wave constant or replace it
+                // with a quad-constant value. Both edges must define
+                // the register. Merge still owns all pending VM ages.
+                const auto mixed=WholeQuads() && parents.empty() && firstArm.none() ?
+                    (e.state.quadUniform & bypass->uniform & incoming) : std::bitset<256>{};
                 e.state.Merge(*bypass);
+                e.state.quadPredicates|=predicates;
+                e.state.quadUniform|=mixed & e.state.v;
+                incomingQuad|=mixed & e.state.v;
                 UINT next=0;
                 if (parents.empty() && firstArm.none() && scope==Scope::Selected &&
                     compute_detail::ReadPod(e.code,e.pc*4,next) &&

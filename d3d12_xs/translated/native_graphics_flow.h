@@ -332,13 +332,33 @@ struct GraphicsWaveFlow {
         std::optional<SamplerMatch> match;
         compute_detail::rdna::RelativeIndex m0;
         bool relative=false, loadedM0=false;
-        UINT saved=UINT_MAX;
+        UINT saved=UINT_MAX, uniformExtent=UINT_MAX;
 
         // The mask width belongs to the guest program. B32 consumes
         // exactly the named SGPR, including an odd register.
         static bool Drains(const Emitter& e,UINT op)
         {
             return (op&0xff80ff00u)==(e.waveSize==32 ? 0xbe804700u : 0xbe803a00u);
+        }
+
+        // ALIGNBIT can read a split texture extent without a following
+        // MIMG. Require both operands from this class's complete, waited
+        // SRV. Vector and DimensionWord validate the actual bit window.
+        bool ReadImageExtent(Emitter& e,UINT op)
+        {
+            const UINT dst=op&255;
+            UINT arg=0;
+            if (!selected || read || drained || samplerKey!=UINT_MAX ||
+                dst==key || e.state.PendingVector(dst) || descriptor>98 ||
+                !compute_detail::ReadPod(e.code,e.pc*4,arg) ||
+                (arg&511)-descriptor>=8 || ((arg>>9)&511)-descriptor>=8 ||
+                ((arg>>18)&511)-128u>64 || !e.HeapImage(descriptor) ||
+                !e.Vector(op) || !e.valid || e.pc>edge) return false;
+            // SMEM itself does not constrain DIM or the numeric format.
+            for (const auto& shape:compute_detail::imageShapes)
+                e.out.directTextureLoadMask|=1u<<shape.dim;
+            read=true;
+            return true;
         }
 
         // Once SMEM has captured an offset, its register can become a
@@ -2243,7 +2263,7 @@ struct GraphicsWaveFlow {
             // now sees empty EXEC and SCC=0 from the actual WREXEC.
             for (UINT i=0;i<106;++i) if (group.writes[i]) {
                 if (e.state.pendingScalar[i]) return false;
-                e.state.s[i]=compute_detail::rdna::Unknown;
+                if (i!=group.uniformExtent) e.state.s[i]=compute_detail::rdna::Unknown;
                 e.state.wholeMask[i]=e.state.wordWhen[i]=0;
                 masks[i]={};
             }
@@ -2280,6 +2300,29 @@ struct GraphicsWaveFlow {
             group.match.emplace();
         if (group.match && (!group.selected || (family!=0x3c && family!=0x3d)))
             return MatchSampler(e,op);
+        if (vertex && head==0xd54e) {
+            if (!group.ReadImageExtent(e,op)) return false;
+            Invalidate(op&255,1,false);
+            return true;
+        }
+        if (vertex && op>>23==0x127) {
+            // An S_BFE_U32 result belongs to the last descriptor class.
+            // It may escape the waterfall only if all participating lanes
+            // select the same descriptor. Limit the result to a scratch
+            // word of this SRV, never the loop mask or table base.
+            const UINT dst=head&127,base=group.descriptor;
+            if (!group.selected || group.read || group.key>=256 || base>98 ||
+                dst-base>=8 || !group.writes[dst] || group.inputs[dst] ||
+                (op&255u)-base>=8 || ((op>>8)&255)!=255 ||
+                !UniformWord(e,256+group.key) || !e.HeapImage(base) ||
+                !e.Instruction(op) || !e.valid || e.pc>group.edge) return false;
+            for (const auto& shape:compute_detail::imageShapes)
+                e.out.directTextureLoadMask|=1u<<shape.dim;
+            Invalidate(dst,1,true);
+            group.uniformExtent=dst;
+            group.read=true;
+            return true;
+        }
         if ((op&0xfe01ff00)==0x7e000500) {
             const UINT dst=(op>>17)&255, key=op&255;
             if (group.key!=UINT_MAX || dst>=106 || e.state.pendingScalar[dst]) return false;
