@@ -843,7 +843,9 @@ DS_SWIZZLE and DS_BPERMUTE exchange words within each 32-lane half.
 An inactive source supplies zero and an inactive destination retains
 its word. The result retires through LGKM. A numeric overwrite of an
 opaque image word stays readable under a narrowing EXEC, but expanding
-the mask requires a fresh proof.
+the mask requires a fresh proof. An ordinary FP32 consumer can check a
+per-lane numeric write at runtime. Saving a new descriptor revokes the
+corresponding write bit before any later execution-mask change.
 Self-preserving BFI writes accumulate defined bits separately per lane.
 Loop-carried CNDMASK writes can mark an entire word defined for each
 lane that selected a new value. A later floating-point read checks that
@@ -883,6 +885,9 @@ checks the compressed length, stage directory, executable bounds and
 resource tables for compute, vertex, pixel, amplification and mesh shaders. Both frontends
 and DXC share a 2 MiB generated source limit including declarations.
 Compute reports `source-size` separately from instruction failures.
+In the final eighth of the source budget, fixed constant-buffer loads
+emit the known row and component directly. Dynamic offsets retain their
+address computation and range checks.
 The compiler bounds both DXC and validator output at 2 MiB each.
 The complete signed containers must match byte for byte before publication.
 Tools invoking DXC on large register programs must match the host's

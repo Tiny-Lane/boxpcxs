@@ -191,6 +191,10 @@ struct State {
         }
     } imageMove;
     std::bitset<256> opaque;
+    // A numeric ALU write reached this image spill on each incoming
+    // path with potentially active lanes. Which lanes it actually
+    // covered is a runtime fact only.
+    std::bitset<256> imageNumeric;
     // Fixed sampler-heap offsets can differ after a scalar branch.
     // Store candidate sets only for a proven join, keyed by the first SGPR.
     using SamplerSet=std::bitset<D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE>;
@@ -522,6 +526,12 @@ struct State {
         // numeric load. Only their active lanes are safe, even after
         // reconvergence. WriteExec discards this proof on a mask change.
         sparseLocal&=other.sparseLocal & opaque & other.opaque;
+        // An EXECZ bypass contributes no active writes. Retain the
+        // other arm's check candidate, never its numeric definition.
+        // After restoring EXEC every selected lane must still prove
+        // its own bit, including any lane from the empty predecessor.
+        if (emptyExec==other.emptyExec) imageNumeric&=other.imageNumeric;
+        else if (emptyExec) imageNumeric=other.imageNumeric;
         opaque|=other.opaque;
         edges={};
         integersWhenExecEmpty.reset();
@@ -717,8 +727,10 @@ struct Emitter {
     }
     void RequireBits(UINT src, UINT needed)
     {
-        if (!PartialSource(src)) return;
-        const UINT reg=src-256;
+        if (PartialSource(src)) RequireDefined(src-256,DefinedBits(src-256),needed);
+    }
+    void RequireDefined(UINT reg, const std::string& defined, UINT needed)
+    {
         if (graphicsStage || !program.resources || out.directRegister!=UINT_MAX ||
             state.tailMask!=UINT_MAX || state.PendingVector(reg) || state.HasSpill(reg) ||
             pc>=0xf00000u) { valid=false; return; }
@@ -738,7 +750,7 @@ struct Emitter {
         EndBlock();
         const auto bad="missingBits"+to_string(temp++);
         body+="bool "+bad+"=anyLane(jump<="+Bits(UINT(pc-1))+"&&active&&(("+
-              DefinedBits(reg)+"&"+Bits(needed)+")!="+Bits(needed)+"),lane);\n"
+              defined+"&"+Bits(needed)+")!="+Bits(needed)+"),lane);\n"
               "if("+bad+"){uint prev;registerFaults.InterlockedCompareExchange(0u,0u,"+
               Bits((UINT(pc)<<8)|reg)+",prev);jump=~0u;}\n";
         BeginBlock(pc-1);
@@ -954,7 +966,10 @@ struct Emitter {
     void DefineVector(UINT dst, bool packed, bool laneWrite=false)
     {
         if (dst-state.imageMove.first<8) state.imageMove={};
-        if (!masked && !laneWrite) state.opaque.reset(dst);
+        if (!masked && !laneWrite) {
+            state.opaque.reset(dst);
+            state.imageNumeric.reset(dst);
+        }
         vectorWrites.set(dst);
         if (bitFields[dst] || bitTemps[dst]) valid=false;
         state.sparseLocal.reset(dst);

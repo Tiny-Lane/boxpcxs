@@ -359,6 +359,14 @@ bool Emitter::ScalarLoad(UINT op)
         body += target+"=";
         if (!fixed) body += address+"<="+Bits((structured ? UINT_MAX-3 : 65532)-i*4)+"?";
         if (structured) body += resource+".Load("+byte+")";
+        else if (fixed && body.size() >= kMaxNativeSourceBytes - kMaxNativeSourceBytes / 8) {
+            // Near the source ceiling, fold constant byte addressing here
+            // instead of repeating both shifts for every loaded DWORD.
+            // Keep the compiler inputs of ordinary programs stable. The
+            // full width and byte extent were validated before this loop.
+            const UINT word = offset / 4 + i;
+            body += resource + ".words[" + to_string(word / 4) + "]." + "xyzw"[word % 4];
+        }
         else body += resource+".words["+byte+">>4][("+byte+">>2)&3u]";
         body+=fixed ? ";\n" : ":0u;\n";
     }

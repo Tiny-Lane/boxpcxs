@@ -129,6 +129,30 @@ bool CheckNativeBranchSoppGap(const Reject& reject, const CheckPair& checkPair, 
         !checkPair(CheckedRelativeGap(0xbf800000,UINT_MAX,0x7e0c020f),canary,1u+2u*canary) ||
         !checkPair(CheckedRelativeGap(0xbf800000,UINT_MAX,0x7e0a020f),canary,1u+2u*canary) ||
         !expectFault(3u,canary,1u+2u*canary)) return false;
+    // Each iteration overwrites v8:15 with an image, then one lane
+    // writes 1.0 into v8. After restoring EXEC, only lane zero consumes
+    // v8. Root 21 selects lane one on the second pass. A stale validity
+    // bit from the first pass would incorrectly let the store execute.
+    // Root 22 selects no lane at all and takes the EXECZ bypass.
+    const auto imageLoop=[](UINT write=0x7e1002f2) {
+        std::vector<UINT> words{
+            // Keep the same image selector in all runs (root & ~3).
+            0xf4200706,0xfa000000,0xbe880307,0x871ec406,0x8f14851e,
+            0xf40c0504,0x28000000,0xbf8cc07f,
+            0x871f8106,0x87208206,0x8f208420,0xbe9d0380,0x7e020280
+        };
+        const auto header=words.size();
+        for (UINT i=0;i<8;++i) words.push_back(0x7e000200u|((8u+i)<<17)|(20u+i));
+        words.insert(words.end(),{
+            0x871e1d1f,0x881e201e,0x7da4001e,0xbf880001,write,0xbefe03c1,0x7da40080,0x06021101,
+            0xbefe03c1,0x801d811d,0xbf06821d
+        });
+        words.push_back(0xbf840000u|UINT(uint16_t(header-words.size()-1)));
+        words.insert(words.end(),{0x7da40080,0x7e00021c,0xe0740000,0x80040000});
+        return TwoTableProgram(words,9,32,0,0,5,1,6,true,16);
+    };
+    if (!reject(imageLoop(0xbf800000)) || !checkPair(imageLoop(),canary,0x40000000u) ||
+        !expectFault(21u,canary,0x40000000u) || !expectFault(22u,canary,0x40000000u)) return false;
     // Address and DATA0 are both sparse. Only lane zero owns the
     // current ALU results and can publish the pair into shared memory.
     const auto sparseStore=[](UINT before) {

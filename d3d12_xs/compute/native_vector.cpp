@@ -726,6 +726,11 @@ static bool SaveImageWord(Emitter& e, UINT dst, UINT src)
     e.DefineVector(dst,false);
     st.v.reset(dst);
     st.opaque.set(dst);
+    // A loop can spill a new descriptor over last iteration's numeric
+    // result. Revoke the per-lane definition at this MOV, even when a
+    // later instruction abandons the rest of the descriptor tuple.
+    st.imageNumeric.reset(dst);
+    e.body+="if(active)"+e.MarkLane(dst,false)+"\n";
     move.parts|=1u<<part;
     if (move.parts==255) {
         move.snapshot=++e.imageSnapshots;
@@ -1370,10 +1375,22 @@ bool Emitter::Vector(UINT op, RelativeIndex relative)
         // Check the exact executing lane at consumption, not at a join
         // where EXEC may include lanes that never use the selection.
         // Cross-lane reads and untracked DWORDs still go through Read.
-        const bool checked=src>=256 && selectedWords[src-256] && !selected &&
+        const bool numeric=src>=256 && !selected &&
             ((kind>=0x103 && kind<=0x108) || kind==0x11f || kind==0x12b);
+        const bool checked=numeric && selectedWords[src-256];
         if (checked) RequireBits(src,UINT_MAX);
-        std::string word=checked || localSparse(src) ? V(src-256) :
+        const bool restored=numeric && state.opaque[src-256] && state.imageNumeric[src-256] &&
+                            !localSparse(src);
+        if (restored) {
+            // A wider EXEC loses the previous active-lane proof. Only
+            // actual numeric writes can authorize these new consumers.
+            // Never use an image selector as data or expose a broadcast.
+            const UINT reg=src-256;
+            if (schedule.indexedLanes[reg] || relativeDestinations[reg]) valid=false;
+            for (auto& loop:loops) loop.carriedReads.set(reg);
+            RequireDefined(reg,"laneWritten["+to_string(reg/32)+"]",1u<<(reg&31));
+        }
+        std::string word=checked || restored || localSparse(src) ? V(src-256) :
             original || local ? Read(src,literal,UINT_MAX,true) : NumericWord(src,literal);
         if (absMask&bit) word = "("+word+"&0x7fffffffu)";
         if (neg&bit) word = "("+word+"^0x80000000u)";
@@ -1999,7 +2016,13 @@ bool Emitter::Vector(UINT op, RelativeIndex relative)
     const auto putAlu=[&](std::string result, bool packed=false) {
         Put(dst,std::move(result),packed);
         if (!graphicsStage && !state.v[dst] && state.tailMask==UINT_MAX &&
-            !state.PendingVector(dst)) state.sparseLocal.set(dst);
+            !state.PendingVector(dst)) {
+            state.sparseLocal.set(dst);
+            if (state.opaque[dst] && !state.HasSpill(dst)) {
+                state.imageNumeric.set(dst);
+                body+="if(active)"+MarkLane(dst,true)+"\n";
+            }
+        }
     };
     const auto putInteger=[&](std::string result, UINT bits) {
         const bool preserve=(placement>>3)==2;
