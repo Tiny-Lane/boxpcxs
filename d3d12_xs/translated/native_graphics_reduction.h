@@ -307,7 +307,7 @@ inline bool PixelExecution::SelectedCounter(Emitter& e,size_t edge) const
 {
     const bool narrow=e.waveSize==32;
     if ((!narrow && e.waveSize!=64) || armPartition!=UINT_MAX ||
-        armSaveEnd || e.state.spills || e.pixelPaths.empty() ||
+        armSaveEnd || e.pixelPaths.empty() ||
         e.pixelPaths.size()>flow.arms.size()) return false;
     // Only selected arms have a per-invocation path flag. A full-EXEC
     // scalar loop may enclose uniform guards around the whole EXECZ
@@ -826,11 +826,24 @@ inline std::optional<bool> PixelLaneStep(PixelExecution::Emitter& e,PixelExecuti
     const bool wide=e.waveSize==64;
     const bool first=(op&0xff80ff00)==(wide ? 0xbe801400u : 0xbe801300u);
     const bool countBits=(op&0xff80ff00)==(wide ? 0xbe801000u : 0xbe800f00u);
+    // Sub-opcodes in b=(op>>8)&255 beyond FF1/BCNT1: FF0 17/18,
+    // FLBIT 21/22/23 (not the signed I64 pair form 24) and BCNT0
+    // 13/14, each in the single-word or pair form for this wave mode.
+    const bool firstZero=(op&0xff80ff00)==(wide ? 0xbe801200u : 0xbe801100u);
+    const bool countZero=(op&0xff80ff00)==(wide ? 0xbe800e00u : 0xbe800d00u);
+    const bool flbit=wide ? (op&0xff80ff00)==0xbe801600u :
+        (op&0xff80ff00)==0xbe801500u || (op&0xff80ff00)==0xbe801700u;
+    const bool laneOp=first || countBits || firstZero || countZero || flbit;
     const bool intersect=tag==0x10eu+wide;
-    if (!facts.end && !intersect && !first && !countBits) return {};
+    if (!facts.end && !intersect && !laneOp) return {};
     const bool selected=e.waveSize==32 && e.masked && ps.scope==Scope::Selected &&
         ps.join && !ps.drain && !ps.repeat;
-    if (ps.discarded || (!selected &&
+    // Wave64 counterpart of selected for BCNT/FF/FLBIT/BCNT0 only.
+    // Keep selected itself Wave32-only: the raster and READLANE
+    // proofs below rely on that restriction.
+    const bool selectedLane=e.masked && ps.scope==Scope::Selected && ps.join &&
+        !ps.drain && !ps.repeat;
+    if (ps.discarded || (!selected && !selectedLane &&
         (ps.flow.Open() || ps.join || !ps.WholeQuads() ||
          (ps.scope!=Scope::Quad && ps.scope!=Scope::LiveQuad)))) {
         facts={};
@@ -922,10 +935,76 @@ inline std::optional<bool> PixelLaneStep(PixelExecution::Emitter& e,PixelExecuti
         ps.flow.uniform.reset(pair);
         ps.flow.liveVotes.reset(pair);
     };
-    if (first || countBits) {
+    if (laneOp) {
         const bool guarded=first && raster && a<106 && facts.covered[a] && !full(a);
         const bool ready=first ? full(a) || guarded : subset(a);
         forget(dst);
+        // Selected ballot channel: every lane operation on Wave64,
+        // plus the newly recognised operations on Wave32. Existing
+        // Wave32 FF1/BCNT1 emission below is unchanged. Any failed
+        // source, scope or destination condition returns {} so the
+        // ordinary numeric path (or its existing rejection) applies.
+        if (selectedLane && (wide || firstZero || countZero || flbit)) {
+            bool sourceOk=a==126;
+            if (a==106)
+                sourceOk=!e.GraphicsVccWord(106) && e.IsPredicate(106) &&
+                    ps.selectedPredicates[106] && ps.selectedVote &&
+                    !e.state.pendingScalar[106] &&
+                    (!wide || !e.state.pendingScalar[107]);
+            else if (a<106)
+                sourceOk=e.IsPredicate(a) && ps.selectedPredicates[a] && ready &&
+                    !e.state.pendingScalar[a] &&
+                    (!wide || !((a&1) || e.state.pendingScalar[a+1]));
+            if (!sourceOk) return {};
+            const bool quad=ps.beforeSelect==Scope::Quad || ps.beforeSelect==Scope::LiveQuad;
+            if ((!quad && ps.beforeSelect!=Scope::Covered && ps.beforeSelect!=Scope::Surviving) ||
+                !PixelCollectiveRegion(e,ps,quad,true) || dst>=106 ||
+                (wide && (dst&1)) || !ps.CanSave(e,dst) || !ps.TemporaryWord(e,dst))
+                return {};
+            if (quad) ps.profile=PixelProfile::HelperWaves;
+            else ps.coveredCollective=true;
+            // Snapshot the ballot before writing S(dst), even when
+            // dst aliases the source predicate. Only the single
+            // numeric destination word is written.
+            const auto vote=(quad ? "active&&" : "rasterLane&&active&&")+
+                            (a==126 ? std::string("active") : e.Mask(a));
+            if (wide) {
+                e.body+="{uint4 votes=WaveActiveBallot("+vote+");"
+                        "uint base=(WaveGetLaneIndex()>>5u)&~1u;"
+                        "uint lo=votes[base],hi=votes[base+1u];";
+                if (first)
+                    e.body+="if(active)"+e.S(dst)+"=lo!=0u?uint(firstbitlow(lo)):(hi!=0u?32u+uint(firstbitlow(hi)):~0u);";
+                else if (firstZero)
+                    e.body+="if(active)"+e.S(dst)+"=(~lo)!=0u?uint(firstbitlow(~lo)):((~hi)!=0u?32u+uint(firstbitlow(~hi)):~0u);";
+                else if (flbit)
+                    e.body+="if(active)"+e.S(dst)+"=hi!=0u?31u-uint(firstbithigh(hi)):(lo!=0u?32u+(31u-uint(firstbithigh(lo))):~0u);";
+                else if (countBits)
+                    e.body+="if(active){"+e.S(dst)+"=countbits(lo)+countbits(hi);scc="+e.S(dst)+"!=0u;}else{scc=false;}";
+                else
+                    e.body+="if(active){"+e.S(dst)+"=64u-(countbits(lo)+countbits(hi));scc="+e.S(dst)+"!=0u;}else{scc=false;}";
+                e.body+="}\n";
+            } else {
+                e.body+="{uint votes=WaveActiveBallot("+vote+")[WaveGetLaneIndex()>>5u];";
+                if (firstZero)
+                    e.body+="if(active)"+e.S(dst)+"=(~votes)!=0u?uint(firstbitlow(~votes)):~0u;}\n";
+                else if (flbit)
+                    e.body+="if(active)"+e.S(dst)+"=votes!=0u?31u-uint(firstbithigh(votes)):~0u;}\n";
+                else
+                    e.body+="if(active){"+e.S(dst)+"=32u-countbits(votes);scc="+e.S(dst)+"!=0u;}"
+                            "else{scc=false;}}\n";
+            }
+            if (countBits || countZero) {
+                ps.localCompare=e.state.scc=e.state.uniformScc=true;
+                e.state.knownScc=-1;
+            }
+            if (first) facts.first.set(dst);
+            publish(dst);
+            ps.selectedPredicates.reset(dst);
+            if (wide) ps.selectedPredicates.reset(dst+1);
+            ps.uniformEnd=e.pc;
+            return true;
+        }
+        if (firstZero || countZero || flbit) return {};
         if (a!=126 && !e.IsPredicate(a)) return {};
         if (!ready || !writable(dst) || (a<106 && (e.state.pendingScalar[a] ||
             (wide && e.state.pendingScalar[a+1])))) return false;
@@ -990,7 +1069,16 @@ inline std::optional<bool> PixelLaneStep(PixelExecution::Emitter& e,PixelExecuti
         const bool guarded=raster && lane<106 && facts.firstCovered[lane];
         const bool proven=lane<106 && facts.first[lane];
         forget(a);
-        if (!proven && !guarded) return {};
+        // Dynamic READLANE with an ordinary Data index in a whole-quad
+        // interval, rather than an FF1 election: admit only with no
+        // open selection, loop or parent, so the shared half-preserving
+        // read below stays within its own guest wave.
+        const bool general=!selected && lane<106 &&
+            (ps.scope==Scope::Quad || ps.scope==Scope::LiveQuad) && ps.WholeQuads() &&
+            !ps.join && ps.parents.empty() && ps.flow.loops.empty() && !ps.flow.Open() &&
+            (e.waveSize==32 || wide) && !e.state.pendingScalar[lane] &&
+            e.state.s[lane]==compute_detail::rdna::Data && !ps.temporaryScalars[lane];
+        if (!proven && !guarded && !general) return {};
         if (length!=2 || (op&0xff00) || (w[1]>>18) || src<256 || partial[src-256] ||
             !e.state.v[src-256] || e.state.PendingVector(src-256) || ps.outstanding[src-256] ||
             !writable(a) || e.state.pendingScalar[lane] ||
@@ -1008,6 +1096,8 @@ inline std::optional<bool> PixelLaneStep(PixelExecution::Emitter& e,PixelExecuti
             e.body+=guarded ? "if(active&&rasterLane)" : "if(active)";
             ps.selectedPredicates.reset(a);
             ps.uniformEnd=e.pc;
+        } else if (!proven && !guarded) {
+            ps.profile=PixelProfile::HelperWaves;
         }
         e.body+=e.S(a)+"=WaveReadLaneAt("+e.V(src-256)+",(WaveGetLaneIndex()&~"+bits+")|("+e.S(lane)+"&"+bits+"));\n";
         publish(a);
@@ -1437,6 +1527,86 @@ inline bool LowerPixelReduction(PixelExecution::Emitter& e,PixelExecution& ps,UI
 {
     return e.waveSize==64 ? LowerPixelReductionBody<64>(e,ps,save,partial) :
                             LowerPixelReductionBody<32>(e,ps,save,partial);
+}
+
+// Full-EXEC Wave64 vertex reduction. LaneReduction proves that the
+// final READLANE depends on every lane; the host wave has the same
+// width, so one wave operation replaces the whole interval.
+inline bool LowerVertexReduction(GraphicsWaveFlow::Emitter& e,GraphicsWaveFlow& flow,UINT save,
+                                 LaneReduction<64>& r)
+{
+    // The wave operation masks contributions by active, so a
+    // uniformly narrowed EXEC is as admissible as a full one; an
+    // open arm is checked against the restore position below.
+    if (e.waveSize!=64 || save>=106 || (save&1) || e.state.pendingScalar[save] ||
+        e.state.pendingScalar[save+1] ||
+        !(flow.Full() || flow.exec.kind==GraphicsWaveFlow::Kind::Subset ||
+          flow.exec.kind==GraphicsWaveFlow::Kind::Uniform) ||
+        !flow.loops.empty() || flow.partition || flow.narrowing || flow.restore ||
+        flow.alternate || flow.deferredBarrier || !flow.parked.empty()) return false;
+    const auto domain=flow.exec;
+    const auto start=e.pc;
+    const auto end=e.code.size()/4;
+    flow.Invalidate(save,2,true);
+    flow.masks[save]=domain;
+    e.DefinePredicate(save);
+    e.body+=e.Mask(save)+"=active;scc=true;\n";
+    e.state.scc=e.state.uniformScc=true;
+    e.state.knownScc=1;
+    for (;;) {
+        if (e.pc>=end || !e.valid) return false;
+        const UINT op=e.Next();
+        if (op==(0xbefe0400u|save)) break;
+        if (compute_detail::FallthroughSopp(op) || op==0x7e000000 || op>>16==0xbf8c) {
+            if (!e.Instruction(op)) return false;
+            continue;
+        }
+        UINT words[2]{op,0};
+        const bool ext=e.pc<end && compute_detail::ReadPod(e.code,e.pc*4,words[1]);
+        const auto len=compute_detail::InstructionLength({words,ext ? 2u : 1u},0);
+        if (!len || len>1+size_t(ext)) return false;
+        const UINT arg=len==2 ? words[1] : 0;
+        if (len==2) ++e.pc;
+        if (r.written.none()) {
+            if (!r.Seed(op,arg) || r.predicate!=save || !e.state.v[r.source] ||
+                e.state.PendingVector(r.source)) return false;
+        } else if (op>>8==0xd76000) {
+            const UINT target=op&255;
+            if (!r.Read(op,arg,true) || (target&~1u)==save ||
+                e.state.pendingScalar[target]) return false;
+            if (r.dest==UINT_MAX) e.state.s[target]=compute_detail::rdna::Unknown;
+        } else if (!r.Step(op,arg)) return false;
+        if (op>>8!=0xd76000) {
+            const UINT dst=op>>26==0x35 ? op&255 : (op>>17)&255;
+            if (e.state.PendingVector(dst) || e.state.HasSpill(dst)) return false;
+        }
+    }
+    if (r.dest>=106 || e.state.pendingScalar[r.dest]) return false;
+    for (const auto& arm:flow.arms)
+        if (arm.end<e.pc) return false;
+    for (const auto& [header,edge]:flow.latches)
+        if ((header>=start && header<e.pc) || (edge>=start && edge<e.pc)) return false;
+    for (const auto& [entry,edge]:flow.partitions)
+        if ((entry>=start && entry<e.pc) || (edge>=start && edge<e.pc)) return false;
+    for (UINT i=0;i<256;++i) if (r.written[i]) {
+        flow.Invalidate(i,1,false);
+        for (auto& def:flow.definitions) def.words.reset(i);
+        e.DefineVector(i,false);
+        e.state.v.reset(i);
+    }
+    const UINT dst=r.dest;
+    flow.Invalidate(dst,1,true);
+    if (domain!=flow.exec) return false;
+    flow.masks[dst&~1u]={};
+    e.state.s[dst]=compute_detail::rdna::Data;
+    e.state.wordWhen[dst]=e.state.wholeMask[dst]=0;
+    const bool minimum=r.kind==19;
+    const std::string identity=minimum ? "0xffffffffu" : "0u";
+    const std::string operation=minimum ? "WaveActiveMin" :
+                               r.kind==20 ? "WaveActiveMax" : "WaveActiveBitOr";
+    e.body+="{uint total="+operation+"(active?"+e.V(r.source)+":"+identity+
+            ");if(active)"+e.S(dst)+"=total;}\n";
+    return e.valid;
 }
 
 } // namespace pc_compat::native_shader

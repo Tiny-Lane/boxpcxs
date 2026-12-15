@@ -1417,7 +1417,7 @@ struct PixelFlow {
         // Match both incoming states, including changed literal
         // values, descriptor choices and partially-defined vectors.
         // A loop may not manufacture an SGPR or a sampler on entry.
-        if (e.masked!=loop.masked || e.state.spills || entry.spills ||
+        if (e.masked!=loop.masked || e.state.spills!=entry.spills ||
             (e.state.pendingScalar&~entry.pendingScalar).any()) return false;
         // Take the youngest VM issue age on either path. The wait can
         // be scheduled after unrelated work. Replaying from the joined
@@ -1517,6 +1517,9 @@ struct PixelExecution {
     size_t join=0;
     std::unique_ptr<compute_detail::rdna::State> bypass;
     PixelFlow::Predicates selectedPredicates, liveParents;
+    // Duplicate saves of the canonical selected subset. They restore
+    // through the inline path without replacing that subset.
+    PixelFlow::Predicates subsetCopies;
     // Several SGPR pairs can copy the same selected EXEC before a
     // descriptor waterfall. A narrower EXEC, a sibling arm, or even a
     // partial SGPR overwrite invalidates that equality.
@@ -1634,7 +1637,8 @@ struct PixelExecution {
     bool CanReacquireCoverage() const
     {
         return scope==Scope::Surviving && Live() && !flow.Open() && !join && parents.empty() &&
-               !testSurvivors && !discarded && expanded==UINT_MAX && localSave==UINT_MAX;
+               !testSurvivors && !discarded && expanded==UINT_MAX && localSave==UINT_MAX &&
+               !drain && !repeat && !inlineRestore;
     }
 
     bool SurvivorParent(const Emitter& e, UINT src) const
@@ -1994,7 +1998,7 @@ struct PixelExecution {
         if (selectedU16.any() && (e.pc!=boundEnd || e.pc==join ||
             std::find(flow.destinations.begin(),flow.destinations.end(),e.pc)!=flow.destinations.end()))
             selectedU16.reset();
-        if (outerSave!=UINT_MAX && (flow.arms.empty() || !flow.loops.empty() ||
+        if (outerSave!=UINT_MAX && (flow.arms.empty() || (MaskedLoop() && !SelectedLoop()) ||
             scope!=Scope::Selected || localSave>=106 || Mask(e,outerSave)!=beforeSelect ||
             e.state.pendingScalar[outerSave] || (e.waveSize==64 && e.state.pendingScalar[outerSave+1])))
             return false;
@@ -2084,7 +2088,9 @@ struct PixelExecution {
         }
         // Duplicate saves are valid only inside their owning scalar
         // arm. Do not let a sibling inherit these temporary identities.
-        if (localSave==UINT_MAX && localCopies.any()) {
+        if ((localSave==UINT_MAX ||
+             (!flow.arms.empty() && e.pc>=flow.arms.back().end) ||
+             (!flow.loops.empty() && e.pc>=flow.loops.back().end)) && localCopies.any()) {
             for (UINT i=0;i<106;++i) if (localCopies[i]) {
                 if (Mask(e,i)!=Scope::Unknown) {
                     e.state.s[i]=compute_detail::rdna::Unknown;
@@ -2615,6 +2621,7 @@ struct PixelExecution {
             if (Mask(e,subset)!=Scope::Selected || narrowedAt || save) {
                 if (Mask(e,subset)==Scope::Selected) saved[subset]=Scope::Unknown;
                 subset=UINT_MAX;
+                subsetCopies.reset();
             }
             if (save || subset<106) {
                 // A following ANDN2 may partition the entire remaining
@@ -2675,11 +2682,57 @@ struct PixelExecution {
             // A scalar bypass cannot lend a saved mask to its sibling.
             // Require a second, independent copy in this arm, and
             // protect the first copy from both halves of any rewrite.
-            if (outerSave!=UINT_MAX || flow.arms.empty() || !flow.loops.empty() ||
+            if (outerSave!=UINT_MAX || flow.arms.empty() || (MaskedLoop() && !SelectedLoop()) ||
                 flow.Selected() || drain || localCopies.none() ||
                 (scope!=Scope::Quad && scope!=Scope::LiveQuad) || Mask(e,localSave)!=scope ||
                 (scope==Scope::LiveQuad && !liveParents[localSave]) ||
                 !CanSave(e,(op>>16)&127)) return false;
+            // Prove dst is restored before any latch, join or rewrite
+            // of dst; no branch may skip that restore. A rewrite of
+            // localSave is the kill that consumes it and is guarded
+            // by the outerSave validity check in Begin.
+            {
+                const UINT dst=(op>>16)&127;
+                const UINT restore=(e.waveSize==64 ? 0xbefe0400u : 0xbefe0300u)|dst;
+                size_t limit=flow.arms.back().end;
+                if (!flow.loops.empty())
+                    limit=(std::min)(limit,flow.loops.back().end);
+                const UINT width=e.waveSize==64 ? 2u : 1u;
+                const UINT dstPair=e.waveSize==64 ? dst&~1u : dst;
+                size_t restoreAt=SIZE_MAX;
+                std::vector<int64_t> branchTargets;
+                for (size_t pc=e.pc;pc<limit;) {
+                    UINT words[5]{};
+                    const auto count=(std::min)(size_t(5),limit-pc);
+                    std::memcpy(words,e.code.data()+pc*4,count*4);
+                    const auto n=compute_detail::InstructionLength({words,count},0);
+                    if (!n || n>count) return false;
+                    const UINT instr=words[0];
+                    // EXEC may return through an intersect with the
+                    // saved pair instead of a direct MOV restore.
+                    const bool intersectRestore=(instr>>16)==(e.waveSize==64 ? 0x87feu : 0x877eu) &&
+                        ((instr&255)==dst || ((instr>>8)&255)==dst);
+                    if (instr==restore || intersectRestore) { restoreAt=pc; break; }
+                    if (flow.latches.contains(pc) ||
+                        std::find(flow.destinations.begin(),flow.destinations.end(),pc)!=flow.destinations.end())
+                        return false;
+                    bool overwritten=false;
+                    compute_detail::ComputeSchedule::ScalarOperands({words,n},0,e.waveSize,
+                        [&](UINT reg,UINT writeWidth) {
+                            if (dstPair<reg+writeWidth && reg<dstPair+width)
+                                overwritten=true;
+                        },[](UINT){});
+                    if (overwritten) return false;
+                    // Offset branches only: tag 0x17f also covers
+                    // bf80/bf8c, whose low bits are not an offset.
+                    if ((instr>>16)==0xbf82 || ((instr>>16)>=0xbf84 && (instr>>16)<=0xbf89))
+                        branchTargets.push_back(static_cast<int64_t>(pc+1)+static_cast<int16_t>(instr));
+                    pc+=n;
+                }
+                if (restoreAt==SIZE_MAX) return false;
+                for (const int64_t target:branchTargets)
+                    if (target<static_cast<int64_t>(restoreAt)) return false;
+            }
             outerSave=localSave;
         }
         if (save && flow.Open() && survivors!=UINT_MAX && scope==Scope::Surviving &&
@@ -2709,9 +2762,12 @@ struct PixelExecution {
         // AND_SAVEEXEC may use the same SGPR pair as source and
         // destination. The shared emitter snapshots SRC0 first.
         const UINT dst=(op>>16)&127;
+        // Unmasked quad: guest EXEC is the full quad set, so the
+        // AND_SAVEEXEC result needs no masked-active precondition.
+        const bool unmaskedQuad=!e.masked && beforeSelect==Scope::Quad && survivors==UINT_MAX && !flow.Open() && !join;
         if (dst>=106 || (dst==survivors && !fullCoverage) || e.state.pendingScalar[dst] ||
             (e.waveSize==64 && e.state.pendingScalar[dst+1]) ||
-            !e.IsPredicate(op&255) || !e.Instruction(op) || !e.masked || !e.valid) return false;
+            !e.IsPredicate(op&255) || !e.Instruction(op) || (!e.masked && !unmaskedQuad) || !e.valid) return false;
         if (dst==survivors) retiredSurvivors=false;
         flow.uniform.reset(dst);
         saved[dst]=beforeSelect;
@@ -2740,7 +2796,10 @@ struct PixelExecution {
         if (pair==localSave || pair==outerSave || pair==expanded ||
             (pair==survivors && !HasSurvivorRestore(e))) return false;
         for (const auto& parent:parents) if (pair==parent.mask) return false;
-        if (pair==subset) subset=UINT_MAX;
+        if (pair==subset) {
+            subset=UINT_MAX;
+            subsetCopies.reset();
+        } else if (pair<106) subsetCopies.reset(pair);
         selectedCopies.reset(pair);
         liveParents.reset(pair);
         saved[pair]=Scope::Unknown;
@@ -2779,9 +2838,41 @@ struct PixelExecution {
     bool SelectedMaskCopy(Emitter& e,UINT op)
     {
         const UINT dst=(op>>16)&127,src=op&255;
+        if (!join || scope!=Scope::Selected) return false;
+        // A selected arm can relocate a static descriptor pair. Keep
+        // the view tag opaque so Buffer/Image validation still sees the
+        // complete tuple; scalarizing it would lose the descriptor
+        // identity. Parent restore slots remain protected by CanSave.
+        if (src<105 && !(src&1) && !e.state.pendingScalar[src] && !e.state.pendingScalar[src+1] &&
+            e.state.s[src]>=0 && e.state.s[src]<compute_detail::rdna::HeapBuffer &&
+            dst<105 && !(dst&1) && e.state.s[src+1]==e.state.s[src]+1) {
+            const UINT tag=UINT(e.state.s[src]),index=tag/8;
+            if (!(tag&1) && index<e.out.views.size() &&
+                e.out.views[index].kind!=compute_detail::rdna::Kind::None) {
+                if (!CanSave(e,dst) || !TemporaryWord(e,dst) || !TemporaryWord(e,dst+1)) return false;
+                e.RequireIdentity(src,2);
+                if (tag%8==0) e.BufferSelector(dst,index);
+                e.state.s[dst]=int(tag);
+                e.state.s[dst+1]=int(tag+1);
+                e.state.descriptorDefined[dst]=e.state.descriptorDefined[dst+1]=e.pc;
+                flow.uniform.reset(dst);
+                flow.uniform.reset(dst+1);
+                flow.liveVotes.reset(dst);
+                flow.liveVotes.reset(dst+1);
+                selectedPredicates.reset(dst);
+                selectedPredicates.reset(dst+1);
+                e.pixelParentPredicates.reset(dst);
+                e.pixelParentPredicates.reset(dst+1);
+                e.state.quadPredicates.reset(dst);
+                e.state.quadPredicates.reset(dst+1);
+                selectedU16.reset(dst);
+                selectedU16.reset(dst+1);
+                uniformEnd=e.pc;
+                return e.valid;
+            }
+        }
         const bool constant=src==128 || src==193;
-        if (!join || scope!=Scope::Selected || !CanSave(e,dst) ||
-            (!constant && !e.IsPredicate(src))) return false;
+        if (!CanSave(e,dst) || (!constant && !e.IsPredicate(src))) return false;
         const bool uniform=constant || flow.uniform[src];
         if (!TemporaryWord(e,dst) || !TemporaryWord(e,dst+1) ||
             !e.Instruction(op) || !e.IsPredicate(dst)) return false;
@@ -2862,6 +2953,7 @@ struct PixelExecution {
         RestoreParentVotes(e);
         if (!opposite && parents.empty()) e.pixelParentPredicates.reset();
         subset=UINT_MAX;
+        subsetCopies.reset();
         selectedVote=false;
     }
 
@@ -2921,8 +3013,26 @@ struct PixelExecution {
 
     bool Move(Emitter& e, UINT op)
     {
-        if (!flow.arms.empty() && flow.arms.back().inheritedSave!=UINT_MAX) return false;
         const UINT src=op&255, dst=(op>>16)&127;
+        // An inherited arm may take a second copy of the current EXEC
+        // beside the inherited save. It stays a local copy: it never
+        // replaces localSave, outerSave or EXEC itself.
+        const bool inheritedCopy=src==126 && dst!=126 && dst!=localSave &&
+            !flow.arms.empty() && flow.arms.back().inheritedSave!=UINT_MAX &&
+            localSave==flow.arms.back().inheritedSave && Mask(e,localSave)==scope &&
+            scope!=Scope::Selected && !join && parents.empty() && CanSave(e,dst) &&
+            dst<106 && (e.waveSize!=64 || !(dst&1)) && !e.state.pendingScalar[dst] &&
+            (e.waveSize!=64 || !e.state.pendingScalar[dst+1]) &&
+            (Mask(e,dst)==Scope::Unknown || Mask(e,dst)==scope) &&
+            (flow.loops.empty() || e.pc<flow.loops.back().end);
+        // A dead slot identity can be reused for a second copy even
+        // when its stale saved scope has not been cleared yet.
+        const bool deadCopy=dst<106 && CanSave(e,dst) && !selectedPredicates[dst] &&
+            !liveParents[dst] && dst!=subset && dst!=armPartition && dst!=survivors &&
+            dst!=expanded && dst!=savedSubset && dst!=outerSave &&
+            std::none_of(parents.begin(),parents.end(),[&](const auto& p){return p.mask==dst;}) &&
+            (dst!=savedParent || Mask(e,savedParent)!=beforeSelect);
+        if (!flow.arms.empty() && flow.arms.back().inheritedSave!=UINT_MAX && !inheritedCopy) return false;
         if (dst==releasedSave) releasedSave=UINT_MAX;
         if (repeat && repeat->retired && e.pc-1==repeat->restoreAt) {
             if (dst!=126 || src>=106 || !repeat->copies[src] || !e.IsPredicate(src) ||
@@ -2962,7 +3072,7 @@ struct PixelExecution {
                                    Mask(e,src)==Scope::Selected;
             if (!flow.Selected() || scope!=Scope::Selected ||
                 (src!=126 && (dst!=126 || (!child && !inlineChild)))) return false;
-        } else if (MaskedLoop() && (Live() ? src!=126 || localSave!=UINT_MAX || !CanSave(e,dst) :
+        } else if (MaskedLoop() && (Live() ? src!=126 || (localSave!=UINT_MAX && !inheritedCopy) || !CanSave(e,dst) :
                              scope!=Scope::Selected || !LoopParent(e))) return false;
         if (dst==126 && src!=subset && !inlineParents.empty()) {
             const auto it=std::find_if(inlineParents.begin(),inlineParents.end(),
@@ -2971,6 +3081,7 @@ struct PixelExecution {
                 e.state.pendingScalar[src] || (e.waveSize==64 && e.state.pendingScalar[src+1])) return false;
             if (subset<106) saved[subset]=Scope::Unknown;
             subset=src;
+            subsetCopies.reset();
             saved[src]=Scope::Selected;
             narrowedAt=it->split;
             restFirst=it->first;
@@ -2994,7 +3105,10 @@ struct PixelExecution {
         // for the subsequent complement and final coverage intersection.
         const bool inlineChild=inlineNarrow && LiveSelection() && CanNarrowInline();
         if (dst==126 && (CanNest(src==armPartition) || inlineChild) &&
-            src==subset && narrowedAt && contents==Scope::Selected) {
+            (src==subset || (src<106 && subsetCopies[src])) && narrowedAt &&
+            contents==Scope::Selected && e.IsPredicate(src) &&
+            !e.state.pendingScalar[src] &&
+            (e.waveSize!=64 || !e.state.pendingScalar[src+1])) {
             armPartition=UINT_MAX;
             // With no EXECZ the scalar instructions ran unconditionally,
             // but newly written VGPRs belong only to the narrowed set.
@@ -3011,7 +3125,13 @@ struct PixelExecution {
             selectedCoverage=false;
             e.body+="active="+e.Mask(src)+";\n";
             selectedCopies=RestoredCopies(e);
-            subset=UINT_MAX;
+            if (src==subset) {
+                subset=UINT_MAX;
+                subsetCopies.reset();
+            } else {
+                subsetCopies.reset(src);
+                selectedPredicates.reset(src);
+            }
             saved[src]=Scope::Unknown;
             selectedVote=false;
             RestoreParentVotes(e);
@@ -3025,6 +3145,28 @@ struct PixelExecution {
                     restPacked,restZero,restPartition,restQuad,restQuads});
             if (!join) inlineNarrow=true;
             if (flow.Selected()) {
+                // A repeated selected save aliases the canonical subset
+                // instead of replacing it. The alias carries only this
+                // registration; subset and the narrowing state stay put.
+                if (flow.loops.empty() && subset<106 && Mask(e,subset)==Scope::Selected &&
+                    selectedPredicates[subset] && e.IsPredicate(subset) &&
+                    !e.state.pendingScalar[subset] &&
+                    (e.waveSize!=64 || !e.state.pendingScalar[subset+1]) &&
+                    (narrowedAt==0 || !narrowing) &&
+                    (armSaveEnd==0 || armSaveEnd==flow.arms.back().end) &&
+                    dst!=subset && dst!=armPartition && CanSave(e,dst) &&
+                    Mask(e,dst)==Scope::Unknown &&
+                    (dst!=savedParent || savedParent==subset || Mask(e,savedParent)!=beforeSelect)) {
+                    saved[dst]=Scope::Selected;
+                    selectedPredicates.set(dst);
+                    subsetCopies.set(dst);
+                    liveParents.reset(dst);
+                    flow.uniform.reset(dst);
+                    e.DefinePredicate(dst);
+                    e.body+=e.Mask(dst)+"=active;\n";
+                    if (selectedUniform.any()) uniformEnd=e.pc;
+                    return true;
+                }
                 if (armSaveEnd || subset!=UINT_MAX) return false;
                 armSaveEnd=flow.arms.back().end;
             }
@@ -3042,6 +3184,7 @@ struct PixelExecution {
             e.DefinePredicate(dst);
             e.body+=e.Mask(dst)+"=active;\n";
             if (Mask(e,subset)==Scope::Selected) saved[subset]=Scope::Unknown;
+            subsetCopies.reset();
             subset=dst;
             narrowedAt=0;
             saved[dst]=Scope::Selected;
@@ -3051,9 +3194,11 @@ struct PixelExecution {
             (dst!=126 && (dst>=106 || (e.waveSize==64 && (dst&1))))) return false;
         // A second MOV from the unchanged EXEC may feed an inner
         // waterfall. The first save remains the only legal arm restore.
-        if (src==126 && flow.Open() && flow.loops.empty() && localSave!=UINT_MAX &&
+        if (src==126 && flow.Open() && localSave!=UINT_MAX &&
             Mask(e,localSave)==scope && (!e.masked || Live()) && CanSave(e,dst) &&
-            Mask(e,dst)==Scope::Unknown) {
+            (flow.loops.empty() || inheritedCopy) &&
+            (Mask(e,dst)==Scope::Unknown || deadCopy ||
+             (inheritedCopy && Mask(e,dst)==scope))) {
             e.DefinePredicate(dst);
             saved[dst]=scope;
             localCopies.set(dst);
@@ -3141,7 +3286,7 @@ struct PixelExecution {
             const UINT tag=op>>25;
             const UINT kind=op>>26==0x35 ? (op>>16)&1023 :
                 tag==63 ? 0x180+((op>>9)&255) : 0x100+tag;
-            return (kind==0x181 || (kind>=0x101 && kind<=0x127) ||
+            return (kind==0x181 || kind==0x12b || (kind>=0x101 && kind<=0x127) ||
                     (inlineLive && kind>=0x1a0 && kind<=0x1bb)) &&
                 e.Vector(op) && e.valid && e.masked && !e.exchange && !e.firstActive && !e.snapshots;
         }
@@ -3516,6 +3661,7 @@ struct PixelExecution {
                 selectedVote=false;
                 RestoreParentVotes(e);
                 subset=UINT_MAX;
+                subsetCopies.reset();
                 join=end;
                 if (next>>16==0xbf88) ++e.pc;
                 bypass=std::make_unique<PixelFlow::State>(e.state);
@@ -3535,6 +3681,7 @@ struct PixelExecution {
             e.state.zero=restZero;
             saved[src]=Scope::Unknown;
             subset=UINT_MAX;
+            subsetCopies.reset();
             RestoreParentVotes(e);
             selectedVote=false;
             return true;
@@ -3554,8 +3701,22 @@ struct PixelExecution {
             bypass=std::make_unique<PixelFlow::State>(e.state);
             return true;
         }
+        // After a kill, a branchless CMPX may select one side of the
+        // surviving coverage. The opposite arm is the complement of
+        // that EXEC within the recorded survivor mask, with no helpers
+        // to preserve and no enclosing join to close.
+        const bool survivorArm=beforeSelect==Scope::Surviving && survivors!=UINT_MAX &&
+            src==survivors && liveParents[src] && Mask(e,src)==Scope::Surviving &&
+            emptyPath && !excluded && !testSurvivors && !nullPath && !discarded &&
+            !drain && !repeat && !inlineRestore && !retiredSurvivors &&
+            !flow.Open() && expanded==UINT_MAX && savedSubset==UINT_MAX &&
+            localSave==UINT_MAX && !inlineNarrow &&
+            (subset==UINT_MAX || subset==src) &&
+            !e.state.pendingScalar[src] &&
+            (e.waveSize==32 || !e.state.pendingScalar[src+1]);
         if (scope!=Scope::Selected || join || (flow.Open() && src!=localSave) ||
-            (survivors!=UINT_MAX && (!LiveSelection() || src>=106 || !liveParents[src])) ||
+            (survivors!=UINT_MAX && !survivorArm &&
+             (!LiveSelection() || src>=106 || !liveParents[src])) ||
             outstanding.any() || Mask(e,src)!=beforeSelect || !e.Instruction(op)) return false;
         firstArm=e.state.v;
         FinishSelection(e,true);
@@ -3932,7 +4093,17 @@ struct PixelExecution {
         const bool enclosed=counted && flow.Open() && !flow.Selected() &&
             !flow.loops.empty() && !MaskedLoop() && !repeat && outerSave==UINT_MAX &&
             PixelCollectiveRegion(e,*this,beforeSelect==Scope::Quad,true);
-        if ((selected && (!bypass || !CanNest() || survivors!=UINT_MAX || firstArm.any())) ||
+        // A prior Exclude may have established survivors on the empty
+        // edge. The selected drain may still proceed when that mask is
+        // intact, untouched by any active drain, and the narrowing
+        // parent copy is the selected subset itself.
+        const bool survivorDrain=selected && survivors<106 && emptyPath && !retiredSurvivors &&
+            (beforeSelect==Scope::LiveQuad || beforeSelect==Scope::Surviving) &&
+            Mask(e,survivors)==Scope::Surviving && subset<106 &&
+            Mask(e,subset)==Scope::Selected && selectedPredicates[subset] &&
+            !(drain && (drain->writes[survivors] || (wide && drain->writes[survivors+1])));
+        if ((selected && (!bypass || !CanNest() ||
+            (survivors!=UINT_MAX && !survivorDrain) || firstArm.any())) ||
             (flow.Open() && !arm && !enclosed) || (drain && bool(drain->armEnd)!=arm) ||
             (!counted && !parents.empty()) || outstanding.any() ||
             ((selected || arm) && e.state.pendingScalar.any()) || e.state.spills || mask>=106 ||
@@ -4009,6 +4180,7 @@ struct PixelExecution {
                 // induction variable and all writes stay local to it.
                 saved[resume]=Scope::Selected;
                 subset=UINT_MAX;
+                subsetCopies.reset();
                 selectedCoverage=false;
                 selectedUniform.reset();
                 localCompare=false;
@@ -4065,6 +4237,7 @@ struct PixelExecution {
         if (selected) {
             if (!counted) saved[drain->restore]=Scope::Unknown;
             subset=UINT_MAX;
+            subsetCopies.reset();
             selectedUniform.reset();
             localCompare=false;
         } else {
@@ -4187,6 +4360,7 @@ struct PixelExecution {
         if (!parents.empty()) parents.back().partition=restPartition;
         saved[subset]=Scope::Unknown;
         subset=UINT_MAX;
+        subsetCopies.reset();
         selectedUniform.reset();
         selectedCopies.reset();
         selectedQuads=selectedVote=selectedCoverage=localCompare=false;
@@ -4271,7 +4445,16 @@ struct PixelExecution {
                         !ExpandSurvivors(e,word)) return false;
                 } else {
                     const UINT tmp=expanded;
-                    if (tmp>=106 || word>>16!=(wide ? 0x87feu : 0x877eu)) return false;
+                    if (tmp>=106 || word>>16!=(wide ? 0x87feu : 0x877eu)) {
+                        // The WQM pair is complete: expanded was reset
+                        // and its temporary cleared above. Leave this
+                        // word for the main dispatch; the nested join
+                        // check below still applies.
+                        if (!nested || !restored || tmp<106 ||
+                            word>>16==(wide ? 0x87feu : 0x877eu)) return false;
+                        --e.pc;
+                        break;
+                    }
                     const auto intersects=[&](UINT src) {
                         return (word&65535)==((tmp<<8)|src) || (word&65535)==((src<<8)|tmp);
                     };
@@ -4395,6 +4578,7 @@ struct PixelExecution {
                 }
                 saved[subset]=Scope::Selected;
                 subset=UINT_MAX;
+                subsetCopies.reset();
                 incoming=e.state.v;
                 quadEntry=incoming;
                 incomingQuad=e.state.quadUniform;
@@ -4418,6 +4602,7 @@ struct PixelExecution {
             if (subset<106 && narrowedAt) {
                 saved[subset]=Scope::Unknown;
                 subset=UINT_MAX;
+                subsetCopies.reset();
             }
             bypass->Merge(e.state);
             bypass->conditional.reset();
@@ -4795,7 +4980,6 @@ struct PixelExecution {
         // every participating corner before the next narrowing.
         static constexpr std::bitset<256> none{};
         const auto parent=scope==Scope::Selected ? beforeSelect : scope;
-        if (flow.Selected()) return none;
         if (parent==Scope::Surviving) return survivorInputs;
         if (!quadInputs || (parent!=Scope::Quad && parent!=Scope::LiveQuad)) return none;
         for (const auto& frame:parents)
@@ -4993,7 +5177,12 @@ struct PixelExecution {
         // selection retained complete quads. A later whole-quad compare
         // cannot bring back a corner missing from a parent selection.
         if (image && !(op&0x1000) && scope!=Scope::LiveQuad && !WholeQuads()) {
-            const auto& sources=LocalQuadArm() ? e.state.v : QuadOperands();
+            // Inside a scalar arm the split snapshot taken at
+            // SelectedBranch owns the gradient proof. Passing entry
+            // definitions here would bypass that snapshot handling.
+            static constexpr std::bitset<256> noSources{};
+            const auto& sources=LocalQuadArm(e) ? e.state.v :
+                (flow.Selected() ? noSources : QuadOperands());
             // AcrossPixelPaths closes scalar arms, never a physical
             // loop. Do not reconverge with corners on another trip.
             const auto split=e.quadSplit;
@@ -5021,12 +5210,18 @@ struct PixelExecution {
 
     // A scalar arm may bypass an entire quad, but must never omit a
     // corner of a participating one. Check every enclosing EXEC split.
-    bool LocalQuadArm() const
+    bool LocalQuadArm(const Emitter& e) const
     {
         const bool live=beforeSelect==Scope::LiveQuad && survivors<106 && emptyPath &&
             !retiredSurvivors && !discarded && !testSurvivors && !nullPath &&
             expanded==UINT_MAX && savedSubset==UINT_MAX;
-        return flow.Selected() && scope==Scope::Selected && selectedQuads &&
+        // A uniform VCC selection sends all four corners of every
+        // participating quad to the same scalar arm. The top-level
+        // selectedQuads proof is unavailable once flow.Selected() is
+        // open, so accept the equivalent wave vote directly.
+        const bool wholeQuads=selectedQuads ||
+            (selectedVote && flow.uniform[106] && e.IsPredicate(106));
+        return flow.Selected() && scope==Scope::Selected && wholeQuads &&
             quadInputs && join && !excluded && !drain && flow.loops.empty() &&
             (live || (beforeSelect==Scope::Quad && survivors==UINT_MAX)) &&
             std::all_of(parents.begin(),parents.end(),[](const auto& p){return p.wholeQuads;});
@@ -5042,7 +5237,7 @@ struct PixelExecution {
         const bool fetchInactive=dpp && (arg&0x40000u) && scope==Scope::Selected;
         if (dpp) {
             if ((arg&0xfff30000u)!=0xff000000u || !quadInputs) return false;
-            if (fetchInactive && !WholeQuads() && !LocalQuadArm() &&
+            if (fetchInactive && !WholeQuads() && !LocalQuadArm(e) &&
                 !(flow.Selected() ? e.quadSources[src] : QuadOperands()[src])) return false;
             op=0x8000u|((arg>>8)&255);
         }

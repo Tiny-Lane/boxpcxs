@@ -149,9 +149,17 @@ inline bool GraphicsBindings(compute_detail::rdna::Emitter& emitter, Bytes psv, 
             } else if (words==8 && step==4 && ((type==0x300 && kind==3) || (type==0x303 && kind==6))) {
                 // The shape table is shared with MIMG, including array
                 // and volume distinctions. No typed-to-raw alias here.
+                // An unknown shape (e.g. PSV 9) stays Kind::None and is
+                // registered declaration-only; any actual use still
+                // rejects None in UseView, DimensionWord and
+                // FinishGraphicsBindings.
+                bool known=false;
                 for (const auto& image : compute_detail::imageShapes)
-                    if (image.psv==shape) view.kind=kind==6 ? image.uav : image.srv;
-                if (view.kind==Kind::None) return false;
+                    if (image.psv==shape) {
+                        known=true;
+                        view.kind=kind==6 ? image.uav : image.srv;
+                    }
+                if (known && view.kind==Kind::None) return false;
                 view.atomic64=flags==1;
             } else continue;
             if (match!=UINT_MAX || consumed[j]) return false;

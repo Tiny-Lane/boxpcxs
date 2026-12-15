@@ -151,12 +151,13 @@ struct PixelExports {
             !ReadPod(io,0x148,words) || words>10) return false;
         if (db&1) depthKind=65;
         // With no color/depth outputs a kill-only PS can still affect
-        // coverage. Only KILL_ENABLE and the Z_ORDER field are modeled.
-        coverageOnly=!mask && (db&~0x30u)==0x40u;
+        // coverage. Outside the 0x1630 control set the only permitted
+        // bit is KILL_ENABLE, which must be set.
+        coverageOnly=!mask && (db&~0x1630u)==0x40u;
         // UAV-only programs may also set execution controls for
         // hierarchical failure and depth testing. EXP_NULL carries
         // no value and cannot replace a depth, stencil or mask export.
-        storeOnly=!mask && !(db&~0x1630u);
+        storeOnly=!mask && !(db&~0x1670u);
         // DB_SHADER_CONTROL.DEPTH_BEFORE_SHADER, as in LARP early_depth.
         // Late testing would let rejected fragments modify the UAV.
         earlyDepth=(db&0x1000u) && !(db&0x107u);
@@ -351,7 +352,15 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps,
         if ((op&0xff80ff00)==(wide ? 0xbe800a00u : 0xbe800900u))
             return ps->ExpandSurvivors(e,op);
         if ((op>>16)==0xbf88 && !ps->testSurvivors) return ps->BranchEmpty(e,op);
-        if ((op>>8)==(wide ? 0x8afe7eu : 0x8a7e7eu) && ps->LiveSelection())
+        // ANDN2 EXEC, saved, EXEC is always a complement, never an
+        // exclusion: its destination field is EXEC itself. Keep any
+        // specialized Exclude owner (sibling kill, repeat or drain)
+        // ahead of this branch so its state machine still receives it.
+        if ((op>>8)==(wide ? 0x8afe7eu : 0x8a7e7eu) &&
+            (ps->LiveSelection() ||
+             (ps->killSibling==SIZE_MAX && !ps->repeat &&
+              !(ps->scope==PixelExecution::Scope::Selected &&
+                (ps->drain || ps->flow.latches.contains(e.pc+1))))))
             return ps->Complement(e,op);
         if (ps->scope==PixelExecution::Scope::Selected && !ps->testSurvivors &&
             (op>>23)==(wide ? 0x115u : 0x114u)) return ps->Exclude(e,op);
@@ -415,7 +424,9 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps,
             UINT arg=0;
             if (!ReadPod(e.code,e.pc*4,arg)) return false;
             const UINT lane=(arg>>9)&511;
-            if (lane<128 || lane>=128+e.waveSize) return false;
+            if (lane>=128) {
+                if (lane>=128+e.waveSize) return false;
+            } else if (lane>=106 || (op>>16)!=0xd760) return false;
             // WRITELANE ignores EXEC even between CMPX and EXECZ. Only
             // a reaching scalar may be saved there, with no intervening
             // scalar bypass or narrower child selection.
@@ -734,6 +745,18 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps,
             if (!next || !ReadPod(e.program.code,next-4,original) || original!=op) return false;
         }
         if (ps) {
+            // GETPC writes a lane-uniform code address. Inside an
+            // EXECZ selection it belongs to temporary words on this
+            // side only; both halves die at the join like SelectedWord.
+            if (getPc && ps->scope==PixelExecution::Scope::Selected && ps->join &&
+                e.masked && !ps->Live() && !ps->flow.Open()) {
+                if (!ps->TemporaryWord(e,dst) || !ps->TemporaryWord(e,dst+1)) return false;
+                e.body+="if(active){\n";
+                if (!e.Instruction(op) || !e.valid) return false;
+                e.body+="}\n";
+                ps->uniformEnd=e.pc;
+                return true;
+            }
             if (ps->join || ps->flow.Open() || (e.masked && !ps->Live())) return false;
             for (UINT i=dst;i<=dst+UINT(getPc);++i) {
                 const UINT pair=e.waveSize==64 ? i&~1u : i;
@@ -856,6 +879,23 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps,
             return ps->CompareScalar(e,op);
         if ((op>>8)==(wide ? 0xbeea04u : 0xbeea03u)) {
             ps->saved[106]=PixelExecution::Scope::Unknown;
+            // A selected MOV to VCC defines only this side's lanes.
+            // Keep it a temporary word: no wave vote or execution
+            // ballot may claim the copied predicate after the join.
+            if (e.masked && !ps->Live() && ps->join &&
+                ps->scope==PixelExecution::Scope::Selected) {
+                const UINT src=op&255;
+                if (!e.IsPredicate(src) || e.state.pendingScalar[src] ||
+                    (wide && e.state.pendingScalar[src+1]) ||
+                    !ps->TemporaryWord(e,106,true) ||
+                    (wide && !ps->TemporaryWord(e,107,true))) return false;
+                ps->flow.execVote=false;
+                ps->selectedVote=false;
+                e.DefinePredicate(106);
+                e.body+="if(active){\nmask[106]="+e.Mask(src)+";\n}\n";
+                ps->uniformEnd=e.pc;
+                return e.valid;
+            }
             return ps->flow.MoveVcc(e,op&255);
         }
         if (ps->join && (op>>18)==(0xbf84u>>2)) return ps->SelectedBranch(e,op);
@@ -896,7 +936,8 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps,
             }
             // Only the selected literal path below visits TemporaryWord
             // and invalidates the old mask identity before the write.
-            if (dst==ps->survivors && !(scalarConstant && ps->HasSurvivorRestore(e))) return false;
+            if (dst==ps->survivors && src!=126 &&
+                !(scalarConstant && ps->HasSurvivorRestore(e))) return false;
             if (!wide && src!=126 && dst<106 && e.IsPredicate(src)) {
                 ps->flow.uniform.set(dst,ps->flow.uniform[src]);
                 ps->saved[dst]=PixelExecution::Scope::Unknown;
@@ -929,6 +970,13 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps,
         if ((op>>23)==(wide ? 0x115u : 0x114u)) return ps->Exclude(e,op);
         if ((op&0xff80ff00)==(wide ? 0xbe800400u : 0xbe800300u) &&
             ((op&255)==126 || ((op>>16)&127)==126)) return ps->Move(e,op);
+        // A Wave64 predicate pair copied to an ordinary SGPR pair is a
+        // mask copy, not a numeric pair. Keep the masked selection
+        // below first: SelectedMaskCopy owns that scope, while Move
+        // registers the copy in the enclosing scope here.
+        if (wide && (op&0xff80ff00)==0xbe800400u && e.IsPredicate(op&255) &&
+            ((op>>16)&127)<106 && ps->Mask(e,op&255)!=PixelExecution::Scope::Unknown &&
+            !(e.masked && !ps->Live())) return ps->Move(e,op);
         if (op==(wide ? 0xbefe0a7eu : 0xbefe097eu)) return allowScopeChange && ps->Expand(e);
         if ((op>>16)==(wide ? 0x87feu : 0x877eu))
             return (allowScopeChange || ps->survivors==UINT_MAX ||
@@ -944,6 +992,66 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps,
             const auto effect=ScalarWordEffect(op);
             if (effect==ScalarEffect::None) return ps->SelectedLoad(e,op);
             return ps->SelectedWord(e,op,effect==ScalarEffect::WordAndScc);
+        }
+        // An unmasked B64 move in covered or quad scope copies a whole
+        // pair. Admit only the tag pairs the shared decoder preserves
+        // without scalarizing a descriptor or ballot. Conflict slots
+        // keep every enclosing save intact; an active arm alone does
+        // not reject, because the shared decoder joins its state.
+        if (!e.masked && !ps->join &&
+            (ps->scope==PixelExecution::Scope::Covered || ps->scope==PixelExecution::Scope::Quad) &&
+            (op&0xff80ff00)==0xbe800400) {
+            const UINT src=op&255, dst=(op>>16)&127;
+            if (src<105 && !(src&1) && dst<106 && !(dst&1) &&
+                !e.state.pendingScalar[src] && !e.state.pendingScalar[src+1] &&
+                !e.state.pendingScalar[dst] && !e.state.pendingScalar[dst+1]) {
+                const UINT pair=wide ? dst&~1u : dst;
+                const int loTag=e.state.s[src], hiTag=e.state.s[src+1];
+                const auto numericTag=[](int tag) {
+                    return tag==compute_detail::rdna::Data || tag==compute_detail::rdna::Aligned16 ||
+                           tag==compute_detail::rdna::BoundedOffset ||
+                           tag==compute_detail::rdna::LoopInput || tag==compute_detail::rdna::Zero ||
+                           tag==compute_detail::rdna::Immediate;
+                };
+                const bool conflict=pair==ps->expanded || dst+1==ps->expanded ||
+                    pair==ps->subset || dst+1==ps->subset ||
+                    pair==ps->armPartition || dst+1==ps->armPartition ||
+                    std::any_of(ps->parents.begin(),ps->parents.end(),
+                        [&](const auto& p){return p.mask==pair || p.mask==dst+1;});
+                const bool tablePair=loTag<=compute_detail::rdna::Table &&
+                    hiTag==compute_detail::rdna::Zero;
+                const bool bufferPair=loTag>=0 && loTag<compute_detail::rdna::HeapBuffer &&
+                    hiTag==loTag+1 && (loTag%8==0 || loTag%8==2) &&
+                    UINT(loTag)/8<e.out.views.size() &&
+                    compute_detail::rdna::IsBufferDescriptor(e.out.views[UINT(loTag)/8].kind);
+                const bool rootSrvPair=(e.RootWordAt(src,0) || e.RootWordAt(src,2)) &&
+                    hiTag==loTag+1;
+                const bool rootConstPair=loTag>=compute_detail::rdna::RootWord &&
+                    loTag<compute_detail::rdna::RootSampler && hiTag==loTag+1 &&
+                    hiTag<compute_detail::rdna::RootSampler;
+                const bool numericPair=numericTag(loTag) && numericTag(hiTag);
+                if (!conflict && (tablePair || bufferPair || rootSrvPair || rootConstPair ||
+                    numericPair)) {
+                    if ((pair==ps->survivors || dst+1==ps->survivors) &&
+                        ps->CanReacquireCoverage()) {
+                        if (!e.Instruction(op) || !e.valid) return false;
+                        ps->saved[pair]=PixelExecution::Scope::Unknown;
+                        ps->liveParents.reset(pair);
+                        ps->flow.uniform.reset(pair);
+                        ps->flow.liveVotes.reset(pair);
+                        ps->retiredSurvivors=true;
+                        return true;
+                    }
+                    if (pair!=ps->survivors && dst+1!=ps->survivors) {
+                        if (!e.Instruction(op) || !e.valid) return false;
+                        ps->saved[pair]=PixelExecution::Scope::Unknown;
+                        ps->liveParents.reset(pair);
+                        ps->flow.uniform.reset(pair);
+                        ps->selectedCopies.reset(dst);
+                        return true;
+                    }
+                }
+            }
         }
         if (ps->outstanding.any() && family==0x3d) ps->mixedLgkm=true;
     }
@@ -1260,7 +1368,11 @@ bool Lower(Program& program, Stage stage, Bytes container, Bytes psv, std::strin
             (op>>30)!=2 && (op>>26)!=0x3d && (op>>16)!=0xd580 && op!=0x7e000000 &&
             (op>>17)!=(0xd760u>>1))
             execution.coveredWrites=true;
-        if (execution.flow.Open() && (op==0xbf810000 || (op>>26)==0x3e)) return false;
+        // A partition entry is owned by PixelPartition and its own
+        // Open-arm checks below; the blanket rejection applies only
+        // to non-partition terminators inside an open arm.
+        if (execution.flow.Open() && (op==0xbf810000 || (op>>26)==0x3e) &&
+            !(pixel && waveFlow.partitions.contains(e.pc-1))) return false;
         if (pixel && !execution.flow.loops.empty() && (op>>8)==0xbefc03 &&
             (!link.rows || (op&255)>=106)) return false;
         if (pixel && ((op>>16)==0xbf82 || (op>>18)==(0xbf84u>>2)) && partialPair()) return false;
@@ -1280,6 +1392,11 @@ bool Lower(Program& program, Stage stage, Bytes container, Bytes psv, std::strin
             if (mesh && (op&0xff80ffffu)==0xbe8025c1u) {
                 LaneReduction<64> reduction;
                 if (!geometry.Reduce(e,waveFlow,(op>>16)&127,reduction)) return false;
+                continue;
+            }
+            if (vertex && e.waveSize==64 && (op&0xff80ffffu)==0xbe8025c1u) {
+                LaneReduction<64> reduction;
+                if (!LowerVertexReduction(e,waveFlow,(op>>16)&127,reduction)) return false;
                 continue;
             }
             if (!waveFlow.Instruction(e,op,handled) || !e.valid) return false;

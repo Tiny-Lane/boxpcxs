@@ -768,8 +768,9 @@ bool Emitter::Instruction(UINT op)
         // binding, not an address that can be materialized as a DWORD.
         // A B64 save must retain that binding and its proven zero high
         // word even when both original SGPRs are subsequently reused.
-        if (!graphicsStage && src<105 && (state.s[src]<=Table ||
-            state.s[src]==ResourceHeap || state.s[src]==SamplerHeap)) {
+        if (src<105 && ((graphicsStage && state.s[src]<=Table && state.s[src+1]==Zero) ||
+            (!graphicsStage && (state.s[src]<=Table ||
+             state.s[src]==ResourceHeap || state.s[src]==SamplerHeap)))) {
             if (((src|dst)&1) || dst>=105 || state.s[src+1]!=Zero ||
                 state.pendingScalar[src] || state.pendingScalar[src+1] ||
                 state.pendingScalar[dst] || state.pendingScalar[dst+1]) return false;
@@ -822,7 +823,7 @@ bool Emitter::Instruction(UINT op)
         // A static buffer descriptor can be relocated in two B64 moves.
         // Preserve its view and component identities, never scalarize a
         // guest address. Descriptor() still checks all four words at use.
-        if (!graphicsStage && src<105 && !(src&1) && state.s[src]>=0 &&
+        if (src<105 && !(src&1) && state.s[src]>=0 &&
             state.s[src]<HeapBuffer && UINT(state.s[src])/8<out.views.size()) {
             const int tag=state.s[src];
             const auto type=out.views[UINT(tag)/8].kind;
@@ -839,14 +840,29 @@ bool Emitter::Instruction(UINT op)
                 return true;
             }
         }
-        if (RootWordAt(src,0)) {
+        if (RootWordAt(src,0) || RootWordAt(src,2)) {
             if ((dst&1) || dst>=106 || state.pendingScalar[dst] || state.pendingScalar[dst+1] ||
-                !(RootWordAt(src+1,1) || RootWordAt(src+1,2)) ||
+                state.pendingScalar[src+1] || state.s[src+1]!=state.s[src]+1 ||
                 state.s[src]/8!=state.s[src+1]/8) return false;
             RequireIdentity(src,2);
             const auto hi=state.s[src+1];
             state.s[dst]=state.s[src];
             state.s[dst+1]=hi;
+            state.descriptorDefined[dst]=state.descriptorDefined[dst+1]=pc;
+            return true;
+        }
+        // A root constant pair carries two ordinary host words. Read
+        // returns each RootWord..RootSampler tag as its host DWORD, as
+        // in the B32 move, so propagate both tags with the values.
+        if (src<105 && !(src&1) && dst<106 && !(dst&1) &&
+            state.s[src]>=RootWord && state.s[src]<RootSampler &&
+            state.s[src+1]==state.s[src]+1 && state.s[src+1]<RootSampler &&
+            !state.pendingScalar[dst] && !state.pendingScalar[dst+1]) {
+            const auto lo=Read(src,0), hi=Read(src+1,0);
+            if (!valid) return false;
+            body+=S(dst)+"="+lo+";"+S(dst+1)+"="+hi+";\n";
+            state.s[dst]=state.s[src];
+            state.s[dst+1]=state.s[src+1];
             state.descriptorDefined[dst]=state.descriptorDefined[dst+1]=pc;
             return true;
         }
@@ -860,7 +876,7 @@ bool Emitter::Instruction(UINT op)
             return tag==Data || tag==Aligned16 || tag==BoundedOffset ||
                    tag==LoopInput || tag==Zero || tag==Immediate;
         };
-        const bool numericPair=!graphicsStage && dst<106 && src<105 && !(src&1) &&
+        const bool numericPair=dst<106 && src<105 && !(src&1) &&
                                numeric(state.s[src]) && numeric(state.s[src+1]);
         if (waveSize==32 || numericPair) {
             if (dst<106 && (state.pendingScalar[dst] || state.pendingScalar[dst+1])) return false;
