@@ -1316,36 +1316,31 @@ try {
     static std::array<GraphicsStageBucket, GraphicsStageBucket::bucketCount> buckets;
     const std::string_view bytes(static_cast<const char*>(bc.pShaderBytecode), bc.BytecodeLength);
     auto& bucket = buckets[std::hash<std::string_view>{}(bytes) % buckets.size()];
-    if (const auto hit=bucket.Find(stage,bytes,consumerFlatRows)) {
-        varyingRows=hit->rows;
-        if (signature) *signature=hit->signature;
-        out=hit->code;
-        return out!=nullptr;
-    }
-    // Collisions must not serialize decompression or DXC. Compile shares
-    // identical sources and the second lookup prevents duplicate entries.
-    const Bytes container{static_cast<const uint8_t*>(bc.pShaderBytecode), bc.BytecodeLength};
-    const auto chunks = compute_detail::ParseDxbcContainer(container);
-    Program program{};
-    if (!chunks.valid) return false;
-    const HRESULT hr = Unpack(chunks.dxilChunk, stage, program);
-    if (FAILED(hr) && hr != DXGI_ERROR_UNSUPPORTED) return false;
-    std::string source;
-    UINT rows = UINT_MAX;
-    HostCode code;
-    GraphicsSignature io{};
-    const bool supported = SUCCEEDED(hr) && Lower(program,stage,container,chunks.psv0Chunk,source,rows,io,consumerFlatRows);
-    // Cache deterministic rejections, never compiler or allocation failures.
-    // Typed 64-bit texture atomics need SM 6.6 even on an ordinary
-    // descriptor table. Keep root heap flags independent of the target.
-    const bool needs66=io.dynamicSampler || !io.layout.samplers.empty() || io.directBufferRead || io.directTextureRead ||
-        std::any_of(io.layout.views.begin(),io.layout.views.end(),[](const auto& v){return v.atomic64;});
-    if (supported && FAILED(Compile(std::move(source), stage, needs66, code,io.pixelProfile))) return false;
-    bucket.Publish(stage,bytes,code,rows,io,consumerFlatRows);
-    varyingRows = rows;
-    if (signature) *signature=io;
-    out = std::move(code);
-    return supported;
+    const auto hit=bucket.GetOrBuild(stage,bytes,consumerFlatRows,[&](GraphicsStageBucket::Entry& entry) {
+        const Bytes container{static_cast<const uint8_t*>(bc.pShaderBytecode), bc.BytecodeLength};
+        const auto chunks = compute_detail::ParseDxbcContainer(container);
+        Program program{};
+        if (!chunks.valid) return false;
+        const HRESULT hr = Unpack(chunks.dxilChunk, stage, program);
+        if (FAILED(hr) && hr != DXGI_ERROR_UNSUPPORTED) return false;
+        std::string source;
+        auto& rows=entry.rows;
+        auto& code=entry.code;
+        auto& io=entry.signature;
+        const bool supported = SUCCEEDED(hr) && Lower(program,stage,container,chunks.psv0Chunk,source,rows,io,consumerFlatRows);
+        // Cache deterministic rejections, never compiler or allocation failures.
+        // Typed 64-bit texture atomics need SM 6.6 even on an ordinary
+        // descriptor table. Keep root heap flags independent of the target.
+        const bool needs66=io.dynamicSampler || !io.layout.samplers.empty() || io.directBufferRead || io.directTextureRead ||
+            std::any_of(io.layout.views.begin(),io.layout.views.end(),[](const auto& v){return v.atomic64;});
+        if (supported && FAILED(Compile(std::move(source), stage, needs66, code,io.pixelProfile))) return false;
+        return true;
+    });
+    if (!hit) return false;
+    varyingRows=hit->rows;
+    if (signature) *signature=hit->signature;
+    out=hit->code;
+    return out!=nullptr;
 } catch (...) {
     return false;
 }

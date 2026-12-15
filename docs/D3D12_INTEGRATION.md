@@ -922,7 +922,9 @@ The bounded stage cache compares the full guest container, stage and
 consumer flat-row mask for a VS or MS. Each of 256 buckets shares
 512 KiB of guest and DXIL bytes across at most 64 entries and evicts
 the least recently used entry first. It reuses successful translations
-and deterministic unsupported results.
+and deterministic unsupported results. Concurrent requests join before
+decompression. The owner lowers and compiles outside the bucket lock.
+Transient failures wake the waiting requests and permit a later retry.
 Linkage, root and target checks run for each PSO. The compiled blobs
 remain live across driver retries. Dual-source blending consumes both
 floating-point color exports on a single compatible render target.

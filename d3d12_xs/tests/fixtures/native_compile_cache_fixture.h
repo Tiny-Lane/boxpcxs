@@ -23,54 +23,84 @@ inline bool TestNativeCompileCache()
         // The two guest programs differ only after an embedded NUL.
         using Bucket = native_shader::GraphicsStageBucket;
         Bucket bucket;
+        const auto find=[&](Stage stage, std::string_view bytes, UINT flat=0) {
+            return bucket.GetOrBuild(stage,bytes,flat,[](Bucket::Entry&) { return false; });
+        };
+        const auto publish=[&](Stage stage, std::string_view bytes, const HostCode& code,
+                               UINT rows, const native_shader::GraphicsSignature& signature, UINT flat=0) {
+            return bucket.GetOrBuild(stage,bytes,flat,[&](Bucket::Entry& entry) {
+                entry.code=code;
+                entry.rows=rows;
+                entry.signature=signature;
+                return true;
+            });
+        };
         native_shader::GraphicsSignature io{};
         io.colorTargets = 3;
         std::string guest(Bucket::budget * 3 / 8, '\0'), other = guest;
         other.back() = 'x';
         HostCode blob = std::make_shared<std::vector<uint8_t>>(Bucket::budget / 8, uint8_t{7});
         const auto weak = std::weak_ptr(blob);
-        bucket.Publish(Stage::Pixel, guest, blob, 2, io);
-        bucket.Publish(Stage::Pixel, other, {}, UINT_MAX, {});
-        if (bucket.Find(Stage::Vertex, guest)) return false;
-        auto reject = bucket.Find(Stage::Pixel, other);
-        auto hit = bucket.Find(Stage::Pixel, guest);
+        publish(Stage::Pixel, guest, blob, 2, io);
+        publish(Stage::Pixel, other, {}, UINT_MAX, {});
+        if (find(Stage::Vertex, guest)) return false;
+        auto reject = find(Stage::Pixel, other);
+        auto hit = find(Stage::Pixel, guest);
         if (!reject || reject->code || !hit || hit->code != blob ||
             hit->signature.colorTargets != 3 || hit->rows != 2) return false;
         // The additional quarter exceeds the aggregate limit only when
         // host bytes are counted. The most recently used stage survives.
         const std::string meshKey(Bucket::budget / 4, 'a'), budgetKey(Bucket::budget, 'b');
-        bucket.Publish(Stage::Mesh, meshKey, {}, UINT_MAX, {});
-        if (bucket.Find(Stage::Pixel, other) || bucket.Find(Stage::Pixel, guest) != hit) return false;
-        bucket.Publish(Stage::Pixel, budgetKey, blob, 3, io);
-        if (bucket.Find(Stage::Pixel, budgetKey) || !bucket.Find(Stage::Mesh, meshKey)) return false;
-        bucket.Publish(Stage::Vertex, budgetKey, {}, UINT_MAX, {});
+        publish(Stage::Mesh, meshKey, {}, UINT_MAX, {});
+        if (find(Stage::Pixel, other) || find(Stage::Pixel, guest) != hit) return false;
+        publish(Stage::Pixel, budgetKey, blob, 3, io);
+        if (find(Stage::Pixel, budgetKey) || !find(Stage::Mesh, meshKey)) return false;
+        publish(Stage::Vertex, budgetKey, {}, UINT_MAX, {});
         blob.reset();
-        if (bucket.Find(Stage::Mesh, meshKey) || bucket.Find(Stage::Pixel, guest) ||
-            !bucket.Find(Stage::Vertex, budgetKey) || hit->code->front() != 7) return false;
+        if (find(Stage::Mesh, meshKey) || find(Stage::Pixel, guest) ||
+            !find(Stage::Vertex, budgetKey) || hit->code->front() != 7) return false;
         hit.reset();
         if (!weak.expired()) return false;
         // Admit the exact combined bound, retain the flat-row identity,
         // and reject one byte over without disturbing the resident entry.
         const std::string producer(Bucket::budget / 4, 'p');
         HostCode large = std::make_shared<std::vector<uint8_t>>(Bucket::budget - producer.size(), uint8_t{9});
-        bucket.Publish(Stage::Mesh, producer, large, 2, io, 1);
-        bucket.Publish(Stage::Mesh, producer + "x", large, 2, io, 1);
-        auto resident = bucket.Find(Stage::Mesh, producer, 1);
-        if (!resident || resident->code != large || bucket.Find(Stage::Mesh, producer) ||
-            bucket.Find(Stage::Mesh, producer + "x", 1)) return false;
-        // Races for the same key must occupy only one slot.
+        publish(Stage::Mesh, producer, large, 2, io, 1);
+        publish(Stage::Mesh, producer + "x", large, 2, io, 1);
+        auto resident = find(Stage::Mesh, producer, 1);
+        if (!resident || resident->code != large || find(Stage::Mesh, producer) ||
+            find(Stage::Mesh, producer + "x", 1)) return false;
+        // A failed owner must release its reservation. A recursive
+        // request must never join its own unfinished translation.
+        if (bucket.GetOrBuild(Stage::Vertex, "first", 0, [](Bucket::Entry&) -> bool {
+                throw std::bad_alloc();
+            })) return false;
+        std::atomic<unsigned> builds{0};
+        std::array<Bucket::Hit, 4> hits;
         {
+            std::atomic<unsigned> ready{0};
             std::array<std::jthread, 4> writers;
-            for (auto& writer : writers) writer = std::jthread([&] {
-                bucket.Publish(Stage::Vertex, "first", {}, UINT_MAX, {});
+            for (size_t i=0;i<writers.size();++i) writers[i] = std::jthread([&,i] {
+                ++ready;
+                hits[i]=bucket.GetOrBuild(Stage::Vertex, "first", 0, [&](Bucket::Entry& entry) {
+                    ++builds;
+                    const auto end=std::chrono::steady_clock::now()+5s;
+                    while (ready!=hits.size() && std::chrono::steady_clock::now()<end)
+                        std::this_thread::yield();
+                    if (ready!=hits.size() || find(Stage::Vertex,"first")) return false;
+                    entry.rows=7;
+                    return true;
+                });
             });
         }
+        if (builds!=1 || !hits.front() || hits.front()->rows!=7 ||
+            !std::all_of(hits.begin(),hits.end(),[&](auto& hit){return hit==hits.front();})) return false;
         for (size_t i = 1; i < Bucket::slots; ++i)
-            bucket.Publish(Stage::Vertex, std::to_string(i), {}, UINT_MAX, {});
-        if (!bucket.Find(Stage::Vertex, "first")) return false;
-        bucket.Publish(Stage::Vertex, "overflow", {}, UINT_MAX, {});
-        if (bucket.Find(Stage::Vertex, "1") || !bucket.Find(Stage::Vertex, "2") ||
-            !bucket.Find(Stage::Vertex, "first")) return false;
+            publish(Stage::Vertex, std::to_string(i), {}, UINT_MAX, {});
+        if (!find(Stage::Vertex, "first")) return false;
+        publish(Stage::Vertex, "overflow", {}, UINT_MAX, {});
+        if (find(Stage::Vertex, "1") || !find(Stage::Vertex, "2") ||
+            !find(Stage::Vertex, "first")) return false;
     }
     {
         // Exercise handoff order independently of OS thread wake timing.

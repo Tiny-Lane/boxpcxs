@@ -14,6 +14,7 @@
 #include <new>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 namespace pc_compat::native_shader {
 
@@ -37,23 +38,70 @@ public:
     };
     using Hit = std::shared_ptr<const Entry>;
 
-    Hit Find(Stage stage, std::string_view bytes, UINT consumerFlatRows=0)
+    // Join before unpacking. Two roots can request the same stage while
+    // a different stage in this bucket is still in DXC. No build or wait
+    // holds the bucket lock. A transient failure leaves no resident entry.
+    template<class Build>
+    Hit GetOrBuild(Stage stage, std::string_view bytes, UINT consumerFlatRows, Build&& build)
     {
-        const std::lock_guard lock(mutex_);
-        return FindLocked(stage, bytes, consumerFlatRows);
+        std::unique_lock lock(mutex_);
+        if (auto hit = FindLocked(stage, bytes, consumerFlatRows)) return hit;
+        for (const auto& current : pending_) {
+            if (current->stage != stage || current->flat != consumerFlatRows || current->bytes != bytes)
+                continue;
+            if (current->owner == GetCurrentThreadId()) return {};
+            auto joined = current;
+            lock.unlock();
+            joined->done.wait(false, std::memory_order_acquire);
+            return joined->result;
+        }
+        auto job = std::make_shared<Pending>(stage, consumerFlatRows, bytes);
+        pending_.push_back(job);
+        lock.unlock();
+
+        std::array<Hit, slots> retired;
+        size_t weight = 0;
+        try {
+            auto entry = std::make_shared<Entry>();
+            entry->stage = stage;
+            entry->consumerFlatRows = consumerFlatRows;
+            entry->rows = UINT_MAX;
+            if (build(*entry)) {
+                const size_t host = entry->code ? entry->code->size() : 0;
+                if (!bytes.empty() && bytes.size() <= budget && host <= budget - bytes.size()) {
+                    entry->bytes = bytes;
+                    weight = bytes.size() + host;
+                }
+                job->result = std::move(entry);
+            }
+        } catch (...) {
+            // Release all joined callers before a later request retries.
+        }
+        lock.lock();
+        if (weight) InsertLocked(job->result, weight, retired);
+        std::erase(pending_, job);
+        lock.unlock();
+        job->done.store(true, std::memory_order_release);
+        job->done.notify_all();
+        return job->result;
     }
 
-    void Publish(Stage stage, std::string_view bytes, const HostCode& code, UINT rows,
-                 const GraphicsSignature& signature, UINT consumerFlatRows=0)
+private:
+    struct Pending {
+        Stage stage;
+        UINT flat;
+        // The owner keeps the guest bytes alive until it removes the job
+        // under mutex_. Waiters read only result after the notification.
+        std::string_view bytes;
+        DWORD owner = GetCurrentThreadId();
+        std::atomic<bool> done{false};
+        Hit result;
+        Pending(Stage s, UINT mask, std::string_view key) : stage(s), flat(mask), bytes(key) {}
+    };
+    std::vector<std::shared_ptr<Pending>> pending_;
+
+    void InsertLocked(Hit candidate, size_t weight, std::array<Hit, slots>& retired) noexcept
     {
-        const size_t host = code ? code->size() : 0;
-        if (bytes.empty() || bytes.size() > budget || host > budget - bytes.size()) return;
-        auto candidate = std::make_shared<const Entry>(Entry{stage, consumerFlatRows, std::string(bytes), code, rows, signature});
-        std::array<Hit, slots> retired;
-        const std::lock_guard lock(mutex_);
-        // Another caller can finish the same stage while we lower it.
-        if (FindLocked(stage, bytes, consumerFlatRows)) return;
-        const size_t weight = bytes.size() + host;
         while (used_ == slots || retained_ + weight > budget) {
             auto& old = entries_[--used_];
             retained_ -= old->bytes.size() + (old->code ? old->code->size() : 0);
@@ -65,7 +113,6 @@ public:
         retained_ += weight;
     }
 
-private:
     std::mutex mutex_;
     std::array<Hit, slots> entries_{};
     size_t used_ = 0, retained_ = 0;
