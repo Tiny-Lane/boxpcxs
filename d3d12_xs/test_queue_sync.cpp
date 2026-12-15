@@ -1,4 +1,5 @@
 #include "scarlett_command_submission.h"
+#include "scarlett_fence.h"
 #include "scarlett_timestamp_readback.h"
 #include "d3d12_xs_abi.h"
 #include "core/d3d12_xs_internal.h"
@@ -955,6 +956,25 @@ static bool TestHeldTitleFenceEventDrivenHandoff(ID3D12Device* desktop)
     using pc_compat::d3d12_internal::ScarlettCommandQueue;
     const auto* direct = reinterpret_cast<const ScarlettCommandQueue*>(directQueue.Get());
     const auto* compute = reinterpret_cast<const ScarlettCommandQueue*>(computeQueue.Get());
+    const auto frameWrapper = pc_compat::ScarlettFence::WrapperReference(frameFence.Get());
+    if (!frameWrapper) return false;
+    // Native Signal(frameFence) precedes SignalMarker and RecordQueueSignal.
+    // Its GPU event can fire before the worker publishes the CPU marker.
+    // Wait for this exact frame, since the copy has its own earlier marker.
+    const auto frameSubmitted = [&](UINT64 frame, UINT64 previousMarker) {
+        const UINT64 deadline = GetTickCount64() + 2000ull;
+        ComPtr<ID3D12Fence> marker;
+        UINT64 value = 0ull;
+        do {
+            frameWrapper->GetSubmittedQueueSignal(frame, marker, value);
+            if (marker) {
+                return marker.Get() == direct->submission.CachedCompletionFenceRaw() &&
+                    value > previousMarker && direct->submission.LastSignaledValueSnapshot() >= value;
+            }
+            std::this_thread::yield();
+        } while (GetTickCount64() < deadline);
+        return false;
+    };
     ComPtr<ID3D12Device> gpuDevice;
     ComPtr<ID3D12Fence> gpuGate;
     if (FAILED(compute->desktop->GetDevice(IID_PPV_ARGS(gpuDevice.GetAddressOf()))) ||
@@ -1047,6 +1067,7 @@ static bool TestHeldTitleFenceEventDrivenHandoff(ID3D12Device* desktop)
         ok &= WaitForSingleObject(doneEvent, 3000u) == WAIT_OBJECT_0;
         QueryPerformanceCounter(&t1);
         ok &= frameFence->GetCompletedValue() == round;
+        if (ok) ok = frameSubmitted(round, previousMarker);
 
         void* mappedReadback = nullptr;
         D3D12_RANGE readRange{0u, sizeof(payload)};
@@ -1083,12 +1104,17 @@ static bool TestHeldTitleFenceEventDrivenHandoff(ID3D12Device* desktop)
         const UINT64 previousMarker = direct->submission.LastSignaledValueSnapshot();
         ok &= SUCCEEDED(waitDirect(directQueue.Get(), computeFence.Get(), first));
         ok &= SUCCEEDED(signalDirect(directQueue.Get(), frameFence.Get(), first));
-        const bool submittedBeforeFirstGate = direct->submission.LastSignaledValueSnapshot() > previousMarker;
+        // A successful Signal can be queued behind a still-draining worker.
+        // Hold the gate closed while proving submission only in the positive case.
+        const bool submittedBeforeFirstGate = repeatValue
+            ? frameSubmitted(first, previousMarker)
+            : direct->submission.LastSignaledValueSnapshot() > previousMarker;
         ok &= submittedBeforeFirstGate == repeatValue && frameFence->GetCompletedValue() < first;
         ok &= SUCCEEDED(frameFence->SetEventOnCompletion(first, doneEvent));
         ok &= SUCCEEDED(gpuGate->Signal(first));
         ok &= WaitForSingleObject(doneEvent, 3000u) == WAIT_OBJECT_0 &&
             frameFence->GetCompletedValue() == first && gpuGate->GetCompletedValue() < second;
+        if (ok && !repeatValue) ok = frameSubmitted(first, previousMarker);
         // Both gates are released before test resources can retire, also on failure.
         ok &= SUCCEEDED(gpuGate->Signal(second));
     }
