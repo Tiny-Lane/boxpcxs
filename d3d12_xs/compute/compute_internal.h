@@ -112,6 +112,19 @@ struct NativeRootLayout {
     // FSSM table contains unused declarations omitted from PSV reflection.
     std::span<const uint8_t> declarations, container;
 };
+// Physical order includes declarations omitted by the per-stage PSV.
+// Keep owned values only. The input container is borrowed during lowering.
+struct GraphicsRootKey {
+    UINT slot, firstUser, space, reg, constants;
+    D3D12_DESCRIPTOR_RANGE_TYPE type;
+    bool operator==(const GraphicsRootKey&) const = default;
+};
+struct GraphicsRootDictionary {
+    UINT flags{};
+    std::vector<GraphicsRootKey> keys;
+    std::vector<uint8_t> samplerRecords;
+    bool operator==(const GraphicsRootDictionary&) const = default;
+};
 bool HasComputeTableRanges(std::span<const uint8_t> root,
     std::span<const NativeTableRange> ranges, std::span<NativeStaticSampler> samplers,
     const NativeRootLayout& layout, std::span<const NativeStaticSampler> compact) noexcept;

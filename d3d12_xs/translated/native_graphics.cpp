@@ -1321,7 +1321,11 @@ bool Lower(Program& program, Stage stage, Bytes container, Bytes psv, std::strin
     }
     if (!ended || execution.flow.Open() || waveFlow.Open() || partialPair()) return false;
     if (e.accessed.count()!=resources.views.size() &&
-        (!mesh || !ProveUnloadedMeshSrvs(e,container,flags>>16,signature))) return false;
+        (!mesh || !ProveGraphicsDictionary(e,container,flags>>16,signature,true))) return false;
+    // VS packs fetch metadata above its user SGPR count. A partial
+    // dictionary still permits exact RTS0 matching, never table expansion.
+    if (!mesh && (vertex || !resources.views.empty()))
+        ProveGraphicsDictionary(e,container,(flags>>16)&255u,signature,false);
     // Validate the capabilities actually required by the lowered operations.
     // A typed 64-bit atomic requires both Int64Ops and AtomicInt64OnTypedResource.
     const bool directResources=resources.directBufferRead || resources.directTextureRead;

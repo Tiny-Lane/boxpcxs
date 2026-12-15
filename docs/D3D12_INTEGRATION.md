@@ -955,7 +955,17 @@ runtime before replacing either SDK binary.
 register operations and the memory decoder with compute. The
 [graphics binding reader](../d3d12_xs/translated/native_graphics_bindings.h)
 checks FSSM slots and PSV register spaces against each other and retains
-the original graphics register declarations. The standard graphics descriptor
+the original graphics register declarations. For a compact IA root, VS and
+PS must independently agree on every PRIV key, physical ordinal, user SGPR,
+heap flag and sampler record. A single SRV/CBV table can expand from one
+public range per class with matching root constants, or from a sole CBV
+range when the pixel program supplies a complete static sampler dictionary.
+Every physical slot must be consumed by at least one stage. The host root
+keeps the original parameter indices and visibility. Existing static states
+must match. The CBV-only form can supply missing pixel samplers from
+verified compact records when the public root has no static samplers.
+Direct and indirect draws validate the actual heap view at each ordinal.
+The standard graphics descriptor
 (0x50), extended descriptor (0x1E0) and stream (0x2B0) use the same
 [stage preparation and linkage checks](../d3d12_xs/core/device/device_pso_creation.cpp).
 Replacing any stage discards the caller's cached driver blob on the

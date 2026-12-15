@@ -220,12 +220,12 @@ inline bool GraphicsBindings(compute_detail::rdna::Emitter& emitter, Bytes psv, 
 // Prove the complete physical dictionary first. A fetched descriptor with
 // no verified consumer still signals a gap in tracking, even after an
 // overwrite. The PSO checks every declaration against the original root.
-inline bool ProveUnloadedMeshSrvs(const compute_detail::rdna::Emitter& e, Bytes container,
-                                  UINT userLimit, GraphicsSignature& signature)
+inline bool ProveGraphicsDictionary(const compute_detail::rdna::Emitter& e, Bytes container,
+                                    UINT userLimit, GraphicsSignature& signature, bool mesh)
 {
     using namespace compute_detail;
     const auto& image=e.out;
-    if (image.directBufferRead || image.directTextureRead || image.dynamicSampler ||
+    if ((mesh && (image.directBufferRead || image.directTextureRead || image.dynamicSampler)) ||
         image.views.size()!=signature.registers.size() || (image.tableLoads & ~e.accessed).any())
         return false;
     uint64_t start=0;
@@ -234,12 +234,12 @@ inline bool ProveUnloadedMeshSrvs(const compute_detail::rdna::Emitter& e, Bytes 
     // Even without an AS payload the PRS and shared program record
     // must agree on the extent of the mesh user-data window.
     uint8_t users=0;
-    if (!ReadPod(program.io,0x44e,users) || users!=userLimit ||
+    if ((mesh && (!ReadPod(program.io,0x44e,users) || users!=userLimit)) ||
         !ReadPod(program.payload,program.record+40,start) ||
         !ReadPod(program.payload,program.record+56,count) ||
         !ContainsRange(program.payload.size(),start,20ull*count)) return false;
     auto heaps=image.heapRegisters;
-    for (auto& reg:heaps) if (reg!=UINT_MAX) {
+    for (auto& reg:heaps) if (mesh && reg!=UINT_MAX) {
         if (reg<kMeshUserBase) return false;
         reg-=kMeshUserBase;
     }
@@ -265,6 +265,7 @@ inline bool ProveUnloadedMeshSrvs(const compute_detail::rdna::Emitter& e, Bytes 
     // ResolveCompactSamplers has already decoded all PRIV states and
     // matched their PSV keys. Unlike compute, graphics retains the guest
     // root. Require its exact sampler states separately at PSO creation.
+    if (!mesh) return ReadGraphicsDictionary(layout,{required.data(),n},signature.dictionary);
     if (!HasEmbeddedImageDictionary(layout,{required.data(),n})) return false;
     for (size_t i=0;i<image.views.size();++i) signature.registers[i].declarationOnly=!e.accessed[i];
     return true;
@@ -279,7 +280,7 @@ inline bool FinishStaticSamplers(const compute_detail::ImageProgram& resources,
 {
     const auto& bindings=resources.samplerBindings;
     if (bindings.empty()) return resources.samplers.empty();
-    // Only ProveUnloadedMeshSrvs can publish a declaration-only view.
+    // Only a complete mesh dictionary can publish a declaration-only view.
     const bool complete=std::any_of(signature.registers.begin(),signature.registers.end(),
                                    [](const auto& r){return r.declarationOnly;});
     if (resources.samplers.size()!=resources.samplerWords.size() ||

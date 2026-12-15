@@ -821,12 +821,13 @@ static bool ProvesMixedOutputSlots(const NativeRootLayout& layout, NativeRootInf
 static bool MatchEmbeddedTable(const NativeRootLayout& layout,
     std::span<const ProvidedRootBinding> bindings, std::span<const NativeTableRange> ranges,
     EmbeddedMatch match, std::span<const uint8_t>* samplerRecords=nullptr,
-    NativeRootInfo* native=nullptr) noexcept
+    NativeRootInfo* native=nullptr, std::span<GraphicsRootKey> graphics={}) noexcept
 {
     std::span<const uint8_t> priv;
     if (!translated_shader_cache::detail::FindDxbcChunk(layout.container,"PRIV",priv,true) ||
         priv.size()<8 || priv.size()%4 || priv[0]!=0xdc || priv[1]!=0xe2 ||
-        priv[2]!=layout.count || priv[3] || (UINT(priv[4])<<8)!=layout.heapFlags) return false;
+        priv[2]!=layout.count || priv[3]!=(graphics.empty() ? 0 : D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT) ||
+        (UINT(priv[4])<<8)!=layout.heapFlags) return false;
 
     // A partial dictionary cannot prove that a name has a unique owner.
     constexpr size_t capacity=NativeRootLayout::maxDescriptors;
@@ -856,6 +857,11 @@ static bool MatchEmbeddedTable(const NativeRootLayout& layout,
         bool sharedClass=false;
         const auto accept=[&](UINT type,UINT space,UINT reg) {
             if (ordinal>=count || regs[ordinal]!=reg) return false;
+            if (!graphics.empty()) {
+                if (total>=graphics.size() || param.rootSrv || type==D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER) return false;
+                graphics[total]={slot,param.firstUser,space,reg,param.constantCount,
+                                 static_cast<D3D12_DESCRIPTOR_RANGE_TYPE>(type)};
+            }
             keys[total++]=(reg<<4)|(space<<2)|type;
             for (const auto& view:ranges) {
                 if (view.slot!=slot || (param.descriptors && view.ordinal!=ordinal)) continue;
@@ -1022,6 +1028,21 @@ static bool MatchEmbeddedTable(const NativeRootLayout& layout,
 bool HasEmbeddedImageDictionary(const NativeRootLayout& layout, std::span<const NativeTableRange> ranges) noexcept
 {
     return layout.count && MatchEmbeddedTable(layout,{},ranges,EmbeddedMatch::Dictionary);
+}
+
+bool ReadGraphicsDictionary(const NativeRootLayout& layout, std::span<const NativeTableRange> ranges,
+                            GraphicsRootDictionary& dictionary)
+{
+    if (!layout.count || layout.count>layout.params.size()) return false;
+    size_t count=0;
+    for (UINT i=0;i<layout.count;++i) count+=(std::max)(1u,layout.params[i].descriptors);
+    if (count>NativeRootLayout::maxDescriptors) return false;
+    std::vector<GraphicsRootKey> keys(count);
+    std::span<const uint8_t> samplers;
+    if (!MatchEmbeddedTable(layout,{},ranges,EmbeddedMatch::Dictionary,&samplers,nullptr,keys)) return false;
+    dictionary={layout.heapFlags|D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT,
+                std::move(keys),{samplers.begin(),samplers.end()}};
+    return true;
 }
 
 // The original and reduced binding sets must each pass HasComputeTableRanges.

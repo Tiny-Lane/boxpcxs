@@ -1098,10 +1098,77 @@ struct GraphicsStages {
         return S_OK;
     }
 
+    // An IA root can publish one range per class while both stages use
+    // a wider physical table. Require the same complete dictionary and
+    // an unchanged root-constant anchor. Never infer holes from PSV.
+    struct PhysicalTable {
+        using Catalog=scarlett_compute::RootSignatureCatalog;
+        UINT slot=UINT_MAX;
+        bool stageLocal=false;
+        std::vector<Catalog::DescriptorRangeInfo> ranges;
+        std::vector<UINT> origins;
+    };
+    PhysicalTable ProjectTable(const PhysicalTable::Catalog::Entry& root) const
+    {
+        const auto& dict=pixelIO.dictionary;
+        if (mesh || !pixel || dict.keys.empty() || dict!=vertexIO.dictionary) return {};
+        PhysicalTable table;
+        if (root.params.size()==1 && root.AcceptsDescriptorTable(0) && root.params[0].ranges.size()==1) {
+            // A shared IA root may expose just the CBV run. Both stages
+            // must independently prove the same widened table, including
+            // the full sampler records, even when the VS uses no resources.
+            if (dict.keys.size()<2 || dict.samplerRecords.empty() || pixelIO.staticSamplers.empty() ||
+                !vertexIO.staticSamplers.empty()) return {};
+            const auto& original=root.params[0].ranges.front();
+            if (original.rangeType!=D3D12_DESCRIPTOR_RANGE_TYPE_CBV || original.numDescriptors!=1) return {};
+            table.stageLocal=true;
+        }
+        UINT anchorCount=0, next=0;
+        for (const auto& key:dict.keys) {
+            if (key.slot>=root.params.size()) return {};
+            const auto& p=root.params[key.slot];
+            if (key.constants) {
+                if (p.type!=D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS ||
+                    p.shaderRegister!=key.reg || p.registerSpace!=key.space ||
+                    p.num32BitValues!=key.constants) return {};
+                ++anchorCount;
+                continue;
+            }
+            if (table.slot==UINT_MAX) table.slot=key.slot;
+            if (key.slot!=table.slot || !root.AcceptsDescriptorTable(key.slot) ||
+                (key.type!=D3D12_DESCRIPTOR_RANGE_TYPE_SRV && key.type!=D3D12_DESCRIPTOR_RANGE_TYPE_CBV))
+                return {};
+            if (table.ranges.empty() || table.ranges.back().rangeType!=key.type) ++next;
+            const UINT origin=table.stageLocal ? 0u : next-1;
+            if (origin>=p.ranges.size()) return {};
+            const auto& from=p.ranges[origin];
+            const auto offset=from.offsetInDescriptorsFromTableStart;
+            if (from.numDescriptors!=1 || (!table.stageLocal && from.rangeType!=key.type) ||
+                from.registerSpace!=key.space ||
+                (offset!=D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND && offset!=origin)) return {};
+            table.origins.push_back(origin);
+            table.ranges.push_back({key.type,1,key.reg,key.space,UINT(table.ranges.size())});
+        }
+        if (next!=2 || anchorCount+1!=root.params.size()) return {};
+        if (!table.stageLocal && (!anchorCount || next!=root.params[table.slot].ranges.size() ||
+            table.ranges.size()<=next)) return {};
+        // Do not expand past the consumed span. Every physical descriptor
+        // must also pass live validation during direct and indirect draws.
+        for (const auto& range:table.ranges) {
+            const auto consumed=[&](const auto& io) {
+                return std::any_of(io.layout.views.begin(),io.layout.views.end(),[&](const auto& v) {
+                    return v.table==table.slot && v.ordinal==range.offsetInDescriptorsFromTableStart;
+                });
+            };
+            if (!consumed(vertexIO) && !consumed(pixelIO)) return {};
+        }
+        return table;
+    }
+
     // A root SRV is just a VA. Preserve the original parameters, ranges,
     // flags and samplers, then append lengths only for dynamically indexed
     // roots. Never let an application CBV alias these host-only constants.
-    bool ExtendRoot(ScarlettDevice* device,
+    bool ExtendRoot(ScarlettDevice* device, const PhysicalTable& table,
                     std::vector<translated_shader_cache::NativeRootSrv>& roots,
                     translated_shader_cache::TranslatedGraphicsPlan& graphics)
     {
@@ -1110,7 +1177,7 @@ struct GraphicsStages {
         const bool dynamicSampler=pixelIO.dynamicSampler;
         const bool producerFault=vertexIO.meshExportFaults || vertexIO.vertexFaults;
         const bool fault=producerFault || dynamicSampler;
-        const bool extendRoot=direct || fault ||
+        const bool extendRoot=direct || fault || !table.ranges.empty() ||
             std::any_of(roots.begin(),roots.end(),[](auto& r){return r.variableAddress;});
         if (!extendRoot && vertexIO.staticSamplers.empty() && pixelIO.staticSamplers.empty()) return true;
         const auto& rt=Runtime();
@@ -1120,6 +1187,34 @@ struct GraphicsStages {
                                                                IID_PPV_ARGS(&decoder)))) return false;
         auto desc=*decoder->GetUnconvertedRootSignatureDesc();
         const auto extend=[&](auto& original) {
+            using Sampler=std::remove_cvref_t<decltype(original.pStaticSamplers[0])>;
+            std::vector<Sampler> samplers;
+            if (table.stageLocal && !original.NumStaticSamplers) {
+                // ResolveCompactSamplers verified the entire PRIV suffix
+                // against FSSM, including unused ordinals. Emit only states
+                // actually selected by a reflected pixel instruction.
+                for (const auto& use:pixelIO.staticSamplers) {
+                    if (use.inlineState || !use.referenced) return false;
+                    const auto& s=use.spec;
+                    Sampler sampler{};
+                    sampler.Filter=D3D12_FILTER(s.filter);
+                    sampler.AddressU=D3D12_TEXTURE_ADDRESS_MODE(s.address[0]);
+                    sampler.AddressV=D3D12_TEXTURE_ADDRESS_MODE(s.address[1]);
+                    sampler.AddressW=D3D12_TEXTURE_ADDRESS_MODE(s.address[2]);
+                    sampler.MipLODBias=s.mipLodBias;
+                    sampler.MaxAnisotropy=s.maxAnisotropy;
+                    sampler.ComparisonFunc=D3D12_COMPARISON_FUNC(s.comparison);
+                    sampler.BorderColor=D3D12_STATIC_BORDER_COLOR(s.border);
+                    sampler.MinLOD=s.minLod;
+                    sampler.MaxLOD=s.maxLod;
+                    sampler.ShaderRegister=use.reg;
+                    sampler.RegisterSpace=use.space;
+                    sampler.ShaderVisibility=D3D12_SHADER_VISIBILITY_PIXEL;
+                    samplers.push_back(sampler);
+                }
+                original.NumStaticSamplers=UINT(samplers.size());
+                original.pStaticSamplers=samplers.data();
+            }
             // PRIV describes the compiled stage. The same bytecode can be
             // paired with a different guest root on a later PSO request.
             const auto matches=[&](const auto& bindings,D3D12_SHADER_VISIBILITY visibility) {
@@ -1158,6 +1253,22 @@ struct GraphicsStages {
             if (original.NumParameters) {
                 if (!original.pParameters) return false;
                 params.assign(original.pParameters,original.pParameters+original.NumParameters);
+            }
+            using Range=std::remove_cvref_t<decltype(params[0].DescriptorTable.pDescriptorRanges[0])>;
+            std::vector<Range> physical;
+            if (!table.ranges.empty()) {
+                if (UINT(original.Flags)!=vertexIO.dictionary.flags || table.slot>=params.size()) return false;
+                auto& target=params[table.slot].DescriptorTable;
+                for (size_t i=0;i<table.ranges.size();++i) {
+                    if (table.origins[i]>=target.NumDescriptorRanges) return false;
+                    // Preserve per-class volatility, visibility and root slot.
+                    auto range=target.pDescriptorRanges[table.origins[i]];
+                    range.RangeType=table.ranges[i].rangeType;
+                    range.BaseShaderRegister=table.ranges[i].baseShaderRegister;
+                    range.OffsetInDescriptorsFromTableStart=UINT(i);
+                    physical.push_back(range);
+                }
+                target={UINT(physical.size()),physical.data()};
             }
             UINT64 cost=0;
             constexpr UINT space=translated_shader_cache::kNativeRootBoundSpace;
@@ -1274,6 +1385,7 @@ struct GraphicsStages {
         auto layout=std::make_shared<cache::NativeGraphicsLayout>();
         layout->expansion=expansion;
         const auto entry=device->rootSignatureCatalog ? device->rootSignatureCatalog->Find(root) : nullptr;
+        const auto physical=entry ? ProjectTable(*entry) : PhysicalTable{};
         p->hasMs=mesh;
         p->hasPs=bool(pixel);
         p->numRenderTargets=count;
@@ -1331,7 +1443,8 @@ struct GraphicsStages {
                 hasTableUav|=type==D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
                 UINT64 end=0;
                 bool found=false;
-                for (const auto& range:entry->params[v.table].ranges) {
+                const auto& ranges=v.table==physical.slot ? physical.ranges : entry->params[v.table].ranges;
+                for (const auto& range:ranges) {
                     const auto offset=range.offsetInDescriptorsFromTableStart;
                     const UINT64 start=offset==D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND ? end : offset;
                     end=start+range.numDescriptors;
@@ -1403,7 +1516,7 @@ struct GraphicsStages {
         // Keep exactly the generation whose parameters were validated.
         // Extending the root replaces this alias with the host serialization.
         if (entry && !entry->bytes.empty()) hostRootBytes={entry,&entry->bytes};
-        if (!ExtendRoot(device,layout->rootSrvs,*p)) return false;
+        if (!ExtendRoot(device,physical,layout->rootSrvs,*p)) return false;
         p->nativeLayout=std::move(layout);
         plan=std::move(p);
         return true;

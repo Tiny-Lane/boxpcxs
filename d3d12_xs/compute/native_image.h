@@ -84,6 +84,8 @@ NativeRootLayout CompleteRootLayout(native_shader::Bytes declarations, native_sh
 // Physical names only. Graphics checks the original static samplers at
 // PSO creation. Compute must additionally prove its registered root.
 bool HasEmbeddedImageDictionary(const NativeRootLayout& layout, std::span<const NativeTableRange> ranges) noexcept;
+bool ReadGraphicsDictionary(const NativeRootLayout& layout, std::span<const NativeTableRange> ranges,
+                            GraphicsRootDictionary& dictionary);
 bool HasCompleteImageDictionary(native_shader::Bytes root, const NativeRootLayout& layout,
                                 std::span<const NativeTableRange> ranges,
                                 std::span<const NativeStaticSampler> measured,

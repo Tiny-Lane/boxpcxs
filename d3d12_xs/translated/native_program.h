@@ -70,6 +70,7 @@ struct GraphicsSignature {
         bool declarationOnly=false;
     };
     std::vector<ResourceRegister> registers;
+    compute_detail::GraphicsRootDictionary dictionary;
     std::vector<compute_detail::NativeStaticSampler> staticSamplers;
     std::array<uint8_t,32> varyingMasks{};
     // varyingMasks already retains the component count. Keep the row
