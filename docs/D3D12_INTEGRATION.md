@@ -1095,11 +1095,14 @@ and ADDC pair and full EXEC. Shared straight-line successors retain
 original GETPC addresses when placed after a second incoming edge.
 These checks require a vertex-visible fault UAV.
 
-Mesh shaders can declare read-only table entries that no instruction
-loads. Omitting one from the access plan requires the complete physical
-dictionary, matching reflection and a matching root range at creation.
+Mesh and Pixel shaders can declare table SRVs that no instruction
+loads. Pixel also supports untouched table CBVs. Omitting an entry
+from the access plan requires the complete physical dictionary, matching
+reflection and a matching root range at creation. A Pixel declaration
+also requires the original root flags and excludes table projection.
+Root SRVs retain their VA identity and cannot establish a table span.
 The translator still rejects a loaded descriptor with no verified use.
-An unused static mesh sampler still has to match the guest root, including
+An unused static sampler still has to match the guest root, including
 its visibility and sampler state, even when all samples use the heap.
 An outstanding VMEM read may cross a scalar loop only if the same writer
 and issue age reach the latch unchanged. Consumers still require a wait.
@@ -1340,6 +1343,12 @@ DWORDs. MAX_U32 and OR preserve this bound with zero as their neutral
 input. The scalar result can bound a strict unsigned loop comparison,
 without granting table alignment. A VGPR overwrite or a control-flow
 join ends the local input proof.
+In selected Wave32 whole-quad execution, FF1 of the intersection with
+raster coverage can produce an empty election. Subsequent READLANE data
+and its comparison stay restricted to that same coverage domain.
+A bounded scalar loop inside a narrowed EXEC still executes with an
+empty mask when no EXECZ branch skips it. Each trip requires proven
+constant operands, an unambiguous latch and a known SCC decision.
 In a selected Pixel Shader branch, a compact MAD or FMA with a literal
 factor or addend preserves agreement when both register inputs agree.
 Full-DWORD binary integer SDWA operations check the register bank of

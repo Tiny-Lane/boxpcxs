@@ -837,13 +837,17 @@ static bool ProvesMixedOutputSlots(const NativeRootLayout& layout, NativeRootInf
 static bool MatchEmbeddedTable(const NativeRootLayout& layout,
     std::span<const ProvidedRootBinding> bindings, std::span<const NativeTableRange> ranges,
     EmbeddedMatch match, std::span<const uint8_t>* samplerRecords=nullptr,
-    NativeRootInfo* native=nullptr, std::span<GraphicsRootKey> graphics={}) noexcept
+    NativeRootInfo* native=nullptr, GraphicsRootDictionary* graphics=nullptr) noexcept
 {
     std::span<const uint8_t> priv;
     if (!translated_shader_cache::detail::FindDxbcChunk(layout.container,"PRIV",priv,true) ||
         priv.size()<8 || priv.size()%4 || priv[0]!=0xdc || priv[1]!=0xe2 ||
-        priv[2]!=layout.count || priv[3]!=(graphics.empty() ? 0 : D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT) ||
+        priv[2]!=layout.count || (priv[3] && (!graphics ||
+            priv[3]!=D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT)) ||
         (UINT(priv[4])<<8)!=layout.heapFlags) return false;
+    // A pixel stage may be linked to a mesh producer. Preserve exactly
+    // the root's IA bit and distinguish root descriptors from tables.
+    if (graphics) graphics->flags=layout.heapFlags|priv[3];
 
     // A partial dictionary cannot prove that a name has a unique owner.
     constexpr size_t capacity=NativeRootLayout::maxDescriptors;
@@ -873,10 +877,10 @@ static bool MatchEmbeddedTable(const NativeRootLayout& layout,
         bool sharedClass=false;
         const auto accept=[&](UINT type,UINT space,UINT reg) {
             if (ordinal>=count || regs[ordinal]!=reg) return false;
-            if (!graphics.empty()) {
-                if (total>=graphics.size() || param.rootSrv || type==D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER) return false;
-                graphics[total]={slot,param.firstUser,space,reg,param.constantCount,
-                                 static_cast<D3D12_DESCRIPTOR_RANGE_TYPE>(type)};
+            if (graphics) {
+                if (total>=graphics->keys.size() || type==D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER) return false;
+                graphics->keys[total]={slot,param.firstUser,space,reg,param.constantCount,
+                                       static_cast<D3D12_DESCRIPTOR_RANGE_TYPE>(type),param.rootSrv};
             }
             keys[total++]=(reg<<4)|(space<<2)|type;
             for (const auto& view:ranges) {
@@ -1054,11 +1058,19 @@ bool ReadGraphicsDictionary(const NativeRootLayout& layout, std::span<const Nati
     size_t count=0;
     for (UINT i=0;i<layout.count;++i) count+=(std::max)(1u,layout.params[i].descriptors);
     if (count>NativeRootLayout::maxDescriptors) return false;
-    std::vector<GraphicsRootKey> keys(count);
+    for (const auto& range:ranges) {
+        if (range.slot>=layout.count) return false;
+        const auto& param=layout.params[range.slot];
+        if (range.rootSrv!=param.rootSrv || range.constantCount!=param.constantCount ||
+            (param.descriptors ? range.ordinal>=param.descriptors : range.ordinal!=UINT_MAX))
+            return false;
+    }
+    GraphicsRootDictionary result;
+    result.keys.resize(count);
     std::span<const uint8_t> samplers;
-    if (!MatchEmbeddedTable(layout,{},ranges,EmbeddedMatch::Dictionary,&samplers,nullptr,keys)) return false;
-    dictionary={layout.heapFlags|D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT,
-                std::move(keys),{samplers.begin(),samplers.end()}};
+    if (!MatchEmbeddedTable(layout,{},ranges,EmbeddedMatch::Dictionary,&samplers,nullptr,&result)) return false;
+    result.samplerRecords.assign(samplers.begin(),samplers.end());
+    dictionary=std::move(result);
     return true;
 }
 

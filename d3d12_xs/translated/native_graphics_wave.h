@@ -1417,6 +1417,11 @@ struct PixelExecution {
     // for counting, but FF1 also needs a nonempty set for READLANE.
     struct LaneFacts {
         std::bitset<106> subset, nonempty, first;
+        // In selected WQM the intersection with raster coverage can be
+        // empty. A value elected from it is defined only for that same
+        // domain. Ordinary SGPR/VCC reads must not see a wider definition.
+        std::bitset<106> covered, firstCovered, coveredWord;
+        bool coveredVcc=false;
         size_t end=0;
     } lanes;
     enum class Scope : uint8_t { Unknown, Covered, Quad, Selected, Surviving, LiveQuad,
@@ -1843,6 +1848,65 @@ struct PixelExecution {
         return (e.IsPredicate(a) || e.IsPredicate(b)) && ready(a) && ready(b);
     }
 
+    // CMPX and AND_SAVEEXEC without an EXECZ edge only predicate VALU.
+    // A straight SALU cycle must execute even if no lane is active. Keep
+    // decoding through the normal graphics loop so interpolation pairs,
+    // source limits and SGPR lifetimes are still checked on each trip.
+    size_t inlineScalarEdge=SIZE_MAX;
+    bool InlineScalarStep(Emitter& e, UINT op)
+    {
+        if (e.pc-1==inlineScalarEdge) {
+            // Branch uses the shared expansion budget and the actual SCC
+            // from this trip. No runtime backedge is synthesized.
+            inlineScalarEdge=SIZE_MAX;
+            return e.state.scc && e.state.uniformScc && e.state.knownScc>=0 && e.Branch(op);
+        }
+        if (op>>16==0xbf80) return e.Instruction(op);
+        const auto constant=[&](UINT src) {
+            UINT value=0;
+            return src==255 || native_shader::InlineBits(src,value) ||
+                   (src<106 && !e.state.pendingScalar[src] && e.state.Constant(src,0,value));
+        };
+        if (!constant(op&255) || !constant((op>>8)&255)) return false;
+        if (op>>16>=0xbf00 && op>>16<=0xbf0b) return e.Instruction(op);
+        const UINT dst=(op>>16)&127;
+        if (!TemporaryWord(e,dst)) return false;
+        temporaryScalars.reset(dst);
+        return e.Instruction(op);
+    }
+
+    bool BeginInlineScalar(Emitter& e, size_t edge)
+    {
+        if (!e.masked || !flow.loops.empty() || !flow.Contains(edge+1) || !parents.empty() ||
+            flow.Selected() || repeat || drain || outstanding.any() || e.schedule.Active() ||
+            (!CanNarrowInline() && !HasSurvivorRestore(e))) return false;
+        // Only the header can have an incoming edge. Validate every
+        // instruction before dispatch, including those normally handled
+        // outside RegisterInstruction (e.g. exports and interpolation).
+        for (auto target:flow.destinations) if (target>e.pc && target<=edge) return false;
+        UINT op=0;
+        if (!compute_detail::ReadPod(e.code,edge*4,op) || (op>>17)!=(0xbf84u>>1) ||
+            e.schedule.BranchTarget(edge,op)!=e.pc) return false;
+        for (size_t pc=e.pc;pc<edge;) {
+            if (!compute_detail::ReadPod(e.code,pc*4,op)) return false;
+            const UINT tag=op>>23, head=op>>16;
+            if (head==0xbf80) { ++pc; continue; }
+            // Scalar ADD_I32 and signed/unsigned MIN/MAX, or SOPC.
+            // Every source must be a constant again on each revisit.
+            if (tag!=0x102 && (tag<0x106 || tag>0x109) &&
+                (head<0xbf00 || head>0xbf0b)) return false;
+            pc+=1+UINT((op&255)==255 || ((op>>8)&255)==255);
+            if (pc>edge) return false;
+        }
+        lanes={};
+        selectedU16.reset();
+        selectedUniform.reset();
+        flow.execVote=localCompare=e.state.scc=e.state.uniformScc=false;
+        e.state.knownScc=-1;
+        inlineScalarEdge=edge;
+        return true;
+    }
+
     bool Begin(Emitter& e)
     {
         if (selectedU16.any() && (e.pc!=boundEnd || e.pc==join ||
@@ -1882,7 +1946,8 @@ struct PixelExecution {
                 (!move && !vector && op>>16!=0xbf80 && op>>16!=0xbf8c))
                 flow.liveVotes.reset();
         }
-        if (e.pc>=flow.scalarHeader && e.pc<=flow.scalarEdge) {
+        if (e.pc>=flow.scalarHeader && e.pc<=flow.scalarEdge &&
+            !(scope==Scope::Selected && !join && (e.pc==flow.scalarHeader || inlineScalarEdge!=SIZE_MAX))) {
             if (scope!=Scope::Covered || e.masked || e.hasStore || outstanding.any()) return false;
             // The latch must not inherit a known SCC from the preheader.
             if (e.pc==flow.scalarHeader) {
@@ -2095,6 +2160,11 @@ struct PixelExecution {
         // DS ages live outside the register meet. A back edge or first
         // entry with a pending exchange cannot replay the same header.
         if (outstanding.any() && flow.latches.contains(e.pc)) return false;
+        if (scope==Scope::Selected && !join) {
+            if (e.pc==flow.scalarHeader) return BeginInlineScalar(e,flow.scalarEdge);
+            if (const auto it=flow.latches.find(e.pc); it!=flow.latches.end())
+                return BeginInlineScalar(e,it->second);
+        }
         if (const auto it=flow.latches.find(e.pc); it!=flow.latches.end() &&
             scope==Scope::Selected && join) {
             UINT latch=0;
@@ -2303,10 +2373,75 @@ struct PixelExecution {
         return true;
     }
 
+    // A sum of a value and its XOR-permuted copy agrees across that
+    // exchange. Two independent exchanges generate all four corners.
+    // This is numeric agreement for float comparisons only: operand
+    // order may still change a NaN payload, and no wave vote follows.
+    struct QuadSums {
+        struct Word { UINT reg, origin, permutation, symmetry; };
+        std::vector<Word> words;
+        size_t next=0;
+        UINT serial=256;
+        Word Get(UINT reg) const
+        {
+            for (auto w:words) if (w.reg==reg) return w;
+            return {reg,reg,0,0};
+        }
+        void Set(UINT reg,Word value)
+        {
+            value.reg=reg;
+            for (auto& w:words) if (w.reg==reg) { w=value; return; }
+            words.push_back(value);
+        }
+        void Observe(const Emitter& e,UINT op,bool complete)
+        {
+            // Unknown effects, gaps and control edges end this proof.
+            if (!complete || next!=e.pc-1) words.clear();
+            next=e.pc;
+            if (!complete) return;
+            const UINT dst=(op>>17)&255, src=op&511;
+            if ((op&0xfe01ffffu)==0x7e0002fau) {
+                UINT ext=0;
+                if (compute_detail::ReadPod(e.code,e.pc*4,ext) &&
+                    (ext&0xfff30000u)==0xff000000u) {
+                    const UINT delta=(ext>>8)&3;
+                    if (((ext>>8)&255)==(0xe4u^(delta*0x55u))) {
+                        auto w=Get(ext&255);
+                        w.permutation^=delta;
+                        Set(dst,w);
+                        ++next;
+                        return;
+                    }
+                }
+            }
+            if (words.empty()) return;
+            if (op>>25==62 && ((op>>17)&255)<32 && src!=249) return;
+            if ((op&0xff80ffffu)==0xbe80037eu && ((op>>16)&127)<106) return;
+            if ((op&0xfe01fe00u)==0x7e000200u && (src>=256 || (src>=128 && src<=208))) {
+                Set(dst,src>=256 ? Get(src-256) : Word{dst,serial++,0,0});
+                return;
+            }
+            if (op>>25==3 && src>=256) {
+                const auto a=Get(src-256), b=Get((op>>9)&255);
+                UINT symmetry=0;
+                if (a.origin==b.origin) {
+                    const UINT delta=a.permutation^b.permutation;
+                    symmetry=a.symmetry;
+                    if (delta && delta!=symmetry) symmetry=symmetry ? 4 : delta;
+                }
+                Set(dst,{dst,serial++,0,symmetry});
+                return;
+            }
+            words.clear();
+        }
+    } quadSums;
+
     bool QuadCompareSource(const Emitter& e,UINT op,UINT kind,UINT reg) const
     {
         if (!e.state.v[reg] || e.state.PendingVector(reg)) return false;
         if (e.state.uniform[reg] || e.state.quadUniform[reg]) return true;
+        if (kind<32 && op>>25==62 && (op&511)!=249 && quadSums.next==e.pc &&
+            quadSums.Get(reg).symmetry==4) return true;
         // Both compact VOPC and VOP3 with OP_SEL=00 read the two low
         // halves. A high-half selector or SDWA needs a separate proof.
         const bool low=op>>26==0x35 ? !(op&0x1800) : op>>25==62 && (op&511)!=249;
@@ -4458,8 +4593,9 @@ struct PixelExecution {
 
     // Snapshot inputs before a packed result can alias its source.
     // The caller publishes the fact only after normal decoding succeeds.
-    UINT UniformWrite(const Emitter& e,UINT op,UINT& width,bool& quadOnly) const
+    UINT UniformWrite(const Emitter& e,UINT op,UINT& width,bool& quadOnly)
     {
+        quadSums.Observe(e,op,!flow.Open() && !join && parents.empty() && WholeQuads());
         const bool load=(op&0xfff3c000u)==0xe0300000u;
         const bool bias=(op&0xfffff0fdu)==0xf0940008u;
         const bool texel=(op&~0x00040f3au)==0xf0001000;
@@ -4632,14 +4768,7 @@ struct PixelExecution {
         // selection retained complete quads. A later whole-quad compare
         // cannot bring back a corner missing from a parent selection.
         if (image && !(op&0x1000) && scope!=Scope::LiveQuad && !WholeQuads()) {
-            const bool live=beforeSelect==Scope::LiveQuad && survivors<106 && emptyPath &&
-                !retiredSurvivors && !discarded && !testSurvivors && !nullPath &&
-                expanded==UINT_MAX && savedSubset==UINT_MAX;
-            const bool local=flow.Selected() && scope==Scope::Selected && selectedQuads &&
-                quadInputs && join && !excluded && !drain && flow.loops.empty() &&
-                (live || (beforeSelect==Scope::Quad && survivors==UINT_MAX)) &&
-                std::all_of(parents.begin(),parents.end(),[](const auto& p){return p.wholeQuads;});
-            const auto& sources=local ? e.state.v : QuadOperands();
+            const auto& sources=LocalQuadArm() ? e.state.v : QuadOperands();
             // AcrossPixelPaths closes scalar arms, never a physical
             // loop. Do not reconverge with corners on another trip.
             const auto split=e.quadSplit;
@@ -4665,6 +4794,19 @@ struct PixelExecution {
         return true;
     }
 
+    // A scalar arm may bypass an entire quad, but must never omit a
+    // corner of a participating one. Check every enclosing EXEC split.
+    bool LocalQuadArm() const
+    {
+        const bool live=beforeSelect==Scope::LiveQuad && survivors<106 && emptyPath &&
+            !retiredSurvivors && !discarded && !testSurvivors && !nullPath &&
+            expanded==UINT_MAX && savedSubset==UINT_MAX;
+        return flow.Selected() && scope==Scope::Selected && selectedQuads &&
+            quadInputs && join && !excluded && !drain && flow.loops.empty() &&
+            (live || (beforeSelect==Scope::Quad && survivors==UINT_MAX)) &&
+            std::all_of(parents.begin(),parents.end(),[](const auto& p){return p.wholeQuads;});
+    }
+
     bool Swizzle(Emitter& e, UINT op, bool dpp=false)
     {
         const UINT arg=e.Next(), src=arg&255, dst=dpp ? (op>>17)&255 : arg>>24;
@@ -4675,7 +4817,7 @@ struct PixelExecution {
         const bool fetchInactive=dpp && (arg&0x40000u) && scope==Scope::Selected;
         if (dpp) {
             if ((arg&0xfff30000u)!=0xff000000u || !quadInputs) return false;
-            if (fetchInactive && !WholeQuads() &&
+            if (fetchInactive && !WholeQuads() && !LocalQuadArm() &&
                 !(flow.Selected() ? e.quadSources[src] : QuadOperands()[src])) return false;
             op=0x8000u|((arg>>8)&255);
         }

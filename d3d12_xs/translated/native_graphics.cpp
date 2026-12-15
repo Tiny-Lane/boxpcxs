@@ -283,6 +283,7 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps,
     if (ps) {
         PixelHalfStep(e,*ps,op);
         if (const auto handled=PixelLaneStep(e,*ps,op,partial)) return *handled;
+        if (ps->inlineScalarEdge!=SIZE_MAX) return ps->InlineScalarStep(e,op);
     }
     // A relative zero S_BRANCH falls through, preserving VCC and EXEC.
     if (ps && op==0xbf820000) return true;
@@ -1361,12 +1362,15 @@ bool Lower(Program& program, Stage stage, Bytes container, Bytes psv, std::strin
         for (UINT i=0;i<partial.size();++i) if (partial[i] && e.state.v[i]) return false;
     }
     if (!ended || execution.flow.Open() || waveFlow.Open() || partialPair()) return false;
-    if (e.accessed.count()!=resources.views.size() &&
-        (!mesh || !ProveGraphicsDictionary(e,container,flags>>16,signature,true))) return false;
-    // VS packs fetch metadata above its user SGPR count. A partial
-    // dictionary still permits exact RTS0 matching, never table expansion.
-    if (!mesh && (vertex || !resources.views.empty()))
+    if (e.accessed.count()!=resources.views.size()) {
+        // Missing accesses require a complete physical dictionary and an
+        // untouched read-only table entry. Never infer a dead root VA or UAV.
+        if ((!mesh && !pixel) || !ProveGraphicsDictionary(e,container,flags>>16,signature,mesh)) return false;
+    } else if (!mesh && (vertex || !resources.views.empty())) {
+        // VS packs fetch metadata above its user SGPR count. A partial
+        // dictionary permits exact RTS0 matching, never table expansion.
         ProveGraphicsDictionary(e,container,(flags>>16)&255u,signature,false);
+    }
     // Validate the capabilities actually required by the lowered operations.
     // A typed 64-bit atomic requires both Int64Ops and AtomicInt64OnTypedResource.
     const bool directResources=resources.directBufferRead || resources.directTextureRead;

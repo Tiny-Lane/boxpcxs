@@ -801,7 +801,7 @@ inline std::optional<bool> PixelLaneStep(PixelExecution::Emitter& e,PixelExecuti
     if (!facts.end && !intersect && !first && !countBits) return {};
     const bool selected=e.waveSize==32 && e.masked && ps.scope==Scope::Selected &&
         ps.join && !ps.drain && !ps.repeat;
-    if (ps.discarded || (selected ? first :
+    if (ps.discarded || (!selected &&
         (ps.flow.Open() || ps.join || !ps.WholeQuads() ||
          (ps.scope!=Scope::Quad && ps.scope!=Scope::LiveQuad)))) {
         facts={};
@@ -814,7 +814,8 @@ inline std::optional<bool> PixelLaneStep(PixelExecution::Emitter& e,PixelExecuti
         if (!compute_detail::ReadPod(e.code,facts.end*4,word) || word>>26!=0x32) break;
         ++facts.end;
     }
-    if (facts.end!=at) facts={};
+    if (facts.end!=at || (facts.end && std::find(ps.flow.destinations.begin(),
+        ps.flow.destinations.end(),at)!=ps.flow.destinations.end())) facts={};
     UINT w[5]{};
     const auto count=(std::min)(std::size(w),e.code.size()/4-at);
     std::memcpy(w,e.code.data()+at*4,count*4);
@@ -824,7 +825,10 @@ inline std::optional<bool> PixelLaneStep(PixelExecution::Emitter& e,PixelExecuti
     const auto forget=[&](UINT reg) {
         if (reg<106) {
             facts.first.reset(reg);
+            facts.firstCovered.reset(reg);
+            facts.coveredWord.reset(reg);
             const UINT pair=wide ? reg&~1u : reg;
+            facts.covered.reset(pair);
             facts.nonempty.reset(pair);
             facts.subset.reset(pair);
         }
@@ -835,15 +839,42 @@ inline std::optional<bool> PixelLaneStep(PixelExecution::Emitter& e,PixelExecuti
     };
     const auto full=[&](UINT r) { return r==126 || survivor(r) || (r<106 && facts.nonempty[r]); };
     const auto subset=[&](UINT r) { return full(r) || (r<106 && facts.subset[r]); };
+    const bool raster=selected && ps.beforeSelect==Scope::Quad && ps.survivors==UINT_MAX;
+    if (!raster || e.state.s[106]!=compute_detail::rdna::Unknown || e.state.pendingScalar[106])
+        facts.coveredVcc=false;
+    // A guarded compare can be consumed only by intersecting it with
+    // the very same raster subset. Helpers never inspect the VCC bit.
+    // Keep the unrestricted VCC unknown even after this use.
+    if (intersect && facts.coveredVcc && (a==106 || b==106)) {
+        const UINT peer=a==106 ? b : a;
+        if (peer>=106 || !facts.covered[peer] || !ps.selectedPredicates[peer] ||
+            !e.IsPredicate(peer) || e.state.pendingScalar[peer] || !ps.CanSave(e,dst) ||
+            !PixelCollectiveRegion(e,ps,true,true) || !ps.TemporaryWord(e,dst)) return false;
+        forget(dst);
+        facts.subset.set(dst);
+        e.DefinePredicate(dst);
+        ps.selectedPredicates.set(dst);
+        ps.flow.liveVotes.reset(dst);
+        const auto mask=e.Mask(dst);
+        e.body+=mask+"="+e.Mask(peer)+";if("+mask+")"+mask+"=mask[106];\n"
+                "scc=WaveActiveBallot("+mask+")[WaveGetLaneIndex()>>5u]!=0u;\n";
+        ps.localCompare=e.state.scc=e.state.uniformScc=true;
+        e.state.knownScc=-1;
+        ps.uniformEnd=e.pc;
+        return e.valid;
+    }
     if ((intersect || tag==0x110u+wide || tag==0x112u+wide) && dst<106) {
         const bool bounded=intersect ? subset(a) || subset(b) : subset(a) && subset(b);
         // A live quad contains at least one survivor. Two arbitrary
         // nonempty subsets, in contrast, can be disjoint.
         const bool nonempty=intersect && ((a==126 && full(b)) || (b==126 && full(a)));
+        const bool covered=raster && intersect && ((a==126 && ps.CoverageSource(e,b)) ||
+                                                   (b==126 && ps.CoverageSource(e,a)));
         forget(dst);
         if (wide) forget(dst+1);
         facts.subset.set(dst,bounded);
         facts.nonempty.set(dst,nonempty);
+        facts.covered.set(dst,covered);
         return {};
     }
     const auto writable=[&](UINT reg) {
@@ -854,37 +885,49 @@ inline std::optional<bool> PixelLaneStep(PixelExecution::Emitter& e,PixelExecuti
     const auto publish=[&](UINT reg) {
         const UINT pair=wide ? reg&~1u : reg;
         e.state.s[reg]=compute_detail::rdna::Data;
+        e.state.wordWhen[reg]=e.state.wholeMask[reg]=0;
+        e.state.quadPredicates.reset(pair);
+        e.pixelParentPredicates.reset(pair);
         ps.saved[pair]=Scope::Unknown;
         ps.liveParents.reset(pair);
         ps.flow.uniform.reset(pair);
         ps.flow.liveVotes.reset(pair);
     };
     if (first || countBits) {
-        const bool ready=first ? full(a) : subset(a);
+        const bool guarded=first && raster && a<106 && facts.covered[a] && !full(a);
+        const bool ready=first ? full(a) || guarded : subset(a);
         forget(dst);
         if (a!=126 && !e.IsPredicate(a)) return {};
         if (!ready || !writable(dst) || (a<106 && (e.state.pendingScalar[a] ||
             (wide && e.state.pendingScalar[a+1])))) return false;
         if (selected) {
-            // BCNT observes all 32 predicate bits, not just this lane.
+            // BCNT and FF1 observe all 32 predicate bits, not just this lane.
             // A proven subset of the current EXEC is zero everywhere
             // else. Require the same nested scope as a direct VCC vote.
             const bool quad=ps.beforeSelect==Scope::Quad || ps.beforeSelect==Scope::LiveQuad;
-            if (!countBits || a>=106 || !ps.selectedPredicates[a] ||
+            if ((a!=126 && (a>=106 || !ps.selectedPredicates[a])) ||
                 (!quad && ps.beforeSelect!=Scope::Covered && ps.beforeSelect!=Scope::Surviving) ||
-                !PixelCollectiveRegion(e,ps,quad,true) || !ps.TemporaryWord(e,dst)) return false;
+                !PixelCollectiveRegion(e,ps,quad,true) || !ps.CanSave(e,dst) ||
+                !ps.TemporaryWord(e,dst)) return false;
             if (quad) ps.profile=PixelProfile::HelperWaves;
             else ps.coveredCollective=true;
             // Read the mask before the numeric write, including BCNT sN,sN.
             // On a wide host each guest Wave32 owns one ballot DWORD.
-            const auto vote=(quad ? "active&&" : "rasterLane&&active&&")+e.Mask(a);
-            e.body+="{uint votes=WaveActiveBallot("+vote+")[WaveGetLaneIndex()>>5u];"
-                    "if(active){"+e.S(dst)+"=countbits(votes);scc="+e.S(dst)+"!=0u;}"
-                    "else{scc=false;}}\n";
+            const auto vote=(quad ? "active&&" : "rasterLane&&active&&")+
+                            (a==126 ? std::string("active") : e.Mask(a));
+            e.body+="{uint votes=WaveActiveBallot("+vote+")[WaveGetLaneIndex()>>5u];";
+            if (first) {
+                // FF1 preserves SCC and returns UINT_MAX for a zero vote.
+                e.body+="if(active)"+e.S(dst)+"=uint(firstbitlow(votes));}\n";
+                (guarded ? facts.firstCovered : facts.first).set(dst);
+            } else {
+                e.body+="if(active){"+e.S(dst)+"=countbits(votes);scc="+e.S(dst)+"!=0u;}"
+                        "else{scc=false;}}\n";
+                ps.localCompare=e.state.scc=e.state.uniformScc=true;
+                e.state.knownScc=-1;
+            }
             publish(dst);
             ps.selectedPredicates.reset(dst);
-            ps.localCompare=e.state.scc=e.state.uniformScc=true;
-            e.state.knownScc=-1;
             ps.uniformEnd=e.pc;
             return true;
         }
@@ -915,18 +958,60 @@ inline std::optional<bool> PixelLaneStep(PixelExecution::Emitter& e,PixelExecuti
     }
     if (head==0xd760) {
         const UINT lane=(w[1]>>9)&511,src=w[1]&511;
+        const bool guarded=raster && lane<106 && facts.firstCovered[lane];
         const bool proven=lane<106 && facts.first[lane];
         forget(a);
-        if (!proven) return {};
+        if (!proven && !guarded) return {};
         if (length!=2 || (op&0xff00) || (w[1]>>18) || src<256 || partial[src-256] ||
             !e.state.v[src-256] || e.state.PendingVector(src-256) || ps.outstanding[src-256] ||
             !writable(a) || e.state.pendingScalar[lane] ||
             e.state.s[lane]!=compute_detail::rdna::Data) return false;
         ++e.pc;
         const auto bits=e.Bits(e.waveSize-1);
+        if (selected) {
+            const bool quad=ps.beforeSelect==Scope::Quad || ps.beforeSelect==Scope::LiveQuad;
+            if (!PixelCollectiveRegion(e,ps,quad,true) || !ps.CanSave(e,a) ||
+                !ps.TemporaryWord(e,a)) return false;
+            // READLANE masks the index to five bits. An empty FF1 would
+            // select lane 31, which need not have a defined source. Only
+            // raster lanes in this selection can prove a nonempty vote.
+            if (guarded) ps.coveredCollective=true;
+            e.body+=guarded ? "if(active&&rasterLane)" : "if(active)";
+            ps.selectedPredicates.reset(a);
+            ps.uniformEnd=e.pc;
+        }
         e.body+=e.S(a)+"=WaveReadLaneAt("+e.V(src-256)+",(WaveGetLaneIndex()&~"+bits+")|("+e.S(lane)+"&"+bits+"));\n";
         publish(a);
+        if (guarded) {
+            facts.coveredWord.set(a);
+            e.state.s[a]=compute_detail::rdna::Unknown;
+        }
         return true;
+    }
+    // Propagate the restricted domain through compact V_CMP_*_F32.
+    // Let Vector validate the native comparison and its operands. Neither
+    // the scalar nor the resulting VCC is defined on a helper-only wave.
+    if (raster && (op>>21)==(0x7c000000u>>21) && (op&511)<106 && facts.coveredWord[a]) {
+        const UINT rhs=(op>>9)&255;
+        if (e.state.s[a]!=compute_detail::rdna::Unknown || e.state.pendingScalar[a] ||
+            e.state.pendingScalar[106] || partial[rhs] || ps.outstanding[rhs] ||
+            !PixelCollectiveRegion(e,ps,true,true)) return false;
+        e.state.s[a]=compute_detail::rdna::Data;
+        e.body+="if(active&&rasterLane){\n";
+        const bool ok=e.Vector(op);
+        e.body+="}\n";
+        e.state.s[a]=compute_detail::rdna::Unknown;
+        if (!ok || !e.IsPredicate(106) || e.exchange || e.firstActive || e.snapshots) return false;
+        e.state.s[106]=compute_detail::rdna::Unknown;
+        e.state.wordWhen[106]=0;
+        ps.saved[106]=Scope::Unknown;
+        ps.selectedPredicates.reset(106);
+        ps.selectedVote=ps.flow.execVote=false;
+        ps.flow.uniform.reset(106);
+        ps.flow.liveVotes.reset(106);
+        facts.coveredVcc=true;
+        ps.uniformEnd=e.pc;
+        return e.valid;
     }
     if (family==0x3d) {
         const UINT start=(op>>6)&127,width=1u<<((op>>18)&7);

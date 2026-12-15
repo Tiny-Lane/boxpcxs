@@ -117,6 +117,9 @@ struct NativeRootLayout {
 struct GraphicsRootKey {
     UINT slot, firstUser, space, reg, constants;
     D3D12_DESCRIPTOR_RANGE_TYPE type;
+    // A two-SGPR root VA and a one-entry SRV table can have identical
+    // logical names. They must never share a projected table identity.
+    bool rootSrv=false;
     bool operator==(const GraphicsRootKey&) const = default;
 };
 struct GraphicsRootDictionary {

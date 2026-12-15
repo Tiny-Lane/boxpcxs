@@ -1111,10 +1111,20 @@ struct GraphicsStages {
         std::vector<Catalog::DescriptorRangeInfo> ranges;
         std::vector<UINT> origins;
     };
+    bool HasPixelDeclarations() const noexcept
+    {
+        return pixel && std::any_of(pixelIO.registers.begin(),pixelIO.registers.end(),
+            [](const auto& r){ return r.declarationOnly; });
+    }
+
     PhysicalTable ProjectTable(const PhysicalTable::Catalog::Entry& root) const
     {
         const auto& dict=pixelIO.dictionary;
-        if (mesh || !pixel || dict.keys.empty() || dict!=vertexIO.dictionary) return {};
+        // Projection requires a consumed IA table. A VA or a declaration
+        // with no proven read cannot establish a physical descriptor span.
+        if (mesh || !pixel || dict.keys.empty() || dict!=vertexIO.dictionary ||
+            !(dict.flags&D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT) ||
+            HasPixelDeclarations()) return {};
         PhysicalTable table;
         if (root.params.size()==1 && root.AcceptsDescriptorTable(0) && root.params[0].ranges.size()==1) {
             // A shared IA root may expose just the CBV run. Both stages
@@ -1128,7 +1138,7 @@ struct GraphicsStages {
         }
         UINT anchorCount=0, next=0;
         for (const auto& key:dict.keys) {
-            if (key.slot>=root.params.size()) return {};
+            if (key.rootSrv || key.slot>=root.params.size()) return {};
             const auto& p=root.params[key.slot];
             if (key.constants) {
                 if (p.type!=D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS ||
@@ -1195,7 +1205,9 @@ struct GraphicsStages {
         const bool fault=producerFault || dynamicSampler;
         const bool extendRoot=direct || fault || !table.ranges.empty() ||
             std::any_of(roots.begin(),roots.end(),[](auto& r){return r.variableAddress;});
-        if (!extendRoot && vertexIO.staticSamplers.empty() && pixelIO.staticSamplers.empty()) return true;
+        const bool pixelDeclarations=HasPixelDeclarations();
+        if (!extendRoot && !pixelDeclarations && vertexIO.staticSamplers.empty() && pixelIO.staticSamplers.empty())
+            return true;
         const auto& rt=Runtime();
         ComPtr<ID3D12VersionedRootSignatureDeserializer> decoder;
         if (!hostRootBytes || !rt.createVersionedRootSignatureDeserializer || !rt.serializeRootSignature ||
@@ -1203,6 +1215,8 @@ struct GraphicsStages {
                                                                IID_PPV_ARGS(&decoder)))) return false;
         auto desc=*decoder->GetUnconvertedRootSignatureDesc();
         const auto extend=[&](auto& original) {
+            if (pixelDeclarations && (pixelIO.dictionary.keys.empty() ||
+                UINT(original.Flags)!=pixelIO.dictionary.flags || !table.ranges.empty())) return false;
             using Sampler=std::remove_cvref_t<decltype(original.pStaticSamplers[0])>;
             std::vector<Sampler> samplers;
             if (table.stageLocal && !original.NumStaticSamplers) {
@@ -1235,10 +1249,11 @@ struct GraphicsStages {
             // paired with a different guest root on a later PSO request.
             const auto matches=[&](const auto& bindings,D3D12_SHADER_VISIBILITY visibility) {
                 for (const auto& use:bindings) {
-                    // A complete mesh dictionary can contain unconsumed
+                    // A complete graphics dictionary can contain unconsumed
                     // static declarations. Verify them against the actual
                     // creation root too, including every sampler field.
-                    if (use.inlineState || (!use.referenced && visibility!=D3D12_SHADER_VISIBILITY_MESH))
+                    if (use.inlineState || (!use.referenced && visibility!=D3D12_SHADER_VISIBILITY_MESH &&
+                        !(visibility==D3D12_SHADER_VISIBILITY_PIXEL && pixelDeclarations)))
                         return false;
                     const auto& spec=use.spec;
                     bool found=false;
@@ -1435,7 +1450,8 @@ struct GraphicsStages {
                 if (v.kind==cache::NativeView::Kind::RootSrv) {
                     // A root VA has no heap ordinal. Merge only after checking
                     // register identity and visibility for each consuming stage.
-                    if (!entry || !entry->AcceptsRootSrv(v.table) || !visible(v.table) ||
+                    if (declarationOnly || declaredType!=D3D12_DESCRIPTOR_RANGE_TYPE_SRV ||
+                        !entry || !entry->AcceptsRootSrv(v.table) || !visible(v.table) ||
                         v.ordinal || v.stride!=1 || (!v.bytes && !v.variableAddress)) return false;
                     const auto& param=entry->params[v.table];
                     if (param.shaderRegister!=reg || param.registerSpace!=space) return false;
@@ -1453,7 +1469,11 @@ struct GraphicsStages {
                 if (!entry || !entry->AcceptsDescriptorTable(v.table) || !visible(v.table)) return false;
                 // Original graphics roots have no compute-only view selector.
                 // Every physical ordinal must match its single declared type.
-                const auto [type,access]=binding_detail::ClassifyNativeTableView(v.kind);
+                // Unused DWORD bindings never specialize to typed or raw.
+                // Check only the SRV class here and publish no live view.
+                using Kind=cache::NativeView::Kind;
+                const auto [type,access]=binding_detail::ClassifyNativeTableView(
+                    declarationOnly && v.kind==Kind::DwordSrv ? Kind::UintSrv : v.kind);
                 if (!access || v.alternateUav || type!=declaredType) return false;
                 const bool cbv=type==D3D12_DESCRIPTOR_RANGE_TYPE_CBV;
                 hasTableUav|=type==D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
@@ -1471,9 +1491,11 @@ struct GraphicsStages {
                 }
                 if (!found) return false;
                 // Keep the original slot, visibility, range and register
-                // checks above even for an SRV proven absent from SMEM.
+                // checks above even for a binding proven absent from SMEM.
                 if (declarationOnly) {
-                    if (kind!=cache::Stage::Mesh || type!=D3D12_DESCRIPTOR_RANGE_TYPE_SRV) return false;
+                    const bool srv=type==D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+                    if (!(kind==cache::Stage::Mesh && srv) &&
+                        !(kind==cache::Stage::Pixel && (srv || cbv) && !io.dictionary.keys.empty())) return false;
                     continue;
                 }
                 layout->views.push_back(v);

@@ -34,6 +34,7 @@
 #include "tests/fixtures/native_graphics_flow_gap_fixture.h"
 #include "tests/fixtures/native_graphics_sopp_fixture.h"
 #include "tests/fixtures/native_dual_source_fixture.h"
+#include "translated/native_graphics_bindings.h"
 #include "translated/translated_root_indexed_views.h"
 
 #include <dxgi1_4.h>
@@ -5550,6 +5551,94 @@ bool TestScarlettChildDeviceAndMirror(const LoadedExports& api)
     return true;
 }
 
+// Pixel roots can carry a two-word VA before a table, with no IA flag.
+// Keep the physical identity even when one of the SRVs has no consumer.
+bool RunGraphicsRootDictionaryChecks()
+{
+    using namespace pc_compat::compute_detail;
+    constexpr UINT declarations[]{
+        1,0,2,3,8, 3,0,1,5,0x10a, 4,0,0,3,0, 5,0,1,0,11, 6,0,1,0,12
+    };
+    constexpr UINT header[]{0x43425844,0,0,0,0,1,72,1,36,0x56495250,28};
+    constexpr uint8_t priv[]{
+        0xdc,0xe2,2,0,12,1,1,1, 0xe2,0, 0x14,0,0x10,0,0xa0,0,0,0,
+        0,0,0x11,0x11,1,24,24,24,3,0
+    };
+    std::array<uint8_t,sizeof(header)+sizeof(priv)> container{};
+    std::memcpy(container.data(),header,sizeof(header));
+    std::memcpy(container.data()+sizeof(header),priv,sizeof(priv));
+    const auto layout=CompleteRootLayout({reinterpret_cast<const uint8_t*>(declarations),
+        sizeof(declarations)},container,13,{11,12});
+    constexpr auto srv=D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+    NativeTableRange ranges[]{
+        {srv,2,UINT_MAX,0,UINT_MAX,0,UINT_MAX,3,true},
+        {srv,1,UINT_MAX,1,UINT_MAX,0,0,5,false}
+    };
+    GraphicsRootDictionary dict;
+    const auto read=[&] { return ReadGraphicsDictionary(layout,ranges,dict); };
+    if (!read() || dict.flags!=0xc00 || dict.keys.size()!=2 ||
+        dict.keys[0]!=GraphicsRootKey{0,8,2,3,0,srv,true} ||
+        dict.keys[1]!=GraphicsRootKey{1,10,1,5,0,srv,false} ||
+        dict.samplerRecords.size()!=9 || dict.samplerRecords.back()!=3) return false;
+    // Neither the same name in a table nor an out-of-span ordinal can
+    // stand in for a root VA. A failed parse cannot publish partial keys.
+    const auto original=dict;
+    ranges[0].rootSrv=false;
+    if (read()) return false;
+    ranges[0].rootSrv=true;
+    ranges[1].ordinal=1;
+    if (read()) return false;
+    ranges[1].ordinal=0;
+    for (UINT index:{3u,4u,8u,14u,26u}) {
+        auto& byte=container[sizeof(header)+index];
+        byte^=index==3 ? 2 : index==26 ? 1 : 0x40;
+        if (read() || dict!=original) return false;
+        byte=priv[index];
+    }
+    container[sizeof(header)+3]=D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
+    if (!read() || dict.flags!=0xc01 || dict==original || HasEmbeddedImageDictionary(layout,ranges))
+        return false;
+
+    // Keep the same user slots but replace the table SRV run by a CBV
+    // run. Exercise the exact post-lowering proof with a real dictionary.
+    container[sizeof(header)+3]=0;
+    constexpr uint8_t cbvRun[]{0,0,0x10,0,0xa0,0};
+    std::memcpy(container.data()+sizeof(header)+12,cbvRun,sizeof(cbvRun));
+    pc_compat::native_shader::Program program;
+    program.storage.resize(84+sizeof(declarations));
+    program.storage[40]=84;
+    program.storage[56]=5;
+    std::memcpy(program.storage.data()+84,declarations,sizeof(declarations));
+    program.payload=program.storage;
+    ImageProgram image;
+    image.heapRegisters={11,12};
+    image.views.push_back({rdna::Kind::Constants,1});
+    rdna::Emitter emitter{program,image};
+    emitter.graphicsStage=emitter.pixelShader=true;
+    const auto prove=[&](bool mesh=false) {
+        pc_compat::native_shader::GraphicsSignature sig;
+        sig.registers.push_back({5,1,D3D12_DESCRIPTOR_RANGE_TYPE_CBV});
+        return ProveGraphicsDictionary(emitter,container,13,sig,mesh) &&
+               sig.registers.front().declarationOnly;
+    };
+    if (!prove()) return false;
+    image.tableLoads.set(0);
+    if (prove()) return false;
+    image.tableLoads.reset();
+    emitter.measured.set(0);
+    if (prove()) return false;
+    emitter.measured.reset();
+    image.views[0].bytes=4;
+    if (prove()) return false;
+    image.views[0].bytes=0;
+    emitter.pixelShader=false;
+    std::array<uint8_t,0x44f> io{};
+    io.back()=13;
+    program.io=io;
+    image.heapRegisters={19,20};
+    return !prove(true);
+}
+
 // CPU coverage for root-indexed base-table preparation. The existing
 // fixtures in this file cannot drive a translated graphics draw with a
 // 700-slot root-indexed table to GPU readback, so this case exercises the
@@ -8359,6 +8448,9 @@ int main(int argc, char** argv)
         {"scarlett_committed_clear_readback", "readback", nullptr, kDepGpu | kDepDll, true, true, false,
          "Scarlett committed resource clear and GPU readback",
          [&](const CaseContext&) { return BoolResult(RunScarlettCommittedClearReadback(state)); }},
+        {"graphics_root_dictionary", "cpu", nullptr, kDepCpu, true, true, false,
+         "Graphics PRIV and FSSM table, root VA, IA flags and static sampler identity",
+         [&](const CaseContext&) { return BoolResult(RunGraphicsRootDictionaryChecks()); }},
         {"root_indexed_base_prepare_coverage", "cpu", nullptr, kDepCpu, true, true, false,
          "Root-indexed base-table prepare coverage boundaries (255/256, 511/512, 1023/1024/1025, 700-slot)",
          [&](const CaseContext&) { return BoolResult(RunRootIndexedBasePrepareCoverage()); }},

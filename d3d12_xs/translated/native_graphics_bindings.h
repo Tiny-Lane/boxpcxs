@@ -216,7 +216,7 @@ inline bool GraphicsBindings(compute_detail::rdna::Emitter& emitter, Bytes psv, 
                                                   {samplerOrdinals.data(),samplers.size()},samplers,stage);
 }
 
-// A mesh material can reflect a superset of its actual descriptor reads.
+// A mesh or pixel stage can reflect a superset of its descriptor reads.
 // Prove the complete physical dictionary first. A fetched descriptor with
 // no verified consumer still signals a gap in tracking, even after an
 // overwrite. The PSO checks every declaration against the original root.
@@ -256,17 +256,26 @@ inline bool ProveGraphicsDictionary(const compute_detail::rdna::Emitter& e, Byte
     for (size_t i=0;i<image.views.size();++i) {
         const auto& view=image.views[i];
         const auto& binding=signature.registers[i];
-        const bool root=view.kind==translated_shader_cache::NativeView::Kind::RootSrv;
-        if (!e.accessed[i] && (root || binding.type!=D3D12_DESCRIPTOR_RANGE_TYPE_SRV ||
-            e.measured[i] || view.variableAddress || view.bytes)) return false;
+        using Kind=translated_shader_cache::NativeView::Kind;
+        const bool root=view.kind==Kind::RootSrv;
+        if (!e.accessed[i]) {
+            // A table CBV is distinct from a root constant. GraphicsBindings
+            // checked PSV kind 13 and FSSM 0x302. The table-load mask above
+            // rules out even a fetched descriptor with no later consumer.
+            const bool tableCbv=!mesh && e.pixelShader && view.kind==Kind::Constants &&
+                binding.type==D3D12_DESCRIPTOR_RANGE_TYPE_CBV && !view.stride;
+            if (root || (!tableCbv && binding.type!=D3D12_DESCRIPTOR_RANGE_TYPE_SRV) ||
+                e.measured[i] || view.variableAddress || view.bytes) return false;
+        }
         required[n++]={binding.type,binding.space,UINT_MAX,view.table,UINT_MAX,0,
                        root ? UINT_MAX : UINT(view.ordinal),binding.reg,root};
     }
     // ResolveCompactSamplers has already decoded all PRIV states and
     // matched their PSV keys. Unlike compute, graphics retains the guest
     // root. Require its exact sampler states separately at PSO creation.
-    if (!mesh) return ReadGraphicsDictionary(layout,{required.data(),n},signature.dictionary);
-    if (!HasEmbeddedImageDictionary(layout,{required.data(),n})) return false;
+    if (mesh) {
+        if (!HasEmbeddedImageDictionary(layout,{required.data(),n})) return false;
+    } else if (!ReadGraphicsDictionary(layout,{required.data(),n},signature.dictionary)) return false;
     for (size_t i=0;i<image.views.size();++i) signature.registers[i].declarationOnly=!e.accessed[i];
     return true;
 }
@@ -280,7 +289,9 @@ inline bool FinishStaticSamplers(const compute_detail::ImageProgram& resources,
 {
     const auto& bindings=resources.samplerBindings;
     if (bindings.empty()) return resources.samplers.empty();
-    // Only a complete mesh dictionary can publish a declaration-only view.
+    // Only a complete mesh or pixel dictionary can publish a declaration-only
+    // view. Keep unreferenced sampler records for exact RTS0 matching at
+    // PSO creation, without emitting HLSL handles for those records.
     const bool complete=std::any_of(signature.registers.begin(),signature.registers.end(),
                                    [](const auto& r){return r.declarationOnly;});
     if (resources.samplers.size()!=resources.samplerWords.size() ||
