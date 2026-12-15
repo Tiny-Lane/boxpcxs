@@ -268,14 +268,20 @@ bool StageIntraSubresourceTextureCopy(
         textureStates.RestoreResource(list, resource);
         return false;
     }
-    D3D12_RESOURCE_BARRIER scratchToSource{};
-    scratchToSource.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-    scratchToSource.Transition = {
+    D3D12_RESOURCE_BARRIER scratchState{};
+    scratchState.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    scratchState.Transition = {
         tmpTex.Get(), tmpLoc.SubresourceIndex, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE};
-    list.ResourceBarrier(1u, &scratchToSource);
+    list.ResourceBarrier(1u, &scratchState);
 
     const D3D12_BOX tmpBox{0u, 0u, 0u, copyW, copyH, copyD};
     list.CopyTextureRegion(&dstLoc, dstX, dstY, dstZ, &tmpLoc, &tmpBox);
+    // DIRECT queues do not decay this ordinary texture after an explicit
+    // transition to COPY_SOURCE. A closed title list may replay against
+    // the same scratch, so leave it in the COMMON state required on entry.
+    scratchState.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    scratchState.Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
+    list.ResourceBarrier(1u, &scratchState);
     if (textureStates.HasMixedState(resource) || !copy_detail::HasClearRestoreTag(resource, side)) {
         textureStates.RestoreResource(list, resource);
     }
