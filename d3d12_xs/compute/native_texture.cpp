@@ -413,11 +413,14 @@ static void JoinedRead(Emitter& e, UINT base, const ViewSet& choices,
 static bool DescriptorLiteral(Emitter& e, UINT i)
 {
     if (e.state.s[i]==Zero || e.state.s[i]==Immediate) return true;
-    if (e.state.s[i]!=LoopInput || e.loops.empty()) return false;
-    for (auto it=e.loops.rbegin();it!=e.loops.rend();++it) {
-        if (it->initial[i]!=LoopInput || it->literals[i]!=e.state.literals[i]) return false;
-        it->required.set(i);
-        if (it->literalInputs[i]) break;
+    if (e.state.s[i]!=LoopInput) return false;
+    const UINT headers=e.state.literalHeaders[i];
+    if (headers>>e.loops.size()) return false;
+    for (size_t depth=0;depth<e.loops.size();++depth) {
+        if (!(headers&(1u<<depth))) continue;
+        auto& loop=e.loops[depth];
+        if (loop.initial[i]!=LoopInput || loop.literals[i]!=e.state.literals[i]) return false;
+        loop.required.set(i);
     }
     return true;
 }

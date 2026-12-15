@@ -18,7 +18,10 @@ enum class MeshCase { Static, Dynamic, Duplicate, NoM0, NoIndices, NoPosition, N
                       VoteLoopClobber, MissingBypassWord, ChangedPredicateSave, WrongVoteNz, WrongVoteZ,
                       ChangedLaneShift, ChangedNestedRestore, EarlyLdsPair, EscapedSiblingWord,
                       WaveMin, WaveMinMissingHalf, WaveMinWrongMask, WaveMinScratch, WaveMinLoop, WaveMinBadLatch,
-                      WaveMinForward, WaveMinCrossing };
+                      WaveMinForward, WaveMinCrossing, RetiredValue, RetiredWrongEdge,
+                      RetiredOverwrite, RetiredEscape, RelativeKey, RelativeMismatch,
+                      RelativeStale, RelativeDrain, ScalarPark, ScalarParkStale,
+                      ScalarAlias, ScalarAliasSingle };
 inline std::vector<uint8_t> NativeMeshShader(bool overflow=false, MeshCase mode=MeshCase::Static)
 {
     constexpr UINT record=112, code=record+84+0x45c;
@@ -70,7 +73,10 @@ inline std::vector<uint8_t> NativeMeshShader(bool overflow=false, MeshCase mode=
                         mode==MeshCase::ChangedNestedRestore || mode==MeshCase::EarlyLdsPair ||
                         mode==MeshCase::EscapedSiblingWord;
     const bool reduction=mode>=MeshCase::WaveMin && mode<=MeshCase::WaveMinCrossing;
-    const bool guarded=reduction || extra || exchange || mode==MeshCase::LooseCounts ||
+    const bool retirement=mode>=MeshCase::RetiredValue && mode<=MeshCase::RetiredEscape;
+    const bool relative=mode>=MeshCase::RelativeKey && mode<=MeshCase::RelativeDrain;
+    const bool borrow=mode>=MeshCase::ScalarPark && mode<=MeshCase::ScalarAliasSingle;
+    const bool guarded=borrow || relative || retirement || reduction || extra || exchange || mode==MeshCase::LooseCounts ||
                        mode==MeshCase::VaryingCounts || tail;
     if (guarded) {
         // Two guest waves. Read the group base into s0, form the group
@@ -92,6 +98,21 @@ inline std::vector<uint8_t> NativeMeshShader(bool overflow=false, MeshCase mode=
             guardedPrim ? 0x7e2602ffu : 0x7e0802ffu,(1u<<10)|(2u<<20)|(tail ? 64u : 0u),0xbe92047e,
             tail && !checked ? 0x7da81810u : 0x7da20f0cu
         };
+        if (borrow) program.insert(program.end()-2,0xbe9c0383);
+        if (relative) {
+            // M0 = ((lane & 1) ^ 1) << 1 selects v10 on lane zero.
+            // v9 is undefined and v8 is a degenerate triangle. A stale
+            // shift, a different key or a different drain must fail.
+            program.insert(program.end()-2,{
+                0x7e140304,0x7e100280,0x360c1881,0x3a0c0c81,0xbe970381,
+                0x340c0cf9,0x00860617,
+                mode==MeshCase::RelativeStale ? 0x7e0c030cu : 0xbf800000u,
+                0xbe94047e,0x7e2c0506,
+                mode==MeshCase::RelativeMismatch ? 0x7d840e16u : 0x7d840c16u,
+                0xbeea246a,0xbefc0316,0x7e168708,
+                mode==MeshCase::RelativeDrain ? 0x89fe147eu : 0x89fe6a7eu,
+                0xbf89fff9,0xbefe0414,0x7e08030b});
+        }
         if (reduction) {
             // The only minimum (3) is in lane 63 of each guest wave.
             // A reduction confined to the first host half yields 35.
@@ -251,6 +272,39 @@ inline std::vector<uint8_t> NativeMeshShader(bool overflow=false, MeshCase mode=
         const auto first=ops.begin()+7,last=ops.end()-7;
         const auto skip=program.size();
         program.push_back(0xbf880000u);
+        if (borrow) {
+            // Borrow s28 inside the vertex prefix. Recover its entry
+            // value either from a parked lane or from the identical
+            // save on both edges of a scalar diamond. A matching type
+            // or an equal literal alone cannot restore the identity.
+            if (mode==MeshCase::ScalarPark || mode==MeshCase::ScalarParkStale) {
+                program.insert(program.end(),{0xbf06830b,0xbf850002,0xbf800000,0xbf820000});
+                const auto bypass=program.size()-1;
+                program.insert(program.end(),{
+                    mode==MeshCase::ScalarParkStale ? 0xbe9c0384u : 0xbf800000u,
+                    0xd7610018,0x0001001c,0xbe9c0385,0xd760001c,0x00010118});
+                // Both lane instructions include a second DWORD. The
+                // bypass must resume after the READLANE operand.
+                program[bypass]|=static_cast<UINT>(program.size()-bypass-1);
+            } else program.insert(program.end(),{
+                0xbf06830b,0xbf840002,0xbe9b031c,0xbf820001,
+                mode==MeshCase::ScalarAliasSingle ? 0xbe9b0383u : 0xbe9b031cu,
+                0xbe9c0384,0xbe9c031b});
+        }
+        if (retirement) {
+            // Lanes 0 and 1 retire on successive trips. Lane 2 falls
+            // through the scalar limit and has no v25. The primitive
+            // index word saved by lane 0 must survive the loop in v25.
+            program.insert(program.end(),{
+                0xbe98047e,0xbe9a047e,0xbe9c0380,
+                0x7d84181c,0xbe9e246a,0x7e320304,0x7e080280,0x7e3402c1,
+                0x8a9a7e1a,0xbf840005,0x87fe1a1e,0x811c811c,0xbf06821c,
+                0xbf84fff5,0x7e340280,0xbefe0418,
+                mode==MeshCase::RetiredOverwrite ? 0x7e3402c1u : 0xbf800000u,
+                0xbe98047e,mode==MeshCase::RetiredWrongEdge ? 0x7da43480u : 0x7da434c1u,
+                0xbf880001,0x7e080319,0xbefe0418,
+                mode==MeshCase::RetiredEscape ? 0x7e080319u : 0xbf800000u});
+        }
         program.insert(program.end(),first,last);
         if (exchange) {
             // The three active vertices select group lanes 2 and 3.
@@ -276,8 +330,9 @@ inline std::vector<uint8_t> NativeMeshShader(bool overflow=false, MeshCase mode=
                 mode==MeshCase::StaleGuard ? 0xbe900311u : 0xbe900318u});
         }
         program[skip]|=static_cast<UINT>(program.size()-skip-1);
+        program.push_back(0xbefe0412);
+        if (borrow) program.insert(program.end(),{0xbf06831c,0xbf850001,0x7e080280});
         program.insert(program.end(),{
-            0xbefe0412,
             // Reject v==0 || v>s11 || p==0 || p>1. A bound of 4 must
             // fail statically even though dispatch group zero produces 3.
             0xbf068010,0x8582807e,
@@ -327,7 +382,7 @@ inline std::vector<uint8_t> NativeMeshShader(bool overflow=false, MeshCase mode=
     std::fill(p+2,p+26,0xdeadbeefu);
     p[18]=record; p[19]=0;
     auto* r=p+record/4;
-    r[0]=code; r[2]=length; r[20]=12;
+    r[0]=code; r[2]=length; r[20]=borrow || retirement ? 32u : 12u;
     if (exchange) r[19]=128*2*sizeof(UINT);
     auto* io=r+21;
     io[0x448/4]=(guarded ? 128u : 4u)|((tail ? 65u : 3u)<<16);
@@ -384,16 +439,17 @@ enum class NativeLinkCase {
     SelectedLod, SelectedLodPartialUV, SelectedLodHeap,
     DualSampler, DualSamplerEarly, DualResourceFirst, DualResourceLate, DualReusedKey, DualClobberedSampler,
     DualUnaligned, DualWrongRestore, LoopReload, LoopStaleBinding,
-    LoopHeaderWait, LoopMissingHeaderWait, LoopMissingExitWait,
+    LoopHeaderWait, LoopMissingHeaderWait, LoopMissingExitWait, CrossLoop, CrossLoopEntry,
     UniformMaskRead, UniformVccRead, VaryingMaskRead, VaryingMaskValue, MissingMaskRead, ExpandedMaskRead,
     OppositeRead, OppositeNarrowed, OppositeEscaped, OppositeVaryingFma,
     LiveSplit32, LiveSplit64, LiveChangedVote, LiveMissingWord, LiveStaleParent,
-    LiveIf, LiveElse, LiveBadNull, LiveBadMask, LiveEscapesArm,
+    LiveIf, LiveElse, LiveCross, LiveBadNull, LiveBadMask, LiveEscapesArm,
     ScalarBits, ScalarBallot, ScalarMissingCarry, NestedScc, NestedStale, StaticScc, StaleScc, EndlessScc, LiteralSccTarget, SpillImage, SpillWrongWord, SpillMissingLane,
     DppLiveVote, DppLiveVarying, BiasVote, BiasVarying, TexelVote, TexelVarying, TexelPackedMip,
     ReduceMin32, ReduceMax32, ReduceOr32, ReduceBranch32, ReduceBranchWqm, ReduceBranchEscape,
     ReduceWrongNeutral, ReduceMissingLanes,
-    ReduceWrongRestore, ReduceEscapedVector, ReduceEscapedScalar, FirstQuad32, FirstCovered32,
+    ReduceWrongRestore, ReduceEscapedVector, ReduceEscapedScalar, FirstQuad32, FirstCovered32, FirstGuard32, FirstGuardWrong32,
+    FirstParent32, FirstParent64, FirstBadModifier,
     QuadArm, QuadArmBypass, QuadArmMissingWait, QuadArmFetch, QuadArmMasked, QuadArmLate,
     NestedLiveFlat, NestedLiveVarying,
     NestedSharedTail, NestedSharedWrongMask,
@@ -544,6 +600,7 @@ inline bool UsesPixelSampler(NativeLinkCase link)
            link==Case::RootSampler || link==Case::MisalignedSampler || link==Case::Loop32 ||
            link==Case::Loop64 || link==Case::VaryingLatch || link==Case::BadBackEdge ||
            link==Case::LoopReload || link==Case::LoopStaleBinding || link==Case::LoopHeaderWait ||
+           link==Case::CrossLoop || link==Case::CrossLoopEntry ||
            link==Case::LoopMissingHeaderWait || link==Case::LoopMissingExitWait || UsesMaskRead(link) ||
            UsesLoopCarry(link) ||
            link==Case::MaskedImage || link==Case::PendingImage ||
@@ -589,7 +646,7 @@ inline std::vector<uint8_t> NativeGraphicsShader(bool vertex, bool green, bool c
     const bool cbv = vertex && (link==Case::IndexedCbv || link==Case::MissingCbvWait);
     const bool structured=vertex && UsesVertexBufferTable(link);
     const bool typedHeap=vertex && UsesVertexTypedHeap(link);
-    size_t islandBlock=0;
+    size_t islandBlock=0,vertexTablePc=0;
     const bool rootSrv=vertex && UsesVertexRootSrv(link);
     constexpr uint32_t record = 112, code = 4096;
     constexpr auto mov = [](unsigned dest, unsigned src) { return 0x7e000200u | (dest<<17) | src; };
@@ -692,6 +749,22 @@ inline std::vector<uint8_t> NativeGraphicsShader(bool vertex, bool green, bool c
         }
         if (!offset) vs.push_back(link==Case::VaryingFirstLane ? 0x7e0a0500u : 0x7e0a0506u);
         if (structured) vs.insert(vs.end(),{0x81050405,0x8105c105}); // bias + element[3] - 1
+        if (link==Case::IndexedStructured) {
+            // The dynamic prefix spans v6:v8. Bias=2 selects the last
+            // word, bias=3 must fault before v9 is ever initialized.
+            vs.insert(vs.end(),{mov(7,129),mov(8,131),0xbe8c047e,
+                0xbf060505,0x858e807e,0xbe8e240e,0xbefc0305,0x7e108706,
+                0x89fe0e7e,0xbf89fff9,0xbefe040c,0x4a000108,0x4a0000c3});
+        }
+        if (link==Case::VccOffset) {
+            // The signed variable index feeds both halves of a GETPC
+            // address. Load the last table word into the address VGPR.
+            vertexTablePc=vs.size();
+            vs.insert(vs.end(),{0xbe8c1f00,0x800cff0c,0u,0x820d800d,
+                mov(6,5),0x300e0c9f,0xd6ff0006,0x00020c82,
+                0xd70f0e06,0x00001906,0xd5280e07,0x00381b07,
+                0xdc308000,0x067d0006,0xbf8c3f70,0x4a000106,0x4a0000c2});
+        }
         if (link==Case::IndexedStructured || link==Case::RelativeHole ||
             link==Case::RelativeUnproven || link==Case::RelativeWrongMask || link==Case::RelativeWideMask) {
             // ((bias & 1) ^ 1) addresses only v6:v7. Widening the
@@ -924,7 +997,18 @@ inline std::vector<uint8_t> NativeGraphicsShader(bool vertex, bool green, bool c
                     0x816af280,0x8116806a,mov(7,22),0xbefe0414});
                 if (link==Case::EscapedVccWord) ps.insert(ps.end()-3,0x8116806a);
             }
-            if (link==Case::FirstQuad32 || link==Case::FirstCovered32) {
+            if (link==Case::FirstParent32 || link==Case::FirstParent64 || link==Case::FirstBadModifier) {
+                // The interpolated Y is strictly positive in every covered
+                // lane. All possible winners therefore saturate blue after
+                // adding one, irrespective of hardware raster lane order.
+                if (link==Case::FirstParent32) ps.insert(ps.begin(),{0xbe8c037e,0xbefe097e});
+                if (link==Case::FirstBadModifier) ps.insert(ps.end()-3,{0xd5820101,0x105});
+                else ps.insert(ps.end()-3,0x7e020505);
+                ps.insert(ps.end()-3,{mov(6,1),0x060c0cf2});
+                if (link==Case::FirstParent32) ps.insert(ps.end()-3,0x877e0c7e);
+            }
+            if (link==Case::FirstQuad32 || link==Case::FirstCovered32 ||
+                link==Case::FirstGuard32 || link==Case::FirstGuardWrong32) {
                 // Select the right half. All selected lanes have bit 0
                 // set after truncating 1.75*x. Reading the first host lane
                 // without the EXEC predicate can select the left half.
@@ -932,6 +1016,11 @@ inline std::vector<uint8_t> NativeGraphicsShader(bool vertex, bool green, bool c
                 if (quad) ps.insert(ps.begin(),{0xbe8c037e,0xbefe097e});
                 ps.insert(ps.end()-3,{0x0e1408ff,0x3fe00000,0x7e140f0a,0x36141481,
                     0xbe94037e,0x7c2208f0,0xbf880002,0x7e02050a,0x7e0c0c01,0xbefe0314});
+                // A scalar bypass can skip the entire EXECZ interval,
+                // but cannot jump directly to its locally saved EXEC.
+                if (link==Case::FirstGuard32 || link==Case::FirstGuardWrong32)
+                    ps.insert(ps.end()-9,{0xbf068080,
+                        link==Case::FirstGuard32 ? 0xbf840006u : 0xbf840005u});
                 if (quad) ps.insert(ps.end()-3,0x877e0c7e);
             }
             if (reduce32) {
@@ -1155,7 +1244,10 @@ inline std::vector<uint8_t> NativeGraphicsShader(bool vertex, bool green, bool c
                     wide ? 0xbe880a0cu : 0xbe88090cu,wide ? 0x87fe080au : 0x877e080au,
                     // The remaining whole quads derive alpha from a
                     // uniform VGPR. The interpolated Y is not uniform.
-                    mov(20,242),link==Case::LiveQuadVarying ? 0x7e1c0505u : 0x7e1c0514u,mov(7,14),
+                    // Any elected Y is positive. Y+1 saturates alpha
+                    // independently of the rasterizer's lane order.
+                    mov(20,242),link==Case::LiveQuadVarying ? 0x7e1c0505u : 0x7e1c0514u,
+                    link==Case::LiveQuadVarying ? 0x060e280eu : mov(7,14),
                     // CSELECT must preserve the scalar condition and
                     // the null destination must not overwrite a mask.
                     0xbf068080,0x850e8081,0xbefd0380,0xbf06810e,0xbf84000f,
@@ -1233,10 +1325,19 @@ inline std::vector<uint8_t> NativeGraphicsShader(bool vertex, bool green, bool c
                     ps[start+4]=0xbf84001a;
                     ps[start+18]=0xbf84000c;
                     ps[start+14]=0xbf840016;
-                    ps[start+26]=link==Case::LiveElse ? 0xbf870009 : 0xbf860009;
+                    ps[start+26]=(link==Case::LiveElse || link==Case::LiveCross) ? 0xbf870009 : 0xbf860009;
                     ps[start+30]=link==Case::LiveEscapesArm ? 0xbf820007 : 0xbf820006;
                     ps.insert(ps.end()-3,{restore,link==Case::LiveBadMask ? 0xbefe040au : 0xbefe040cu,
                         0xf8001890,link==Case::LiveBadNull ? 1u : 0u,0xbf810000,mov(6,242),restore});
+                    if (link==Case::LiveCross) {
+                        // The surviving arm starts after EXP_NULL. A
+                        // crossing SCC bypass and the color arm
+                        // must reconverge before coverage is restored.
+                        ps[start+14]+=6;
+                        ps[start+30]+=6;
+                        ps.insert(ps.end()-5,{0xbf068080,0xbf840004,0xbf068080,0xbf840003});
+                        ps.insert(ps.end()-4,{0xbf820001,mov(6,128)});
+                    }
                 } else ps.insert(ps.end(),{restore,wide ? 0xbefe040cu : 0xbefe030cu,0xf8001890,0u,0xbf810000});
             }
             if (kill) {
@@ -1247,7 +1348,7 @@ inline std::vector<uint8_t> NativeGraphicsShader(bool vertex, bool green, bool c
                 ps.insert(ps.end()-3,{wide ? 0xbe88047eu : 0xbe88037eu,
                     wide ? 0xbe8a047eu : 0xbe8a037eu,0x7c2208ff,0x3e800000,
                     wide ? 0x8a887e08u : 0x8a087e08u,
-                    nested ? 0xbf840014u : secondKill ? 0xbf84000du : vote ? 0xbf84000fu : 0xbf840004u,
+                    nested ? 0xbf840015u : secondKill ? 0xbf84000du : vote ? 0xbf84000fu : 0xbf840004u,
                     nested ? 0x87fe087eu : wide ? 0x87fe080au : 0x877e080au});
                 if (vote) {
                     // For the bottom half, a uniform v11 chooses blue
@@ -1266,9 +1367,9 @@ inline std::vector<uint8_t> NativeGraphicsShader(bool vertex, bool green, bool c
                     // Save a subset of the remaining lanes, then kill
                     // the entire subset via a positive-green compare.
                     ps.insert(ps.begin(),0xbe8c0308);
-                    ps.insert(ps.end()-3,{mov(4,128),0x8afe7e0a,0x87fe087e,0xbf88000b,
+                    ps.insert(ps.end()-3,{mov(4,128),0x8afe7e0a,0x87fe087e,0xbf88000c,
                         0xbefc030c,0xc8141400,0xc8151401,0x7c020af0,0xbe8a246a,
-                        0xbe8e047e,0x7c220a80,0x8a887e08,0xbf840006,
+                        0xbe8e047e,0x7c220a80,0xbf8cc07f,0x8a887e08,0xbf840006,
                         0x87fe080e,mov(6,242),0x87fe080a});
                 } else if (secondKill) {
                     // Re-interpolate Y under the first live mask and
@@ -1355,11 +1456,23 @@ inline std::vector<uint8_t> NativeGraphicsShader(bool vertex, bool green, bool c
                 ps.insert(ps.end()-3,mov(12,244));
                 if (link==Case::NestedOuterOverwrite || link==Case::NestedVaryingNsa)
                     ps.insert(ps.end()-3,mov(12,259));
+                if (voteNsa) {
+                    // MED3 clamps the positive float bits as integers.
+                    // Its third input determines whether the subsequent
+                    // SAVEEXEC keeps all four corners, even though it
+                    // aliases the destination.
+                    ps.insert(ps.end()-3,{0xbe9403ff,0x7fffffff,0xd558000c,0x04302880});
+                }
             }
             if (flat) {
                 // P0.x is zero for this triangle. Read the primitive mask
                 // before s13 becomes the high word of the sampler heap.
                 ps.insert(ps.begin()+2,{0xbefc030d,0xc8320802});
+                if (link==Case::NestedFlat) {
+                    // Mixing a flat index with a numeric SGPR preserves
+                    // agreement within the quad, never a full wave vote.
+                    ps.insert(ps.end()-3,{0xbe940381,0x36181814});
+                }
                 if (link==Case::NestedFlatJoin) ps.insert(ps.end()-3,{0xbf068080,0xbf840001});
                 if (link!=Case::NestedFlat && link!=Case::NestedLiveFlat && !UsesSharedTail(link))
                     ps.insert(ps.end()-3,mov(12,259));
@@ -1463,10 +1576,10 @@ inline std::vector<uint8_t> NativeGraphicsShader(bool vertex, bool green, bool c
                 0xffffffff,0xffffffff,0xbf810000};
         } else if (link==Case::TexelVote || link==Case::TexelVarying || link==Case::TexelPackedMip) {
             // G at integer (5,0) is one. The load overwrites its X input
-            // and reads Y through NSA. READFIRSTLANE must reject varying
-            // Y even when this particular texture repeats every row.
+            // and reads Y through NSA. Convert the pixel center to a
+            // valid row. Every elected texel is green, even for WQM.
             ps.insert(ps.begin(),{0xbea8047e,0xbefe0a7e,mov(12,256)});
-            ps.insert(ps.end()-3,{mov(13,133),mov(15,link==Case::TexelVarying ? 268 : 128)});
+            ps.insert(ps.end()-3,{mov(13,133),link==Case::TexelVarying ? 0x7e1e0f0cu : mov(15,128)});
             if (link==Case::TexelPackedMip) ps.insert(ps.end()-3,{0xf0041208,0x40000d0d});
             else ps.insert(ps.end()-3,{0xf000120a,0x00000d0d,0x0000000f});
             ps.insert(ps.end()-3,{0xbf8c3f70,0x7e30050d,mov(7,24),0x87fe287e});
@@ -1497,8 +1610,10 @@ inline std::vector<uint8_t> NativeGraphicsShader(bool vertex, bool green, bool c
                 // branch. With varying bias, vote on the sampled green
                 // instead of assuming that all lanes sampled one mip.
                 ps.insert(ps.begin(),{0xbea8047e,0xbefe0a7e,mov(12,256)});
+                // The NSA U operand aliases the first result. Snapshot
+                // both UV words and the independent bias before issue.
                 ps.insert(ps.end()-3,{mov(13,link==Case::BiasVote ? 128 : 268),
-                    mov(14,256),mov(15,257),0xf0940308,0x00a0100d,0xbf8c3f70,
+                    mov(16,256),mov(15,257),0xf094030a,0x00a0100d,0x00000f10,0xbf8c3f70,
                     0x7d8422f2,0xbf870001,mov(7,128),0x87fe287e});
             }
         } else if (link==Case::ScalarMask32 || link==Case::ScalarMask64 || link==Case::MissingElseWord ||
@@ -1543,8 +1658,8 @@ inline std::vector<uint8_t> NativeGraphicsShader(bool vertex, bool green, bool c
         } else if (UsesMaskRead(link)) {
             // Root[0] is one on the left and zero on the right. The
             // selected red channel must be zero and one respectively.
-            // READFIRSTLANE must not borrow a proof from an old mask,
-            // a texture sample or an EXEC narrower than the quad.
+            // Replacing the root predicate with (sampled R == 0)
+            // reverses both outputs. Missing predicates still fail.
             const bool compact=link==Case::UniformVccRead;
             const bool expand=link==Case::ExpandedMaskRead;
             ps.insert(ps.begin(),0xbe940309);
@@ -1571,7 +1686,9 @@ inline std::vector<uint8_t> NativeGraphicsShader(bool vertex, bool green, bool c
                 ps.insert(ps.end()-3,{0x8afe7e1a,0xbf880006,mov(20,128),0x08242912,
                     link==Case::OppositeVaryingFma ? 0x5a2426f2u : 0x5a2424f2u,0u,
                     0x7e300512,mov(4,24),0xbefe041a});
-                if (link==Case::OppositeEscaped) ps.insert(ps.end()-3,0x7e300512);
+                // v18 is initialized before the split and both arms
+                // leave one in it. Consume the post-restore election.
+                if (link==Case::OppositeEscaped) ps.insert(ps.end()-3,{0x7e300512,mov(7,24)});
             } else ps.insert(ps.end()-3,{0x7e300512,mov(4,24)});
             if (expand) ps.insert(ps.end()-3,0x87fe287e);
         } else if (link==Case::RepeatCarry32 || link==Case::RepeatOverwrite32 ||
@@ -1597,6 +1714,14 @@ inline std::vector<uint8_t> NativeGraphicsShader(bool vertex, bool green, bool c
                 0xf09c0f08,0x00800400,0xbf061617,0xbf84fff7,
                 link==Case::LoopCarryMissingExit32 ? 0xbf800000u : 0xbf8c3f70u,
                 0xbefe031e,0xbf8cc07f});
+        } else if (link==Case::CrossLoop || link==Case::CrossLoopEntry) {
+            // The two SCC bypasses cross before the sampling loop. The
+            // first bypass must not enter after the loop's VM wait.
+            // The join still needs a wait for the final sample.
+            ps.insert(ps.end()-3,{mov(19,128),mov(4,128),mov(5,128),mov(6,128),mov(7,128),
+                0xbf068080,link==Case::CrossLoopEntry ? 0xbf840003u : 0xbf84000au,
+                0xbf068080,0xbf840009,0xbf8c3f70,0x4a262681,0x7d822682,0x87ea6a7e,
+                0xf0800f08,0x00800400,0xbf86fff9,0xbf820001,mov(4,128),0xbf8c3f70});
         } else if (link==Case::LoopHeaderWait || link==Case::LoopMissingHeaderWait ||
                    link==Case::LoopMissingExitWait) {
             // The last sample feeds the export. Earlier results retire
@@ -1622,8 +1747,10 @@ inline std::vector<uint8_t> NativeGraphicsShader(bool vertex, bool green, bool c
         } else if (link!=Case::RootSampler && link!=Case::MisalignedSampler) {
             // Root word zero chooses between six increments (2 x 3)
             // and the bypass. A wrong count zeros both color channels.
-            // Replacing the inner counter after its test invalidates
-            // the uniformity assumption only on the second iteration.
+            // The sampled variant needs a new election on re-entry.
+            // Clamp gives G=1.0 on the executing draw. Its raw DWORD
+            // exceeds two, so the second increment ends each inner
+            // loop. Using red (zero) here would reset it indefinitely.
             const bool wide=link!=Case::Loop32;
             const UINT intersect=wide ? 0x87ea6a7eu : 0x876a6a7eu;
             ps.insert(ps.begin(),0xbe940309); // s20 = root[0], outside the sampler in s16:19
@@ -1633,10 +1760,11 @@ inline std::vector<uint8_t> NativeGraphicsShader(bool vertex, bool green, bool c
                 // Read the loop counter through s24 on every trip. A
                 // varying latch loses that proof on the second visit.
                 mov(19,128),0x4a282881,0x7e300513,mov(19,24),0x4a2626ff,1,0x7d822682,intersect,
-                link==Case::VaryingLatch ? mov(19,260) : 0xbf800000u,
+                link==Case::VaryingLatch ? mov(19,261) : 0xbf800000u,
                 link==Case::BadBackEdge ? 0xbf86fffbu : 0xbf86fff7u,
                 0x4a242481,0x7d822481,intersect,0xbf86fff2,
-                0xd5690010,0x00022086,0x7d842910,0x02080880,0x020a0a80});
+                0xd5690010,link==Case::VaryingLatch ? 0x00022084u : 0x00022086u,
+                0x7d842910,0x02080880,0x020a0a80});
         }
     }
     const bool max64=link==Case::ImageMax64 || link==Case::MissingAtomic64Flag || link==Case::MissingAtomic64Sfi;
@@ -1732,6 +1860,10 @@ inline std::vector<uint8_t> NativeGraphicsShader(bool vertex, bool green, bool c
         words.push_back(0xbf810000);
     }
     const auto executableSize=words.size();
+    if (vertex && vertexTablePc) {
+        words[vertexTablePc+2]=UINT((words.size()+2-(vertexTablePc+1))*4);
+        words.insert(words.end(),{0xbf810000,3u,5u,7u,2u,0xbf810000});
+    }
     words.insert(words.end(),trailer.begin(),trailer.end());
     std::vector<uint32_t> raw((16+code)/4 + words.size() +
                               (typedHeap || pixelPartition || samplerGroup ? 15 : cbv || structured || rootSrv || counter ? 10 :
@@ -1756,7 +1888,8 @@ inline std::vector<uint8_t> NativeGraphicsShader(bool vertex, bool green, bool c
     }
     if (!vertex) {
         if (link==Case::Loop32 || link==Case::ScalarMask32 || UsesLoopCarry(link) || reduce32 ||
-            link==Case::FirstQuad32 || link==Case::FirstCovered32) r[5]|=32;
+            link==Case::FirstQuad32 || link==Case::FirstCovered32 || link==Case::FirstGuard32 ||
+            link==Case::FirstGuardWrong32 || link==Case::FirstParent32) r[5]|=32;
         if (sample) r[5]|=(nested ? 13u : 12u)<<16; // optional resource heap in s12
         if (link==Case::PositionOnly || counter || nested || UsesSelectedLod(link) || link==Case::SplitPartialUV ||
             link==Case::BiasVote || link==Case::BiasVarying ||
@@ -2210,7 +2343,7 @@ inline bool CheckNativeColor(ID3D12PipelineState* pipeline, ID3D12RootSignature*
         list->ResourceBarrier(1,&ready);
     }
     if (structured) {
-        const UINT data[]{2,UINT_MAX,0,1,0x10000,UINT_MAX,UINT_MAX,UINT_MAX};
+        const UINT data[]{expectGpuFault ? 3u : 2u,UINT_MAX,0,1,0x10000,UINT_MAX,UINT_MAX,UINT_MAX};
         if (FAILED(CreateSeededUploadBuffer(device.Get(),data,sizeof(data),second))) return false;
     }
     if (typedHeap) {
@@ -2328,16 +2461,19 @@ inline bool CheckNativeColor(ID3D12PipelineState* pipeline, ID3D12RootSignature*
         const auto unit = [](int value) { return std::clamp((value*255+8)/16,0,255); };
         const bool split=link==NativeLinkCase::LiveSplit32 || link==NativeLinkCase::LiveSplit64;
         const bool reenter=split || link==NativeLinkCase::LiveIf || link==NativeLinkCase::LiveElse ||
+                           link==NativeLinkCase::LiveCross ||
                            link==NativeLinkCase::ReenterQuad32 || link==NativeLinkCase::ReenterQuad64 ||
                            link==NativeLinkCase::LiveBallot32 ||
                            link==NativeLinkCase::DppQuad || link==NativeLinkCase::DppLiveVote ||
-                           link==NativeLinkCase::LiveSpill;
+                           link==NativeLinkCase::LiveSpill || link==NativeLinkCase::LiveQuadVarying;
         const UINT blue=UsesPixelPartition(link) ? unit(y>=4 && x<4 ? 4 : 10) :
                         link==NativeLinkCase::ReduceMin32 && x>=4 ? unit(3) :
                         link==NativeLinkCase::ReduceMax32 && x>=4 ? unit(6) :
                         (link==NativeLinkCase::ReduceOr32 || link==NativeLinkCase::ReduceBranch32) && x>=4 ? unit(9) :
-                        (link==NativeLinkCase::FirstQuad32 || link==NativeLinkCase::FirstCovered32) && x>=4 ? 255 :
-                        ((split && y>=4) || link==NativeLinkCase::LiveElse) ? 255 :
+                        (link==NativeLinkCase::FirstQuad32 || link==NativeLinkCase::FirstCovered32 ||
+                         link==NativeLinkCase::FirstGuard32) && x>=4 ? 255 :
+                        link==NativeLinkCase::FirstParent32 || link==NativeLinkCase::FirstParent64 ? 255 :
+                        ((split && y>=4) || link==NativeLinkCase::LiveElse || link==NativeLinkCase::LiveCross) ? 255 :
                         reenter && x==2 ? unit(6) :
                         link==NativeLinkCase::QuadRows && x>=4 ? unit(2*y+1) :
                         link==NativeLinkCase::QuadArmFetch && x>=3 ? unit(2*(y&~1u)+1) :
@@ -2375,7 +2511,9 @@ inline bool CheckNativeColor(ID3D12PipelineState* pipeline, ID3D12RootSignature*
         const auto extraBlue=(UsesFlatGradient(link) || (UsesDualSampler(link) ? y<4 :
                                UsesNestedTexture(link) && selectedRows)) ? 0xff0000u : 0u;
         const auto sampleMask=link==NativeLinkCase::SelectedLod && y>0 ? 0x00ffffffu : UINT_MAX;
-        const auto want = link==NativeLinkCase::OppositeNarrowed && x<4 ? 0xff00ffffu :
+        const auto want = structured && expectGpuFault ? 0xffff0000u :
+                          link==NativeLinkCase::VaryingMaskRead ? (x<4 ? 0xff00ffffu : 0xff000000u) :
+                          link==NativeLinkCase::OppositeNarrowed && x<4 ? 0xff00ffffu :
                           UsesLiveGradient(link) && y==7 ? 0xffff0000u :
                           sample ? (extraBlue | (x<4 ? 0xff00ff00u : expectGpuFault ? 0xffff0000u : 0xff0000ffu)) & sampleMask :
                           killed || nullCounter ? 0xffff0000u : expected ? expected : gradient;
@@ -2529,6 +2667,7 @@ inline bool CheckNativeVaryings(void* device, auto create, ID3D12RootSignature* 
                       Case::Loop32, Case::Loop64, Case::VaryingLatch, Case::BadBackEdge,
                       Case::LoopReload, Case::LoopStaleBinding, Case::UniformMaskRead, Case::UniformVccRead,
                       Case::LoopHeaderWait, Case::LoopMissingHeaderWait, Case::LoopMissingExitWait,
+                      Case::CrossLoop, Case::CrossLoopEntry,
                       Case::LoopCarry32, Case::LoopCarryMissingWait32, Case::LoopCarryMissingExit32,
                       Case::RepeatCarry32, Case::RepeatOverwrite32, Case::RepeatMissingExit32,
                       Case::VaryingMaskRead, Case::VaryingMaskValue, Case::MissingMaskRead, Case::ExpandedMaskRead,
@@ -2567,9 +2706,10 @@ inline bool CheckNativeVaryings(void* device, auto create, ID3D12RootSignature* 
                       Case::ReduceMin32, Case::ReduceMax32, Case::ReduceOr32, Case::ReduceBranch32,
                       Case::ReduceBranchWqm, Case::ReduceBranchEscape, Case::ReduceWrongNeutral,
                       Case::ReduceMissingLanes, Case::ReduceWrongRestore, Case::ReduceEscapedVector, Case::ReduceEscapedScalar,
-                      Case::FirstQuad32, Case::FirstCovered32,
+                      Case::FirstQuad32, Case::FirstCovered32, Case::FirstGuard32, Case::FirstGuardWrong32,
+                      Case::FirstParent32, Case::FirstParent64, Case::FirstBadModifier,
                       Case::LiveSplit32, Case::LiveSplit64, Case::LiveChangedVote, Case::LiveMissingWord, Case::LiveStaleParent,
-                      Case::LiveIf, Case::LiveElse, Case::LiveBadNull, Case::LiveBadMask, Case::LiveEscapesArm,
+                      Case::LiveIf, Case::LiveElse, Case::LiveCross, Case::LiveBadNull, Case::LiveBadMask, Case::LiveEscapesArm,
                       Case::PixelCounter, Case::WrongCounterRoot, Case::QuadCounter,
                       Case::SelectedCounter, Case::QuadSelectedCounter, Case::CoveredCounter, Case::OverwrittenCoverageCounter,
                       Case::NullCounter, Case::NullCounterLate, Case::NullCounterMask,
@@ -2656,16 +2796,22 @@ inline bool CheckNativeVaryings(void* device, auto create, ID3D12RootSignature* 
                            link==Case::MaskedInterpolation || link==Case::LoopInterpolation ||
                            link==Case::ReenterQuad32 || link==Case::ReenterQuad64 || link==Case::DppQuad ||
                            link==Case::VoteVarying ||
-                           ((link==Case::LiveBallot32 || link==Case::BiasVarying ||
+                           ((link==Case::VaryingLatch || link==Case::LiveQuadVarying ||
+                             link==Case::VaryingMaskRead || link==Case::VaryingMaskValue ||
+                             link==Case::OppositeEscaped || link==Case::TexelVarying ||
+                             link==Case::LiveBallot32 || link==Case::BiasVarying ||
                              link==Case::CrossPartitionVaryingHigh || link==Case::DppLiveVarying) &&
                             native_shader::SupportsPixelHelperWaves(adapter.Get())) ||
                            link==Case::DppLiveVote || link==Case::LiveSpill ||
                            link==Case::ReduceMin32 || link==Case::ReduceMax32 || link==Case::ReduceOr32 ||
                            link==Case::ReduceBranch32 ||
-                           link==Case::FirstQuad32 || link==Case::FirstCovered32 ||
+                           link==Case::FirstQuad32 || link==Case::FirstCovered32 || link==Case::FirstGuard32 ||
+                           link==Case::FirstParent32 ||
+                           (link==Case::FirstParent64 && native_shader::SupportsPixelHelperWaves(adapter.Get())) ||
                            link==Case::PixelPartition || link==Case::PixelPartition32 ||
                            link==Case::LiveSplit32 || link==Case::LiveSplit64 ||
-                           link==Case::LiveIf || link==Case::LiveElse || link==Case::ScalarBits || link==Case::NestedScc ||
+                           link==Case::LiveIf || link==Case::LiveElse || link==Case::LiveCross ||
+                           link==Case::ScalarBits || link==Case::NestedScc ||
                            link==Case::StaticScc ||
                            link==Case::DualSampler || link==Case::DualSamplerEarly ||
                            link==Case::DualResourceFirst || link==Case::DualResourceLate || link==Case::DualReusedKey ||
@@ -2676,6 +2822,7 @@ inline bool CheckNativeVaryings(void* device, auto create, ID3D12RootSignature* 
                            link==Case::NestedDimensions || link==Case::NestedVoteNsa ||
                            link==Case::NestedSharedTail || link==Case::NestedUniformOuter || link==Case::Loop32 ||
                            link==Case::Loop64 || link==Case::LoopReload || link==Case::LoopHeaderWait ||
+                           link==Case::CrossLoop ||
                            link==Case::LoopCarry32 || link==Case::RepeatCarry32 ||
                            link==Case::UniformMaskRead ||
                            link==Case::UniformVccRead || link==Case::OppositeRead ||
@@ -2684,7 +2831,8 @@ inline bool CheckNativeVaryings(void* device, auto create, ID3D12RootSignature* 
                            link==Case::SplitChangedUV || link==Case::SelectedLod;
         if (bytes != original || (valid ?
             FAILED(hr) || !pipeline || !CheckNativeColor(pipeline.Get(),selectedRoot,0,link,device) ||
-            (link==Case::DynamicSampler && !CheckNativeColor(pipeline.Get(),selectedRoot,0,link,device,false,0,true)) :
+            ((link==Case::DynamicSampler || link==Case::IndexedStructured || link==Case::VccOffset) &&
+             !CheckNativeColor(pipeline.Get(),selectedRoot,0,link,device,false,0,true)) :
             hr != DXGI_ERROR_UNSUPPORTED || pipeline)) {
             std::fprintf(stderr,"FAIL: multi-row linkage case %u hr=0x%08lX\n",unsigned(link),hr);
             allPassed=false;

@@ -792,7 +792,10 @@ inline std::vector<uint8_t> PackedVaryingShader(bool vertex,PackedCase mode)
         // A varying source has no fixed first pixel across adapters.
         // Every selected red is positive. A zero read would add 1.0.
         const bool varying=mode==PackedCase::SelectLaneVarying;
-        ps.insert(ps.end()-3,{0x7e180304,0x7e1a0280,word32 ? 0xbe8a037eu : 0xbe8a047eu,
+        // A varying but fully initialized parent can now elect a real
+        // first lane. Leave v13 undefined on the bypass in the escape case.
+        ps.insert(ps.end()-3,{0x7e180304,mode==PackedCase::SelectLaneEscape ? 0xbf800000u : 0x7e1a0280u,
+                              word32 ? 0xbe8a037eu : 0xbe8a047eu,
                               0x7c2208ff,0x3e800000,0xbf88000e,0xbe8303c1,
                               mode==PackedCase::SelectWordMissing ? 0xbf800000u :
                                   word32 ? 0xb483ffffu : 0xb183ffffu,
@@ -918,13 +921,14 @@ inline std::vector<uint8_t> PackedVaryingShader(bool vertex,PackedCase mode)
         }
     }
     if (!vertex && liveHalf) {
-        // A scalar half of 1.0 widens to every surviving lane's alpha.
-        // A varying source or a preserved varying high half invalidates
-        // agreement of the whole DWORD consumed by READFIRSTLANE.
+        // Red is an exact multiple of 1/8. All its low halves widen
+        // to zero. Conversely, narrowing 1.0 preserves the varying
+        // upper half. Consume the elected word's low half in that case.
         const bool keep=mode==PackedCase::LiveHalfKeep;
         ps.insert(ps.end()-3,{0xbe9403ff,0x00003c00,
                               keep ? 0x7e0814f2u : mode==PackedCase::LiveHalfVarying ? 0x7e181704u : 0x7e181614u,
-                              keep ? 0x7e2a0504u : 0x7e2a050cu,0x7e0e0215});
+                              keep ? 0x7e2a0504u : 0x7e2a050cu,keep ? 0x7e0e1615u : 0x7e0e0215u});
+        if (mode==PackedCase::LiveHalfVarying) ps.insert(ps.end()-3,0x060e0ef2u);
     }
     if (!vertex && (mode==PackedCase::LiveLoopLocal || mode==PackedCase::LiveLoopWrongSave)) {
         // Every surviving column adds one three times inside a fresh
@@ -1039,11 +1043,11 @@ inline std::vector<uint8_t> PackedVaryingShader(bool vertex,PackedCase mode)
     }
     if (!vertex && mode>=PackedCase::GuardLane && mode<=PackedCase::GuardLaneVarying) {
         // v14 is varying on the bypass. The zero in v12 forces the
-        // vote for every possible lane value. On the loaded edge v14
-        // must agree, and neither edge may carry a stale s20 outside.
+        // vote for every possible lane value. Interpolated Y is positive
+        // on every covered lane, so the winner need not have a fixed ID.
         ps.insert(ps.end()-3,{0x7e1a0304,0x7e1c0304,0x7e180280,0xbe940381,0xbf068080,
                               mode==PackedCase::GuardLaneBypass ? 0xbf850003u : 0xbf840003u,
-                              mode==PackedCase::GuardLaneVarying ? 0x7e1c0304u : 0x7e1c0281u,
+                              mode==PackedCase::GuardLaneVarying ? 0x7e1c0305u : 0x7e1c0281u,
                               0x7e1802c1,0x7e080280,0x7d8418c1,0x7e28050e,
                               0x8980c16a,0xbf068014,0x8582807e,0x88800002,0x87ea007e,
                               0xbf870001,0x7e08030d});
@@ -1355,7 +1359,9 @@ inline bool CheckPackedVaryings(void* device,auto create,ID3D12RootSignature* ro
                         mode==Case::RetiredLocal || mode==Case::RetiredLocalSave || mode==Case::RetiredLocalBypass ||
                         mode==Case::RetiredInline || mode==Case::RetiredCoverage ||
                         mode==Case::LiveLoop || mode==Case::LiveLoopLocal ||
-                        mode==Case::LiveHalf;
+                        mode==Case::LiveHalf ||
+                        ((mode==Case::LiveHalfVarying || mode==Case::LiveHalfKeep) &&
+                         native_shader::SupportsPixelHelperWaves(desktop.Get()));
         const bool valid=mode==Case::Gradient || mode==Case::PixelSpill || mode==Case::ModeAgree ||
                          mode==Case::ExitFirst || mode==Case::ExitSecond || mode==Case::ExitLatch ||
                          mode==Case::InverseVoteTaken || mode==Case::InverseVoteFallthrough ||
@@ -1391,7 +1397,7 @@ inline bool CheckPackedVaryings(void* device,auto create,ID3D12RootSignature* ro
                          mode==Case::CoveredBallot32 || mode==Case::CoveredElse32 || mode==Case::SpillExec64 ||
                          ((mode==Case::NestedFirstWqm32 || mode==Case::BallotNz32 || mode==Case::FirstBit32 ||
                            mode==Case::BallotNz64 || mode==Case::BallotZ64 || mode==Case::BallotEmpty64 ||
-                           mode==Case::QuadVarying ||
+                           mode==Case::QuadVarying || mode==Case::GuardLaneVarying ||
                            mode==Case::FirstBit64 || mode==Case::FirstBitAlias64 ||
                            mode==Case::BallotZ32 || mode==Case::BallotEmpty32) &&
                           native_shader::SupportsPixelHelperWaves(desktop.Get())) ||

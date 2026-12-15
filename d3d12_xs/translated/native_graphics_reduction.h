@@ -541,7 +541,10 @@ inline void EmitPixelCollective(PixelExecution::Emitter& e,PixelExecution& ps,Pi
         e.body+="total=IsHelperLane()?"+identity+":total;\n";
         fold("total");
     }
-    e.body+="if(active)"+e.S(dest)+"=total;}\n";
+    // An EXECZ bypass owns no scalar result. On a full live edge,
+    // however, a later helper may consume the same wave-wide SGPR.
+    if (!first || ps.scope==PixelExecution::Scope::Selected) e.body+="if(active)";
+    e.body+=e.S(dest)+"=total;}\n";
 }
 
 // SelectedBranch only admits a scalar condition proven uniform on the
@@ -552,9 +555,9 @@ inline void EmitPixelCollective(PixelExecution::Emitter& e,PixelExecution& ps,Pi
 inline bool PixelCollectiveRegion(const PixelExecution::Emitter& e,const PixelExecution& ps,bool quad,bool direct=false)
 {
     if (!ps.flow.Open()) return true;
-    if ((!direct && (quad || !ps.flow.loops.empty() || ps.repeat)) || !ps.flow.Selected() ||
+    if ((!direct && (quad || !ps.flow.loops.empty() || ps.repeat)) ||
         ps.armSaveEnd || ps.armPartition!=UINT_MAX || e.pc>ps.join ||
-        e.pixelPaths.size()!=ps.flow.arms.size()) return false;
+        e.pixelPaths.size()>ps.flow.arms.size()) return false;
     for (const auto& loop:ps.flow.loops) {
         if (!loop.selectedJoin || (!loop.scalar && e.waveSize!=32)) return false;
         if (e.pc<=loop.end) continue;
@@ -571,14 +574,37 @@ inline bool PixelCollectiveRegion(const PixelExecution::Emitter& e,const PixelEx
     // A full-EXEC reduction still rejects nesting in LowerPixelReduction.
     size_t outer=ps.join;
     for (auto it=ps.parents.rbegin();it!=ps.parents.rend();++it) {
-        if (it->sharedRestore || it->join<=outer || it->mask>=106 ||
+        // A complementary EXEC arm may finish at its parent's own
+        // restore. Its ballot still observes only the current selection.
+        // Require the exact shared join and a live saved predicate for
+        // every skipped restore. Begin/Resume meet all bypasses there.
+        const bool shared=it->sharedRestore && direct && it->join==outer && it->bypass;
+        if ((!shared && (it->sharedRestore || it->join<=outer)) || it->mask>=106 ||
             !it->predicates[it->mask] || ps.Mask(e,it->mask)!=PixelExecution::Scope::Selected)
             return false;
         outer=it->join;
     }
-    for (const auto& arm:ps.flow.arms)
-        if (!arm.selected || e.pc>arm.end || arm.end>outer) return false;
-    return true;
+    // A wave-uniform branch outside EXECZ needs no pixelPath flag.
+    // Its local EXEC save must be live and restored before the bypass.
+    // Only a suffix of selected arms can own path flags inside that save.
+    const size_t enclosing=ps.flow.arms.size()-e.pixelPaths.size();
+    if (enclosing) {
+        UINT restore=0;
+        const UINT saved=ps.localSave;
+        if (!direct || !ps.flow.loops.empty() || !ps.bypass || saved>=106 ||
+            ps.Mask(e,saved)!=ps.beforeSelect || e.state.pendingScalar[saved] ||
+            (e.waveSize==64 && ((saved&1) || e.state.pendingScalar[saved+1])) ||
+            !compute_detail::ReadPod(e.code,outer*4,restore) ||
+            restore!=((e.waveSize==64 ? 0xbefe0400u : 0xbefe0300u)|saved)) return false;
+    }
+    for (size_t i=0;i<ps.flow.arms.size();++i) {
+        const auto& arm=ps.flow.arms[i];
+        if (i<enclosing) {
+            if (arm.selected || arm.restored || arm.end<=outer || arm.inheritedSave!=UINT_MAX)
+                return false;
+        } else if (!arm.selected || e.pc>arm.end || arm.end>outer) return false;
+    }
+    return !ps.flow.arms.empty();
 }
 
 inline bool PixelExecution::SelectedBallot(Emitter& e,std::string& condition)
@@ -614,12 +640,32 @@ inline void PixelExecution::EmitBallot(Emitter& e,bool quad,std::string& conditi
 inline bool PixelFirstLane(PixelExecution::Emitter& e,PixelExecution& ps,UINT op,UINT src,UINT dst)
 {
     using Scope=PixelExecution::Scope;
-    const bool quad=ps.beforeSelect==Scope::Quad || ps.beforeSelect==Scope::LiveQuad;
+    const bool selected=ps.scope==Scope::Selected;
+    const auto scope=selected ? ps.beforeSelect : ps.scope;
+    const bool quad=scope==Scope::Quad || scope==Scope::LiveQuad;
     const UINT pair=e.waveSize==64 ? dst&~1u : dst;
-    if (ps.drain || !PixelCollectiveRegion(e,ps,quad,true) ||
-        (!quad && ps.beforeSelect!=Scope::Covered && ps.beforeSelect!=Scope::Surviving) ||
-        !ps.CanSave(e,pair) || !ps.TemporaryWord(e,dst)) return false;
-    const auto end=ps.flow.Selected() ? (std::min)(ps.join,ps.flow.arms.back().end) : ps.join;
+    if (ps.drain || (!quad && scope!=Scope::Covered && scope!=Scope::Surviving) ||
+        !ps.CanSave(e,pair)) return false;
+    size_t end=e.code.size()/4;
+    if (selected) {
+        if (!ps.join || !PixelCollectiveRegion(e,ps,quad,true) || !ps.TemporaryWord(e,dst)) return false;
+        end=ps.flow.Selected() ? (std::min)(ps.join,ps.flow.arms.back().end) : ps.join;
+    } else {
+        // Uniform scalar arms retain the parent EXEC. Unlike an EXECZ
+        // bypass they publish an ordinary SGPR, merged at the arm exit.
+        // In covered mode exclude helpers from the election, but let
+        // them receive its result before a later switch to WQM.
+        if (ps.join || !ps.parents.empty() || ps.flow.Selected() || ps.repeat ||
+            ps.nullPath || ps.discarded || ps.testSurvivors || ps.expanded!=UINT_MAX ||
+            pair==ps.survivors || (quad && !ps.quadInputs)) return false;
+        if (!ps.flow.arms.empty()) end=ps.flow.arms.back().end;
+        if (!ps.flow.loops.empty()) end=(std::min)(end,ps.flow.loops.back().end);
+        if (!quad) ps.profile=PixelProfile::HelperWaves;
+        ps.saved[pair]=Scope::Unknown;
+        ps.liveParents.reset(pair);
+        ps.flow.uniform.reset(pair);
+        ps.flow.liveVotes.reset(pair);
+    }
     if (op>>26==0x35 && ((op&0xff00) || e.pc>=end || e.Next()!=src)) return false;
     EmitPixelCollective(e,ps,PixelCollective::First,quad,src-256,dst,"active");
     e.state.s[dst]=compute_detail::rdna::Data;

@@ -21,6 +21,9 @@ struct PixelRegion {
     size_t limit;
     bool trackPc;
     std::vector<Schedule::GraphicsCopy> copies;
+    // A loop exit and its fallthrough can share a jump to a distant
+    // successor. Aim each copied exit at the end of its own loop.
+    std::map<size_t,size_t> localExits;
 
     bool Visit(size_t pc)
     {
@@ -54,7 +57,13 @@ struct PixelRegion {
             const auto& b=blocks.at(pc);
             if (result.size()+b.end-pc>limit || b.parent==pc) return false;
             if (trackPc && b.end>pc) copies.push_back({pc,b.end,result.size()});
+            const auto base=result.size();
             result.insert(result.end(),words.begin()+pc,words.begin()+b.end);
+            for (auto it=localExits.lower_bound(pc);it!=localExits.end() && it->first<b.end;++it) {
+                const auto [from,to]=*it;
+                if (to>b.end || to<=from || to-from>32768) return false;
+                result[base+from-pc]=(words[from]&0xffff0000u)|UINT(to-from-1);
+            }
             if (b.branch) {
                 // EXECZ must still bypass exactly its selected interval.
                 // Inverting it or moving the restore changes helper lanes.
@@ -287,7 +296,36 @@ struct PixelRegion {
     {
         blocks[start];
         blocks[exit].parent=exit;
+        // Contract a single-entry natural loop while computing the
+        // surrounding acyclic postdominators. Copy its complete body,
+        // including nested branches. PixelFlow re-discovers the original
+        // latch and validates the back-edge meet on each emitted path.
+        std::optional<Edges> contracted;
         for (const auto& [at,target]:edges) {
+            const UINT kind=words[at]>>16;
+            if (at<start || at>=exit || target<start || target>=at ||
+                kind<0xbf84 || kind>0xbf87) continue;
+            const size_t after=at+1;
+            const auto next=edges.find(after);
+            const bool jump=after<exit && next!=edges.end() &&
+                            words[after]>>16==0xbf82 && next->second>after;
+            bool closed=true;
+            for (const auto& [from,to]:edges) {
+                if (from<target || from>=after) {
+                    if (to>target && to<after) { closed=false; break; }
+                } else if (to<target || to>after) {
+                    if (!jump || to!=next->second) { closed=false; break; }
+                }
+            }
+            if (!closed) continue;
+            if (!contracted) contracted.emplace(edges);
+            for (auto it=edges.lower_bound(target);it!=edges.end() && it->first<after;++it) {
+                if (it->second>after) localExits[it->first]=after;
+                contracted->erase(it->first);
+            }
+        }
+        const auto& outer=contracted ? *contracted : edges;
+        for (const auto& [at,target]:outer) {
             if (at<start || at>=exit) {
                 if (target>start && target<exit) return false; // second entry
                 continue;
@@ -299,7 +337,7 @@ struct PixelRegion {
             // every latch, and PixelPartition still checks the complete
             // body and matching restore on each incoming path.
             if (words[at]>>16==0xbf89 && target<at) {
-                for (const auto& [from,to]:edges) {
+                for (const auto& [from,to]:outer) {
                     if (from==at) continue;
                     // A second descriptor key can drain an inner
                     // partition. It must be strictly contained and
@@ -316,8 +354,8 @@ struct PixelRegion {
         for (auto it=blocks.begin();it->first!=exit;++it) {
             auto& b=it->second;
             b.next=b.end=std::next(it)->first;
-            const auto edge=edges.find(b.end-1);
-            if (edge==edges.end()) continue;
+            const auto edge=outer.find(b.end-1);
+            if (edge==outer.end()) continue;
             // Another branch may enter immediately after the latch.
             if (words[edge->first]>>16==0xbf89 && edge->second<edge->first) continue;
             const UINT op=words[--b.end];
@@ -331,7 +369,7 @@ struct PixelRegion {
         for (const auto& [at,b]:blocks) {
             if (b.parent!=SIZE_MAX) continue;
             // The only unreachable words permitted here are padding.
-            if (b.branch || edges.contains(b.end)) return false;
+            if (b.branch || outer.contains(b.end)) return false;
             for (auto i=at;i<b.end;++i) if (words[i]!=0xbf800000) return false;
         }
         return Emit(start,exit,0);
@@ -464,6 +502,11 @@ struct PixelFlow {
                 (PixelRegion::FoldColdArm(words,edges,boundary,firstEnd,e.schedule) ||
                  PixelRegion::PeelLoop(words,edges,boundary,budget,e.schedule) ||
                  PixelRegion::RotateTest(words,edges,boundary,firstEnd,budget,e.schedule))) continue;
+            // The empty coverage arm can terminate before the surviving
+            // arm. Its END is a branch-local exit, not a global code limit.
+            // EmptyTerminal still verifies coverage and the exact bypass.
+            const bool earlyNull=firstEnd<words.size() && firstEnd>=2 &&
+                boundary[firstEnd-2] && words[firstEnd-2]==0xf8001890 && !words[firstEnd-1];
             bool changed=false;
             // Only normalize crossing intervals. Straight diamonds and
             // natural loops retain their original offsets and lowering.
@@ -474,7 +517,8 @@ struct PixelFlow {
                 // and an earlier taken edge. Preserve the EXECZ restore
                 // boundary and let the region builder prove a single exit.
                 const bool execJoin=branch==0xbf88;
-                if (branch>0xbf88 || target<=at+1 || (!execJoin && target>firstEnd)) continue;
+                if (branch>0xbf88 || target<=at+1 ||
+                    (!execJoin && target>firstEnd && (!earlyNull || at<=firstEnd))) continue;
                 // EXECZ may cross a scalar diamond only when it jumps
                 // directly to a decoded MOV EXEC, never to a literal.
                 if (execJoin && words[target]>>8!=0xbefe03 && words[target]>>8!=0xbefe04) continue;
@@ -501,6 +545,9 @@ struct PixelFlow {
                     // this live region, but must never be copied into it.
                     if (exit>target+1) continue;
                     exit=target+1;
+                }
+                if (execJoin || exit>firstEnd) {
+                    if (!execJoin && (!earlyNull || start<=firstEnd)) continue;
                     bool terminal=false;
                     for (size_t pc=start;pc<exit;++pc)
                         if (boundary[pc] && (words[pc]==0xbf810000 || words[pc]>>26==0x3e)) {
@@ -508,7 +555,7 @@ struct PixelFlow {
                             break;
                         }
                     if (terminal) continue;
-                } else if (exit>firstEnd) continue;
+                }
                 PixelRegion region{words,{}, {},(std::min)(4*(exit-start),budget-words.size()+exit-start),
                                    e.schedule.tableStart!=0,{}};
                 if (!region.Build(edges,start,exit)) continue;
@@ -3432,16 +3479,31 @@ struct PixelExecution {
 
     // Snapshot inputs before a packed result can alias its source.
     // The caller publishes the fact only after normal decoding succeeds.
-    UINT UniformWrite(const Emitter& e,UINT op,UINT& width) const
+    UINT UniformWrite(const Emitter& e,UINT op,UINT& width,bool& quadOnly) const
     {
-        const bool load=(op&0xffffc000u)==0xe0300000u;
-        const bool bias=(op&0xfffff0ffu)==0xf0940008u;
+        const bool load=(op&0xfff3c000u)==0xe0300000u;
+        const bool bias=(op&0xfffff0fdu)==0xf0940008u;
         const bool texel=(op&~0x00040f3au)==0xf0001000;
-        if (!load && !texel && (op>>16)!=0xd711 && !bias && (op&0xfffff0ffu)!=0xf0800008u) return UINT_MAX;
-        if (join || !parents.empty() || flow.Selected() || (!texel && !flow.loops.empty()) ||
-            scope==Scope::Selected || (e.masked && !Live())) return UINT_MAX;
+        if (!load && !texel && (op>>16)!=0xd711 && !bias && (op&0xfffff0fdu)!=0xf0800008u) return UINT_MAX;
+        const bool quadLoad=load && WholeQuads();
+        if (!quadLoad && (join || !parents.empty() || flow.Selected() || (!texel && !flow.loops.empty()) ||
+            scope==Scope::Selected || (e.masked && !Live()))) return UINT_MAX;
         UINT arg=0;
         if (!compute_detail::ReadPod(e.code,e.pc*4,arg)) return UINT_MAX;
+        // One NSA extension covers all the coordinates here, including
+        // a leading bias or a trailing mip. Image validates the padding,
+        // address count and the descriptor before publishing this fact.
+        const auto sameCoordinates=[&](UINT count) {
+            UINT extra=0;
+            const bool nsa=(op&2)!=0;
+            if (nsa && (count<2 || count>4 ||
+                !compute_detail::ReadPod(e.code,(e.pc+1)*4,extra))) return false;
+            for (UINT i=0;i<count;++i) {
+                const UINT src=nsa && i ? (extra>>(8*(i-1)))&255 : (arg&255)+i;
+                if (src>=256 || !e.state.uniform[src] || e.state.PendingVector(src)) return false;
+            }
+            return true;
+        };
         if (texel) {
             // An integer fetch from one table SRV has no gradients.
             // Require uniform coordinates (including NSA and any mip)
@@ -3459,24 +3521,15 @@ struct PixelExecution {
             const bool packed=(arg&0x40000000u)!=0, mip=(op&0x40000)!=0;
             if (packed && mip) return UINT_MAX;
             const UINT count=packed ? (shape->coords+1)/2 : shape->coords+UINT(mip);
-            UINT extra=0;
-            // Integer loads have at most four coordinates, so a single
-            // extra operand word contains all non-contiguous addresses.
-            const bool nsa=(op&2)!=0;
-            if (nsa && (count<2 || count>4 ||
-                !compute_detail::ReadPod(e.code,(e.pc+1)*4,extra))) return UINT_MAX;
-            for (UINT i=0;i<count;++i) {
-                const UINT src=nsa && i ? (extra>>(8*(i-1)))&255 : (arg&255)+i;
-                if (src>=256 || !e.state.uniform[src] || e.state.PendingVector(src)) return UINT_MAX;
-            }
+            if (!sameCoordinates(count)) return UINT_MAX;
             width=std::popcount((op>>8)&15u);
             if (arg>>31) width=(width+1)/2;
             return (arg>>8)&255;
         }
         if (load) {
-            // A table SRV has one identity for the wave. With no
-            // varying index, offset or scalar bias each lane reads the
-            // same DWORD. UAV loads cannot make this guarantee.
+            // Snapshot both address registers before VDATA aliases them.
+            // The read-only SRV returns the same tuple in the narrowest
+            // proven domain. A selected quad cannot certify a wave vote.
             const UINT base=((arg>>16)&31)*4, addr=arg&255;
             if (base>102 || (arg>>24!=128 && arg>>24!=125)) return UINT_MAX;
             const auto view=UINT(e.state.s[base])/8;
@@ -3484,8 +3537,15 @@ struct PixelExecution {
                 e.out.views[view].kind!=compute_detail::rdna::Kind::Structured) return UINT_MAX;
             const UINT count=std::popcount(op&0x3000u);
             if (addr+count>256) return UINT_MAX;
-            for (UINT i=0;i<count;++i)
-                if (!e.state.uniform[addr+i]) return UINT_MAX;
+            quadOnly=scope==Scope::Selected;
+            for (UINT i=0;i<count;++i) {
+                if (e.state.PendingVector(addr+i)) return UINT_MAX;
+                if (e.state.uniform[addr+i]) continue;
+                if (!quadLoad || !e.state.quadUniform[addr+i]) return UINT_MAX;
+                quadOnly=true;
+            }
+            constexpr UINT widths[]{1,2,4,3};
+            width=widths[(op>>18)&3];
             return (arg>>8)&255;
         }
         if (op>>16==0xd711) {
@@ -3502,11 +3562,10 @@ struct PixelExecution {
         // imply identical derivatives. A direct SRV loaded by scalar
         // SMEM has one captured offset. Per-lane waterfall descriptors
         // are private to PixelPartition and cannot escape its join.
-        const UINT coord=arg&255, count=1+UINT(bias)+UINT(!(arg&0x40000000u));
-        if ((arg&0xbc000000u) || coord+count>256 ||
+        const UINT count=1+UINT(bias)+UINT(!(arg&0x40000000u));
+        if ((arg&0xbc000000u) || !sameCoordinates(count) ||
             (scope!=Scope::Quad && scope!=Scope::LiveQuad) ||
             !quadInputs || e.quadSplit!=std::string::npos) return UINT_MAX;
-        for (UINT i=0;i<count;++i) if (!e.state.uniform[coord+i]) return UINT_MAX;
         const UINT base=((arg>>16)&31)*4, ss=((arg>>21)&31)*4;
         if (base>98 || ss>102) return UINT_MAX;
         const UINT index=UINT(e.state.s[base])/8;

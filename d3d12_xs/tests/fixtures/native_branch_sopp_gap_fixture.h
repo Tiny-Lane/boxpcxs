@@ -8,7 +8,7 @@ namespace pc_compat::test_fixtures {
 // Write v[2 + (root & 4)], then read v[2 + (root & 7)] twice. Only
 // v2/v4 are statically defined. Root 20 selects the dynamic write to
 // v6, root 3 selects the unwritten v5 between valid registers. A later
-// definition on the backedge must still prevent translation.
+// definition on the backedge must never authorize the first read.
 inline std::vector<uint8_t> CheckedRelativeGap(UINT after=0xbf800000,UINT laneSource=UINT_MAX)
 {
     std::vector<UINT> words{0xf4200506,0xfa000000,0xbf8cc07f,0x87168706,0xbe950380,
@@ -89,6 +89,21 @@ bool CheckNativeBranchSoppGap(const Reject& reject, const CheckPair& checkPair, 
         !checkPair(WriteInactiveLane(0x00017e80),0u,63u) ||
         !checkPair(literalLane(12),canary,0xbf810000u) || !reject(literalLane(13)) ||
         !reject(WriteInactiveLane(0x00017ee9)) || !reject(WriteInactiveLane(0x00017f00))) return false;
+    // The loop reserves v2 for a future lane write. Its masked MUL
+    // and FMAC may exchange the current lane's numeric accumulator.
+    // Restoring EXEC or reading an unwritten lane loses that guarantee.
+    const auto sparseAccumulator=[](UINT before=0xbf800000, UINT extra=0xbf800000) {
+        return TwoTableProgram({
+            0xf4200506,0xfa000000,0xbf8cc07f,0xbe880380,0x7e0602f2,0x7da40080,
+            0x0e0406f2,before,extra,0x560406f2,0x7e020302,
+            0xd7610002,0x00011880,0x80088108,0xbf0a8208,0xbf840001,0xbf82fff5,
+            0x7e000214,0xe0740000,0x80040000
+        },9,32,0,0,0,1,6,true);
+    };
+    if (!checkPair(sparseAccumulator(),canary,0x40000000u) ||
+        !reject(sparseAccumulator(0xbefe03c1)) ||
+        !reject(sparseAccumulator(0xd7600015,0x00011b02)) ||
+        !reject(sparseAccumulator(0xd7610002,0x0001000c))) return false;
     // The first backedge depends on VCC, the second on a constant
     // induction variable. Each MOVRELD initializes just one VGPR.
     const auto indexedLoop=[](UINT first) {

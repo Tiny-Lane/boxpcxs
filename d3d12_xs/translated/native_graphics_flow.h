@@ -138,7 +138,7 @@ struct GraphicsWaveFlow {
         // A scalar diamond may restore a borrowed parent word in both
         // arms. Retain the first arm's source until the second confirms
         // the same reaching definition, independently of its value tag.
-        struct Restore { uint8_t dst,src; bool both=false; };
+        struct Restore { uint8_t dst,src; bool both=false, capture=false; };
         std::vector<Restore> restores;
         SamplerWords copies;
         // A scalar alternative laid out between two blocks of the
@@ -198,6 +198,8 @@ struct GraphicsWaveFlow {
         struct Fact { std::bitset<256> flags; Reaching valid; };
         std::array<Fact,2> facts;
         std::array<Reaching,2> vote;
+        Reaching selected;
+        bool onRestore=false;
 
         void Remember(UINT index,const State& zero,const State& other)
         {
@@ -320,6 +322,8 @@ struct GraphicsWaveFlow {
         bool selected=false, keyOverwritten=false, read=false, drained=false, singleClass=false;
         std::optional<SamplerMatch> match;
         compute_detail::rdna::RelativeIndex m0;
+        bool relative=false, loadedM0=false;
+        UINT saved=UINT_MAX;
 
         // The mask width belongs to the guest program. B32 consumes
         // exactly the named SGPR, including an odd register.
@@ -364,6 +368,9 @@ struct GraphicsWaveFlow {
     // Never infer an array length from a stride or carry a definition
     // across a control-flow join.
     std::array<compute_detail::rdna::RelativeIndex,106> relativeIndices{};
+    // Shifted lane keys have fixed low zeroes. A waterfall itself
+    // preserves the key, but an enclosing split or a write kills it.
+    std::map<UINT,UINT> relativeKeyZeros;
     // A uniform PS diamond may share a single EXEC restore after
     // two independent descriptor waterfalls.
     std::optional<size_t> pixelRestore;
@@ -642,11 +649,24 @@ struct GraphicsWaveFlow {
     bool MergeRetired(Emitter& e,Loop& loop)
     {
         auto& exit=*loop.retired;
+        conditional={};
         // Only lanes still live at the scalar limit execute a final MOV.
         // The shared decoder checks the actual source and destination.
         if (exit.copy) {
             const UINT op=e.Next();
             if (!e.masked || !ObserveWrites(e,op) || !e.Vector(op) || !e.valid) return false;
+            // The final MOV runs only on the scalar-limit edge. A
+            // subsequent nonzero test of its zero destination therefore
+            // selects retired lanes, which retain their own VGPRs. No
+            // scalar made private by retirement can escape this merge.
+            const UINT flag=(op>>17)&255;
+            if ((op&511)==128 && !loop.waveExit && exit.edge.state.v[flag] &&
+                !exit.edge.state.PendingVector(flag) && !e.state.PendingVector(flag)) {
+                auto& fact=conditional.facts[0];
+                fact.flags.set(flag);
+                fact.valid.vectors=exit.edge.state.v & ~e.state.v;
+                conditional.onRestore=true;
+            }
         }
         UINT move=0;
         if (!compute_detail::ReadPod(e.code,exit.target*4,move) ||
@@ -656,7 +676,6 @@ struct GraphicsWaveFlow {
         masks=exit.edge.masks;
         localUniform=exit.edge.uniform;
         copied=std::move(exit.edge.copies);
-        conditional={};
         return true;
     }
 
@@ -892,9 +911,20 @@ struct GraphicsWaveFlow {
         e.state.Merge(arm.incoming);
         if (arm.branch==Branch::Else && !arm.sharedRestore && !arm.forward &&
             !arm.restores.empty() && arms.size()>=2 && &arm==&arms.back()) {
-            const auto& parent=arms[arms.size()-2];
+            auto& parent=arms[arms.size()-2];
             for (const auto& copy:arm.restores) {
                 const auto dst=copy.dst, src=copy.src;
+                // Both paths can also save the same untouched parent
+                // word before a later borrow. Do not infer the alias
+                // merely because the two results have equal type tags.
+                if (copy.capture) {
+                    if (copy.both && !parent.scalarWrites[src] && !e.state.pendingScalar[dst] &&
+                        e.state.s[dst]==parent.incoming.s[src]) {
+                        parent.entryWord[dst]=uint8_t(src+1);
+                        parent.entryDepth[dst]=uint8_t(arms.size()-2);
+                    }
+                    continue;
+                }
                 // entryWord is invalidated on every source write in either
                 // arm. Even an identical numeric tag cannot recreate it.
                 if (!copy.both || parent.entryWord[src]!=dst+1 ||
@@ -1044,6 +1074,8 @@ struct GraphicsWaveFlow {
 
     bool Begin(Emitter& e)
     {
+        if (narrowing || (!arms.empty() && e.pc>=arms.back().end))
+            relativeKeyZeros.clear();
         if (vertex && !arms.empty() && e.pc>=arms.back().end)
             relativeIndices.fill({});
         if (narrowing || (!arms.empty() && e.pc>=arms.back().end)) SplitParkedPairs();
@@ -1085,7 +1117,9 @@ struct GraphicsWaveFlow {
                     arms.push_back({limit,Branch::Predicated,e.state,masks,*narrowing});
                     arms.back().uniformAtSplit=localUniform;
                     arms.back().copies=copied;
+                    conditional.selected.Apply(e.state);
                 }
+                conditional={};
                 narrowing.reset();
                 e.body+="if(active){\n";
             }
@@ -1397,11 +1431,13 @@ struct GraphicsWaveFlow {
 
     bool Jump(Emitter& e, UINT op)
     {
+        relativeKeyZeros.clear();
         if (vertex) relativeIndices.fill({});
         SplitParkedPairs();
         if (!loops.empty()) loops.back().candidate.reset();
         const UINT kind=op>>16, delta=op&65535;
         const auto vote=conditional.vote;
+        const auto selected=conditional.selected;
         conditional={};
         if (delta>=32768) return Latch(e,op);
         if (e.pc+delta>=e.code.size()/4) return false;
@@ -1581,6 +1617,7 @@ struct GraphicsWaveFlow {
                     arms.push_back({target,Branch::Subset,e.state,masks,*narrowing});
                     arms.back().uniformAtSplit=localUniform;
                     arms.back().copies=copied;
+                    selected.Apply(e.state);
                 }
                 narrowing.reset();
             } else {
@@ -1709,6 +1746,7 @@ struct GraphicsWaveFlow {
         if (!scalar) {
             for (UINT i=first;i<first+width && i<256;++i) {
                 localUniform.reset(i);
+                if (!relativeKeyZeros.empty()) relativeKeyZeros.erase(i);
                 if (!copied.words.empty()) copied.words.erase(i);
                 for (auto& loop:loops) loop.vectorWrites.set(i);
                 // Preserve scalar-branch snapshots for their ordinary
@@ -2051,6 +2089,50 @@ struct GraphicsWaveFlow {
         return true;
     }
 
+    // A read-only VGPR waterfall partitions EXEC by an integer key.
+    // READFIRSTLANE supplied this lane's representative. Exact equality
+    // gives every member the same M0, so each lane can execute its own
+    // relative read once. The common decoder still checks every possible
+    // source, including the physical-file overflow case.
+    bool RelativePartition(Emitter& e,UINT op)
+    {
+        auto& group=*partition;
+        const UINT a=op&255, b=(op>>8)&255;
+        if (!group.selected) {
+            const UINT dst=(op>>16)&127;
+            if ((op&0xff80ffffu)!=0xbe80246au || dst>106 || (dst&1) ||
+                dst==(group.scalar&~1u) || !e.IsPredicate(106) ||
+                !e.Instruction(op) || !e.valid) return false;
+            Invalidate(dst,2,true);
+            masks[dst]={};
+            if (dst<106) group.writes.set(dst).set(dst+1);
+            group.saved=dst;
+            group.selected=true;
+            return true;
+        }
+        if (!group.loadedM0) {
+            if (op>>8!=0xbefc03 || a!=group.scalar || !e.Instruction(op) || !e.valid) return false;
+            Invalidate(124,1,true);
+            group.loadedM0=true;
+            return true;
+        }
+        if ((op&0xfe01ff00u)==0x7e008700u) {
+            const UINT dst=(op>>17)&255;
+            // Only a single read is independent of later classes. A
+            // write to the key would change the partition on re-entry.
+            if (group.read || dst==group.key || e.state.PendingVector(dst) ||
+                e.state.HasSpill(dst) || !e.Vector(op,group.m0) || !e.valid) return false;
+            Invalidate(dst,1,false);
+            group.read=true;
+            return true;
+        }
+        if (!group.read || op>>16!=0x89fe ||
+            !((a==126 && b==group.saved) || (b==126 && a==group.saved)) ||
+            !e.IsPredicate(group.saved) || !e.Instruction(op) || !e.valid) return false;
+        group.drained=true;
+        return true;
+    }
+
     bool PartitionInstruction(Emitter& e,UINT op,const std::bitset<256>* quadOperands=nullptr)
     {
         auto& group=*partition;
@@ -2067,7 +2149,14 @@ struct GraphicsWaveFlow {
                 e.state.wholeMask[i]=e.state.wordWhen[i]=0;
                 masks[i]={};
             }
-            if (group.match && (group.match->tests[106] || group.match->saved==106)) {
+            if (group.relative) {
+                // Last-class M0 and the ballot are wave values. Neither
+                // can be reconstructed from a lane-local representative.
+                e.state.hasM0=false;
+                e.state.m0.reset();
+                masks[106]={};
+            }
+            if (group.relative || (group.match && (group.match->tests[106] || group.match->saved==106))) {
                 e.state.s[106]=e.state.s[107]=compute_detail::rdna::Unknown;
                 e.state.wholeMask[106]=e.state.vccVote=0;
             }
@@ -2087,6 +2176,7 @@ struct GraphicsWaveFlow {
         if (vertex && !group.match && group.key==UINT_MAX && (head==0xbf00 || head==0xbf06))
             group.singleClass=true;
         if (group.singleClass) return SingleClassInstruction(e,op);
+        if (group.relative) return RelativePartition(e,op);
         if (!e.pixelShader && !group.match && group.key==UINT_MAX &&
             (op&0xfe01ff00)==0x7e000500 && copied.words.contains(op&255))
             group.match.emplace();
@@ -2108,6 +2198,17 @@ struct GraphicsWaveFlow {
             e.state.s[dst]=e.pixelShader && e.state.aligned16[key] ?
                 compute_detail::rdna::Aligned16 : compute_detail::rdna::Data;
             e.body+=e.S(dst)+"="+word+";\n";
+            return true;
+        }
+        if (!vertex && !e.pixelShader && op>>25==62 && ((op>>17)&0xbf)==0x82) {
+            if (group.selected || group.key!=((op>>9)&255) || group.scalar!=(op&511) ||
+                e.state.pendingScalar[106] || e.state.pendingScalar[107] ||
+                !e.Vector(op) || !e.valid) return false;
+            Invalidate(106,2,true);
+            masks[106]={};
+            group.relative=true;
+            if (const auto it=relativeKeyZeros.find(group.key);it!=relativeKeyZeros.end())
+                group.m0.mask=it->second;
             return true;
         }
         if (op>>25==62 && ((op>>17)&255)==0xd2) {
@@ -2328,13 +2429,16 @@ struct GraphicsWaveFlow {
         if (tag!=Data && tag!=Zero && tag!=Immediate && tag!=Aligned16) return;
         if (scalar || (arm.branch==Branch::Else && !arm.forward && !arm.sharedRestore && arms.size()>=2)) {
             const auto& parent=arms[arms.size()-2];
-            if ((parent.branch==Branch::Subset || parent.branch==Branch::Exec) &&
-                parent.entryWord[src]==dst+1 && parent.scalarWrites[dst] &&
-                !parent.incoming.pendingScalar[dst] && parent.incoming.s[dst]==tag &&
-                (tag!=Immediate || parent.incoming.literals[dst]==e.state.literals[src])) {
-                if (scalar) arm.restores.push_back({uint8_t(dst),uint8_t(src)});
-                else for (auto& copy:arm.restores)
-                    if (copy.dst==dst && copy.src==src) copy.both=true;
+            if (parent.branch==Branch::Subset || parent.branch==Branch::Exec) {
+                const bool capture=!parent.scalarWrites[src];
+                const auto input=capture ? src : dst;
+                if ((capture || (parent.entryWord[src]==dst+1 && parent.scalarWrites[dst])) &&
+                    !parent.incoming.pendingScalar[input] && parent.incoming.s[input]==tag &&
+                    (tag!=Immediate || parent.incoming.literals[input]==e.state.literals[src])) {
+                    if (scalar) arm.restores.push_back({uint8_t(dst),uint8_t(src),false,capture});
+                    else for (auto& copy:arm.restores)
+                        if (copy.dst==dst && copy.src==src && copy.capture==capture) copy.both=true;
+                }
             }
         }
         if (!scalar && arm.branch!=Branch::Subset && arm.branch!=Branch::Exec) return;
@@ -2385,8 +2489,27 @@ struct GraphicsWaveFlow {
             // neither SGPR was overwritten. Never synthesize a ballot.
             UINT id=predicate ? saving[pair] : 0;
             if (!id) {
-                parked.push_back({predicate ? pair : reg,exec,arms.size(),tag,masks[pair],
-                                  predicate ? PairEntryDepth(pair) : arms.size()});
+                size_t depth=predicate ? PairEntryDepth(pair) : arms.size();
+                if (!predicate && !descriptor && !arms.empty()) {
+                    // A parked numeric word may restore this guard's
+                    // unmodified input. A save after a clobber, even a
+                    // same-tag clobber, never certifies the old value.
+                    // A scalar sibling that bypasses the entire borrow
+                    // keeps the input. Writes in either sibling have
+                    // already marked the nearest enclosing EXEC guard.
+                    size_t owner=arms.size()-1;
+                    while (owner && (arms[owner].branch==Branch::Scalar ||
+                           arms[owner].branch==Branch::Else) && arms[owner].parent==exec &&
+                           !arms[owner].forward && !arms[owner].sharedRestore &&
+                           !arms[owner].displaced && !arms[owner].tail) --owner;
+                    const auto& arm=arms[owner];
+                    if ((arm.branch==Branch::Exec || arm.branch==Branch::Subset) &&
+                        !arm.scalarWrites[reg] && !arm.incoming.pendingScalar[reg] &&
+                        arm.incoming.s[reg]==tag &&
+                        (tag!=Immediate || arm.incoming.literals[reg]==e.state.literals[reg]))
+                        depth=owner;
+                }
+                parked.push_back({predicate ? pair : reg,exec,arms.size(),tag,masks[pair],depth});
                 id=static_cast<UINT>(parked.size());
                 if (predicate) saving[pair]=id;
                 if (!descriptor) {
@@ -2434,6 +2557,8 @@ struct GraphicsWaveFlow {
         } else {
             e.state.s[reg]=Data;
             e.body+=e.S(reg)+"="+name+";\n";
+            if (value.source==reg && value.entryDepth<arms.size())
+                arms[value.entryDepth].scalarWrites.reset(reg);
         }
         return true;
     }
@@ -2480,7 +2605,10 @@ struct GraphicsWaveFlow {
             return true;
         }
         if (restore) {
-            conditional={};
+            // A join with any enclosing bypass already discarded this
+            // proof. Only the retired loop's own restore preserves it.
+            if (!conditional.onRestore) conditional={};
+            conditional.onRestore=false;
             if ((op&0xffffff00)!=0xbefe0400 || !e.IsPredicate(a) ||
                 masks[a]!=*restore || !e.Instruction(op)) return false;
             exec=*restore;
@@ -2555,6 +2683,16 @@ struct GraphicsWaveFlow {
         }
         if (!ObserveWrites(e,op)) return false;
         if (index.mask) relativeIndices[dst]=index;
+        if (!vertex && !partitions.empty() && loops.empty() && op>>25==0x1a) {
+            // V_LSHLREV_B32 uses the low five bits of SRC0. For SDWA
+            // require a scalar DWORD shift and a full DWORD result.
+            // Vector validates both fields and the actual operands.
+            UINT src=op&511, shift=0, arg=0;
+            if (src==249 && compute_detail::ReadPod(e.code,e.pc*4,arg) &&
+                (arg&0x00ffff00u)==0x00860600u) src=arg&255;
+            if (src!=255 && e.state.Constant(src,0,shift) && (shift&31u))
+                relativeKeyZeros[(op>>17)&255]=(1u<<(shift&31u))-1u;
+        }
         // lane < (count << shift) implies (lane >> shift) < count,
         // even if the left shift wrapped. A later regular prefix can
         // therefore consume every word defined by this wider producer.
@@ -2778,11 +2916,20 @@ struct GraphicsWaveFlow {
                     vectorPrefix<106 && (arg&511)>=256 && (kind==0xd1 || kind==0xc1))
                     scope={Kind::Prefix,(arg&511)-256,vectorPrefix,UINT_MAX,e.pc};
                 if (kind&16) {
+                    // CMPX is a per-lane intersection, not a scalar
+                    // branch. Recover only VGPRs, and only after saving
+                    // the inactive edge when the new guard opens.
+                    conditional.vote={};
+                    if (!sdwa && (!ext || (!(op&0xff00) && !(arg>>18))))
+                        conditional.Compare(e.state,kind&~16u,arg&511,
+                                            ext ? (arg>>9)&511 : 256+((arg>>9)&255));
+                    const auto selected=conditional.vote[1].vectors;
                     conditional={};
                     if (vertex || !arms.empty() || scope.kind==Kind::Unknown) {
                         if (!Full() && ((exec.kind!=Kind::Prefix && exec.kind!=Kind::Subset) ||
                             Filter()!=UINT_MAX)) return false;
                         narrowing=exec;
+                        conditional.selected.vectors=selected;
                         scope={Kind::Subset,UINT_MAX,UINT_MAX,UINT_MAX,e.pc};
                         if (!sdwa && !ext && !vertex && Full() && arms.empty() && loops.empty() &&
                             varyingBound && vectorPrefix<106 && (arg&511)>=256 && kind==0xd1) {

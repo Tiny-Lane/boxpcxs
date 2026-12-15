@@ -1056,9 +1056,10 @@ struct GraphicsStages {
                     translated_shader_cache::TranslatedGraphicsPlan& graphics)
     {
         const bool direct=translated_shader_cache::UsesDirectResourceHeap(graphics.featureMask);
-        if (vertexIO.meshExportFaults && !mesh) return false;
+        if ((vertexIO.meshExportFaults && !mesh) || (vertexIO.vertexFaults && mesh)) return false;
         const bool dynamicSampler=pixelIO.dynamicSampler;
-        const bool fault=vertexIO.meshExportFaults || dynamicSampler;
+        const bool producerFault=vertexIO.meshExportFaults || vertexIO.vertexFaults;
+        const bool fault=producerFault || dynamicSampler;
         const bool extendRoot=direct || fault ||
             std::any_of(roots.begin(),roots.end(),[](auto& r){return r.variableAddress;});
         if (!extendRoot && vertexIO.staticSamplers.empty() && pixelIO.staticSamplers.empty()) return true;
@@ -1183,8 +1184,9 @@ struct GraphicsStages {
                 param.ParameterType=D3D12_ROOT_PARAMETER_TYPE_UAV;
                 param.Descriptor.ShaderRegister=translated_shader_cache::kRegisterFaultUav;
                 param.Descriptor.RegisterSpace=space;
-                param.ShaderVisibility=dynamicSampler ? (vertexIO.meshExportFaults ?
-                    D3D12_SHADER_VISIBILITY_ALL : D3D12_SHADER_VISIBILITY_PIXEL) : D3D12_SHADER_VISIBILITY_MESH;
+                param.ShaderVisibility=dynamicSampler ? (producerFault ?
+                    D3D12_SHADER_VISIBILITY_ALL : D3D12_SHADER_VISIBILITY_PIXEL) :
+                    (mesh ? D3D12_SHADER_VISIBILITY_MESH : D3D12_SHADER_VISIBILITY_VERTEX);
                 params.push_back(param);
             }
             original.NumParameters=static_cast<UINT>(params.size());

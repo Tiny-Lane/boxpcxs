@@ -129,6 +129,11 @@ bool Emitter::CloseLoop(size_t target, UINT kind)
     // Recheck exits introduced after the barrier. A parked wave must
     // not execute a live epilogue while its peers can still iterate.
     if (loop.terminalBarrier && !OnlyTerminalTargets()) return false;
+    // A per-lane write bit proves initialization, never completion.
+    // A still pending VM/LGKM result cannot reach the next M0 read.
+    if (loop.carriedReads.any())
+        for (UINT i=0;i<256;++i)
+            if (loop.carriedReads[i] && state.PendingVector(i)) return false;
     for (UINT i=0;i<106;++i) {
         if (!loop.required[i]) continue;
         // A descriptor can already be pending on entry, then retire at
@@ -181,10 +186,13 @@ bool Emitter::CloseLoop(size_t target, UINT kind)
         // Even if this loop never sampled it, retain the literal proof
         // only when every backedge preserves the entry value. Leave
         // arithmetic as runtime data in both cases.
+        const auto header=uint8_t(1u<<(loops.size()-1));
         for (UINT i=0;i<106;++i) {
-            if (pending.s[i]!=LoopInput || loop.initial[i]!=LoopInput) continue;
-            if (state.s[i]!=LoopInput || state.pendingScalar[i] ||
+            if (pending.s[i]!=LoopInput || !(pending.literalHeaders[i]&header)) continue;
+            if (loop.initial[i]!=LoopInput || pending.literals[i]!=loop.literals[i] ||
+                state.s[i]!=LoopInput || state.pendingScalar[i] ||
                 state.literals[i]!=loop.literals[i]) pending.s[i]=Data;
+            pending.literalHeaders[i]&=uint8_t(~header);
         }
         if (pending.codeFacts && (!pending.codeFacts->indices.splits.empty() ||
                                   pending.codeFacts->deferredFields.any())) {
@@ -324,7 +332,7 @@ bool Emitter::OpenLoop(size_t target)
     body+="bool repeat"+to_string(target)+";[loop] do{\n";
     // A register carried around the loop can change after its first
     // iteration. Refrain from folding its initial numeric value.
-    std::bitset<108> literalInputs;
+    const auto literalHeader=uint8_t(1u<<loops.size());
     for (size_t i=0;i<state.s.size();++i) {
         // Zero is also the upper word of a table address. Preserve
         // that identity, but never fold a zero-initialized counter.
@@ -335,9 +343,10 @@ bool Emitter::OpenLoop(size_t target)
         // LoopInput is a runtime word for arithmetic. A sampler relying
         // on it requires the same definition at every latch.
         if (state.s[i]==Immediate || (state.s[i]==Zero && !tableHigh)) {
-            literalInputs.set(i);
+            state.literalHeaders[i]=0;
             state.s[i]=LoopInput;
         }
+        if (state.s[i]==LoopInput) state.literalHeaders[i]|=literalHeader;
     }
     // A loop can introduce its first sparse VGPR on a conditional
     // edge. Classify the otherwise undefined register before lowering
@@ -356,7 +365,6 @@ bool Emitter::OpenLoop(size_t target)
         state.EditSpills().emplace(reg*64+lane,Unknown);
     }
     loops.push_back({target,state.s,state.literals,{},state.spills});
-    loops.back().literalInputs=literalInputs;
     loops.back().enteredNonempty=invariant.depth==loops.size();
     loops.back().execCopies=copies;
     state.uniformScc=false;

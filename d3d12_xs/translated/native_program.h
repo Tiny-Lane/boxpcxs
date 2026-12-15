@@ -79,6 +79,9 @@ struct GraphicsSignature {
     // Cross-wave MS export coverage needs a host-only fault UAV when
     // per-wave output predicates depend on runtime data.
     bool meshExportFaults=false;
+    // Dynamic VS register and constant table reads use the same
+    // fence-owned fault word with vertex visibility.
+    bool vertexFaults=false;
     bool dynamicSampler=false;
     PixelProfile pixelProfile=PixelProfile::Default;
     UINT inputElements = 0;

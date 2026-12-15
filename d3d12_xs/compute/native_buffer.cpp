@@ -92,7 +92,7 @@ int Emitter::HeapWord(UINT first, UINT component, bool texture)
 static bool LoadGuestWords(Emitter& e, bool scalar, UINT dst, UINT width, UINT addr,
                            const std::string& extra, int displacement)
 {
-    if (!e.out.guestMemory || e.graphicsStage || e.pc<2 || (displacement&3)) return false;
+    if (e.pc<2 || (displacement&3) || !e.GuestMemory()) return false;
     for (UINT i=0;i<width;++i)
         if (scalar ? e.state.pendingScalar[dst+i] : e.state.PendingVector(dst+i)) return false;
     const auto lo=e.Read(addr,0), hi=e.Read(addr+1,0);
@@ -176,8 +176,8 @@ bool Emitter::ScalarLoad(UINT op)
     }
     // Keep descriptor, table and GETPC operands on their own paths.
     // A numeric pair can address registered pages only in a program
-    // that already requires the verified guest-memory ABI.
-    if (kind<=4 && out.guestMemory &&
+    // with a live title VA. Allocate the page directory only on use.
+    if (kind<=4 && (out.guestMemory || out.directBufferAddress) &&
         state.s[base]==Data && (state.s[base+1]==Data || state.s[base+1]==Zero ||
                                state.s[base+1]==Immediate)) {
         const UINT width=1u<<kind;
@@ -375,7 +375,7 @@ bool Emitter::GlobalCodeLoad(UINT op)
     const int displacement=int((op&4095)^2048)-2048;
     if ((op&~0x001c0fffu)!=0xdc208000 ||
         (arg&0x00ffff00)!=0x007d0000 || addr==255 || dst+width>256) return false;
-    if (!narrow && out.guestMemory) {
+    if (!narrow && (out.guestMemory || out.directBufferAddress)) {
         // Programs may use GETPC literals as well as scene addresses.
         // A shifted numeric pair can be a packed VA. Require the high
         // and low words from the same shift, including through MOV and
@@ -405,7 +405,7 @@ bool Emitter::GlobalCodeLoad(UINT op)
         // A data-dependent offset (e.g. read through LDS) can carry
         // into the high word. Require a complete ADD_CO/ADDC chain
         // rooted inside the counted table, not merely two VGPRs.
-        if (graphicsStage || !program.resources || out.directRegister!=UINT_MAX ||
+        if ((graphicsStage ? vertexFaultExit.empty() : (!program.resources || out.directRegister!=UINT_MAX)) ||
             narrow || displacement || pc>=0x1000000u ||
             lo.address<=0 || hi.address!=-lo.address || hi.checkedBase!=0 ||
             lo.checkedBase==UINT_MAX || (lo.checkedBase&3) ||
@@ -422,19 +422,25 @@ bool Emitter::GlobalCodeLoad(UINT op)
     const auto name="codeLoad"+to_string(temp++);
     const auto type=width==1 ? std::string("uint") : "uint"+to_string(width);
     if (dynamic) {
-        // Vote outside the jump guard so both halves of a Wave64
-        // rendezvous. Park the entire faulting wave before any table
-        // access or VGPR publication. Other waves still reach barriers.
-        EndBlock();
-        out.registerFaults=earlyExit=reduces=true;
-        const auto bad=name+"Fault";
         const auto check="("+high+"!=0u||("+low+"&3u)!=0u||"+low+"<"+
             Bits(UINT(first*4))+"||"+low+">"+Bits(UINT((first+words)*4-bytes))+")";
-        body+="bool "+bad+"=anyLane(select(jump<="+Bits(UINT(pc-2))+
-              ",active&&"+check+",false),lane);\n";
-        BeginBlock(pc-2);
-        body+="[branch]if("+bad+"){uint prev;registerFaults.InterlockedCompareExchange(0u,0u,"+
-              Bits(0xf8000000u|UINT(pc-2))+",prev);jump=~0u;}else{\n";
+        if (graphicsStage) {
+            // VS has no workgroup rendezvous. Reject the offending
+            // invocation before evaluating any codeWords expression.
+            CheckVertexRead(check,Bits(0xf8000000u|UINT(pc-2)));
+        } else {
+            // Vote outside the jump guard so both halves of a Wave64
+            // rendezvous. Park the entire faulting wave before any table
+            // access or VGPR publication. Other waves still reach barriers.
+            EndBlock();
+            out.registerFaults=earlyExit=reduces=true;
+            const auto bad=name+"Fault";
+            body+="bool "+bad+"=anyLane(select(jump<="+Bits(UINT(pc-2))+
+                  ",active&&"+check+",false),lane);\n";
+            BeginBlock(pc-2);
+            body+="[branch]if("+bad+"){uint prev;registerFaults.InterlockedCompareExchange(0u,0u,"+
+                  Bits(0xf8000000u|UINT(pc-2))+",prev);jump=~0u;}else{\n";
+        }
     }
     // The proof applies to active lanes. Inactive address VGPRs may
     // retain arbitrary older values, so guard the table access itself.
@@ -478,7 +484,7 @@ bool Emitter::GlobalCodeLoad(UINT op)
         }
     }
     if (masked) body+="}\n";
-    if (dynamic) {
+    if (dynamic && !graphicsStage) {
         body+="}\n";
         EndBlock();
     }

@@ -315,8 +315,25 @@ bool Emitter::ScalarBinary(UINT op)
     // SCC reduction closes and reopens the jump guard. Complete it
     // before NumericWord declares wave32 ballots local to that guard.
     if ((kind==4 || kind==5 || kind==10) && !UniformScc()) return false;
-    const auto left=NumericWord(a,literal,neededA);
-    const auto right=NumericWord(b,literal,neededB);
+    // A buffer descriptor carries a 48-bit VA. The high word also
+    // contains stride/flags. Validate the live component independently
+    // because a preceding in-place AND can have consumed its neighbour.
+    const auto addressWord=[&](UINT src,UINT needed) {
+        if (src>=106 || graphicsStage || !program.resources || out.directRegister!=UINT_MAX ||
+            !out.directBufferRead || state.s[src]!=HeapWord(src&~3u,src%4,false) ||
+            !state.descriptorDefined[src] || state.pendingScalar[src] ||
+            (src%4 && (src%4!=1 || (needed&0xffff0000u)))) return false;
+        RequireIdentity(src,1);
+        out.directBufferAddress=out.registerFaults=earlyExit=true;
+        body+=S(src)+"=bufferAddressWord(heapOffset["+to_string(src/4)+"],"+Bits(src%4)+",jump);\n";
+        // Park invalid waves before even the consuming SALU operation.
+        EndBlock();
+        BeginBlock(pc-1);
+        return true;
+    };
+    const bool addressA=addressWord(a,neededA),addressB=addressWord(b,neededB);
+    const auto left=addressA ? S(a) : NumericWord(a,literal,neededA);
+    const auto right=addressB ? S(b) : NumericWord(b,literal,neededB);
     if (kind>=6 && kind<=9) {
         if (dst>=106) return false;
         // MIN/MAX publish whether SRC0 strictly won. Ties clear SCC,

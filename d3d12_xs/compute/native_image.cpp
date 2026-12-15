@@ -49,6 +49,19 @@ void AppendHeapHelpers(const ImageProgram& out, std::string& source, UINT space)
         "bool isRawBuffer(uint o){if((o&31u)||(o>>5)>=directCount())return false;"
         "uint stride=heapStrides.Load((o>>5)*4u);"
         "return stride==1u||(stride>=4u&&stride<=2048u&&(stride&3u)==0u);}\n";
+    if (out.directBufferAddress) {
+        // t251 carries the title VA including FirstElement. Both sidecars
+        // describe the same visible prefix. Never index the reserved tail.
+        source+="ByteAddressBuffer heapAddresses:register(t"+
+            to_string(translated_shader_cache::kSlotViewAddressesRegister)+",space"+to_string(space)+");\n"
+            "uint bufferAddressWord(uint o,uint component,inout uint jump){uint slot=o>>5;"
+            "[branch]if(slot<"+Bits(stride_layout::viewAddressEntries)+
+            "&&heapAddresses.Load("+Bits(stride_layout::viewAddressDirectCountOffset)+")==directCount()"
+            "&&isRawBuffer(o)){uint2 va=heapAddresses.Load2(slot*8u);"
+            "if((va.x|va.y)!=0u&&va.y<=65535u)return va[component];}"
+            "uint prev;registerFaults.InterlockedCompareExchange(0u,0u,"
+            "0xfa000000u|(slot&0xffffffu),prev);jump=~0u;return jump;}\n";
+    }
     if (out.directBufferCount) {
         // Match the live SRV's extent. RAW uses byte records, structured
         // views are projected as RAW with the original stride, and typed

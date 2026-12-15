@@ -43,7 +43,7 @@ struct ImageProgram {
     UINT directTextureLoadMask = 0;
     bool directTypedRead = false, directTypedStore = false;
     bool directTextureStore = false;
-    bool directBufferCount = false;
+    bool directBufferCount = false, directBufferAddress = false;
     bool dynamicSampler = false;
     bool registerFaults = false;
     bool guestMemory = false;

@@ -259,11 +259,17 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps,
     UINT immediate=0;
     const bool scalarConstant=(op&0xff80ff00u)==0xbe800300u && ((op>>16)&127)<106 &&
                               ((op&255)==255 || InlineBits(op&255,immediate));
+    // WAITCNT retires memory regardless of EXEC. A narrowed post-kill
+    // mask without an EXECZ edge still shares the issuing scoreboard.
+    if (ps && (op>>16)==0xbf8c && !ps->nullPath) {
+        if (ps->outstanding.any()) ps->Wait(e,op);
+        return e.Instruction(op);
+    }
     // SAVEEXEC may predicate full-width ALU and scalar literals
     // without EXECZ. A fresh saved survivor is required throughout.
     if (ps && ps->survivors!=UINT_MAX && !ps->Live() && !ps->join && ps->parents.empty() &&
-        !((vector || scalarConstant) && ps->LiveSelection()) &&
-        !((family==0x35 || scalarConstant) && ps->HasSurvivorRestore(e))) {
+        !((vector || family==0x33 || scalarConstant) && ps->LiveSelection()) &&
+        !((family==0x35 || family==0x33 || scalarConstant) && ps->HasSurvivorRestore(e))) {
         const bool wide=e.waveSize==64;
         if ((op>>16)==0xbf80) return true;
         // The empty-wave epilogue may still retire earlier memory
@@ -322,7 +328,8 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps,
                 ps->uniformEnd=e.pc;
                 return ok && !e.exchange && !e.firstActive && !e.snapshots;
             }
-            if ((e.masked && !e.pixelUniformScope) || !parent) return false;
+            if (e.masked && !e.pixelUniformScope) return false;
+            if (!parent) return ps && PixelFirstLane(e,*ps,op,source,dest);
             if (ps) {
                 const UINT pair=e.waveSize==64 ? dest&~1u : dest;
                 if (pair==ps->survivors || pair==ps->expanded || pair==ps->localSave) return false;
@@ -463,30 +470,30 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps,
             same&=src>=256 ? e.state.uniform[src-256] || ps->selectedUniform[src-256] : numeric(src);
             return true;
         },[](UINT){return false;});
-        // Propagate flat data through register arithmetic only. The
-        // predicate of a select and scalar descriptor keys are separate
-        // domains. Never promote this result to a wave-wide fact.
+        // Wave-uniform inputs agree inside each quad too. A flat operand
+        // still limits the result to the quad, including when a numeric
+        // SGPR supplies one of the factors of a MAD or a bit-field mask.
         bool flatInput=false;
         const bool quad=ps && kind>=256 && ps->WholeQuads() && e.state.quadUniform.any() &&
             GraphicsWaveFlow::UniformAlu(e,op,[&](UINT src) {
-                UINT value=0;
-                if (src<256) return src==255 || InlineBits(src,value);
+                if (src<256) return numeric(src);
+                if (e.state.uniform[src-256]) return true;
                 flatInput=true;
                 return e.state.quadUniform.test(src-256);
-            },[](UINT){return false;}) && flatInput;
-        // CNDMASK needs both uniform data words and a uniform selector.
-        // Read facts before the destination aliases a source. Expanding
-        // covered-only writes into helper lanes loses this proof.
-        const bool uniformSelect=ps && kind==0x101 &&
+            },[&](UINT pred){return ps->flow.uniform.test(pred);}) && flatInput;
+        // Three-input integer operations (including MED3 and BFE) and
+        // CNDMASK can feed CMPX before a gradient. Account for every
+        // input, including the selector, before overwriting an alias.
+        const bool uniformAlu=ps && kind>=256 &&
             ((!e.masked && ps->scope==PixelExecution::Scope::Covered) ||
              (ps->quadInputs && (ps->scope==PixelExecution::Scope::Quad ||
               (ps->scope==PixelExecution::Scope::LiveQuad && ps->Live())))) &&
             GraphicsWaveFlow::UniformAlu(e,op,[&](UINT src) {
-                return src>=256 ? e.state.uniform[src-256] : numeric(src);
+                return src>=256 ? e.state.uniform.test(src-256) : numeric(src);
             },[&](UINT pred){return ps->flow.uniform[pred];});
         if (!e.Vector(op) || e.exchange || e.firstActive || e.snapshots) return false;
         if (quad) e.state.quadUniform.set(family==0x35 ? op&255 : (op>>17)&255);
-        if (uniformSelect) e.state.uniform.set(family==0x35 ? op&255 : (op>>17)&255);
+        if (uniformAlu) e.state.uniform.set(family==0x35 ? op&255 : (op>>17)&255);
         if (tracked) {
             ps->selectedUniform.set(family==0x35 ? op&255 : (op>>17)&255,same);
             ps->uniformEnd=e.pc;
@@ -714,7 +721,6 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps,
         if (op==(wide ? 0xbefe0a7eu : 0xbefe097eu)) return allowScopeChange && ps->Expand(e);
         if ((op>>16)==(wide ? 0x87feu : 0x877eu))
             return (allowScopeChange || ps->survivors==UINT_MAX) && ps->Intersect(e,op);
-        if ((op>>16)==0xbf8c && ps->outstanding.any()) ps->Wait(e,op);
         if (e.masked && (!ps->Live() || family==0x3c) && (op>>16)!=0xbf8c && (op>>16)!=0xbf80) {
             // Copies and carry chains may consume a selected numeric
             // result. Keep descriptor identities and mask words out of
@@ -988,6 +994,17 @@ bool Lower(Program& program, Stage stage, Bytes container, Bytes psv, std::strin
     std::string args;
     if (vertex) {
         args="uint id:SV_VertexID,uint instance:SV_InstanceID";
+        // A failed read has already published a queue error. Terminate
+        // before dereferencing it, poison every output and cull the
+        // primitive with a NaN position. Never substitute a guest value.
+        e.vertexFaultExit="pos=asfloat(0x7fc00000u);";
+        for (UINT rows=link.rows;rows;rows&=rows-1) {
+            const UINT row=std::countr_zero(rows);
+            e.vertexFaultExit+="attr"+to_string(row)+
+                ((link.halfRows&(1u<<row)) ? "=~0u;" : "=asfloat(0x7fc00000u);");
+        }
+        if (link.clipMask) e.vertexFaultExit+="clipValue=-1.0f;";
+        e.vertexFaultExit+="return;";
         e.Put(0,"id");
         e.Put(3,"instance");
     } else if (mesh) {
@@ -1191,23 +1208,9 @@ bool Lower(Program& program, Stage stage, Bytes container, Bytes psv, std::strin
         // write must not turn a later quad load into a side effect. Mesh
         // keeps the cumulative bit for its group-barrier validation.
         if (pixel) e.hasStore=false;
-        // A read-only buffer indexed by a flat value preserves agreement
-        // within this quad. Require a static SRV, IDXEN and zero SOFFSET;
-        // the normal buffer decoder still proves the descriptor and wait.
-        UINT quadLoad=UINT_MAX;
-        if (pixel && (op&0xfffff000u)==0xe0302000u && execution.WholeQuads()) {
-            UINT arg=0;
-            if (!ReadPod(e.code,e.pc*4,arg)) return false;
-            const UINT base=((arg>>16)&31)*4;
-            if (base<106 && arg>>24==128 && e.state.quadUniform[arg&255]) {
-                const UINT index=UINT(e.state.s[base])/8;
-                using Kind=compute_detail::rdna::Kind;
-                if (index<resources.views.size() && resources.views[index].kind==Kind::Structured)
-                    quadLoad=(arg>>8)&255;
-            }
-        }
+        bool quadOnly=false;
         UINT uniformWidth=1;
-        const UINT uniformWrite=pixel ? execution.UniformWrite(e,op,uniformWidth) : UINT_MAX;
+        const UINT uniformWrite=pixel ? execution.UniformWrite(e,op,uniformWidth,quadOnly) : UINT_MAX;
         if (!link.AllowsRounding(op) ||
             !RegisterInstruction(e,op,pixel ? &execution : nullptr,partial)) return false;
         // A decoded SMEM operation updates only the scalar scoreboard.
@@ -1215,9 +1218,10 @@ bool Lower(Program& program, Stage stage, Bytes container, Bytes psv, std::strin
         if (pixel && (op>>26)==0x3d && execution.selectedUniform.any())
             execution.uniformEnd=e.pc;
         if (pixel && e.hasStore) outputs.writesUav=true;
-        if (uniformWrite!=UINT_MAX)
-            for (UINT i=0;i<uniformWidth;++i) e.state.uniform.set(uniformWrite+i);
-        if (quadLoad!=UINT_MAX) e.state.quadUniform.set(quadLoad);
+        if (uniformWrite!=UINT_MAX) {
+            auto& agreement=quadOnly ? e.state.quadUniform : e.state.uniform;
+            for (UINT i=0;i<uniformWidth;++i) agreement.set(uniformWrite+i);
+        }
         if (!e.valid) return false;
         // P1 values are deliberately absent from the definite-assignment
         // set. A write to any such register breaks the pair.
@@ -1248,6 +1252,9 @@ bool Lower(Program& program, Stage stage, Bytes container, Bytes psv, std::strin
     if (resources.dynamicSampler) {
         if (!pixel) return false;
         signature.dynamicSampler=true;
+    }
+    if (vertex && resources.registerFaults) signature.vertexFaults=true;
+    if (resources.dynamicSampler || signature.vertexFaults) {
         compute_detail::rdna::AppendValidationHelpers(resources,source,translated_shader_cache::kNativeRootBoundSpace);
     }
     if (!e.AppendCodeTable(source) || !FinishGraphicsBindings(e,source,signature)) return false;

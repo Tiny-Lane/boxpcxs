@@ -92,6 +92,20 @@ inline std::vector<uint8_t> CheckedLdsCodeTable(UINT high=0x01aa060b, UINT wait=
     return TwoTableProgram(words,9,1,512,1);
 }
 
+// The fourth pass reads v5 written after the preceding M0 selection.
+// An issued but unretired load on the backedge cannot supply the word.
+inline std::vector<uint8_t> CarriedRelativeLoop(bool wait=true)
+{
+    return TwoTableProgram({
+        0xf4200506,0xfa000000,0xbf8cc07f,0x87168706,0xbe950380,
+        0x7e0202a5,0x7e040285,0x7e060287,0x7e08028d,
+        0xbefc0315,0x7e008702,0x4a020300,0xe0300000,0x80030500,
+        wait ? 0xbf8c3f70u : 0xbf800000u,0x81158115,
+        0xbf091615,0xbf850001,0xbf82fff6,
+        0xe0740000,0x80040000
+    });
+}
+
 // The high half of a short Wave64 is real register storage once EXEC
 // is widened. Select the guest local ID for participating lanes and
 // seven for dormant lanes. Lane 32 distinguishes 1 and 36 threads.
@@ -755,6 +769,17 @@ inline std::vector<uint8_t> DirectBufferCount(UINT word=22, UINT wait=0xbf8cc07f
     return TwoTableProgram({
         0xf4200606,0xfa000000,0xbe880307,0x8f148506,0xf4080504,0x28000000,wait,
         0x7e000218,0x7d840100,0xd5010001,128u|(word<<9)|(106u<<18),
+        0xe0740000,0x80040000
+    },9,1,0,0,5);
+}
+
+// Address fields are consumed separately. AND overwrites the high
+// descriptor word before the low one participates in the 64-bit shift.
+inline std::vector<uint8_t> DirectBufferAddress(UINT mask=0xffffu, UINT wait=0xbf8cc07f)
+{
+    return TwoTableProgram({
+        0xf4200606,0xfa000000,0xbe880307,0x8f148506,0xf4080504,0x28000000,wait,
+        0x8715ff15,mask,0x90948814,0x7e000214,0x4a000018,0x7e020215,
         0xe0740000,0x80040000
     },9,1,0,0,5);
 }

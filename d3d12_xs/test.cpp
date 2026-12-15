@@ -1668,6 +1668,9 @@ bool TestScarlettPipelineStream(void* device, const FARPROC* vtable, ID3DBlob* r
                        MeshCase::EscapedSiblingWord,MeshCase::WaveMin,MeshCase::WaveMinMissingHalf,
                        MeshCase::WaveMinWrongMask,MeshCase::WaveMinScratch,
                        MeshCase::WaveMinLoop,MeshCase::WaveMinBadLatch,MeshCase::WaveMinForward,MeshCase::WaveMinCrossing,
+                       MeshCase::RetiredValue,MeshCase::RetiredWrongEdge,MeshCase::RetiredOverwrite,MeshCase::RetiredEscape,
+                       MeshCase::RelativeKey,MeshCase::RelativeMismatch,MeshCase::RelativeStale,MeshCase::RelativeDrain,
+                       MeshCase::ScalarPark,MeshCase::ScalarParkStale,MeshCase::ScalarAlias,MeshCase::ScalarAliasSingle,
                        MeshCase::LooseCounts,MeshCase::VaryingCounts,
                        MeshCase::ExtraGuard,MeshCase::LooseExtraGuard,MeshCase::StaleGuard,
                        MeshCase::WaveTailCounts,MeshCase::WaveTailMismatch,MeshCase::PositionOnlyPS,
@@ -1689,7 +1692,9 @@ bool TestScarlettPipelineStream(void* device, const FARPROC* vtable, ID3DBlob* r
             const bool valid=mode==MeshCase::Static || mode==MeshCase::Dynamic || fault || mode==MeshCase::CheckedTail ||
                              mode==MeshCase::GuardedCounts || mode==MeshCase::ExtraGuard || mode==MeshCase::WaveTailCounts ||
                              mode==MeshCase::Bitset || mode==MeshCase::WaveMin || mode==MeshCase::WaveMinLoop || mode==MeshCase::WaveMinForward ||
-                             mode==MeshCase::GuardedPrimitive || gradient;
+                             mode==MeshCase::GuardedPrimitive || mode==MeshCase::RetiredValue ||
+                             mode==MeshCase::RelativeKey || mode==MeshCase::ScalarPark ||
+                             mode==MeshCase::ScalarAlias || gradient;
             if (valid ? (FAILED(status) || !pipeline || !CheckNativeColor(pipeline.Get(),root.Get(),
                            gradient ? 0u : fault ? 0xffff0000u : 0xff00ff00u,
                            NativeLinkCase::Single,device,true,0,fault)) :
@@ -6857,6 +6862,9 @@ bool RunWideTableGpuReadback(TestRunState& s)
     }
     if (!check(checkPair(CheckedRelativeLoop(),canaries[0],canaries[0]+62u),
                "runtime M0 loop selects the last initialized VGPR")) return false;
+    if (!check(rejectNative(CarriedRelativeLoop(false)) &&
+               checkPair(CarriedRelativeLoop(),canaries[0],canaries[0]+62u),
+               "runtime M0 loop reads a completed prior-iteration load")) return false;
     const auto expectFault=[&](UINT argument, UINT first, UINT second) {
         // Isolate the deliberately failed publication from subsequent
         // work. A signal queued before retirement must never land.
@@ -6882,7 +6890,11 @@ bool RunWideTableGpuReadback(TestRunState& s)
         return check(untouched,"faulted wave did not reach its store");
     };
     if (!expectFault(5,canaries[0],canaries[0]+62u) ||
-        !check(rejectNative(CheckedRelativeGap(0x7e0a0280)) &&
+        // A later write to v5 can participate on the second iteration.
+        // The same binary must fault on root 3 before that first write,
+        // including when another MOVRELD initialized a different VGPR.
+        !check(checkPair(CheckedRelativeGap(0x7e0a0280),canaries[0],1u+2u*canaries[0]) &&
+               expectFault(3,canaries[0],1u+2u*canaries[0]) &&
                checkPair(CheckedRelativeGap(),canaries[0],1u+2u*canaries[0]) &&
                expectFault(3,canaries[0],1u+2u*canaries[0]),"M0 interior gap and backedge definition") ||
         !check(rejectNative(CheckedRelativeGap(0xbf800000,12)) &&
@@ -7141,6 +7153,20 @@ bool RunWideTableGpuReadback(TestRunState& s)
                checkPair(DirectBufferCount(),canaries[0],inputDesc.Buffer.NumElements),
                "direct structured NUM_RECORDS, adjacent fields and pending descriptor")) return false;
     std::puts("PASS: direct heap SRV index and live stride");
+    {
+        auto shifted=inputDesc;
+        shifted.Buffer.FirstElement=16;
+        createSRV(titleDeviceVoid,pool.Get(),&shifted,slotHandle(20));
+        const auto address=(pool->GetGPUVirtualAddress()+
+            shifted.Buffer.FirstElement*shifted.Buffer.StructureByteStride)>>8;
+        const UINT low=canaries[0]+UINT(address),addressHigh=UINT(address>>32);
+        if (!check(rejectNative(DirectBufferAddress(0x1ffff)) &&
+                   rejectNative(DirectBufferAddress(0xffff,0xbf800000)) &&
+                   checkPair(DirectBufferAddress(),low,addressHigh) &&
+                   expectFault(1u<<21,low,addressHigh),
+                   "direct SRV address, shifted view, metadata bits, wait and heap bound")) return false;
+        createSRV(titleDeviceVoid,pool.Get(),&inputDesc,slotHandle(20));
+    }
     if (!check(createStore(DirectScalarLoad(0xba800241))==DXGI_ERROR_UNSUPPORTED && !pso &&
                createStore(DirectScalarLoad(0xba80f814,0xbf800000))==DXGI_ERROR_UNSUPPORTED && !pso &&
                checkPair(DirectScalarLoad(),canaries[0]+canaries[7],0) &&

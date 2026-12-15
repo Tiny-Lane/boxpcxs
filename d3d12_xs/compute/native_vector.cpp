@@ -1128,6 +1128,13 @@ bool Emitter::Vector(UINT op, RelativeIndex relative)
     const bool madLiteral=kind==0x120 || kind==0x121 || kind==0x12c || kind==0x12d;
     if (madLiteral && (extended || a==255)) return false;
     const UINT literal = (a==255 || (extended && (b==255 || c==255)) || madLiteral) ? Next() : 0;
+    // A later WRITELANE can reserve scratch lanes at a loop header.
+    // A full DWORD ALU write still supplies the current invocation's
+    // value until EXEC changes. Never extend that proof to a broadcast.
+    const auto localSparse=[&](UINT src) {
+        return src>=256 && kind!=0x182 && state.sparseLocal[src-256] &&
+               !state.PendingVector(src-256);
+    };
     auto value = [&](UINT src, UINT bit) {
         // A CNDMASK guarded by the pre-expansion EXEC takes source 1
         // exclusively from real invocations. Source 0 must be available
@@ -1137,7 +1144,8 @@ bool Emitter::Vector(UINT op, RelativeIndex relative)
         // An ordinary lane-local ALU use under the same EXEC may also
         // consume a partial result. A shuffle still requires all lanes.
         const bool local=src>=256 && state.tailMask!=UINT_MAX && state.tailLocal[src-256];
-        std::string word=original || local ? Read(src,literal,UINT_MAX,true) : NumericWord(src,literal);
+        std::string word=localSparse(src) ? V(src-256) :
+            original || local ? Read(src,literal,UINT_MAX,true) : NumericWord(src,literal);
         if (absMask&bit) word = "("+word+"&0x7fffffffu)";
         if (neg&bit) word = "("+word+"^0x80000000u)";
         return word;
@@ -1204,9 +1212,18 @@ bool Emitter::Vector(UINT op, RelativeIndex relative)
             };
             std::array<UINT,256> offsets;
             UINT count=0;
+            UINT deferred=0;
             std::string holes;
             const bool checked=!write && !loops.empty() && program.resources &&
                 out.directRegister==UINT_MAX && guarded && pc<0xf00000u;
+            // A VS without a containing branch/loop may select an
+            // initialized prefix of a larger physical file. Admit only
+            // an open-ended selector. A bounded table with an undefined
+            // leaf, an interior gap or a pending source still fails.
+            const bool checkVertex=!vertexFaultExit.empty() && !guarded && !write &&
+                !relativeDestinations.any() && (~relative.mask|relative.bits)>=regs-base &&
+                pc<0xf00000u;
+            UINT vertexEnd=UINT_MAX;
             for (UINT i=base;i<regs;) {
                 // Only offsets matching every proven bit of M0 can
                 // select a register. Keep Read() and all wait checks
@@ -1234,23 +1251,36 @@ bool Emitter::Vector(UINT op, RelativeIndex relative)
                     continue;
                 }
                 if (!missing(i)) {
+                    if (vertexEnd!=UINT_MAX) return false;
                     offsets[count++]=i-base;
+                    ++i;
+                    continue;
+                }
+                if (checkVertex) {
+                    vertexEnd=(std::min)(vertexEnd,i-base);
                     ++i;
                     continue;
                 }
                 if (!checked) return false;
                 const UINT first=i;
                 do {
-                    // A subsequent definition on any backedge would
-                    // make this interval depend on the iteration.
-                    for (auto& loop:loops) loop.unavailable.set(i);
+                    // A later iteration may select an ordinary word
+                    // produced on a previous pass. Keep its leaf only
+                    // behind the same lane-specific test as MOVRELD.
+                    if (!graphicsStage && ((i-base)&relative.mask)==relative.bits) {
+                        for (auto& loop:loops) loop.carriedReads.set(i);
+                        if (!relativeDestinations[i]) ++deferred;
+                        relativeDestinations.set(i);
+                    } else for (auto& loop:loops) loop.unavailable.set(i);
                     if (relativeDestinations[i]) offsets[count++]=i-base;
                     ++i;
                 } while (i<regs && missing(i));
                 if (!holes.empty()) holes+="||";
                 holes+="(m0>="+Bits(first-base)+"&&m0<"+Bits(i-base)+")";
             }
-            if (!count) return false;
+            // A later iteration cannot be the only possible producer
+            // at the first selection. Keep the original entry check.
+            if (count==deferred) return false;
             // Keep ordinary VGPR accesses statically indexed. A balanced
             // select tree avoids making every VGPR addressable in DXIL.
             const auto select=[&](auto&& self,UINT lo,UINT hi)->std::string {
@@ -1268,6 +1298,13 @@ bool Emitter::Vector(UINT op, RelativeIndex relative)
             };
             input="(m0<"+Bits(regs-base)+"?"+select(select,0,count)+":"+Read(256,0)+")";
             packed&=state.packed[0];
+            if (vertexEnd!=UINT_MAX) {
+                if (!valid || state.PendingVector(dst)) return false;
+                // Out-of-file indices still read VGPR0. Only an
+                // in-file, undefined source terminates this invocation.
+                CheckVertexRead("m0>="+Bits(vertexEnd)+"&&m0<"+Bits(regs-base),
+                                Bits(UINT(pc)<<8)+"|(m0+"+Bits(base)+")");
+            }
             if (!holes.empty()) {
                 if (!valid || state.PendingVector(dst)) return false;
                 out.registerFaults=earlyExit=true;
@@ -1520,6 +1557,13 @@ bool Emitter::Vector(UINT op, RelativeIndex relative)
         (kind!=0x140 && kind!=0x141 && (kind<0x144 || kind>0x147) &&
          kind!=0x14b && kind!=0x151 && kind!=0x154 && kind!=0x157 || uniform(c)) &&
         (kind!=0x106 && kind!=0x11f && kind!=0x12b || state.uniform[dst]);
+    // Only ordinary, unconditionally issued per-lane ALU writes reach
+    // here. DPP, half-preserving, VMEM and M0 writes use their own paths.
+    const auto putAlu=[&](std::string result, bool packed=false) {
+        Put(dst,std::move(result),packed);
+        if (!graphicsStage && !state.v[dst] && state.tailMask==UINT_MAX &&
+            !state.PendingVector(dst)) state.sparseLocal.set(dst);
+    };
     const auto putInteger=[&](std::string result, UINT bits) {
         const bool preserve=(placement>>3)==2;
         const bool uniformResult=uniformInputs && (!preserve || state.uniform[dst]);
@@ -1538,7 +1582,7 @@ bool Emitter::Vector(UINT op, RelativeIndex relative)
                 if (codeFacts) bits|=codeFacts->v[dst].bits&keep;
             }
         }
-        Put(dst,result,true);
+        putAlu(std::move(result),true);
         if (codeFacts) codeFacts->v[dst].bits=bits;
         if (uniformResult) state.uniform.set(dst);
         return valid;
@@ -1579,8 +1623,9 @@ bool Emitter::Vector(UINT op, RelativeIndex relative)
         }
         const bool runtimeIndex=codeFacts && !selected && source0>=256 &&
             codeFacts->runtimeIndex[source0-256];
-        const bool rawInteger=codeFacts && !graphicsStage && !selected && integerIndex(source0);
-        Put(dst,first,zero || ((select0&7)==6 && source0>=256 && state.packed[source0-256]));
+        const bool rawInteger=codeFacts && (!graphicsStage || !vertexFaultExit.empty()) &&
+                              !selected && integerIndex(source0);
+        putAlu(first,zero || ((select0&7)==6 && source0>=256 && state.packed[source0-256]));
         if (codeFacts) {
             codeFacts->v[dst]=copy;
             codeFacts->origins.integer.set(dst,rawInteger);
@@ -1742,6 +1787,12 @@ bool Emitter::Vector(UINT op, RelativeIndex relative)
         // and mask. The inserted word must independently be an integer.
         // Neither operation can turn half of an address into an index.
         bool extracted=false, inserted=false;
+        // Vertex records often use (index << n) + index. Both
+        // operands must be ordinary DWORDs and the shift constant.
+        // This proves integer arithmetic only, never a table bound.
+        if (codeFacts && !vertexFaultExit.empty() && kind==0x346 &&
+            state.Constant(b,literal,shift) && plainIndex(a) && plainIndex(c))
+            inserted=true;
         if (codeFacts && !graphicsStage && !selected) {
             UINT mask=0;
             if (kind==0x148 && plainIndex(a) && state.Constant(c,literal,mask))
@@ -1831,7 +1882,7 @@ bool Emitter::Vector(UINT op, RelativeIndex relative)
             (codeFacts->deferredFields.integer[dst] || codeFacts->deferredFields.field[dst]) &&
             ((source0==256+dst && integerIndex(source1)) ||
              (source1==256+dst && integerIndex(source0)));
-        Put(dst,condition+"?"+second+":"+first,!absMask && !neg &&
+        putAlu(condition+"?"+second+":"+first,!absMask && !neg &&
             packed(a) && packed(extended ? b : 256+((op>>9)&255)));
         if (codeFacts) {
             codeFacts->v[dst].bits=bits;
@@ -1890,8 +1941,11 @@ bool Emitter::Vector(UINT op, RelativeIndex relative)
         if (codeFacts && state.Constant(source0,literal,shift)) {
             const auto mask=SelectedBits(PossibleBits(source1,literal),select1);
             bits=static_cast<UINT>(static_cast<int32_t>(mask)>>(SelectedBits(shift,select0)&31));
-            if (!graphicsStage && !selected && (shift&31)==31 && dst && source1==255+dst) {
+            if ((!graphicsStage || !vertexFaultExit.empty()) && !selected &&
+                (shift&31)==31 && dst && source1==255+dst) {
                 const auto& low=codeFacts->v[dst-1];
+                // VS uses the actual sign-extended pair and checks
+                // both final address words against the GETPC table.
                 signHigh=(codeFacts->origins.integer[dst-1] || codeFacts->origins.field[dst-1]) &&
                          !low.lostPair && !low.address && !low.offset &&
                          low.base==UINT_MAX && low.checkedBase==UINT_MAX;
@@ -1979,7 +2033,8 @@ bool Emitter::Vector(UINT op, RelativeIndex relative)
         // A logical right shift extracts the upper bits just as AND
         // extracts the lower bits. An EXEC change loses the bound, but
         // the field can still feed a range-checked signed table offset.
-        if (codeFacts && !graphicsStage && !selected && kind==0x116 && source1>=256 &&
+        if (codeFacts && (!graphicsStage || !vertexFaultExit.empty()) && !selected &&
+            kind==0x116 && source1>=256 &&
             state.Constant(source0,literal,shift) && (shift&31u)) {
             const auto& input=codeFacts->v[source1-256];
             integerField=!input.lostPair && !input.address && !input.offset &&
@@ -1999,6 +2054,9 @@ bool Emitter::Vector(UINT op, RelativeIndex relative)
                     ((kind==0x11b && field && field!=UINT_MAX) || codeFacts->origins.field[input-256]);
             }
         }
+        const bool vertexAdd=codeFacts && !vertexFaultExit.empty() && !selected &&
+            kind==0x125 && plainIndex(source0) && plainIndex(source1) &&
+            integerIndex(source0) && integerIndex(source1);
         if (!putInteger(expr,bits)) return false;
         if (codeFacts) {
             codeFacts->range.SaveProduct(dst,term);
@@ -2007,7 +2065,7 @@ bool Emitter::Vector(UINT op, RelativeIndex relative)
             codeFacts->v[dst].offset=pairedOffset;
             codeFacts->v[dst].lostPair=lostPair;
             codeFacts->origins.field.set(dst,integerField);
-            codeFacts->origins.integer.set(dst,shiftedInteger);
+            codeFacts->origins.integer.set(dst,shiftedInteger || vertexAdd);
             codeFacts->runtimeIndex.set(dst,runtimeIndex);
         }
         if (aligned) state.aligned16.set(dst);
@@ -2017,7 +2075,7 @@ bool Emitter::Vector(UINT op, RelativeIndex relative)
         if (extended && (c || ((neg|absMask)&4))) return false;
         // The implicit accumulator obeys the same EXEC and waitcnt
         // dependencies as an explicit source. Only FMAC may fuse.
-        const auto acc="asfloat("+Read(256+dst,0)+")";
+        const auto acc="asfloat("+(localSparse(256+dst) ? V(dst) : Read(256+dst,0))+")";
         if (kind==0x12b) expr="mad("+x+","+y+","+acc+")";
         else {
             const auto product="product"+to_string(temp++);
@@ -2126,7 +2184,7 @@ bool Emitter::Vector(UINT op, RelativeIndex relative)
         body+="precise float "+result+"="+expr+";\n";
         expr=result;
     }
-    Put(dst,FloatOutput(std::move(expr),scale,clamp));
+    putAlu(FloatOutput(std::move(expr),scale,clamp));
     if (product.factor>0) codeFacts->range.SetScale(product);
     if (conversion!=UINT_MAX) {
         codeFacts->range.result=dst;

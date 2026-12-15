@@ -162,6 +162,10 @@ struct State {
     // BoundedOffset and IndexedCodeLow instead carry an inclusive upper
     // byte bound, aligned to DWORDs, starting at zero or the table base.
     std::array<UINT,108> literals{};
+    // For LoopInput only, one bit per open loop whose backedge must
+    // preserve the literal. A sibling's already checked latch must not
+    // bind the word to an unrelated outer header.
+    std::array<uint8_t,108> literalHeaders{};
     // If every incoming edge reloads a descriptor inside this loop, a
     // prior iteration need not carry that descriptor around the latch.
     std::array<size_t,108> descriptorDefined{};
@@ -186,6 +190,9 @@ struct State {
         return *codeFacts;
     }
     std::bitset<256> v, conditional, uniform, packed, zero;
+    // A masked ALU overwrite of a sparse VGPR defines its active lanes
+    // only. Keep this separate from the words available to READLANE.
+    std::bitset<256> sparseLocal;
     // A flat pixel input agrees within a primitive's quad, never across
     // the wave. Only whole-quad writes can establish this weaker fact.
     std::bitset<256> quadUniform;
@@ -482,6 +489,7 @@ struct State {
 
     void Merge(const State& other)
     {
+        sparseLocal.reset();
         edges={};
         integersWhenExecEmpty.reset();
         if (codeFacts && other.codeFacts) {
@@ -575,6 +583,8 @@ struct State {
                 literals[i]!=other.literals[i]) literals[i]=UINT_MAX;
             if (s[i]==other.s[i] && (s[i]==BoundedOffset || s[i]==IndexedCodeLow))
                 literals[i]=(std::max)(literals[i],other.literals[i]);
+            if (s[i]==LoopInput && other.s[i]==LoopInput)
+                literalHeaders[i]|=other.literalHeaders[i];
             if (s[i] == other.s[i] && ((s[i]!=Immediate && s[i]!=LoopInput && s[i]!=FirstCodeLow) ||
                                        literals[i]==other.literals[i])) continue;
             // A conditional reload of the same literal preserves the
@@ -584,6 +594,7 @@ struct State {
             if (((s[i]==LoopInput && (other.s[i]==Immediate || other.s[i]==Zero)) ||
                  (other.s[i]==LoopInput && (s[i]==Immediate || s[i]==Zero))) &&
                 !pendingScalar[i] && !other.pendingScalar[i] && literals[i]==other.literals[i]) {
+                if (other.s[i]==LoopInput) literalHeaders[i]=other.literalHeaders[i];
                 s[i]=LoopInput;
                 continue;
             }
@@ -662,6 +673,16 @@ struct Emitter {
     bool valid = true, reachable = true, guarded = false, hasStore = false, reduces = false;
     bool masked = false;
     bool graphicsStage = false;
+    // Only VS invocations can retire independently here. Compute and
+    // mesh groups must never return early across a rendezvous.
+    std::string vertexFaultExit;
+    void CheckVertexRead(const std::string& invalid,const std::string& reason)
+    {
+        out.registerFaults=true;
+        body+="[branch]if(active&&("+invalid+")){uint previous;"
+              "registerFaults.InterlockedCompareExchange(0u,0u,"+reason+",previous);"+
+              vertexFaultExit+"}\n";
+    }
     bool usesVccWords = false;
     bool pixelShader = false;
     bool pixelRepeat = false;
@@ -740,11 +761,11 @@ struct Emitter {
         // A later iteration may initialize a missing source. Only guard
         // holes which remain unwritten on every path through the loop.
         std::bitset<256> unavailable;
+        // A checked M0 read can reach a word written later in this
+        // loop. A per-lane bit records whether the write actually ran.
+        std::bitset<256> carriedReads;
         // Parked waves may only bypass a UAV rendezvous by finishing.
         bool terminalBarrier=false;
-        // Newly promoted constants, distinct from LoopInput words
-        // inherited through an enclosing loop or an earlier sibling.
-        std::bitset<108> literalInputs;
         bool enteredNonempty=false, requiresNonempty=false;
         State::MaskCopies::Set execCopies;
         bool requiresCopies=false;
@@ -823,13 +844,15 @@ struct Emitter {
     }
     void DefineVector(UINT dst, bool packed, bool laneWrite=false)
     {
+        state.sparseLocal.reset(dst);
         // Mesh DS exchanges retire at LGKM waits. Check each real
         // destination, including the second word of a pair and every
         // compacted load component, before publishing a new definition.
         if (graphicsStage && state.pendingLocal[dst]) valid=false;
         if (pixelShader && pixelLoopPending[dst] && state.pendingBuffer[dst]) valid=false;
         if (out.registerFaults)
-            for (const auto& loop:loops) if (loop.unavailable[dst]) valid=false;
+            for (const auto& loop:loops)
+                if (loop.unavailable[dst] || (laneWrite && loop.carriedReads[dst])) valid=false;
         if (state.codeFacts) {
             auto& facts=state.EditCodeFacts();
             facts.v[dst]={};
@@ -862,6 +885,14 @@ struct Emitter {
         if (state.tailFull) state.tailDefined.set(dst);
         else if (state.tailMask!=UINT_MAX) state.tailLocal.set(dst);
         const auto word=V(dst);
+        // Keep this update under the caller's predicate too (DPP bank
+        // masks, branch guards). A parked lane cannot fill a hole.
+        if (relativeDestinations[dst] && std::any_of(loops.begin(),loops.end(),
+                [&](const Loop& loop){ return loop.carriedReads[dst]; })) {
+            body+="if(active){"+word+"="+rhs+";relativeWritten["+
+                  to_string(dst/32)+"]|="+Bits(1u<<(dst&31u))+";}\n";
+            return;
+        }
         // Pure register updates preserve the old bits on inactive lanes.
         // One conditional block per ALU operation makes the DXC CFG grow
         // with every assignment. Keep reads of shared memory predicated
@@ -1006,6 +1037,7 @@ struct Emitter {
     void WriteExec(bool subset=false, State::Nonempty proof=false,
                    UINT source=UINT_MAX, UINT intersect=UINT_MAX)
     {
+        state.sparseLocal.reset();
         // Keep only the identity of unmodified extracted fields across
         // EXEC changes. A later access must still prove its complete
         // address and validate every active lane on the GPU.

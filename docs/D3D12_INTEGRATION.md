@@ -809,6 +809,16 @@ An overwritten half invalidates the previous ballot. A temporary word
 defined only under selected EXEC cannot escape an EXECZ bypass. Compute
 ADDK on a complete VCC half updates signed overflow. MULK leaves SCC
 unchanged. Both preserve the opposite half of a 64-lane ballot.
+When SALU consumes a direct buffer SRV address, t251 supplies the guest
+VA including FirstElement. Its visible slot count must agree with t255.
+Only the low 16 bits of the second word belong to the address. Accesses
+through that address additionally require the guest page directory.
+In a compute loop, a dynamic M0 read can consume a later write from a
+prior iteration only after the current lane has executed the write and
+the required waits have retired. A masked arithmetic write over lane
+scratch supplies a local operand under unchanged EXEC. It cannot prove
+that a different lane has a readable word.
+
 Paired READFIRSTLANE broadcasts of a compute code address require a
 nonempty EXEC on both reads. A proof inherited from a loop must survive
 the merged latch and every saved-mask equality it uses. Each EXEC copy
@@ -921,6 +931,11 @@ attachments in that pass requires active depth or stencil testing and
 disabled color writes, blending, logic operations and alpha-to-coverage.
 The same checks apply when a color-exporting pixel shader runs without
 color attachments. Its discard, depth and UAV effects still execute.
+
+Vertex M0 indexing can address a contiguous defined prefix. An undefined
+in-file index faults before publication. A dynamic GETPC table load checks
+both words of the signed offset and carry chain, alignment and the entire
+read range. These checks require a vertex-visible fault UAV.
 
 [Vertex and mesh control flow](../d3d12_xs/translated/native_graphics_flow.h)
 tracks saved EXEC scopes across forward branches. At a scalar loop header
@@ -1098,7 +1113,7 @@ extends the component, then scales the result before applying saturation.
 uses a scalar VCC test only when the comparison and mask operations
 prove that all active lanes agree. SCC and VCC loops use the same
 back-edge intersection for register definitions, descriptor alternatives
-and uniformity. READFIRSTLANE requires that proof on every trip.
+and uniformity. A folded READFIRSTLANE requires that proof on every trip.
 Pending VM reads may cross a latch if the header starts with a full VM
 wait. The exit path must retire them independently. Forward branches intersect incoming
 definitions. Acyclic regions with shared tails use common postdominators
@@ -1214,8 +1229,10 @@ resumes the recorded branch paths before reading descriptors or samplers.
 A local primitive mask in M0 expires at the first bypass join unless a
 dominating load already established it. Interpolation pairs must complete
 within the same arm. Only active pixels receive the completed value.
-A selected READFIRSTLANE requires a uniform source over its EXEC scope.
-Its local proof cannot survive a mask change.
+A varying READFIRSTLANE elects the lowest participating guest lane in
+each supported partition. Covered pixel votes exclude helpers and use
+the SM 6.7 helper-aware path for broadcast. A local uniformity proof
+expires when the selected EXEC scope changes.
 Indirect commands that change root
 arguments require additional validation and are rejected on this path.
 

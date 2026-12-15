@@ -39,13 +39,14 @@ inline std::vector<uint8_t> SparseTableImage(uint8_t names=5, UINT space=0, UINT
 // The registered root has s3/space4 (clamp), then s3/space3 (border).
 // PSV lists them in the opposite order. Neither the FSSM ordinals nor
 // the address of the scalar tuple identify a host sampler register.
-enum class SamplerLoop { None, Wave32, Wave64, Changed, Rejoin, RejoinChanged,
+enum class SamplerLoop { None, Wave32, Wave64, Changed, Rejoin, RejoinChanged, Siblings, OuterChanged,
                          Aliased, Reordered, Gather, Dictionary, Rebased };
 inline std::vector<uint8_t> MultiSamplerShader(uint32_t secondSpace=4, uint32_t lastAddress=0x92,
                                                uint32_t secondOrdinal=1, SamplerLoop loop=SamplerLoop::None)
 {
     const bool aliases=loop==SamplerLoop::Aliased;
     const bool rejoin=loop==SamplerLoop::Rejoin || loop==SamplerLoop::RejoinChanged;
+    const bool siblings=loop==SamplerLoop::Siblings || loop==SamplerLoop::OuterChanged;
     const bool gather=loop==SamplerLoop::Gather;
     const bool rebased=loop==SamplerLoop::Rebased;
     const bool dictionary=loop==SamplerLoop::Dictionary || rebased;
@@ -78,6 +79,22 @@ inline std::vector<uint8_t> MultiSamplerShader(uint32_t secondSpace=4, uint32_t 
         if (!gather) words.insert(words.end(),{0xf09c0c08,0x00020602});
         words.insert(words.end(),{0xbf8c3f70,
             0xd8d4041f,0x04000004,0xd7600018,0x00017f05,0x7e0a0218,0xbf8cc07f});
+    } else if (siblings) {
+        // Each outer trip defines s0 inside the loop, before two
+        // sibling sampling loops. Only s1..s3 come from the outer
+        // header. Changing one of those at the outer latch is invalid.
+        words.insert(words.end(),{0xbf8c3f70,0xb00001b6,0xbe9a0380,0x7e1a0280});
+        const auto outer=words.size();
+        words.push_back(0xb0000092);
+        for (bool blue:{false,true}) {
+            words.insert(words.end(),{0xbe990380,
+                blue ? 0xf0900c0au : 0xf090010au,blue ? 0x00020602u : 0x00020402u,
+                0x00000d03,0xbf8c3f70,0x81198119,0x7d840219,0xbf86fff9});
+        }
+        if (loop==SamplerLoop::OuterChanged) words.insert(words.end(),{0xbe8203ff,0x04500000});
+        words.insert(words.end(),{0x811a811a,0x7d84021a});
+        const auto back=uint16_t(outer-(words.size()+1));
+        words.insert(words.end(),{0xbf860000u|back,0x7e0e0c1a});
     } else if (loop!=SamplerLoop::None) {
         // The low wave sees y=1 on the first visit. The high wave waits
         // for y=4. Store the iteration count in A and keep sampled B.
@@ -106,7 +123,7 @@ inline std::vector<uint8_t> MultiSamplerShader(uint32_t secondSpace=4, uint32_t 
     auto* r=p+28;
     r[0]=code;
     r[2]=length;
-    if (loop==SamplerLoop::Wave32 || loop==SamplerLoop::Changed || rejoin) r[5]=32;
+    if (loop==SamplerLoop::Wave32 || loop==SamplerLoop::Changed || rejoin || siblings) r[5]=32;
     r[10]=layout;
     r[12]=used;
     r[14]=r[15]=4;
@@ -301,14 +318,17 @@ bool CheckNativeMultiSampler(const Create& create, const Readback& sampleReadbac
         create(MultiSamplerShader(3))!=DXGI_ERROR_UNSUPPORTED || pso ||
         create(MultiSamplerShader(4,0x92,5))!=DXGI_ERROR_UNSUPPORTED || pso ||
         create(MultiSamplerShader(4,0x49))!=DXGI_ERROR_UNSUPPORTED || pso ||
+        create(MultiSamplerShader(4,0x92,1,SamplerLoop::OuterChanged))!=DXGI_ERROR_UNSUPPORTED || pso ||
         create(MultiSamplerShader(4,0x92,1,SamplerLoop::RejoinChanged))!=DXGI_ERROR_UNSUPPORTED || pso ||
         create(MultiSamplerShader(4,0x92,1,SamplerLoop::Changed))!=DXGI_ERROR_UNSUPPORTED || pso) return false;
-    for (const auto loop:{SamplerLoop::None,SamplerLoop::Wave32,SamplerLoop::Wave64,SamplerLoop::Rejoin}) {
+    for (const auto loop:{SamplerLoop::None,SamplerLoop::Wave32,SamplerLoop::Wave64,SamplerLoop::Rejoin,
+                          SamplerLoop::Siblings}) {
         if (FAILED(create(MultiSamplerShader(4,0x92,1,loop))) || !pso || !sampleReadback(1)) return false;
         bool exact=true;
         for (UINT y=0;y<8;++y) for (UINT x=0;x<8;++x) {
             const auto* clamped=canaries+64*(std::min)(y,3u)+4*(std::min)(x,3u);
-            const float count=(loop==SamplerLoop::Wave32 || loop==SamplerLoop::Rejoin) && y>=4 ? 4.f : 1.f;
+            const float count=(loop==SamplerLoop::Wave32 || loop==SamplerLoop::Rejoin ||
+                               loop==SamplerLoop::Siblings) && y>=4 ? 4.f : 1.f;
             const uint32_t expected[]{clamped[0],(x<4 && y<4) ? clamped[1] : 0u,clamped[2],
                 loop==SamplerLoop::None ? clamped[3] : std::bit_cast<uint32_t>(count)};
             const auto* observed=static_cast<const uint8_t*>(mapped)+256*y+16*x;

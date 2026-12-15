@@ -84,6 +84,7 @@ try {
             stage.featureMask |= cache::kFeatSlotStrides | cache::kFeatDirectHeap |
                 cache::kFeatDirectResourceHeapRead;
         if (image.directBufferRead) stage.featureMask |= cache::kFeatDirectResourceHeapBufferRead;
+        if (image.directBufferAddress) stage.featureMask |= cache::kFeatSlotViewAddresses;
         if (image.directTypedStore)
             stage.featureMask |= cache::kFeatSlotStrides | cache::kFeatDirectHeap |
                 cache::kFeatDirectResourceHeapUav | cache::kFeatDirectResourceHeapBufferUav |
