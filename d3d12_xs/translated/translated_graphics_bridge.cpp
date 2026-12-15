@@ -286,15 +286,28 @@ bool Prepare(const TranslatedDrawContext& ctx, bool mesh, DrawBindings& bindings
                     usedSlots|=UINT64{1}<<param;
                 }
                 const auto& staged=ctx.rootDescriptors[slot];
-                if (!staged.bound || staged.type!=rd.paramType || !staged.titleVa)
-                    return Skip(counters.skipUnbackedRootVa,"native-graphics-unbound-srv",outReason);
+                // Keep the aggregate root-VA counter, but distinguish a missing
+                // title binding from a failed projection or a bad native range.
+                const auto reject = [&](const char* reason) noexcept {
+                    return Skip(counters.skipUnbackedRootVa, reason, outReason);
+                };
+                // A null SRV write preserves its type but clears bound. An
+                // untouched slot has the default descriptor type instead.
+                if (staged.type==rd.paramType && !staged.titleVa)
+                    return reject("native-graphics-root-srv-null");
+                if (!staged.bound) return reject("native-graphics-unbound-srv");
+                if (staged.type!=rd.paramType) return reject("native-graphics-root-srv-type");
                 ResolvedRootGpuVa root{};
-                if (!ctx.resolveRootVa(ctx.rootVaContext,staged.titleVa,rd.paramType,&*srv,root) ||
-                    !ValidRootVa(root,rd.paramType) || root.remainingBytes<srv->bytes ||
-                    root.gpuVirtualAddress%D3D12_RAW_UAV_SRV_BYTE_ALIGNMENT ||
-                    root.remainingBytes>UINT_MAX || root.remainingBytes%sizeof(UINT) ||
-                    root.gpuVirtualAddress>UINT64_MAX-root.remainingBytes)
-                    return Skip(counters.skipUnbackedRootVa,"native-graphics-root-srv",outReason);
+                if (!ctx.resolveRootVa(ctx.rootVaContext,staged.titleVa,rd.paramType,&*srv,root))
+                    return reject("native-graphics-root-srv-resolve");
+                if (!ValidRootVa(root,rd.paramType)) return reject("native-graphics-root-srv-backing");
+                if (root.remainingBytes<srv->bytes) return reject("native-graphics-root-srv-short");
+                if (root.gpuVirtualAddress%D3D12_RAW_UAV_SRV_BYTE_ALIGNMENT)
+                    return reject("native-graphics-root-srv-alignment");
+                if (root.remainingBytes>UINT_MAX || root.remainingBytes%sizeof(UINT))
+                    return reject("native-graphics-root-srv-size");
+                if (root.gpuVirtualAddress>UINT64_MAX-root.remainingBytes)
+                    return reject("native-graphics-root-srv-overflow");
                 bindings.rootVas[i]=root.gpuVirtualAddress;
                 // The layout order is independent of the PSO descriptor list.
                 bindings.rootBytes[slot]=root.remainingBytes;
@@ -319,9 +332,12 @@ bool Prepare(const TranslatedDrawContext& ctx, bool mesh, DrawBindings& bindings
         // preparation path. Never bind a synthetic table for an absent heap.
         if (cache::UsesDirectResourceHeap(plan.featureMask)) {
             const UINT param=plan.strides.slotStridesParamIndex;
-            if (param>=kMaxRootParams || (usedSlots & (UINT64{1}<<param)) || !ctx.strideBufferVa ||
-                ctx.strideBufferVa%sizeof(UINT) || ctx.strideBufferBytes<kStrideBytes)
-                return Skip(counters.skipUnbackedRootVa,"native-graphics-strides",outReason);
+            if (param>=kMaxRootParams || (usedSlots & (UINT64{1}<<param)))
+                return Skip(counters.skipUnbackedRootVa,"native-graphics-strides-slot",outReason);
+            if (!ctx.strideBufferVa || ctx.strideBufferVa%sizeof(UINT))
+                return Skip(counters.skipUnbackedRootVa,"native-graphics-strides-address",outReason);
+            if (ctx.strideBufferBytes<kStrideBytes)
+                return Skip(counters.skipUnbackedRootVa,"native-graphics-strides-short",outReason);
             if (cache::NeedsBindlessHeapUmaRefresh(plan.featureMask) && ctx.refreshBindlessHeapBuffers)
                 ctx.refreshBindlessHeapBuffers(ctx.bindlessHeapContext,ctx.viewHeap);
             bindings.strideParams[0]=param;

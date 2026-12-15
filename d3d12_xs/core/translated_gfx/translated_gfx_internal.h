@@ -165,6 +165,7 @@ struct TranslatedResolvers {
     bool recordedUmaUploads = false;
     UINT64 lastTitleHandle = 0;
     UINT64 lastTitleVa = 0;
+    const char* rootFailure = nullptr; // Detailed native SRV failure for this draw's bridge diagnostic.
     std::vector<SyncedUavShadow> uavShadowSynced;
     UINT uavShadowSyncCount = 0u;
     HRESULT lastTableResolveHr = S_OK;

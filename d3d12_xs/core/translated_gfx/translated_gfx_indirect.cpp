@@ -1472,13 +1472,14 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
     const auto& activeCompute=computeRecording.ActivePso();
     const bool nativeDispatch=lastPipelineWasCompute && activeCompute &&
         activeCompute->translatedPlan && activeCompute->translatedPlan->RequiresNativeViews();
-    const auto skipIndirect = [&](IndirectSkipBucket bucket, bool poisonList = false) noexcept -> bool {
+    const auto skipIndirect = [&](IndirectSkipBucket bucket, bool poisonList = false,
+                                  const char* reason = nullptr) noexcept -> bool {
         if (desktop) RestoreTextureStates();
         RecordIndirectSkip(bucket);
         if (!poisonList && !nativeDraw && !nativeDispatch) return true;
         if (SUCCEEDED(recordingStatus)) {
             RecordFailure("ExecuteIndirectX: recording rejected", 0x1E8, _ReturnAddress(),
-                          E_NOTIMPL, maxCount, static_cast<UINT64>(bucket));
+                          E_NOTIMPL, maxCount, static_cast<UINT64>(bucket), 0ull, reason);
         }
         return false;
     };
@@ -1887,6 +1888,7 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
                     boundDescriptorHeaps.resize(retainMark.heapsBefore);
                     RollbackDynamicTableLeases(retainMark.leasesBefore);
                 }
+                if (resolvers.rootFailure) reason = resolvers.rootFailure;
                 TraceResult(*this, synthCmd, TraceKind::Bridge, reason ? reason : "skip=indirect-bridge-rejected",
                             resolvers.lastTitleHandle, resolvers.lastTitleVa);
                 if (isMesh) {
@@ -1917,7 +1919,7 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
         },
         gfxFailBucket, gfxHasRecordedChunk);
     if (!gfxOk) {
-        return skipIndirect(gfxFailBucket, gfxHasRecordedChunk);
+        return skipIndirect(gfxFailBucket, gfxHasRecordedChunk, reason);
     }
 
     CommitTranslatedGraphicsDrawSuccess(*this, targetRoot, isMesh);

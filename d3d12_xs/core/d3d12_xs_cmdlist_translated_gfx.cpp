@@ -548,15 +548,19 @@ bool NativeRootSrvStorage(ID3D12Resource& native, const D3D12_RESOURCE_DESC& log
 
 bool DefaultResolveGraphicsRootVa(
     void* context, UINT64 titleVa, D3D12_ROOT_PARAMETER_TYPE type, const cache::NativeRootSrv* nativeSrv,
-    scarlett_compute::ResolvedRootGpuVa& out) noexcept
+    scarlett_compute::ResolvedRootGpuVa& out, const char*& failure) noexcept
 try
 {
     out = {};
+    const auto reject = [&](const char* why) noexcept {
+        if (nativeSrv) failure = why;
+        return false;
+    };
     auto* list = static_cast<ScarlettCommandList*>(context);
     const UINT64 requiredSrvBytes = nativeSrv ? (std::max)(4u, nativeSrv->bytes) : 0u;
     if (!list || titleVa < 0x10000ull || requiredSrvBytes > UINT64_MAX - titleVa ||
         (requiredSrvBytes && type != D3D12_ROOT_PARAMETER_TYPE_SRV)) {
-        return false;
+        return reject("native-graphics-root-srv-address");
     }
     const UINT64 alignBytes = (type == D3D12_ROOT_PARAMETER_TYPE_CBV)
         ? static_cast<UINT64>(D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT)
@@ -569,16 +573,20 @@ try
         UINT64 remaining = 0ull;
         if (device->lifecycleState &&
             device->lifecycleState->nativeBufferGpuVas.TryResolve(titleVa, remaining, &entry)) {
-            if (!entry.owner || titleVa % alignBytes || remaining < requiredSrvBytes) return false;
+            if (!entry.owner) return reject("native-graphics-root-srv-owner");
+            if (titleVa % alignBytes) return reject("native-graphics-root-srv-gpu-alignment");
+            if (remaining < requiredSrvBytes) return reject("native-graphics-root-srv-gpu-short");
             auto owner = entry.owner->AcquireStrong();
-            if (!owner) return false;
+            if (!owner) return reject("native-graphics-root-srv-retired");
             auto binding = owner->SnapshotNativeBufferBinding();
             if (!binding.native || binding.native.Get() != entry.resource || binding.origin ||
-                binding.native->GetGPUVirtualAddress() != entry.begin ||
-                !NativeRootSrvStorage(*binding.native.Get(), owner->ScarlettDesc(),
-                                      titleVa - entry.begin, remaining) ||
-                remaining < requiredSrvBytes ||
-                !list->computeRecording.RetainExternalObject(owner.Get())) return false;
+                binding.native->GetGPUVirtualAddress() != entry.begin)
+                return reject("native-graphics-root-srv-gpu-identity");
+            if (!NativeRootSrvStorage(*binding.native.Get(), owner->ScarlettDesc(),
+                                      titleVa - entry.begin, remaining) || remaining < requiredSrvBytes)
+                return reject("native-graphics-root-srv-gpu-storage");
+            if (!list->computeRecording.RetainExternalObject(owner.Get()))
+                return reject("native-graphics-root-srv-retain-owner");
             out.resource = std::move(binding.native);
             out.desc = out.resource->GetDesc();
             out.gpuVirtualAddress = titleVa;
@@ -674,18 +682,20 @@ try
                     }
                 }
                 if (!entry.native || entry.desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
-                    return false;
+                    return reject(canTryResolve ? "native-graphics-root-srv-materialize" :
+                                                 "native-graphics-root-srv-registry-range");
                 }
                 if (nativeSrv && (entry.token != meta.token ||
                     (meta.hasProxy && (!entry.proxy ||
-                     !list->computeRecording.RetainExternalObject(entry.proxy.Get()))))) return false;
+                     !list->computeRecording.RetainExternalObject(entry.proxy.Get())))))
+                    return reject("native-graphics-root-srv-registry-owner");
                 resolvedDesc = entry.desc;
                 if (resolvedDesc.Width == 0ull) {
                     resolvedDesc = entry.native->GetDesc();
                 }
                 if (!binding_common::CanBindRootBuffer(
                         type, resolvedDesc, entry.offset, entry.backingBytes, minLookupBytes, entry.nativeBaseOffset)) {
-                    return false;
+                    return reject("native-graphics-root-srv-registry-range");
                 }
                 remaining = binding_common::RootBufferRemaining(
                     resolvedDesc, entry.offset, entry.backingBytes, entry.nativeBaseOffset);
@@ -742,13 +752,14 @@ try
             if (nativeSrv) {
                 if (!meta.backingBytes ||
                     !NativeRootSrvStorage(*resolvedNative.Get(), meta.scarlettDesc, meta.offset, remaining))
-                    return false;
-                if (remaining > UINT64_MAX - gpuVa || remaining > UINT64_MAX - lookupVa) return false;
+                    return reject("native-graphics-root-srv-registry-storage");
+                if (remaining > UINT64_MAX - gpuVa || remaining > UINT64_MAX - lookupVa)
+                    return reject("native-graphics-root-srv-registry-overflow");
             }
-            if (!baseGpu || gpuVa < baseGpu || (gpuVa % alignBytes) != 0ull ||
-                requiredSrvBytes > remaining || requiredSrvBytes > UINT64_MAX - gpuVa) {
-                return false;
-            }
+            if (!baseGpu || gpuVa < baseGpu || requiredSrvBytes > UINT64_MAX - gpuVa)
+                return reject("native-graphics-root-srv-registry-address");
+            if (gpuVa % alignBytes) return reject("native-graphics-root-srv-registry-alignment");
+            if (requiredSrvBytes > remaining) return reject("native-graphics-root-srv-registry-short");
             out.resource = resolvedNative;
             out.gpuVirtualAddress = gpuVa;
             out.remainingBytes = remaining;
@@ -797,7 +808,8 @@ try
                 if (requiredSrvBytes && (refresh.status == UmaBufferRefreshStatus::Error ||
                     refresh.status == UmaBufferRefreshStatus::SkippedInvalid ||
                     refresh.status == UmaBufferRefreshStatus::SkippedReadbackHeap ||
-                    refresh.status == UmaBufferRefreshStatus::Disabled)) return false;
+                    refresh.status == UmaBufferRefreshStatus::Disabled))
+                    return reject("native-graphics-root-srv-registry-refresh");
                 return true;
             }
             if (type == D3D12_ROOT_PARAMETER_TYPE_UAV) {
@@ -836,16 +848,19 @@ try
                 // tail. Recheck native pages even on a cached region hit:
                 // Win32 protection changes need not advance the XMem epoch.
                 if (requiredSrvBytes && !srv_backing::QueryUmaRangeStateFastCached(
-                        titleVa, static_cast<size_t>(requiredSrvBytes)).readable) return false;
+                        titleVa, static_cast<size_t>(requiredSrvBytes)).readable)
+                    return reject("native-graphics-root-srv-uma-unreadable");
                 if (!list->computeRegistry->UmaRootBuffers().ResolveWithBounds(
                     list->resourceRegistry.get(), registryEpoch, dev, titleVa, type,
-                    requiredSrvBytes ? requiredSrvBytes : 4ull, out)) return false;
+                    requiredSrvBytes ? requiredSrvBytes : 4ull, out))
+                    return reject("native-graphics-root-srv-uma-bounds");
                 if (nativeSrv) {
                     out.remainingBytes = NativeRootSrvLimit(out.remainingBytes);
                     // A pooled allocation can span disjoint mappings. Only
                     // expose a dynamic interval proven contiguous in full.
                     if (nativeSrv->variableAddress && !srv_backing::QueryUmaRangeStateFastCached(
-                            titleVa, static_cast<size_t>(out.remainingBytes)).readable) return false;
+                            titleVa, static_cast<size_t>(out.remainingBytes)).readable)
+                        return reject("native-graphics-root-srv-uma-dynamic-range");
                 }
                 return true;
             } else if (list->computeRegistry->UmaRootBuffers().Resolve(dev, titleVa, type, out)) {
@@ -853,10 +868,11 @@ try
             }
         }
     }
-    return false;
+    return reject("native-graphics-root-srv-no-storage");
 }
 catch (...) {
     out = {};
+    if (nativeSrv) failure = "native-graphics-root-srv-exception";
     return false;
 }
 
@@ -2813,14 +2829,25 @@ bool ResolveRootVa(void* context, UINT64 titleVa, D3D12_ROOT_PARAMETER_TYPE type
     state.lastTitleVa = titleVa;
     const size_t transfersBefore = state.list.transferResources.size();
     g_lastRootVaRecordedGpuCopy = false;
-    const bool resolved = DefaultResolveGraphicsRootVa(&state.list, titleVa, type, nativeSrv, out);
+    // A failed lookup can still resolve through an alias. Publish a reason
+    // only on final rejection, never on a successful fallback or later table.
+    const char* failure = nullptr;
+    const bool resolved = DefaultResolveGraphicsRootVa(&state.list, titleVa, type, nativeSrv, out, failure);
     if (g_lastRootVaRecordedGpuCopy || state.list.transferResources.size() > transfersBefore) {
         state.recordedUmaUploads = true;
     }
     // SetGraphicsRootShaderResourceView takes a bare VA. Hold its backing
     // through retirement for both direct and indirect graphics commands.
-    if (!resolved || (nativeSrv && out.remainingBytes < (std::max)(4u, nativeSrv->bytes)) ||
-        !RetainResource(state.list, out.resource.Get())) {
+    if (!resolved) {
+        state.rootFailure = failure;
+        return false;
+    }
+    if (nativeSrv && out.remainingBytes < (std::max)(4u, nativeSrv->bytes)) {
+        state.rootFailure = "native-graphics-root-srv-short";
+        return false;
+    }
+    if (!RetainResource(state.list, out.resource.Get())) {
+        if (nativeSrv) state.rootFailure = "native-graphics-root-srv-retain";
         return false;
     }
     // The legacy root and bounded-view paths also pass through here,
@@ -2830,7 +2857,10 @@ bool ResolveRootVa(void* context, UINT64 titleVa, D3D12_ROOT_PARAMETER_TYPE type
         const auto read = type == D3D12_ROOT_PARAMETER_TYPE_SRV
             ? D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE : D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER;
         if (!state.list.computeRecording.PrepareNativeGraphicsRead(
-                state.list.desktop.Get(), out.resource.Get(), read)) return false;
+                state.list.desktop.Get(), out.resource.Get(), read)) {
+            if (nativeSrv) state.rootFailure = "native-graphics-root-srv-read-state";
+            return false;
+        }
     }
     if (type == D3D12_ROOT_PARAMETER_TYPE_UAV && out.resource) {
         try {
@@ -4587,8 +4617,10 @@ void BumpGraphicsRootVaStableCacheGeneration() noexcept
     translated_gfx_detail::g_graphicsRootVaStableCacheGeneration.fetch_add(1ull, std::memory_order_relaxed);
 }
 
-bool ScarlettCommandList::TryRecordTranslatedGraphics(const TranslatedGraphicsCommand& command) noexcept
+bool ScarlettCommandList::TryRecordTranslatedGraphics(const TranslatedGraphicsCommand& command,
+                                                      const char** rejection) noexcept
 {
+    if (rejection) *rejection = nullptr;
     GetPhaseProfileCounters().graphicsRecordingAttempts.fetch_add(1ull, std::memory_order_relaxed);
     const auto& binding = graphicsRecording.Active();
     if (!graphicsPipelineIdentity || !binding) {
@@ -4887,9 +4919,15 @@ bool ScarlettCommandList::TryRecordTranslatedGraphics(const TranslatedGraphicsCo
         desktopGfxCache.InvalidateOmAndOverlay();
         boundDescriptorHeaps.resize(retainMark.heapsBefore);
         RollbackDynamicTableLeases(retainMark.leasesBefore);
+        if (resolvers.rootFailure) reason = resolvers.rootFailure;
         TraceResult(*this, command, TraceKind::Bridge, reason ? reason : "skip=bridge-rejected",
                     resolvers.lastTitleHandle, resolvers.lastTitleVa);
-        if (plan.nativeLayout) return false;
+        if (plan.nativeLayout) {
+            // The wrapper owns the original caller RVA and recording failure.
+            // Preserve this diagnostic even without an attached debugger.
+            if (rejection) *rejection = reason;
+            return false;
+        }
         // Drop only this single draw on transient descriptor/VA rejection so the
         // rest of the render pass remains alive.
         return true;
@@ -4940,14 +4978,15 @@ void STDMETHODCALLTYPE ScarlettCommandList::DrawIndexedInstancedX(
     }
     // An empty draw has no shader invocations or resource accesses.
     if (!indexCount || !instanceCount) return;
+    const char* rejection = nullptr;
     if (self->TryRecordTranslatedGraphics(
             {TranslatedGraphicsOperation::DrawIndexed, indexCount, instanceCount,
-             startIndex, baseVertex, startInstance})) {
+             startIndex, baseVertex, startInstance}, &rejection)) {
         return;
     }
     if (SUCCEEDED(self->recordingStatus)) {
         self->RecordFailure("DrawIndexedInstancedX: recording rejected", 0x68, _ReturnAddress(),
-                            E_NOTIMPL, indexCount, instanceCount);
+                            E_NOTIMPL, indexCount, instanceCount, 0ull, rejection);
     }
 }
 
@@ -4964,14 +5003,15 @@ void STDMETHODCALLTYPE ScarlettCommandList::DrawInstancedX(
         return;
     }
     if (!vertexCount || !instanceCount) return;
+    const char* rejection = nullptr;
     if (self->TryRecordTranslatedGraphics(
             {TranslatedGraphicsOperation::DrawInstanced, vertexCount, instanceCount,
-             startVertex, 0, startInstance})) {
+             startVertex, 0, startInstance}, &rejection)) {
         return;
     }
     if (SUCCEEDED(self->recordingStatus)) {
         self->RecordFailure("DrawInstancedX: recording rejected", 0x60, _ReturnAddress(),
-                            E_NOTIMPL, vertexCount, instanceCount);
+                            E_NOTIMPL, vertexCount, instanceCount, 0ull, rejection);
     }
 }
 

@@ -1912,7 +1912,8 @@ struct ScarlettCommandList {
         RestoreShadingRateAfterInternalBlit(this);
     }
 
-    [[nodiscard]] bool TryRecordTranslatedGraphics(const TranslatedGraphicsCommand& command) noexcept;
+    [[nodiscard]] bool TryRecordTranslatedGraphics(const TranslatedGraphicsCommand& command,
+                                                   const char** rejection = nullptr) noexcept;
     [[nodiscard]] bool TryRecordTranslatedExecuteIndirect(
         void* cmdSig, UINT maxCount, void* argBuffer, UINT64 argOffset,
         void* countBuffer, UINT64 countOffset) noexcept;
