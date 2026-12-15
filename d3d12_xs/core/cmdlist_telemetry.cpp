@@ -930,7 +930,8 @@ private:
                         "hits(load=%llu dedup=%llu store=%llu miss=%llu coalesced=%llu) dedupActive=%llu "
                         "intern(rsHit=%llu rsMiss=%llu rsEnt=%llu) "
                         "stageUs(queue=%llu/%llu/%llu prep=%llu/%llu/%llu cache=%llu/%llu/%llu cold=%llu/%llu/%llu memThr=%llu/%llu/%llu) "
-                        "startup(held=%u finished=%u total=%u hits=%u failed=%u pausedMs=%llu) running=%u waiting=%u\n",
+                        "startup(held=%u finished=%u total=%u hits=%u failed=%u pausedMs=%llu) running=%u waiting=%u "
+                        "startupUs(stages=%llu pipeline=%llu) startupFailures(stages=%u pipeline=%u)\n",
                         libTel.warmOnDisk ? 1u : 0u, libTel.warmCacheServing ? 1u : 0u, libTel.materializedLibraryShardCount,
                         poolTel.cacheLoadWorkers, poolTel.coldCompileWorkers, poolTel.screenWorkers,
                         poolTel.cacheQueueDepth, poolTel.coldQueueDepth, poolTel.screenQueueDepth,
@@ -946,7 +947,8 @@ private:
                         ull(libTel.coldCompile.count), ull(libTel.coldCompile.totalUs), ull(libTel.coldCompile.maxUs),
                         ull(libTel.memoryThrottle.count), ull(libTel.memoryThrottle.totalUs), ull(libTel.memoryThrottle.maxUs),
                         startup.held ? 1u : 0u, startup.finished, startup.total, startup.hits, startup.failed,
-                        ull(startup.pausedMs), startup.running, startup.Waiting()));
+                        ull(startup.pausedMs), startup.running, startup.Waiting(),
+                        ull(startup.stageUs), ull(startup.pipelineUs), startup.stageFailures, startup.pipelineFailures));
                 }
                 UINT64 gfxIdx = 0ull, gfxInst = 0ull, gfxMesh = 0ull, gfxNoOv = 0ull;
                 pc_compat::translated_gfx::TranslatedGraphicsSkipBreakdown gfxBk{};

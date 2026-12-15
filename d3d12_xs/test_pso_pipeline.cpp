@@ -2649,9 +2649,24 @@ bool CheckGraphicsFourPhasePipeline(ID3D12Device* device)
 bool CheckSharedDemandOrder()
 {
     using namespace pc_compat::translated_shader_cache;
+    static_assert(pso_internal::NativeWorkerBudget(16, 0, false) == 8);
+    static_assert(pso_internal::NativeWorkerBudget(16, 6, false) == 6);
+    static_assert(pso_internal::NativeWorkerBudget(32, 64, false) == 8);
+    static_assert(pso_internal::NativeWorkerBudget(16, 8, true) == 4);
+    static_assert(pso_internal::NativeWorkerBudget(7, 0, false) == 3);
+    static_assert(pso_internal::NativeWorkerBudget(0, 0, false) == 1);
     // A popped job is still outstanding, a cache hit counts exactly once,
     // and a second burst during the quiet interval resets the deadline.
     StartupPrewarm progress;
+    // Include a driver hit and failures on either side of the lookup.
+    const auto t = std::chrono::steady_clock::now();
+    const auto us = std::chrono::microseconds(1);
+    progress.RecordBuild(t, t+2*us, t+7*us, S_OK);
+    progress.RecordBuild(t, {}, t+3*us, E_OUTOFMEMORY);
+    progress.RecordBuild(t, t+4*us, t+5*us, E_FAIL);
+    const auto costs = progress.Read();
+    if (costs.stageUs != 9 || costs.pipelineUs != 6 || costs.stageFailures != 1 ||
+        costs.pipelineFailures != 1 || costs.finished || costs.total || costs.failed) return false;
     if (progress.Read(20).held || !progress.Admit(100) || !progress.Admit(101)) return false;
     progress.OnPresent(110);
     {

@@ -1894,6 +1894,7 @@ HRESULT TranslatedPipelineLibrary::CreateGraphicsStream(
 {
     out.Reset();
     if (!device || key.empty() || !fingerprint) return E_INVALIDARG;
+    if (auto* outcome = pso_internal::g_activeCompileOutcome) outcome->pipelineStart = pso_internal::Clock::now();
     bool dedup = false;
     if (TryLoadPipelineWithFingerprint(key.c_str(), desc, fingerprint,
             IID_PPV_ARGS(out.GetAddressOf()), &dedup) == S_OK && out) {

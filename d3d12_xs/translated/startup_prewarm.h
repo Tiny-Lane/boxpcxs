@@ -1,6 +1,7 @@
 #pragma once
 
 #include <windows.h>
+#include <chrono>
 #include <mutex>
 
 namespace pc_compat::translated_shader_cache {
@@ -12,10 +13,27 @@ public:
     struct Status {
         UINT total{}, finished{}, hits{}, failed{}, running{};
         ULONGLONG pausedMs{};
+        ULONGLONG stageUs{}, pipelineUs{};
+        UINT stageFailures{}, pipelineFailures{};
         bool held{};
 
         UINT Waiting() const noexcept { return total-finished-running; }
     };
+
+    // Sum worker time, including waits on a shared stage. A failed callback
+    // that never reached library lookup belongs to preparation. These
+    // counters must never publish a job or change the input hold.
+    using Time = std::chrono::steady_clock::time_point;
+    void RecordBuild(Time start, Time pipeline, Time end, HRESULT result) noexcept
+    {
+        const bool entered = pipeline != Time{};
+        if (!entered) pipeline = end;
+        const std::lock_guard lock(mutex_);
+        using namespace std::chrono;
+        status_.stageUs += duration_cast<microseconds>(pipeline-start).count();
+        status_.pipelineUs += duration_cast<microseconds>(end-pipeline).count();
+        if (FAILED(result)) ++(entered ? status_.pipelineFailures : status_.stageFailures);
+    }
 
     bool Admit(ULONGLONG now) noexcept
     {

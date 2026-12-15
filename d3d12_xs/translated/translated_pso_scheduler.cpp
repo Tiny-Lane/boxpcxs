@@ -288,6 +288,20 @@ struct WorkerAllocation {
     bool limitedHostRam = false;
 };
 
+unsigned PhysicalCoreCount() noexcept
+{
+    // Query the current processor group once per pool. On topology failure
+    // keep one worker so that a pending request can still make progress.
+    DWORD bytes = 0;
+    if (GetLogicalProcessorInformation(nullptr, &bytes) || GetLastError() != ERROR_INSUFFICIENT_BUFFER ||
+        !bytes || bytes % sizeof(SYSTEM_LOGICAL_PROCESSOR_INFORMATION)) return 1;
+    auto rows = std::unique_ptr<SYSTEM_LOGICAL_PROCESSOR_INFORMATION[]>(
+        new (std::nothrow) SYSTEM_LOGICAL_PROCESSOR_INFORMATION[bytes / sizeof(SYSTEM_LOGICAL_PROCESSOR_INFORMATION)]);
+    if (!rows || !GetLogicalProcessorInformation(rows.get(), &bytes)) return 1;
+    return static_cast<unsigned>(std::count_if(rows.get(), rows.get() + bytes / sizeof(*rows.get()),
+        [](const auto& row) { return row.Relationship == RelationProcessorCore; }));
+}
+
 WorkerAllocation ComputeWorkerAllocation(
     unsigned explicitCount,
     const std::shared_ptr<TranslatedPipelineLibrary>& library,
@@ -296,19 +310,17 @@ WorkerAllocation ComputeWorkerAllocation(
     WorkerAllocation alloc{};
     alloc.limitedHostRam = pso_internal::IsHostRamLimited();
     const unsigned hw = (std::max)(std::thread::hardware_concurrency(), 2u);
-    const bool warmLib = library && SUCCEEDED(library->Status()) && library->IsWarmLibrary();
-
-    if (explicitCount > 0u) {
+    if (explicitCount > 0u && !dedicatedHost) {
         alloc.coldWorkers = (std::clamp)(explicitCount, 1u, 64u);
         alloc.screenWorkers = 0u;
-        alloc.cacheLoadWorkers = (!dedicatedHost && alloc.coldWorkers >= 2u)
+        alloc.cacheLoadWorkers = alloc.coldWorkers >= 2u
             ? (std::clamp)(alloc.coldWorkers / 2u, 1u, 8u)
             : 0u;
         return alloc;
     }
 
-    unsigned envWorkers = 0u;
-    {
+    unsigned envWorkers = explicitCount;
+    if (!envWorkers) {
         wchar_t envBuf[16]{};
         const DWORD envLen = GetEnvironmentVariableW(
             L"PC_COMPAT_D3D12_ASYNC_PSO_WORKERS", envBuf, static_cast<DWORD>(std::size(envBuf)));
@@ -321,6 +333,12 @@ WorkerAllocation ComputeWorkerAllocation(
         }
     }
 
+    // Native devices share one pool across loads, DXC and driver calls.
+    if (dedicatedHost) {
+        alloc.coldWorkers = pso_internal::NativeWorkerBudget(PhysicalCoreCount(), envWorkers, alloc.limitedHostRam);
+        return alloc;
+    }
+
     // Dynamic worker allocation bounded so background PSO compile/CacheLoad threads
     // never starve gameplay or main command-recording threads on multi-core hosts.
     if (envWorkers > 0u) {
@@ -331,12 +349,7 @@ WorkerAllocation ComputeWorkerAllocation(
         alloc.coldWorkers = (std::clamp)(hw / 4u, 2u, 6u);
     }
 
-    // A dedicated child services every phase in the same bounded worker pool.
-    // The runner budgets this pool across all active child processes.
-    if (dedicatedHost) {
-        alloc.coldWorkers = (std::min)(alloc.coldWorkers, 8u);
-        return alloc;
-    }
+    const bool warmLib = library && SUCCEEDED(library->Status()) && library->IsWarmLibrary();
     alloc.screenWorkers = (hw > 4u) ? 2u : 1u;
     if (warmLib) {
         alloc.cacheLoadWorkers = (std::clamp)(hw / 6u, 2u, 4u);
@@ -1382,11 +1395,13 @@ struct AsyncPsoCompiler::Impl {
         Pipeline& pso,
         bool& outFromCache,
         bool& outFromDedup,
-        const std::atomic<PsoCompilePriority>* priority = nullptr) noexcept
+        const std::atomic<PsoCompilePriority>* priority = nullptr, bool startupOwner = false) noexcept
     {
         pso_internal::ActiveCompileOutcome outcome{};
         outcome.priority = priority;
+        const auto begin = startupOwner ? Clock::now() : Clock::time_point{};
         const HRESULT hr = RunColdBuild(library.get(), outcome, pso, compile);
+        if (startupOwner) startupPrewarm.RecordBuild(begin, outcome.pipelineStart, Clock::now(), hr);
         if (hr == E_OUTOFMEMORY) coldOomCount.fetch_add(1ull, std::memory_order_relaxed);
         outFromCache = outcome.resolvedFromCache;
         outFromDedup = outcome.resolvedFromDedup;
@@ -1705,7 +1720,8 @@ struct AsyncPsoCompiler::Impl {
             HRESULT hr;
             {
                 StartupPrewarm::WorkerScope running(job->startupOwner ? &startupPrewarm : nullptr);
-                hr = ExecuteColdCompile(job->key, job->compile, pso, fromCache, fromDedup, &job->priority);
+                hr = ExecuteColdCompile(job->key, job->compile, pso, fromCache, fromDedup,
+                                        &job->priority, job->startupOwner);
             }
             job->executingThreadId.store(0u, std::memory_order_release);
             SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
@@ -2449,6 +2465,7 @@ try
     }
 
     const auto fingerprint = TranslatedPipelineLibrary::FingerprintComputeDesc(desc);
+    if (auto* outcome = pso_internal::g_activeCompileOutcome) outcome->pipelineStart = Clock::now();
     if (SUCCEEDED(library.Status())) {
         bool dedup = false;
         const HRESULT loadHr = library.TryLoadComputeWithFingerprint(

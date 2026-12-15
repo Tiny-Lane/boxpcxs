@@ -3,6 +3,7 @@
 #include "translated_pipeline_library.h"
 
 #include <atomic>
+#include <algorithm>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -16,6 +17,14 @@ namespace pc_compat::translated_shader_cache::pso_internal {
 using Clock = std::chrono::steady_clock;
 
 inline constexpr auto kDefaultLibrarySaveInterval = std::chrono::seconds(20);
+
+// SMT siblings share a physical core. Explicit runner budgets can only
+// reduce the shared pool, including on asymmetric SMT machines.
+constexpr unsigned NativeWorkerBudget(unsigned cores, unsigned requested, bool limited) noexcept
+{
+    const auto cap = (std::clamp)(cores / 2u, 1u, limited ? 4u : 8u);
+    return requested ? (std::min)(requested, cap) : cap;
+}
 
 struct PipelineNameHash {
     using is_transparent = void;
@@ -38,6 +47,9 @@ struct ActiveCompileOutcome {
     const TranslatedPipelineLibrary* storedLibrary = nullptr;
     // Borrowed from the executing job until its synchronous callback returns.
     const std::atomic<PsoCompilePriority>* priority = nullptr;
+    // Native jobs resolve stages before entering the driver library, even
+    // on a warm hit. The timestamps belong to this callback, not its waiters.
+    Clock::time_point pipelineStart{};
 };
 
 inline thread_local ActiveCompileOutcome* g_activeCompileOutcome = nullptr;
