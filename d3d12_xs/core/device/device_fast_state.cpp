@@ -584,14 +584,32 @@ void FormatSha256HexLower(const uint8_t digest[32], char (&out)[65]) noexcept
     pc_compat::FormatHexLower(std::span<const uint8_t>(digest, 32u), out);
 }
 
+static void ReclaimVramOnOom(pc_compat::ScarlettSrvBackingResolver& backing) noexcept
+{
+    backing.PurgeKeptTextures();
+    backing.TrimUmaBuffersTo(16ull * 1024ull * 1024ull);
+    backing.DrainRetiredResources();
+}
+
 bool TryReclaimVramOnOom(ScarlettDevice* self) noexcept
 {
     if (!self || !self->vramBudget || !self->srvBacking) {
         return false;
     }
-    self->srvBacking->PurgeKeptTextures();
-    self->srvBacking->TrimUmaBuffersTo(16ull * 1024ull * 1024ull);
-    self->srvBacking->DrainRetiredResources();
+    ReclaimVramOnOom(*self->srvBacking);
+    return true;
+}
+
+bool TryReclaimVramOnOom(const std::weak_ptr<ResourceLifecycleState>& owner) noexcept
+{
+    // Both eviction and live-view callbacks borrow the lifecycle state.
+    // Keep it alive through the last backing callback, even during teardown.
+    const auto state = owner.lock();
+    if (!state) return false;
+    const auto budget = state->vramBudget.lock();
+    const auto backing = state->srvBacking.lock();
+    if (!budget || !backing) return false;
+    ReclaimVramOnOom(*backing);
     return true;
 }
 

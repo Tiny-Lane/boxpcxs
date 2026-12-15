@@ -450,7 +450,7 @@ HRESULT QueueComputePipeline(
     const std::shared_ptr<translated_shader_cache::TranslatedPipelineLibrary>& history,
     const std::shared_ptr<ComputeBuild>& build,
     const std::shared_ptr<ComputeRegistry::Entry>& entry,
-    ComPtr<ID3D12Device> device, ComputeTranslationResult tr)
+    ComPtr<ID3D12Device> device, std::weak_ptr<ResourceLifecycleState> owner, ComputeTranslationResult tr)
 {
     using namespace translated_shader_cache;
     const auto& input = build->output;
@@ -483,7 +483,7 @@ HRESULT QueueComputePipeline(
     entry->pending = pending;
     entry->pendingTranslation = true;
     PsoBuildPhaseCallbacks phases;
-    phases.compileAndStore = [device = std::move(device), build, ready, tr](
+    phases.compileAndStore = [device = std::move(device), owner, build, ready, tr](
         TranslatedPipelineLibrary* library, ComPtr<ID3D12PipelineState>& result) mutable -> HRESULT {
         auto& output = build->output;
         const HRESULT hr = build->Compile();
@@ -493,8 +493,10 @@ HRESULT QueueComputePipeline(
         desc.pRootSignature = output.root ? output.root.Get() : ready->root.Get();
         desc.CS = {output.code.data(), output.code.size()};
         queue_sync_detail::ScopedNativePsoCompileActivity activity;
-        return CreateTranslatedComputePipelineState(device.Get(), desc, *output.rootBytes,
-            IID_PPV_ARGS(result.GetAddressOf()), tr, library, output.code);
+        return pso_internal::CreateAsyncPipeline([&] {
+            return CreateTranslatedComputePipelineState(device.Get(), desc, *output.rootBytes,
+                IID_PPV_ARGS(result.ReleaseAndGetAddressOf()), tr, library, output.code);
+        }, [&] { return device_detail::TryReclaimVramOnOom(owner); });
     };
     phases.publish = [pending, ready, build](HRESULT hr, ComPtr<ID3D12PipelineState> pso, bool, bool) noexcept {
         auto& output = build->output;
@@ -570,7 +572,7 @@ try {
     if (FAILED(query)) return query;
     if (build) {
         entry->translatedRoot = build->output.root;
-        const HRESULT queued = QueueComputePipeline(compiler, history, build, entry, self->desktop,
+        const HRESULT queued = QueueComputePipeline(compiler, history, build, entry, self->desktop, self->lifecycleState,
                                                     {inspection, synthesizedRoot});
         if (FAILED(queued)) return queued;
         proxy->SetPending(entry->pending);
@@ -2245,7 +2247,7 @@ try {
     });
     if (!attempt) return E_FAIL;
     PsoBuildPhaseCallbacks phases;
-    phases.compileAndStore=[device,build,identity](TranslatedPipelineLibrary* library,
+    phases.compileAndStore=[device,build,identity,owner=std::weak_ptr(self->lifecycleState)](TranslatedPipelineLibrary* library,
         ComPtr<ID3D12PipelineState>& pipeline) -> HRESULT {
         const auto ready=build->ResolveStages();
         if (FAILED(ready)) return ready;
@@ -2254,7 +2256,9 @@ try {
         const auto name=identity.Key(desc,fingerprint);
         if (!library || name.empty()) return E_FAIL;
         queue_sync_detail::ScopedNativePsoCompileActivity activity;
-        return library->CreateGraphicsStream(device.Get(),desc,name,fingerprint,pipeline);
+        return pso_internal::CreateAsyncPipeline([&] {
+            return library->CreateGraphicsStream(device.Get(),desc,name,fingerprint,pipeline);
+        }, [&] { return device_detail::TryReclaimVramOnOom(owner); });
     };
     phases.publish=[weak=std::weak_ptr(slot),attempt,build,root=identity.root](
         HRESULT result, ComPtr<ID3D12PipelineState> pipeline,bool,bool) noexcept {

@@ -1402,7 +1402,8 @@ struct AsyncPsoCompiler::Impl {
         const auto begin = startupOwner ? Clock::now() : Clock::time_point{};
         const HRESULT hr = RunColdBuild(library.get(), outcome, pso, compile);
         if (startupOwner) startupPrewarm.RecordBuild(begin, outcome.pipelineStart, Clock::now(), hr);
-        if (hr == E_OUTOFMEMORY) coldOomCount.fetch_add(1ull, std::memory_order_relaxed);
+        if (hr == E_OUTOFMEMORY || outcome.retriedOom)
+            coldOomCount.fetch_add(1ull, std::memory_order_relaxed);
         outFromCache = outcome.resolvedFromCache;
         outFromDedup = outcome.resolvedFromDedup;
         if (library && pso && !outcome.resolvedFromCache && outcome.storedLibrary != library.get())
@@ -2465,7 +2466,8 @@ try
     }
 
     const auto fingerprint = TranslatedPipelineLibrary::FingerprintComputeDesc(desc);
-    if (auto* outcome = pso_internal::g_activeCompileOutcome) outcome->pipelineStart = Clock::now();
+    if (auto* outcome = pso_internal::g_activeCompileOutcome; outcome && !outcome->retriedOom)
+        outcome->pipelineStart = Clock::now();
     if (SUCCEEDED(library.Status())) {
         bool dedup = false;
         const HRESULT loadHr = library.TryLoadComputeWithFingerprint(

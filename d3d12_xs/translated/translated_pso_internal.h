@@ -50,9 +50,21 @@ struct ActiveCompileOutcome {
     // Native jobs resolve stages before entering the driver library, even
     // on a warm hit. The timestamps belong to this callback, not its waiters.
     Clock::time_point pipelineStart{};
+    bool retriedOom = false;
 };
 
 inline thread_local ActiveCompileOutcome* g_activeCompileOutcome = nullptr;
+
+// Only the resolved descriptor can be replayed. Stage preparation consumes
+// compressed source and may already have published code to other jobs.
+template<class Create, class Reclaim>
+HRESULT CreateAsyncPipeline(Create&& create, Reclaim&& reclaim)
+{
+    const HRESULT hr = create();
+    if (hr != E_OUTOFMEMORY || !reclaim()) return hr;
+    if (auto* outcome = g_activeCompileOutcome) outcome->retriedOom = true;
+    return create();
+}
 
 [[nodiscard]] uint64_t ElapsedUs(Clock::time_point start) noexcept;
 [[nodiscard]] bool IsHostRamLimited() noexcept;

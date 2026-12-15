@@ -268,6 +268,11 @@ source runs after at most seven shorter jobs pass it at the head. Previous
 demand, active consumers and requests without a size hint keep their order.
 The file contains up to 8,192 scheduling hashes and a checksum. It cannot
 supply a shader, establish a cache hit or bypass validation.
+After stage resolution an asynchronous host PSO creation that returns
+`E_OUTOFMEMORY` can retry once after the device's normal reclaim pass.
+The job locks the weak lifecycle owner only for that pass. It reuses
+the resolved descriptor and never replays stage compilation. The OOM
+counter includes recovered jobs. Startup failures count final results.
 
 The worker that starts a cold compile owns the reservation for each supplied
 stage key until that compile ends. Cache hits, failures during preparation

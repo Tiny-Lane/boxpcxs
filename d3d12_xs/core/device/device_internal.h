@@ -109,6 +109,7 @@ void FormatSha256HexLower(const uint8_t digest[32], char (&out)[65]) noexcept;
 // ---------------------------------------------------------------------------
 
 bool TryReclaimVramOnOom(ScarlettDevice* self) noexcept;
+bool TryReclaimVramOnOom(const std::weak_ptr<ResourceLifecycleState>& owner) noexcept;
 
 __declspec(noinline) void LogDeviceFatalFailureSlow(
     ID3D12Device* desktopDevice,

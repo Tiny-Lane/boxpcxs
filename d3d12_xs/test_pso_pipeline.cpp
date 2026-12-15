@@ -1578,7 +1578,9 @@ bool CheckPublishRetryAndPersistenceEdgeCases(ID3D12Device* device, const std::v
         auto compiler = std::make_shared<AsyncPsoCompiler>(lib, 2u);
         const std::wstring oomKey = L"C_test_retryable_oom_0001";
 
-        auto runOne = [&](HRESULT compileHr) -> HRESULT {
+        unsigned creations = 0, reclaims = 0;
+        auto runOne = [&](HRESULT compileHr, bool canReclaim, HRESULT secondHr = E_UNEXPECTED) -> HRESULT {
+            creations = reclaims = 0;
             std::mutex m;
             std::condition_variable cv;
             bool done = false;
@@ -1589,10 +1591,11 @@ bool CheckPublishRetryAndPersistenceEdgeCases(ID3D12Device* device, const std::v
                 return S_FALSE;
             };
             phases.compileAndStore = [&](TranslatedPipelineLibrary*, ComPtr<ID3D12PipelineState>& outPso) -> HRESULT {
-                if (SUCCEEDED(compileHr)) {
-                    outPso = realPso;
-                }
-                return compileHr;
+                return pso_internal::CreateAsyncPipeline([&] {
+                    const auto hr = (++creations == 1) ? compileHr : secondHr;
+                    if (SUCCEEDED(hr)) outPso = realPso;
+                    return hr;
+                }, [&] { ++reclaims; return canReclaim; });
             };
             phases.publish = [&](HRESULT hr, ComPtr<ID3D12PipelineState>, bool, bool) {
                 {
@@ -1615,14 +1618,21 @@ bool CheckPublishRetryAndPersistenceEdgeCases(ID3D12Device* device, const std::v
         };
 
         const auto priorOom = compiler->WorkerPoolTelemetry().coldOomCount;
-        const HRESULT firstHr = runOne(E_OUTOFMEMORY);
-        if (firstHr != E_OUTOFMEMORY || compiler->WorkerPoolTelemetry().coldOomCount != priorOom + 1) {
+        const HRESULT firstHr = runOne(E_OUTOFMEMORY, false);
+        if (firstHr != E_OUTOFMEMORY || creations != 1 || reclaims != 1 ||
+            compiler->WorkerPoolTelemetry().coldOomCount != priorOom + 1) {
             std::fprintf(stderr, "FAIL: transient OOM not propagated (hr=0x%08lX)\n",
                          static_cast<unsigned long>(firstHr));
             return false;
         }
-        const HRESULT retryHr = runOne(S_OK);
-        if (retryHr != S_OK || compiler->WorkerPoolTelemetry().coldOomCount != priorOom + 1) {
+        if (runOne(E_OUTOFMEMORY, true, E_OUTOFMEMORY) != E_OUTOFMEMORY ||
+            creations != 2 || reclaims != 1 || compiler->WorkerPoolTelemetry().coldOomCount != priorOom + 2) {
+            std::fprintf(stderr, "FAIL: repeated driver OOM not bounded to one retry\n");
+            return false;
+        }
+        const HRESULT retryHr = runOne(E_OUTOFMEMORY, true, S_OK);
+        if (retryHr != S_OK || creations != 2 || reclaims != 1 ||
+            compiler->WorkerPoolTelemetry().coldOomCount != priorOom + 3) {
             std::fprintf(stderr, "FAIL: retry after transient OOM failed (hr=0x%08lX)\n",
                          static_cast<unsigned long>(retryHr));
             return false;
