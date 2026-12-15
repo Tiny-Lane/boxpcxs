@@ -87,6 +87,7 @@ class NativeCompileCache {
         size_t length;
         Stage stage;
         bool heapIndexed;
+        PixelProfile pixelProfile;
         auto operator<=>(const Key&) const = default;
     };
     struct Result {
@@ -132,9 +133,9 @@ class NativeCompileCache {
         switch (key.stage) {
         case Stage::Vertex: target = key.heapIndexed ? L"vs_6_6" : L"vs_6_0"; break;
         case Stage::Pixel:
-            // Explicit barycentrics for two-step half interpolation need SM 6.1.
-            target = key.heapIndexed || source.find("IsHelperLane(")!=std::string_view::npos ? L"ps_6_6" :
-                source.find("SV_Barycentrics")!=std::string_view::npos ? L"ps_6_1" : L"ps_6_0";
+            target = key.pixelProfile==PixelProfile::HelperWaves ? L"ps_6_7" :
+                key.heapIndexed || key.pixelProfile==PixelProfile::Helpers ? L"ps_6_6" :
+                key.pixelProfile==PixelProfile::Barycentrics ? L"ps_6_1" : L"ps_6_0";
             break;
         case Stage::Compute: target = key.heapIndexed ? L"cs_6_6" : L"cs_6_0"; break;
         case Stage::Mesh: target = key.heapIndexed ? L"ms_6_6" : L"ms_6_5"; break;
@@ -155,10 +156,13 @@ class NativeCompileCache {
 
 public:
     template<class Compiler>
-    HRESULT Compile(std::string source, Stage stage, bool heapIndexed, HostCode& out, Compiler&& compiler)
+    HRESULT Compile(std::string source, Stage stage, bool heapIndexed, HostCode& out, Compiler&& compiler,
+                    PixelProfile pixelProfile=PixelProfile::Default)
     {
         out.reset();
-        const Key key{SourceHash{}(source), source.size(), stage, heapIndexed};
+        if (pixelProfile>PixelProfile::HelperWaves ||
+            (stage!=Stage::Pixel && pixelProfile!=PixelProfile::Default)) return DXGI_ERROR_UNSUPPORTED;
+        const Key key{SourceHash{}(source), source.size(), stage, heapIndexed,pixelProfile};
         uint64_t generation = 0;
         typename decltype(entries_)::node_type retired;
         std::unique_lock lock(mutex_);

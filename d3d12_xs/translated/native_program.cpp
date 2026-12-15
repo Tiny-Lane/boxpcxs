@@ -95,11 +95,11 @@ HRESULT Unpack(Bytes part, Stage stage, Program& out)
     return S_OK;
 }
 
-HRESULT Compile(std::string source, Stage stage, bool heapIndexed, HostCode& out)
+HRESULT Compile(std::string source, Stage stage, bool heapIndexed, HostCode& out, PixelProfile pixelProfile)
 try {
     static NativeCompileCache<> cache;
     return cache.Compile(std::move(source), stage, heapIndexed, out,
-        translated_shader_cache::owned_cpp_compute::CompileNativeSource);
+        translated_shader_cache::owned_cpp_compute::CompileNativeSource,pixelProfile);
 } catch (const std::bad_alloc&) {
     return E_OUTOFMEMORY;
 } catch (...) {

@@ -141,6 +141,10 @@ struct GraphicsWaveFlow {
         struct Restore { uint8_t dst,src; bool both=false; };
         std::vector<Restore> restores;
         SamplerWords copies;
+        // A scalar alternative laid out between two blocks of the
+        // first arm. It jumps past that arm's EXEC restore.
+        struct Sibling { size_t begin, resume, join; };
+        std::optional<Sibling> displaced;
     };
     Scope exec{Kind::All};
     Masks masks{};
@@ -258,6 +262,7 @@ struct GraphicsWaveFlow {
     };
     std::map<size_t,size_t> latches;
     std::map<size_t,size_t> execExits;
+    std::map<size_t,size_t> directJumps;
     std::map<size_t,ContinueBlock> entries;
     std::vector<Loop> loops;
     UINT retries=0;
@@ -370,6 +375,7 @@ struct GraphicsWaveFlow {
                 const auto delta=static_cast<int16_t>(words[i]);
                 if (delta>=0) lastTarget=(std::max)(lastTarget,i+length+size_t(delta));
                 if (head==0xbf88 && delta>0) execExits.emplace(i,i+length+size_t(delta));
+                if (head==0xbf82 && delta>0) directJumps.emplace(i,i+length+size_t(delta));
             }
             if ((words[i]&0xfffe8000u)==0xbf848000u ||
                 (words[i]&0xfffe8000u)==0xbf868000u) {
@@ -815,6 +821,17 @@ struct GraphicsWaveFlow {
         return true;
     }
 
+    void EnterElse(Emitter& e,Arm& arm,size_t end)
+    {
+        std::swap(arm.incoming,e.state);
+        std::swap(arm.masks,masks);
+        std::swap(arm.uniformAtSplit,localUniform);
+        std::swap(arm.copies,copied);
+        arm.end=end;
+        arm.branch=Branch::Else;
+        e.body+="}else{\n";
+    }
+
     bool Begin(Emitter& e)
     {
         if (narrowing || (!arms.empty() && e.pc>=arms.back().end)) SplitParkedPairs();
@@ -889,6 +906,17 @@ struct GraphicsWaveFlow {
         while (!arms.empty() && e.pc>=arms.back().end) {
             auto& arm=arms.back();
             if (e.pc!=arm.end) return false; // target in an extension word
+            if (arm.displaced) {
+                // Revisit the sibling exactly once. Its terminating
+                // S_BRANCH must be consumed by Jump before the join.
+                if (arm.branch!=Branch::Scalar || arm.parent!=exec || arm.forward ||
+                    arm.suspended || restore || alternate || narrowing || partition ||
+                    !loops.empty() || e.pc!=arm.displaced->join) return false;
+                EnterElse(e,arm,arm.displaced->resume);
+                e.pc=arm.displaced->begin;
+                conditional={};
+                continue;
+            }
             if (arm.forward) {
                 conditional={};
                 if (restore || arm.parent!=exec) return false;
@@ -1037,12 +1065,13 @@ struct GraphicsWaveFlow {
             if ((!loops.empty() && first<=loops.back().depth) ||
                 inner.branch!=Branch::Scalar || outer.branch!=Branch::Scalar ||
                 inner.forward || outer.forward || inner.sharedRestore || outer.sharedRestore ||
+                inner.displaced || outer.displaced ||
                 inner.parent!=exec || outer.parent!=exec || inner.end!=outer.end) return false;
             --first;
         }
         const size_t extra=arms.size()-first-1;
         auto& arm=arms[first];
-        if ((arm.branch!=Branch::Scalar && arm.branch!=Branch::Else) || arm.parent!=exec)
+        if ((arm.branch!=Branch::Scalar && arm.branch!=Branch::Else) || arm.parent!=exec || arm.displaced)
             return false;
         if (!arm.forward) {
             arm.forward=std::make_unique<Forward>();
@@ -1105,6 +1134,36 @@ struct GraphicsWaveFlow {
             if (!parent.scalarWrites[i]) arm.entryWord[i]=uint8_t(i+1);
     }
 
+    // A scalar alternate can occupy the gap before the earliest
+    // pending inner edge. If it unconditionally exits past the EXECZ
+    // target, finish the masked arm first, including the restore.
+    // Begin then emits the alternate from the original split state.
+    void DeferSibling(Emitter& e,size_t target)
+    {
+        if (!loops.empty() || partition || alternate || restore || narrowing) return;
+        size_t resume=target;
+        for (size_t i=arms.size();i-->0;) {
+            auto& arm=arms[i];
+            if (arm.suspended || arm.tail || arm.forward || arm.displaced) return;
+            if (arm.end>e.pc) {
+                resume=(std::min)(resume,arm.end);
+                continue;
+            }
+            if (!arm.sharedRestore || arm.branch!=Branch::Scalar || arm.end!=e.pc ||
+                i+1>=arms.size() || resume<=e.pc+1) return;
+            const auto& child=arms[i+1];
+            const auto exit=directJumps.find(resume-1);
+            if (child.branch!=Branch::Subset || child.inverse || child.parent!=arm.parent ||
+                exit==directJumps.end() || exit->second<=child.end ||
+                exit->second>=e.code.size()/4 || (i && exit->second>=arms[i-1].end)) return;
+            arm.displaced=Arm::Sibling{e.pc,resume,exit->second};
+            arm.end=exit->second;
+            arm.sharedRestore=false;
+            e.pc=resume;
+            return;
+        }
+    }
+
     bool Jump(Emitter& e, UINT op)
     {
         SplitParkedPairs();
@@ -1131,6 +1190,16 @@ struct GraphicsWaveFlow {
         }
         if (kind==0xbf82) {
             if (inForward) return ForwardJump(e,target,nullptr);
+            if (!arms.empty() && arms.back().displaced && arms.back().end==e.pc) {
+                auto& arm=arms.back();
+                if (arm.branch!=Branch::Else || arm.displaced->join!=target ||
+                    arm.parent!=exec || restore || alternate || narrowing || partition ||
+                    !loops.empty()) return false;
+                arm.displaced.reset();
+                e.pc=arm.end=target;
+                return true;
+            }
+            DeferSibling(e,target);
             if (!arms.empty() && arms.back().branch==Branch::Subset) {
                 size_t first=arms.size()-1;
                 while (first && arms[first-1].branch==Branch::Subset) --first;
@@ -1203,14 +1272,8 @@ struct GraphicsWaveFlow {
             // The second arm starts from the state before the split.
             if (arms.empty() || arms.back().branch!=Branch::Scalar ||
                 arms.back().end!=e.pc || (arms.size()>1 && target>arms[arms.size()-2].end)) return false;
-            auto& arm=arms.back();
-            std::swap(arm.incoming,e.state);
-            std::swap(arm.masks,masks);
-            std::swap(arm.uniformAtSplit,localUniform);
-            std::swap(arm.copies,copied);
-            arm.end=target;
-            arm.branch=Branch::Else;
-            e.body+="}else{\n";
+            if (arms.back().displaced) return false;
+            EnterElse(e,arms.back(),target);
             return true;
         }
         if (!delta || arms.size()>=16) return false;
@@ -1247,7 +1310,7 @@ struct GraphicsWaveFlow {
         } else if (kind==0xbf88) {
             if (crosses) {
                 auto& outer=arms.back();
-                if (!narrowing || alternate || outer.forward || outer.parent!=*narrowing ||
+                if (!narrowing || alternate || outer.forward || outer.displaced || outer.parent!=*narrowing ||
                     (arms.size()>1 && target>arms[arms.size()-2].end)) return false;
                 if (outer.tail) {
                     if (outer.branch!=Branch::Else || target!=outer.tail->restore) return false;

@@ -9,6 +9,22 @@ namespace pc_compat::native_shader {
 using Bytes = std::span<const uint8_t>;
 using HostCode = std::shared_ptr<const std::vector<uint8_t>>;
 enum class Stage : UINT { Pixel = 0, Vertex = 1, Compute = 5, Mesh = 13, Amplification = 14 };
+// Minimum PS profile required by the emitted operations. Heap indexing
+// independently raises the target to at least SM 6.6.
+enum class PixelProfile : uint8_t { Default, Barycentrics, Helpers, HelperWaves };
+
+// PS cannot force WaveSize. Each logical Wave32 must fit inside a
+// hardware wave, including helpers. Check the actual PSO owner, since
+// translated DXIL can be shared across devices.
+inline bool SupportsPixelHelperWaves(ID3D12Device* device) noexcept
+{
+    D3D12_FEATURE_DATA_SHADER_MODEL model{D3D_SHADER_MODEL_6_7};
+    D3D12_FEATURE_DATA_D3D12_OPTIONS1 waves{};
+    return device && SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL,&model,sizeof(model))) &&
+        model.HighestShaderModel>=D3D_SHADER_MODEL_6_7 &&
+        SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1,&waves,sizeof(waves))) &&
+        waves.WaveOps && waves.WaveLaneCountMin>=32 && waves.WaveLaneCountMax<=128;
+}
 
 // PKRTZ always truncates. Interpolation can request the same rounding
 // through MODE. Keep infinities distinct from saturated finite values
@@ -64,6 +80,7 @@ struct GraphicsSignature {
     // per-wave output predicates depend on runtime data.
     bool meshExportFaults=false;
     bool dynamicSampler=false;
+    PixelProfile pixelProfile=PixelProfile::Default;
     UINT inputElements = 0;
     UINT colorTargets = 0;
     UINT uintTargets = 0, intTargets = 0;
@@ -80,7 +97,8 @@ struct Program {
 };
 
 HRESULT Unpack(Bytes part, Stage stage, Program& out);
-HRESULT Compile(std::string source, Stage stage, bool heapIndexed, HostCode& out);
+HRESULT Compile(std::string source, Stage stage, bool heapIndexed, HostCode& out,
+                PixelProfile pixelProfile=PixelProfile::Default);
 bool TranslateGraphics(const D3D12_SHADER_BYTECODE& bc, Stage stage, HostCode& out, UINT& varyingRows,
                        GraphicsSignature* signature = nullptr, UINT consumerFlatRows = 0) noexcept;
 

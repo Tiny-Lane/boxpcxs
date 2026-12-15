@@ -797,9 +797,12 @@ and DXC share a 2 MiB generated source limit including declarations.
 Compute reports `source-size` separately from instruction failures.
 The compiler bounds both DXC and validator output at 2 MiB each.
 The complete signed containers must match byte for byte before publication.
+Tools invoking DXC on large register programs must match the host's
+2 MiB thread stack reservation. The default 1 MiB stack can overflow
+during compilation even when both source and DXIL fit their limits.
 The signed DXIL
 [compile cache](../d3d12_xs/translated/native_compile_cache.h) keys up to
-128 entries by full source, stage and heap indexing mode. A fixed-size
+128 entries by full source, stage, pixel profile and heap indexing mode. A fixed-size
 key locates candidates under the map lock. Readers pin a generation and
 compare its immutable source outside that lock, advancing to the next
 generation on a hash collision. Callers for the
@@ -973,6 +976,13 @@ corners reconverge before the exchange. A disabled source contributes
 zero and only the recorded active path receives a write. A scalar loop
 over surviving pixels can temporarily narrow EXEC if the matching save
 restores the original live domain before the back edge.
+Bit-drain loops must remove a proven set bit from the same mask snapshot
+and preserve the enclosing EXEC domain. Unrolled scalar loads retain
+their LGKM dependencies. A divergent first-lane read requiring helper
+participation selects SM 6.7 and WaveOpsIncludeHelperLanes. The minimum
+profile participates in the compiler key and the PSO owner checks wave
+and shader-model support. A host wave cannot supply votes for a guest
+wave spanning multiple host waves.
 A straight-line live pixel path can spill a scalar into a fixed guest
 lane and recover it after SGPR reuse. A different lane or a snapshot
 whose definition does not dominate the read cannot supply the value.

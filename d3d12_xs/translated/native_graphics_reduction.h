@@ -9,6 +9,189 @@
 
 namespace pc_compat::native_shader {
 
+// Follow the identity of a loop-carried bit set through scalar copies
+// and a uniform VGPR snapshot. The bit selected by FF1 is present in a
+// nonzero input. XOR removes it, and comparing the old word with the
+// one-hot bit tests exactly whether the new word is zero. For zero,
+// FF1 returns -1 and the masked shift creates bit 31 for one extra trip.
+static bool DrainsSelectedBits(const compute_detail::rdna::Emitter& e,size_t edge)
+{
+    enum class Value { Unknown, Input, Index, Bit, Cleared };
+    struct Word { Value kind=Value::Unknown; UINT source=0; };
+    std::array<Word,106> words{};
+    for (UINT i=0;i<words.size();++i) words[i]={Value::Input,i};
+    const auto read=[&](UINT i) { return i<words.size() ? words[i] : Word{}; };
+    const auto bitOf=[](Word x,Word bit) {
+        return x.kind==Value::Input && bit.kind==Value::Bit && x.source==bit.source;
+    };
+    size_t guard=0, guardStart=0;
+    UINT vector=UINT_MAX;
+    Word copy;
+    for (size_t pc=e.pc;pc<edge;) {
+        UINT encoded[5]{};
+        const auto count=(std::min)(edge-pc,std::size(encoded));
+        std::memcpy(encoded,e.code.data()+pc*4,count*4);
+        const auto n=compute_detail::InstructionLength({encoded,count},0);
+        if (!n || n>count) return false;
+        const UINT op=encoded[0], head=op>>16, family=op>>26, tag=op>>23;
+        const bool unconditional=pc>=guard;
+        pc+=n;
+        if (head==0xbf80 || head==0xbf8c) continue;
+        if (tag==0x17f) {
+            if (head!=0xbf82 && (head<0xbf84 || head>0xbf88)) return false;
+            const size_t target=pc+static_cast<int16_t>(op);
+            // Guarded writes can kill a reaching definition, never
+            // establish one. Nested back edges must remain inside the
+            // guarded interval and receive their own termination proof.
+            if (target>edge || (target<pc && (unconditional || target<guardStart))) return false;
+            if (unconditional) guardStart=pc;
+            guard=(std::max)(guard,target);
+            vector=UINT_MAX;
+            continue;
+        }
+        if (family==0x3d) {
+            const UINT dst=(op>>6)&127, width=1u<<((op>>18)&7);
+            if (dst+width>words.size()) return false;
+            std::fill_n(words.begin()+dst,width,Word{});
+            continue;
+        }
+        if (family==0x33 || family==0x3c) {
+            vector=UINT_MAX;
+            continue;
+        }
+        if (!(op>>31) || family==0x35) {
+            const bool ext=family==0x35;
+            const UINT kind=ext ? (op>>16)&1023 : op>>25==62 ? (op>>17)&255 :
+                            op>>25==63 ? 384+((op>>9)&255) : 256+(op>>25);
+            const UINT dst=ext ? op&255 : (op>>17)&255;
+            if (kind==0x182 || kind==0x360) {
+                if (dst>=words.size()) return false;
+                words[dst]=unconditional && !ext && kind==0x182 && vector<256 &&
+                           (op&511)==256+vector ? copy : Word{};
+            } else if (kind<256) {
+                UINT pred=ext ? dst : 106;
+                if (!ext && (op&511)==249 && (encoded[1]&0x8000)) pred=(encoded[1]>>8)&127;
+                if (pred<words.size()) words[pred]={};
+            } else if (ext && ((kind>=0x128 && kind<=0x12a) ||
+                       kind==0x30f || kind==0x310 || kind==0x319)) {
+                const UINT pred=(op>>8)&127;
+                if (pred<words.size()) words[pred]={};
+            }
+            // The ordinary VGPR and READFIRSTLANE decoders also check
+            // EXEC, source validity and agreement on the selected set.
+            vector=unconditional && !ext && kind==0x181 && (op&511)<106 ? dst : UINT_MAX;
+            if (vector<256) copy=read(op&511);
+            continue;
+        }
+        if (op>>30!=2) return false;
+        const UINT a=op&255,b=(op>>8)&255,dst=(op>>16)&127;
+        const Word left=read(a),right=read(b);
+        if (tag==0x17e) {
+            if (!unconditional) continue;
+            if (pc!=edge || head!=0xbf06 || (!bitOf(left,right) && !bitOf(right,left)))
+                return false;
+            return words[left.source].kind==Value::Cleared && words[left.source].source==left.source;
+        }
+        // Only scalar DWORD results are modelled here. In particular
+        // a B64 write must not silently retain the upper word's facts.
+        if (tag==0x17d) {
+            if (b!=3 && b!=0x13 && b!=0x3c) return false;
+            if (b==0x3c || dst==126) vector=UINT_MAX;
+        } else if (tag!=0x100 && tag!=0x102 && tag!=0x10a && tag!=0x10e &&
+                   tag!=0x110 && tag!=0x112 && tag!=0x114 && tag!=0x11e &&
+                   tag!=0x120 && tag!=0x126 && tag!=0x127 && tag!=0x160 &&
+                   tag!=0x16f && tag!=0x170) return false;
+        if (dst>=words.size()) {
+            if (dst==126) vector=UINT_MAX;
+            continue;
+        }
+        Word value;
+        if (unconditional) {
+            if (tag==0x17d && b==3) value=left;
+            else if (tag==0x17d && b==0x13 && left.kind==Value::Input)
+                value={Value::Index,left.source};
+            else if (tag==0x10e && b==159 && left.kind==Value::Index) value=left;
+            else if (tag==0x10e && a==159 && right.kind==Value::Index) value=right;
+            else if (tag==0x11e && a==129 && right.kind==Value::Index) value={Value::Bit,right.source};
+            else if (tag==0x112 && left.source==dst && (bitOf(left,right) || bitOf(right,left)))
+                value={Value::Cleared,dst};
+        }
+        words[dst]=value;
+    }
+    return false;
+}
+
+// Bound a loop-invariant limit in the dominating scalar arms. Right
+// shifts give an upper bound. Each taken fallthrough after CMP_EQ with
+// the current minimum excludes one value. Equality latches need the
+// initial counter strictly below that range to avoid a full DWORD wrap.
+inline bool SelectedLimit(PixelExecution::Emitter& e,const PixelFlow& flow,UINT counter,UINT limit,bool equal)
+{
+    if (counter>=106 || limit>=106 || counter==limit) return false;
+    const auto proves=[&](size_t pc) {
+        UINT initial=UINT_MAX, lower=0, upper=UINT_MAX;
+        bool excludes=false;
+        while (pc<e.pc) {
+            UINT w[3]{};
+            const auto count=(std::min)(e.pc-pc,std::size(w));
+            std::memcpy(w,e.code.data()+pc*4,count*4);
+            const auto n=compute_detail::InstructionLength({w,count},0);
+            if (!n || n>count) return false;
+            pc+=n;
+            const UINT op=w[0], head=op>>16, tag=op>>23, dst=(op>>16)&127, a=op&255,b=(op>>8)&255;
+            if (head==0xbf80 || head==0xbf8c) continue;
+            if (head==0xbf85 && excludes &&
+                std::any_of(flow.arms.begin(),flow.arms.end(),[&](const auto& branch) {
+                    return !branch.alternate && branch.selectedStart==pc;
+                })) {
+                ++lower;
+                excludes=false;
+                continue;
+            }
+            if (!(op>>31) || op>>26==0x35) {
+                const auto saved=e.pc;
+                e.pc=pc-n+1;
+                const auto any=[](UINT){return true;};
+                const bool valid=GraphicsWaveFlow::UniformAlu(e,op,any,any);
+                e.pc=saved;
+                if (!valid) return false;
+                continue;
+            }
+            if (op>>26==0x3d) {
+                const UINT reg=(op>>6)&127, width=1u<<((op>>18)&7);
+                if (reg<=limit && limit<reg+width) { lower=0; upper=UINT_MAX; excludes=false; }
+                if (reg<=counter && counter<reg+width) initial=UINT_MAX;
+                continue;
+            }
+            UINT value=0;
+            if (head==0xbf06) {
+                excludes=(a==limit && InlineBits(b,value) && value==lower) ||
+                         (b==limit && InlineBits(a,value) && value==lower);
+                continue;
+            }
+            if (tag==0x17d && b==3) {
+                if (dst>=106) return false;
+                if (dst==limit) { lower=0; upper=UINT_MAX; excludes=false; }
+                if (dst==counter && !InlineBits(a,initial)) initial=UINT_MAX;
+                continue;
+            }
+            if (tag!=0x100 && tag!=0x102 && tag!=0x110 && tag!=0x120) return false;
+            excludes=false;
+            if (dst==counter) initial=UINT_MAX;
+            if (dst==limit) {
+                lower=0;
+                upper=tag==0x120 && InlineBits(b,value) ? UINT_MAX>>(value&31) : UINT_MAX;
+            }
+        }
+        return upper<=65535 && lower<=upper && (!equal || initial<lower);
+    };
+    for (auto arm=flow.arms.rbegin();arm!=flow.arms.rend();++arm) {
+        if (arm->alternate || arm->selectedStart>=e.pc) break;
+        if (proves(arm->selectedStart)) return true;
+    }
+    return false;
+}
+
 // Prove progress independently of scheduling. An unsigned induction
 // variable, incremented exactly once per trip, reaches even a changing
 // limit if that limit has a proven small upper bound. The scalar compare
@@ -16,10 +199,20 @@ namespace pc_compat::native_shader {
 // descriptor and wait, and PixelFlow meets loop-carried definitions.
 inline bool PixelExecution::SelectedCounter(Emitter& e,size_t edge) const
 {
-    if (e.waveSize!=32 || beforeSelect!=Scope::Covered || armPartition!=UINT_MAX ||
+    if (e.waveSize!=32 || armPartition!=UINT_MAX ||
         armSaveEnd || e.state.spills || e.pixelPaths.size()!=flow.arms.size()) return false;
     for (const auto& arm:flow.arms) if (!arm.selected) return false;
-    for (UINT i=0;i<256;++i) if (e.state.PendingVector(i)) return false;
+    bool pendingVM=false;
+    for (UINT i=0;i<256;++i) {
+        if (e.state.pendingLocal[i]) return false;
+        pendingVM|=e.state.pendingBuffer[i]!=0;
+    }
+    if (beforeSelect!=Scope::Covered && beforeSelect!=Scope::Quad &&
+        beforeSelect!=Scope::Surviving && beforeSelect!=Scope::LiveQuad) return false;
+    // A bit drain can issue image operations. Only the linear
+    // SALU/VALU/SMEM body below leaves a preheader VM queue untouched.
+    // Operand checks and the latch still see the original issue ages.
+    if (!pendingVM && DrainsSelectedBits(e,edge)) return true;
     std::bitset<106> written,increment,bounded,cleared;
     // Store source+1 for the index and one-hot bit of an unmodified
     // loop input. XOR with that very bit removes one set bit per pass.
@@ -31,6 +224,7 @@ inline bool PixelExecution::SelectedCounter(Emitter& e,size_t edge) const
         return src<106 ? bounded[src] : InlineBits(src,value) && value<=65535;
     };
     bool compared=false;
+    UINT invariant=UINT_MAX;
     for (size_t pc=e.pc;pc<edge;) {
         UINT words[2]{};
         const size_t count=(std::min)(edge-pc,size_t(2));
@@ -55,19 +249,20 @@ inline bool PixelExecution::SelectedCounter(Emitter& e,size_t edge) const
         if (op>>16==0xbf09 || op>>16==0xbf06) {
             const bool consumed=(a<106 && cleared[a] && b==128) ||
                                 (b<106 && cleared[b] && a==128);
-            if (compared || (op>>16==0xbf06 ? !consumed :
-                a>=106 || !increment[a] || !boundedOperand(b))) return false;
-            compared=true;
+            const bool equal=op>>16==0xbf06;
+            const bool counts=a<106 && increment[a];
+            invariant=counts && b<106 && !written[b] && SelectedLimit(e,flow,a,b,equal) ? b : UINT_MAX;
+            compared=(equal && consumed) || (counts && ((!equal && boundedOperand(b)) || invariant<106));
             continue;
         }
-        if (compared) return false;
         if (op>>26==0x3d) {
             const UINT kind=(op>>18)&255, dst=(op>>6)&127;
             if (kind!=2 && kind!=3 && (kind<8 || kind>12)) return false;
             const UINT width=1u<<(kind>=8 ? kind-8 : kind);
             if (dst+width>106) return false;
             for (UINT i=dst;i<dst+width;++i) {
-                if (!CanSave(e,i) || Mask(e,i)!=Scope::Unknown) return false;
+                if (!CanSave(e,i) || Mask(e,i)!=Scope::Unknown || (compared && (cleared[i] || increment[i] || i==invariant)))
+                    return false;
                 written.set(i);
                 increment.reset(i);
                 bounded.reset(i);
@@ -78,7 +273,7 @@ inline bool PixelExecution::SelectedCounter(Emitter& e,size_t edge) const
         }
         const UINT dst=(op>>16)&127, kind=op>>23;
         const bool ff1=(op&0xff80ff00u)==0xbe801300u;
-        if (dst>=106 || (!ff1 && kind!=0x100 && kind!=0x102 && kind!=0x107 && kind!=0x109 &&
+        if (compared || dst>=106 || (!ff1 && kind!=0x100 && kind!=0x102 && kind!=0x107 && kind!=0x109 && kind!=0x10a &&
             kind!=0x10e && kind!=0x110 && kind!=0x112 && kind!=0x11e && kind!=0x120 &&
             kind!=0x16f)) return false;
         UINT shift=0;
@@ -232,11 +427,19 @@ private:
 // each quad before the wave op, then broadcast back from non-helpers.
 enum class PixelCollective { Minimum, Maximum, BitOr, First };
 
-inline void EmitPixelCollective(PixelExecution::Emitter& e,PixelCollective kind,bool quad,
+inline void EmitPixelCollective(PixelExecution::Emitter& e,PixelExecution& ps,PixelCollective kind,bool quad,
                                 UINT source,UINT dest,const std::string& predicate)
 {
     const bool minimum=kind==PixelCollective::Minimum,maximum=kind==PixelCollective::Maximum;
     const bool first=kind==PixelCollective::First;
+    // A partial WQM quad inside an actual host branch cannot read its
+    // missing corners. SM 6.7 includes the participating helper lanes
+    // directly. This flag applies to the whole shader, so covered votes
+    // in the same program must explicitly exclude rasterizer helpers.
+    const bool foldQuad=quad && !ps.flow.Open();
+    if (quad) ps.profile=(std::max)(ps.profile,foldQuad ? PixelProfile::Helpers : PixelProfile::HelperWaves);
+    else ps.coveredCollective=true;
+    const auto eligible=quad ? predicate : "rasterLane&&("+predicate+")";
     const std::string identity=minimum ? "0xffffffffu" : "0u";
     const std::string operation=minimum ? "WaveActiveMin" : maximum ? "WaveActiveMax" : "WaveActiveBitOr";
     const auto fold=[&](const std::string& value) {
@@ -246,17 +449,17 @@ inline void EmitPixelCollective(PixelExecution::Emitter& e,PixelCollective kind,
                 (minimum ? "min(" : "max(")+value+","+other+")")+";\n";
         }
     };
-    e.body+="{uint contribution="+predicate+"?"+e.V(source)+":"+identity+";\n";
+    e.body+="{uint contribution="+eligible+"?"+e.V(source)+":"+identity+";\n";
     if (first) {
         // Keep the lane number and the word together. A quad with no
         // active pixels contributes no candidate. Each covered corner
         // represents the same candidate when voting for the whole wave.
-        e.body+="uint candidate=active?WaveGetLaneIndex():0xffffffffu;\n";
-        if (quad) for (const auto axis:{"X","Y"}) {
+        e.body+="uint candidate="+eligible+"?WaveGetLaneIndex():0xffffffffu;\n";
+        if (foldQuad) for (const auto axis:{"X","Y"}) {
             e.body+="{uint2 peer=QuadReadAcross"+std::string(axis)+"(uint2(candidate,contribution));"
                     "if(peer.x<candidate){candidate=peer.x;contribution=peer.y;}}\n";
         }
-    } else if (quad) fold("contribution");
+    } else if (foldQuad) fold("contribution");
     e.body+="uint part=WaveGetLaneIndex()>>5u;uint total="+identity+";\n"
             "[unroll]for(uint i=0u;i<4u;i++){if(i*32u<WaveGetLaneCount()){";
     if (first)
@@ -264,7 +467,7 @@ inline void EmitPixelCollective(PixelExecution::Emitter& e,PixelCollective kind,
                 "uint chunk=WaveActiveBitOr(part==i&&candidate==winner?contribution:0u);";
     else e.body+="uint chunk="+operation+"(part==i?contribution:"+identity+");";
     e.body+="if(part==i)total=chunk;}}\n";
-    if (quad) {
+    if (foldQuad) {
         e.body+="total=IsHelperLane()?"+identity+":total;\n";
         fold("total");
     }
@@ -274,14 +477,17 @@ inline void EmitPixelCollective(PixelExecution::Emitter& e,PixelCollective kind,
 // SelectedBranch only admits a scalar condition proven uniform on the
 // selected EXEC. Within such an arm WaveActive sees all the contributors
 // of each participating guest wave. QuadRead cannot see a helper on a
-// different edge, so keep WQM collectives in converged code.
-inline bool PixelCollectiveRegion(const PixelExecution::Emitter& e,const PixelExecution& ps,bool quad)
+// different edge. READFIRSTLANE and VCC ballots can include participating
+// helpers directly in a selected WQM branch using SM 6.7.
+inline bool PixelCollectiveRegion(const PixelExecution::Emitter& e,const PixelExecution& ps,bool quad,bool direct=false)
 {
     if (!ps.flow.Open()) return true;
-    if (quad || !ps.flow.Selected() || !ps.flow.loops.empty() || ps.repeat ||
+    if ((!direct && (quad || !ps.flow.loops.empty() || ps.repeat)) || !ps.flow.Selected() ||
         ps.armSaveEnd || ps.armPartition!=UINT_MAX || e.pc>ps.join ||
         e.pixelPaths.size()!=ps.flow.arms.size()) return false;
-    // READFIRSTLANE can vote on a smaller EXEC inside a uniform arm.
+    for (const auto& loop:ps.flow.loops)
+        if (!loop.selectedJoin || !loop.scalar || e.pc>loop.end) return false;
+    // Direct wave operations can vote on a smaller EXEC inside a uniform arm.
     // Walk the actual saved predicates back to the outer EXECZ. Each
     // child must restore its own parent before the parent can rejoin.
     // A full-EXEC reduction still rejects nesting in LowerPixelReduction.
@@ -297,16 +503,31 @@ inline bool PixelCollectiveRegion(const PixelExecution::Emitter& e,const PixelEx
     return true;
 }
 
+inline bool PixelExecution::SelectedBallot(Emitter& e,std::string& condition)
+{
+    if (e.waveSize!=32 || !e.masked || scope!=Scope::Selected || drain ||
+        (beforeSelect!=Scope::Quad && beforeSelect!=Scope::LiveQuad) ||
+        !selectedPredicates[106] || !PixelCollectiveRegion(e,*this,true,true)) return false;
+    // WaveActiveBallot packs lane n into bit n of a uint4. Select just
+    // our guest DWORD, even on a 64/128-lane host. Materialize before
+    // the branch, leaving per-lane VCC intact for later CNDMASKs.
+    // A helper-only bit can decide the scalar branch under WQM.
+    profile=PixelProfile::HelperWaves;
+    condition="vccAny"+std::to_string(++e.temp);
+    e.body+="bool "+condition+"=WaveActiveBallot(active&&mask[106])[WaveGetLaneIndex()>>5u]!=0u;\n";
+    return true;
+}
+
 inline bool PixelFirstLane(PixelExecution::Emitter& e,PixelExecution& ps,UINT op,UINT src,UINT dst)
 {
     using Scope=PixelExecution::Scope;
     const bool quad=ps.beforeSelect==Scope::Quad || ps.beforeSelect==Scope::LiveQuad;
-    if (e.waveSize!=32 || ps.drain || !PixelCollectiveRegion(e,ps,quad) ||
+    if (e.waveSize!=32 || ps.drain || !PixelCollectiveRegion(e,ps,quad,true) ||
         (!quad && ps.beforeSelect!=Scope::Covered && ps.beforeSelect!=Scope::Surviving) ||
         !ps.CanSave(e,dst) || !ps.TemporaryWord(e,dst)) return false;
     const auto end=ps.flow.Selected() ? (std::min)(ps.join,ps.flow.arms.back().end) : ps.join;
     if (op>>26==0x35 && ((op&0xff00) || e.pc>=end || e.Next()!=src)) return false;
-    EmitPixelCollective(e,PixelCollective::First,quad,src-256,dst,"active");
+    EmitPixelCollective(e,ps,PixelCollective::First,quad,src-256,dst,"active");
     e.state.s[dst]=compute_detail::rdna::Data;
     e.pixelParentPredicates.reset(dst);
     ps.selectedPredicates.reset(dst);
@@ -387,7 +608,7 @@ inline bool LowerPixelReduction(PixelExecution::Emitter& e,PixelExecution& ps,UI
                 !ps.TemporaryWord(e,r.dest)) return false;
             const auto kind=r.kind==19 ? PixelCollective::Minimum : r.kind==20 ?
                 PixelCollective::Maximum : PixelCollective::BitOr;
-            EmitPixelCollective(e,kind,quad,r.source,r.dest,e.Mask(r.predicate));
+            EmitPixelCollective(e,ps,kind,quad,r.source,r.dest,e.Mask(r.predicate));
             e.state.s[r.dest]=compute_detail::rdna::Data;
             ps.selectedPredicates.reset(r.dest);
             e.pixelParentPredicates.reset(r.dest);

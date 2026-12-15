@@ -15,7 +15,7 @@ enum class MeshCase { Static, Dynamic, Duplicate, NoM0, NoIndices, NoPosition, N
                       WaveTailMismatch, CheckedTail, MissingTail, Bitset, BitsetMask,
                       GuardedPrimitive, WrongPrimitiveGuard, EscapedPrimitive, ExtraGuard, LooseExtraGuard, StaleGuard,
                       VoteLoopClobber, MissingBypassWord, ChangedPredicateSave, WrongVoteNz, WrongVoteZ,
-                      ChangedLaneShift, ChangedNestedRestore, EarlyLdsPair };
+                      ChangedLaneShift, ChangedNestedRestore, EarlyLdsPair, EscapedSiblingWord };
 inline std::vector<uint8_t> NativeMeshShader(bool overflow=false, MeshCase mode=MeshCase::Static)
 {
     constexpr UINT record=112, code=record+84+0x45c;
@@ -64,7 +64,8 @@ inline std::vector<uint8_t> NativeMeshShader(bool overflow=false, MeshCase mode=
                         mode==MeshCase::VoteLoopClobber || mode==MeshCase::MissingBypassWord ||
                         mode==MeshCase::ChangedPredicateSave || mode==MeshCase::WrongVoteNz ||
                         mode==MeshCase::WrongVoteZ || mode==MeshCase::ChangedLaneShift ||
-                        mode==MeshCase::ChangedNestedRestore || mode==MeshCase::EarlyLdsPair;
+                        mode==MeshCase::ChangedNestedRestore || mode==MeshCase::EarlyLdsPair ||
+                        mode==MeshCase::EscapedSiblingWord;
     const bool guarded=extra || exchange || mode==MeshCase::LooseCounts ||
                        mode==MeshCase::VaryingCounts || tail;
     if (guarded) {
@@ -175,6 +176,18 @@ inline std::vector<uint8_t> NativeMeshShader(bool overflow=false, MeshCase mode=
                 0x7d84391f,0x02203680,
                 mode==MeshCase::EarlyLdsPair ? 0x7e20031eu : 0xbf800000u,
                 0xbf8cc07f,0x7d843d1f,0x02202080,0x7d843b10,0x02202080});
+            // The scalar sibling lies between the nested arms and
+            // jumps past their EXEC restore. Take the sibling for v32
+            // and the masked path for v33. Both must preserve 63,
+            // including on lane zero which bypasses the inner split.
+            program.insert(program.end()-2,{
+                0xbf06830b,0xbf850007,0x7e400280,0xbeac047e,0x7da21880,0xbf880007,
+                0xbf850004,0x7e400310,0xbf820003,
+                mode==MeshCase::EscapedSiblingWord ? 0xbf800000u : 0x7e400310u,
+                0xbf820003,0x7e400280,0xbf800000,0xbefe042c,0x7e200320,
+                0xbf06830b,0xbf840007,0x7e420310,0xbeac047e,0x7da21880,0xbf880007,
+                0xbf850004,0x7e420280,0xbf820003,0x7e420280,
+                0xbf820003,0x7e420310,0xbf800000,0xbefe042c,0x7e200321});
         }
         // Mask the copied group index before the two READFIRSTLANEs.
         // Both variants request vertex 64. Keeping bit 6 causes the
@@ -335,7 +348,8 @@ enum class NativeLinkCase {
     ReduceMin32, ReduceMax32, ReduceOr32, ReduceBranch32, ReduceBranchWqm, ReduceBranchEscape,
     ReduceWrongNeutral, ReduceMissingLanes,
     ReduceWrongRestore, ReduceEscapedVector, ReduceEscapedScalar, FirstQuad32, FirstCovered32,
-    QuadArm, QuadArmBypass, QuadArmMissingWait
+    QuadArm, QuadArmBypass, QuadArmMissingWait, NestedLiveFlat, NestedLiveVarying,
+    NestedSharedTail, NestedSharedWrongMask
 };
 
 inline bool UsesSelectedLod(NativeLinkCase link)
@@ -415,10 +429,20 @@ inline bool UsesDualSampler(NativeLinkCase link)
     return link>=Case::DualSampler && link<=Case::DualWrongRestore;
 }
 
+inline bool UsesLiveGradient(NativeLinkCase link)
+{
+    return link==NativeLinkCase::NestedLiveFlat || link==NativeLinkCase::NestedLiveVarying;
+}
+
+inline bool UsesSharedTail(NativeLinkCase link)
+{
+    return link==NativeLinkCase::NestedSharedTail || link==NativeLinkCase::NestedSharedWrongMask;
+}
+
 inline bool UsesFlatGradient(NativeLinkCase link)
 {
     return link==NativeLinkCase::NestedFlat || link==NativeLinkCase::NestedFlatOverwrite ||
-           link==NativeLinkCase::NestedFlatJoin;
+           link==NativeLinkCase::NestedFlatJoin || UsesLiveGradient(link) || UsesSharedTail(link);
 }
 
 inline bool UsesNestedTexture(NativeLinkCase link)
@@ -1176,8 +1200,10 @@ inline std::vector<uint8_t> NativeGraphicsShader(bool vertex, bool green, bool c
                 // before s13 becomes the high word of the sampler heap.
                 ps.insert(ps.begin()+2,{0xbefc030d,0xc8320802});
                 if (link==Case::NestedFlatJoin) ps.insert(ps.end()-3,{0xbf068080,0xbf840001});
-                if (link!=Case::NestedFlat) ps.insert(ps.end()-3,mov(12,259));
+                if (link!=Case::NestedFlat && link!=Case::NestedLiveFlat && !UsesSharedTail(link))
+                    ps.insert(ps.end()-3,mov(12,259));
             }
+            const auto setup=ps.size()-3;
             ps.insert(ps.end()-3,{mov(14,257),late ? mov(11,128) : mov(13,256),
                 0xbea0047e,flat ? 0x7da41880u : outer ? 0x7c2218f2u : 0x7c2206f2u,
                 0xbf880015,late ? mov(13,256) : mov(11,128),
@@ -1189,6 +1215,30 @@ inline std::vector<uint8_t> NativeGraphicsShader(bool vertex, bool green, bool c
                 0xf0800208,0x0086060d,0xbea63a26,0xbf89fff5,
                 link==Case::NestedWrongRestore ? 0xbefe0422u : 0xbefe0424u,
                 0xbf8c3f70,0xbefe0422,0xbefe0420,0x87fe287e});
+            if (UsesSharedTail(link)) {
+                // Give both scalar arms their own EXEC saves, EXECZ
+                // bypasses and waterfall. Share the three restores and
+                // wait. The second arm must prove its own s36 even when
+                // the scalar condition always takes the first arm.
+                const auto first=setup+2;
+                std::vector<UINT> arm(ps.begin()+first,ps.end()-8);
+                const UINT size=static_cast<UINT>(arm.size());
+                arm[2]+=size+1; // outer EXECZ
+                arm[7]+=size+1; // inner EXECZ
+                if (link==Case::NestedSharedWrongMask) ps[first+8]=0xbeaa047e;
+                arm.push_back(0xbf820000u|size);
+                ps.insert(ps.begin()+first,arm.begin(),arm.end());
+                ps.insert(ps.begin()+first,{0xbf068080,0xbf840000u|(size+1)});
+            }
+            if (UsesLiveGradient(link)) {
+                // Exclude row 7, expand s40 to whole quads and retain
+                // the original WQM parent. Row 6 still needs its helper.
+                // Only P0 preserves the full quad when v13 is defined.
+                ps.insert(ps.begin()+2,{0xbeaa047e,0x7c2202ff,0x40e00000,0x8aa87e28,
+                    0xbf840000,0xbeac0a28,0x87fe2c2a});
+                ps[6]|=static_cast<UINT>(ps.size()-7);
+                ps.insert(ps.end(),{0xbefe0428,0xf8001890,0u,0xbf810000});
+            }
         } else if (UsesDynamicPixelSampler(link)) {
             // Masking the supplied index makes the selector a computed
             // SGPR, no longer a root word. Issue the descriptor only in
@@ -1502,7 +1552,7 @@ inline std::vector<uint8_t> NativeGraphicsShader(bool vertex, bool green, bool c
             patches[91]=0xf8001890;
             patches[92]=0;
         }
-        if (kill || reenter) {
+        if (kill || reenter || UsesLiveGradient(link)) {
             if (!liveBranch) patches[0]-=reenter ? 5u : 4u;
             io[0x138/4]=0x50;
             if (kill32) r[5]|=32;
@@ -2072,7 +2122,8 @@ inline bool CheckNativeColor(ID3D12PipelineState* pipeline, ID3D12RootSignature*
         const auto extraBlue=(UsesFlatGradient(link) || (UsesDualSampler(link) ? y<4 :
                                UsesNestedTexture(link) && selectedRows)) ? 0xff0000u : 0u;
         const auto sampleMask=link==NativeLinkCase::SelectedLod && y>0 ? 0x00ffffffu : UINT_MAX;
-        const auto want = sample ? (extraBlue | (x<4 ? 0xff00ff00u : expectGpuFault ? 0xffff0000u : 0xff0000ffu)) & sampleMask :
+        const auto want = UsesLiveGradient(link) && y==7 ? 0xffff0000u :
+                          sample ? (extraBlue | (x<4 ? 0xff00ff00u : expectGpuFault ? 0xffff0000u : 0xff0000ffu)) & sampleMask :
                           killed || nullCounter ? 0xffff0000u : expected ? expected : gradient;
         if (ok && actual != want) std::fprintf(stderr,"pixel (%u,%u) expected %08X got %08X\n",x,y,want,actual);
         ok &= actual==want;
@@ -2273,6 +2324,8 @@ inline bool CheckNativeVaryings(void* device, auto create, ID3D12RootSignature* 
                       Case::NestedTexture, Case::NestedWrongRestore,
                       Case::NestedUniformOuter, Case::NestedOuterOverwrite,
                       Case::NestedMissingGradient, Case::NestedFlat, Case::NestedFlatOverwrite, Case::NestedFlatJoin,
+                      Case::NestedLiveFlat, Case::NestedLiveVarying,
+                      Case::NestedSharedTail, Case::NestedSharedWrongMask,
                       Case::DualSampler, Case::DualSamplerEarly, Case::DualResourceFirst,
                       Case::DualResourceLate, Case::DualReusedKey, Case::DualClobberedSampler,
                       Case::DualUnaligned, Case::DualWrongRestore, Case::PositionOnly, Case::Multiple}) {
@@ -2347,8 +2400,8 @@ inline bool CheckNativeVaryings(void* device, auto create, ID3D12RootSignature* 
                            link==Case::DualResourceFirst || link==Case::DualResourceLate || link==Case::DualReusedKey ||
                            link==Case::SelectedCompare || link==Case::InlineCompare || link==Case::SplitDefinition ||
                            link==Case::CoverageDiamond ||
-                           link==Case::NestedTexture || link==Case::NestedFlat ||
-                           link==Case::NestedUniformOuter || link==Case::Loop32 ||
+                           link==Case::NestedTexture || link==Case::NestedFlat || link==Case::NestedLiveFlat ||
+                           link==Case::NestedSharedTail || link==Case::NestedUniformOuter || link==Case::Loop32 ||
                            link==Case::Loop64 || link==Case::LoopReload || link==Case::LoopHeaderWait ||
                            link==Case::UniformMaskRead ||
                            link==Case::UniformVccRead || link==Case::OppositeRead ||

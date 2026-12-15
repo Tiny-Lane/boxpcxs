@@ -1,6 +1,7 @@
 #pragma once
 
 #include "native_graphics_fixture.h"
+#include "../../translated/native_program.h"
 
 namespace pc_compat::test_fixtures {
 
@@ -52,7 +53,10 @@ enum class PackedCase { Gradient, Clipped, WidthMismatch, ReadPadding, BadClipMa
                         TailWaitFirst, TailWaitSecond, TailWaitMissing, TailWaitBypass,
                         InverseVoteTaken, InverseVoteFallthrough, InverseVoteLocal,
                         CounterFirst32, CounterStalled32, CounterClobbered32, CounterUnbounded32,
-                        NestedFirst32, NestedFirstAlias32, DrainBits32, DrainBitsWrong32,
+                        NestedFirst32, NestedFirstAlias32, NestedFirstWqm32, DrainBits32, DrainBitsWrong32,
+                        SnapshotBits32, SnapshotZero32, SnapshotClobber32, SnapshotRestore32,
+                        GuardedLimit32, MissingGuard32, ClobberedLimit32,
+                        BallotNz32, BallotZ32, BallotEmpty32, BallotOutside32,
                         PartitionWait, PartitionBadExit };
 
 // One PARAM carries a half3 and a half1. The third component ends a
@@ -544,13 +548,34 @@ inline std::vector<uint8_t> PackedVaryingShader(bool vertex,PackedCase mode)
                               run ? 0xbe820380u : 0xbe8203f2u,0x06081802,0xbefe040a});
         if (mode==PackedCase::SccEscaped) ps.insert(ps.end()-3,{0xbf850001,0x7e080280});
     }
-    if (!vertex && (mode==PackedCase::NestedFirst32 || mode==PackedCase::NestedFirstAlias32)) {
+    if (!vertex && mode>=PackedCase::NestedFirst32 && mode<=PackedCase::NestedFirstWqm32) {
         // The child reads a nonzero red channel. Its READFIRSTLANE
         // result must never overwrite the saved EXEC needed by MOV.
         ps.insert(ps.end()-3,{0xbe8a037e,0x7c2208ff,0x3e800000,0xbf88000b,
             0xbf068080,0xbf840009,0xbe8c037e,0x7c2208ff,0x3f000000,0xbf880004,
-            mode==PackedCase::NestedFirst32 ? 0x7e060504u : 0x7e180504u,
+            mode==PackedCase::NestedFirstAlias32 ? 0x7e180504u : 0x7e060504u,
             0xbf068003,0xbf840001,0x7e080280,0xbefe030c,0xbefe030a});
+        if (mode==PackedCase::NestedFirstWqm32) {
+            // The scalar arm excludes some corners. A quad read here
+            // would cross the branch and select an absent contributor.
+            ps.insert(ps.begin(),{0xbe90037e,0xbefe097e});
+            ps.insert(ps.end()-3,0x877e107e);
+        }
+    }
+    if (!vertex && mode>=PackedCase::BallotNz32 && mode<=PackedCase::BallotOutside32) {
+        // The first column is below 1/8, but its quad partner is
+        // above. VCCNZ skips the destructive write for both; VCCZ
+        // falls through and restores both. No column exceeds one.
+        // Inverting VCC without intersecting EXEC loses the proof that
+        // a ballot of the selected subset contains every set bit.
+        const bool restore=mode==PackedCase::BallotZ32;
+        ps.insert(ps.begin(),{0xbe90037e,0xbefe097e});
+        ps.insert(ps.end()-3,{0x7e180304,0xbe8a037e,0x7c220880,0xbf880007,
+            0x7c0208ff,mode==PackedCase::BallotEmpty32 ? 0x3f800000u : 0x3e000000u,
+            mode==PackedCase::BallotOutside32 ? 0x896a6ac1u : 0xbf800000u,
+            restore ? 0x7e080280u : 0xbf800000u,
+            restore || mode==PackedCase::BallotEmpty32 ? 0xbf860001u : 0xbf870001u,
+            restore ? 0x7e08030cu : 0x7e080280u,0xbf800000,0xbefe030a,0x877e107e});
     }
     if (!vertex && (mode==PackedCase::DrainBits32 || mode==PackedCase::DrainBitsWrong32)) {
         // A shifted red word is aligned, and becomes an ordinary DWORD
@@ -560,6 +585,23 @@ inline std::vector<uint8_t> PackedVaryingShader(bool vertex,PackedCase mode)
             0xbe8203a9,0xbe830380,0x7e0c0504,0x8f068406,0x80078106,0xbf098107,0xbf84000a,
             0xbe841302,0x87049f04,mode==PackedCase::DrainBits32 ? 0x8f050481u : 0x8f050381u,
             0x81038103,0x89020502,0xbf068002,0xbf84fff9,0xbf068303,0xbf850001,0x7e080280,0xbefe030a});
+    }
+    if (!vertex && mode>=PackedCase::SnapshotBits32 && mode<=PackedCase::SnapshotRestore32) {
+        // Copy the old bit set through a selected VGPR and read it back
+        // past a save of EXEC. Each child must restore s12 and leave the
+        // one-hot bit alive. Zero visits bit 31 twice; 41 takes three trips.
+        const bool zero=mode==PackedCase::SnapshotZero32;
+        ps.insert(ps.end()-3,{0xbe8a037e,0x7c2208ff,0x3e800000,0xbf88001c,
+            zero ? 0xbe820380u : 0xbe8203a9u,0xbe830380,
+            0x7e0c0504,0x8f068406,0x80078106,0xbf098107,0x856a807e,0xbf860014,
+            0x7e1c0202,0xbe8c037e,0x7e1a050e,0xbe84130d,0x87049f04,0x8f050481,
+            0x7c220880,0xbf880001,mode==PackedCase::SnapshotClobber32 ? 0xbe850380u : 0x7e180280u,
+            // Only the first partition has an EXECZ. Its sibling must
+            // still restore the child's own save before the scalar latch.
+            0x8a7e7e0c,0xbf800000,0x7e180281,
+            mode==PackedCase::SnapshotRestore32 ? 0xbefe030au : 0xbefe030cu,
+            0x81038103,0x8902050d,0xbf06050d,0xbf84ffef,
+            zero ? 0xbf068203u : 0xbf068303u,0xbf850001,0x7e080280,0xbefe030a});
     }
     if (!vertex && mode>=PackedCase::CounterFirst32 && mode<=PackedCase::CounterUnbounded32) {
         // Every selected red value is in (.25,1). Its top nibble is 3
@@ -575,6 +617,19 @@ inline std::vector<uint8_t> PackedVaryingShader(bool vertex,PackedCase mode)
             // on both inputs, so the unbounded negative keeps one raw.
             mode==PackedCase::CounterUnbounded32 ? 0xbf800000u : 0x83848a04u,
             0x84848204,0xbf090402,0xbf84fff9,0xbf068302,0xbf850001,0x7e080280,0xbefe030a});
+    }
+    if (!vertex && mode>=PackedCase::GuardedLimit32 && mode<=PackedCase::ClobberedLimit32) {
+        // The upper nibble of selected red is three. Exclude zero and
+        // one before counting from one to an invariant DWORD. Restore
+        // red only after the third count, with no wraparound permitted.
+        ps.insert(ps.end()-3,{0xbe8a037e,0x7c2208ff,0x3e800000,0xbf880014,
+            0x7e060504,0x7e180304,0x7e080280,0xbf068003,0xbf85000f,
+            0x90049c03,0xbf068004,0xbf85000c,
+            mode==PackedCase::MissingGuard32 ? 0xbf068204u : 0xbf068104u,0xbf85000a,
+            0xbe820381,0xbf068202,
+            mode==PackedCase::ClobberedLimit32 ? 0x85048081u : 0x85088081u,
+            0x81028102,0xbf060402,0xbf84fffb,
+            0xbf068302,0xbf840001,0x7e08030c,0xbf800000,0xbefe030a});
     }
     if (!vertex && mode>=PackedCase::SelectWord32 && mode<=PackedCase::SelectLaneEscape) {
         // CMPK_EQ of -1 against 0xffff differs for U32 and I32.
@@ -906,7 +961,7 @@ inline std::vector<uint8_t> PackedVaryingShader(bool vertex,PackedCase mode)
     } else {
         r[5]=8u<<16;
         if (mode==PackedCase::SelectWord32 ||
-            (mode>=PackedCase::CounterFirst32 && mode<=PackedCase::DrainBitsWrong32)) r[5]|=32;
+            (mode>=PackedCase::CounterFirst32 && mode<=PackedCase::BallotOutside32)) r[5]|=32;
         const uint8_t entry[]{6,1,3,5,0,2,0,0x1a};
         std::memcpy(io+0x24/4,entry,sizeof(entry));
         io[0x124/4]=1; io[0x134/4]=2; io[0x13c/4]=15; io[0x148/4]=2;
@@ -1061,7 +1116,10 @@ inline bool CheckPackedVaryings(void* device,auto create,ID3D12RootSignature* ro
                    Case::TailWaitFirst,Case::TailWaitSecond,Case::TailWaitMissing,Case::TailWaitBypass,
                    Case::InverseVoteTaken,Case::InverseVoteFallthrough,Case::InverseVoteLocal,
                    Case::CounterFirst32,Case::CounterStalled32,Case::CounterClobbered32,Case::CounterUnbounded32,
-                   Case::NestedFirst32,Case::NestedFirstAlias32,Case::DrainBits32,Case::DrainBitsWrong32,
+                   Case::NestedFirst32,Case::NestedFirstAlias32,Case::NestedFirstWqm32,Case::DrainBits32,Case::DrainBitsWrong32,
+                   Case::SnapshotBits32,Case::SnapshotZero32,Case::SnapshotClobber32,Case::SnapshotRestore32,
+                   Case::GuardedLimit32,Case::MissingGuard32,Case::ClobberedLimit32,
+                   Case::BallotNz32,Case::BallotZ32,Case::BallotEmpty32,Case::BallotOutside32,
                    Case::PartitionWait,Case::PartitionBadExit}) {
         const auto vs=PackedVaryingShader(true,mode), ps=PackedVaryingShader(false,mode);
         if (vs.empty() || ps.empty()) return false;
@@ -1107,6 +1165,11 @@ inline bool CheckPackedVaryings(void* device,auto create,ID3D12RootSignature* ro
                          mode==Case::SccSkip || mode==Case::SccRun ||
                          mode==Case::SelectWord32 || mode==Case::SelectWord64 || mode==Case::CounterFirst32 ||
                          mode==Case::NestedFirst32 || mode==Case::PartitionWait || mode==Case::DrainBits32 ||
+                         ((mode==Case::NestedFirstWqm32 || mode==Case::BallotNz32 ||
+                           mode==Case::BallotZ32 || mode==Case::BallotEmpty32) &&
+                          native_shader::SupportsPixelHelperWaves(desktop.Get())) ||
+                         mode==Case::SnapshotBits32 || mode==Case::SnapshotZero32 ||
+                         mode==Case::GuardedLimit32 ||
                          mode==Case::InnerFirst || mode==Case::InnerSecond || mode==Case::Remainder ||
                          mode==Case::DirectSave || mode==Case::VoteSave || mode==Case::ScheduledBypass ||
                          mode==Case::InnerNarrow || mode==Case::VoteCmp || mode==Case::VotePartition;

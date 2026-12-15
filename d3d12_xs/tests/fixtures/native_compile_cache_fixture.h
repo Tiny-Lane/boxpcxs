@@ -14,6 +14,7 @@ inline bool TestNativeCompileCache()
 {
     using native_shader::HostCode;
     using native_shader::NativeCompileCache;
+    using native_shader::PixelProfile;
     using native_shader::Stage;
     using namespace std::chrono_literals;
     {
@@ -144,10 +145,14 @@ inline bool TestNativeCompileCache()
     const auto original = code;
     // Identical HLSL can require different DXC profiles. Neither a source
     // hit nor a default compute profile may cover another stage.
-    struct Profile { Stage stage; bool heap; std::wstring_view target; };
+    struct Profile { Stage stage; bool heap; std::wstring_view target; PixelProfile pixel=PixelProfile::Default; };
     constexpr Profile profiles[]{
         {Stage::Vertex, false, L"vs_6_0"}, {Stage::Vertex, true, L"vs_6_6"},
         {Stage::Pixel, false, L"ps_6_0"}, {Stage::Pixel, true, L"ps_6_6"},
+        {Stage::Pixel, false, L"ps_6_1",PixelProfile::Barycentrics},
+        {Stage::Pixel, false, L"ps_6_6",PixelProfile::Helpers},
+        {Stage::Pixel, false, L"ps_6_7",PixelProfile::HelperWaves},
+        {Stage::Pixel, true, L"ps_6_7",PixelProfile::HelperWaves},
         {Stage::Compute, false, L"cs_6_0"}, {Stage::Compute, true, L"cs_6_6"},
         {Stage::Mesh, false, L"ms_6_5"}, {Stage::Mesh, true, L"ms_6_6"},
         {Stage::Amplification, false, L"as_6_5"}, {Stage::Amplification, true, L"as_6_6"}
@@ -160,7 +165,7 @@ inline bool TestNativeCompileCache()
             out.push_back(1);
             return S_OK;
         };
-        if (cache.Compile("profile", profile.stage, profile.heap, code, check) != S_OK ||
+        if (cache.Compile("profile", profile.stage, profile.heap, code, check,profile.pixel) != S_OK ||
             !compiled || !code || code->front() != 1) return false;
     }
     if (cache.Compile("profile", static_cast<Stage>(UINT_MAX), false, code, success) !=

@@ -1319,6 +1319,8 @@ struct GraphicsStages {
         // These views are root-table registers, not ResourceDescriptorHeap
         // lookups. Only heap-indexed atomics additionally require OPTIONS11.
         if (needsAtomic64 && !native_shader::SupportsTypedAtomic64(device->desktop.Get(),false)) return false;
+        if (pixel && pixelIO.pixelProfile==native_shader::PixelProfile::HelperWaves &&
+            !native_shader::SupportsPixelHelperWaves(device->desktop.Get())) return false;
         if (hasTableUav) {
             // Classify both stages from the validated host programs. A read-only
             // UAV declaration does not prove a write, and an unparsed companion

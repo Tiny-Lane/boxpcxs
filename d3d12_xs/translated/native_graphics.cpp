@@ -507,9 +507,13 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps,
                 if (e.masked && !ps->Live()) {
                     if (!ps->join && !ps->InlineMask(e,op)) return false;
                     ps->selectedPredicates.set(dst);
+                    // A selected SCC choosing EXEC or zero sets every
+                    // participating bit or none. Empty EXEC yields zero
+                    // on both paths. WQM helpers retain their own bits.
                     // XOR/OR can also set bits on unselected lanes.
                     if (dst==106) ps->selectedVote=(kind==15 && (a==126 || b==126)) ||
-                                                      (kind==21 && a==126);
+                        (kind==21 && a==126) || (kind==11 && ps->SelectedScc(e) &&
+                        ((a==126 && b==128) || (a==128 && b==126)));
                 }
                 ps->saved[dst]=PixelExecution::Scope::Unknown;
                 ps->selectedCopies.reset(dst);
@@ -821,6 +825,7 @@ bool Lower(Program& program, Stage stage, Bytes container, Bytes psv, std::strin
     } else {
         if (link.rows && !execution.InitParameter(e,flags)) return false;
         args=link.PixelInputs(e);
+        if (link.barycentrics) execution.profile=PixelProfile::Barycentrics;
     }
     using HalfMode=GraphicsLinkage::HalfMode;
     size_t parameterEnd=0, modeEnd=0;
@@ -1086,6 +1091,11 @@ bool Lower(Program& program, Stage stage, Bytes container, Bytes psv, std::strin
     signature.compactClip=link.compactClip;
     signature.halfRows=link.halfRows;
     if (e.usesTruncation) source+=truncateHelper;
+    signature.pixelProfile=execution.profile;
+    const bool includeHelpers=execution.profile==PixelProfile::HelperWaves;
+    if (includeHelpers) source+="[WaveOpsIncludeHelperLanes]\n";
+    if (execution.coveredCollective)
+        e.body.insert(0,includeHelpers ? "bool rasterLane=!IsHelperLane();\n" : "bool rasterLane=true;\n");
     if (pixel && outputs.earlyDepth) source+="[earlydepthstencil]\n";
     source+=mesh ? geometry.Entry(link,signature.payloadBytes!=0) : "void main("+args+")";
     const std::string_view opening=e.usesVccWords ?
@@ -1142,7 +1152,7 @@ try {
     // descriptor table. Keep root heap flags independent of the target.
     const bool needs66=io.dynamicSampler || !io.layout.samplers.empty() || io.directBufferRead || io.directTextureRead ||
         std::any_of(io.layout.views.begin(),io.layout.views.end(),[](const auto& v){return v.atomic64;});
-    if (supported && FAILED(Compile(std::move(source), stage, needs66, code))) return false;
+    if (supported && FAILED(Compile(std::move(source), stage, needs66, code,io.pixelProfile))) return false;
     bucket.Publish(stage,bytes,code,rows,io,consumerFlatRows);
     varyingRows = rows;
     if (signature) *signature=io;
