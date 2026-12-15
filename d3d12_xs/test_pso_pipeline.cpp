@@ -2651,14 +2651,15 @@ bool CheckSharedDemandOrder()
     // A popped job is still outstanding, a cache hit counts exactly once,
     // and a second burst during the quiet interval resets the deadline.
     StartupPrewarm progress;
-    progress.FirstPresent(10);
     if (progress.Read(20).held || !progress.Admit(100) || !progress.Admit(101)) return false;
+    progress.OnPresent(110);
     progress.Finish(150,true,true);
     if (!progress.Read(4000).held) return false;
     progress.Finish(4100,true,false);
     if (!progress.Admit(7099)) return false;
     progress.Finish(7200,false,false);
     if (!progress.Read(10199).held) return false;
+    progress.OnPresent(10200);
     const auto done=progress.Read(10200);
     if (done.held || done.total!=3 || done.finished!=3 || done.hits!=1 || done.failed!=1 ||
         done.pausedMs!=10100 || progress.Admit(10300) || progress.Read(10400).pausedMs!=10100)
@@ -2669,10 +2670,19 @@ bool CheckSharedDemandOrder()
     bootstrap.Finish(60,true,false);
     if (!bootstrap.Read(5000).held || !bootstrap.Admit(6000)) return false;
     bootstrap.Finish(7000,true,true);
-    bootstrap.FirstPresent(13000);
-    bootstrap.FirstPresent(14500);
-    if (!bootstrap.Read(15999).held || bootstrap.Read(16000).held ||
-        bootstrap.Read(18000).pausedMs!=15950) return false;
+    bootstrap.OnPresent(13000);
+    bootstrap.OnPresent(14500);
+    if (!bootstrap.Read(15999).held || !bootstrap.Read(23000).held) return false;
+    {
+        StartupPrewarm::StreamScope producer(bootstrap);
+        bootstrap.OnPresent(23001);
+        if (!bootstrap.Read(23001).held || !bootstrap.Admit(23002)) return false;
+    }
+    bootstrap.Finish(23003,true,false);
+    bootstrap.OnPresent(26002);
+    if (!bootstrap.Read(26002).held) return false;
+    bootstrap.OnPresent(26003);
+    if (bootstrap.Read(28000).held || bootstrap.Read(28000).pausedMs!=25953) return false;
     pc_compat::scarlett_pipeline::GraphicsPipelineRegistry registry;
     ComPtr<ID3D12PipelineState> pipeline;
     if (FAILED(pc_compat::scarlett_pipeline::GraphicsPipelineView::CreatePending(

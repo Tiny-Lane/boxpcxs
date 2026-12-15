@@ -18,7 +18,6 @@ public:
     bool Admit(ULONGLONG now) noexcept
     {
         const std::lock_guard lock(mutex_);
-        Update(now);
         if (status_.total && !status_.held) return false; // never freeze gameplay
         if (!status_.total) {
             start_=now;
@@ -36,15 +35,41 @@ public:
         if (++status_.finished==status_.total) drained_=now;
     }
 
-    // The title publishes pipelines in bursts, interleaved with synchronous
-    // creation. An empty worker pool before the first frame cannot certify
-    // that the bootstrap batch was submitted.
-    void FirstPresent(ULONGLONG now) noexcept
+    // A stream with borrowed input-layout data must be built synchronously.
+    // It can keep the producer busy between two asynchronous submissions.
+    // Do not count the stream as another owner of a queued PSO.
+    class StreamScope {
+    public:
+        explicit StreamScope(StartupPrewarm& batch) noexcept : batch_(batch)
+        {
+            const std::lock_guard lock(batch_.mutex_);
+            ++batch_.streams_;
+        }
+        StreamScope(const StreamScope&)=delete;
+        ~StreamScope()
+        {
+            const std::lock_guard lock(batch_.mutex_);
+            if (!--batch_.streams_ && batch_.status_.held)
+                batch_.drained_=GetTickCount64();
+        }
+    private:
+        StartupPrewarm& batch_;
+    };
+
+    // A stalled splash frame is not evidence that the producer has drained.
+    // Only a fenced frame can confirm quiet after the final publication.
+    void OnPresent(ULONGLONG now) noexcept
     {
         const std::lock_guard lock(mutex_);
-        if (presented_) return;
-        presented_=true;
-        if (status_.held && status_.total==status_.finished) drained_=now;
+        if (!status_.held) return;
+        Update(now);
+        if (!presented_) {
+            presented_=true;
+            drained_=now;
+        }
+        constexpr ULONGLONG quietMs=3000;
+        if (!streams_ && status_.total==status_.finished && now>=drained_+quietMs)
+            status_.held=false;
     }
 
     Status Read(ULONGLONG now=GetTickCount64()) noexcept
@@ -58,18 +83,12 @@ private:
     void Update(ULONGLONG now) noexcept
     {
         if (!status_.held) return;
-        // Creation comes in bursts. Use the same quiet period as LARP.
-        // Polling from input also releases the hold when Present is idle.
-        constexpr ULONGLONG quietMs=3000;
-        if (presented_ && status_.total==status_.finished && now>=drained_+quietMs) {
-            status_.held=false;
-            now=drained_+quietMs;
-        }
         if (now>=start_ && now-start_>status_.pausedMs) status_.pausedMs=now-start_;
     }
 
     std::mutex mutex_;
     Status status_{};
+    UINT streams_{};
     bool presented_{};
     ULONGLONG start_{}, drained_{};
 };

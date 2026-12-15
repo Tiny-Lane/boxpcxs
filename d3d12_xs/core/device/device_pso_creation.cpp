@@ -3,6 +3,7 @@
 #include "../../translated/native_atomic.h"
 #include "../../translated/native_program.h"
 #include "../../translated/native_compile_cache.h"
+#include "../../translated/startup_prewarm.h"
 #include "../../translated/translated_rectlist.h"
 #include "../../translated/translated_root_signature_cache.h"
 #include "../binding/native_view_access.h"
@@ -2260,6 +2261,7 @@ HRESULT CreateNativeScarlettPipelineStream(
     REFIID iid,
     void** out)
 {
+    translated_shader_cache::StartupPrewarm::StreamScope submitting(translated_shader_cache::startupPrewarm);
     TranslatedScarlettSubobjectStream translated{};
     const HRESULT translateHr = TranslateScarlettPipelineStateStream(self, stream, translated);
     if (FAILED(translateHr)) return translateHr;

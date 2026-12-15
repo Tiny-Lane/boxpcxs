@@ -995,9 +995,11 @@ already picked up by workers. The presenter shows completed, cached, compiled,
 pending and failed counts independently of the optional HUD. GameInput
 queries `BoxPcXsStartupInputHoldV1` and pauses script time during this batch.
 The first fenced Present starts the earliest possible three-second quiet
-interval. A drained queue during synchronous creation before the first
-frame cannot end the hold. All owners must remain finished throughout the
-interval. The PSO telemetry reports this same snapshot and paused time. Subsequent
+interval. Synchronous graphics stream creation keeps the producer active
+between enqueue bursts. A later fenced Present confirms all owners have
+finished and no stream submission interrupted the quiet interval. Neither
+input polling nor a long pause on a loading frame can release the hold.
+PSO telemetry reports this same snapshot and paused time. Subsequent
 streaming jobs cannot freeze gameplay again. A failed job is terminal for
 progress and remains an error for its consumers.
 
