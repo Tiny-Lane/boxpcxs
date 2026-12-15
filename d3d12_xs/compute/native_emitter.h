@@ -769,6 +769,7 @@ struct Emitter {
     // may gain one opposite-kind twin sharing the same table slot.
     std::bitset<ImageProgram::maxViews> dwordSrv;
     ViewSet measured;
+    ViewSet fixedScalarReads, otherBufferReads;
     // An existing write fixes the UAV's type and arity. Until then,
     // the widest typed read determines the final buffer declaration.
     ViewSet typedWrites;
@@ -1096,7 +1097,7 @@ struct Emitter {
         const UINT tag=static_cast<UINT>(state.s[reg]);
         return tag%8==part && tag/8<out.views.size() && out.views[tag/8].kind==Kind::RootSrv;
     }
-    bool Descriptor(UINT first, UINT count, Kind expected, UINT& index);
+    bool Descriptor(UINT first, UINT count, Kind expected, UINT& index, bool fixedScalar=false);
     bool UseView(UINT& index, Kind expected);
     static int HeapWord(UINT first, UINT component, bool texture);
     bool ScalarLoad(UINT op);

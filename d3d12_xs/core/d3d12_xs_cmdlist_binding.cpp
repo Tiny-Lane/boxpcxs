@@ -487,11 +487,10 @@ bool MatchesNativeViewsImpl(
                 // independently of the guest's structure stride. Only
                 // an aligned RAW publication (or its exact shadow) can
                 // back a ByteAddressBuffer. Reject a structured fallback.
-                if (!view.stride || resolved.view.encodedStride!=view.stride ||
+                if (!binding_detail::MatchesNativeBufferStride(view,resolved.view.encodedStride,desc.Buffer.NumElements) ||
                     desc.Format!=DXGI_FORMAT_R32_TYPELESS || desc.Buffer.StructureByteStride ||
                     desc.Buffer.Flags!=D3D12_BUFFER_SRV_FLAG_RAW ||
-                    ((desc.Buffer.FirstElement&3) && (lease || !bufferSrvs)) ||
-                    !desc.Buffer.NumElements || (UINT64{desc.Buffer.NumElements}*4)%view.stride)
+                    ((desc.Buffer.FirstElement&3) && (lease || !bufferSrvs)))
                     return false;
             }
             if (view.guestAddress) {

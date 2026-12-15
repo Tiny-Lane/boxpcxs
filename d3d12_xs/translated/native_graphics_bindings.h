@@ -333,8 +333,13 @@ inline bool FinishGraphicsBindings(compute_detail::rdna::Emitter& emitter,
         bool imageUav=false;
         switch (view.kind) {
         case Kind::Constants: prefix='b'; source+="ConstantBuffer<Constants> "; break;
-        case Kind::RootSrv:
-        case Kind::Structured: source+="ByteAddressBuffer "; break;
+        case Kind::Structured:
+            // A fixed SMEM byte offset never scales by the resource stride.
+            // A single indexed, typed or measured use invalidates this proof.
+            view.fixedScalarBytes=emitter.fixedScalarReads[id] && !emitter.otherBufferReads[id] &&
+                !emitter.measured[id] && !emitter.dwordSrv[id] && !view.variableAddress && view.bytes;
+            [[fallthrough]];
+        case Kind::RootSrv: source+="ByteAddressBuffer "; break;
         case Kind::BufferUav: prefix='u'; source+="RWByteAddressBuffer "; break;
         case Kind::UintUav:
         case Kind::UintSrv:

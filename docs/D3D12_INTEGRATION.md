@@ -965,6 +965,11 @@ keeps the original parameter indices and visibility. Existing static states
 must match. The CBV-only form can supply missing pixel samplers from
 verified compact records when the public root has no static samplers.
 Direct and indirect draws validate the actual heap view at each ordinal.
+For a reflected structured SRV, graphics translation can prove that every
+read is a fixed SMEM byte offset. Only then may a RAW byte-stride descriptor
+cover the whole records and the entire proven byte range. Indexed VMEM,
+dynamic offsets, descriptor size queries and guest VA reads exclude this
+case. Format, alignment, backing resource and lease checks still apply.
 The standard graphics descriptor
 (0x50), extended descriptor (0x1E0) and stream (0x2B0) use the same
 [stage preparation and linkage checks](../d3d12_xs/core/device/device_pso_creation.cpp).

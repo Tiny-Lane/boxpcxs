@@ -10,7 +10,7 @@ void Emitter::BufferSelector(UINT dst, UINT index)
     else if (type==Kind::UintUav) typedUses.push_back({body.size(),body.size(),index,0,dst});
 }
 
-bool Emitter::Descriptor(UINT first, UINT count, Kind expected, UINT& index)
+bool Emitter::Descriptor(UINT first, UINT count, Kind expected, UINT& index, bool fixedScalar)
 {
     if (first+count>106 || state.s[first]<0 || state.s[first]%8) return false;
     for (UINT i=0;i<count;++i) if (state.pendingScalar[first+i]) return false;
@@ -26,6 +26,8 @@ bool Emitter::Descriptor(UINT first, UINT count, Kind expected, UINT& index)
     } else for (UINT i=1; i<count; ++i)
         if (state.s[first+i] != state.s[first]+static_cast<int>(i)) return false;
     if (!UseView(index,expected)) return false;
+    if (graphicsStage && expected==Kind::Structured)
+        (fixedScalar ? fixedScalarReads : otherBufferReads).set(index);
     RequireIdentity(first,count);
     return true;
 }
@@ -323,7 +325,7 @@ bool Emitter::ScalarLoad(UINT op)
         return valid;
     }
     const bool root=Descriptor(base,4,Kind::RootSrv,index);
-    const bool structured = root || Descriptor(base,4,Kind::Structured,index);
+    const bool structured = root || Descriptor(base,4,Kind::Structured,index,fixed);
     if (!structured && !Descriptor(base,4,Kind::Constants,index)) return false;
     if (fixed && offset>(structured ? UINT_MAX : 65536u)-width*4) return false;
     auto& end = out.views[index].bytes;

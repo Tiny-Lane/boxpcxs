@@ -666,6 +666,9 @@ struct NativeView {
     // BVH table entries can supply a title VA to the page directory.
     // This path never binds the same entry as a host TLAS or RAW SRV.
     bool guestAddress = false;
+    // Only fixed byte-addressed SMEM reads, with no NUM_RECORDS query.
+    // The descriptor may be a RAW byte window over whole guest records.
+    bool fixedScalarBytes = false;
 };
 
 // Typed and RAW aliases share a physical descriptor ordinal. Keep the

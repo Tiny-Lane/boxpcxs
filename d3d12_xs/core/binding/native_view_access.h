@@ -11,6 +11,21 @@ struct NativeTableAccess {
     uint8_t flags;
 };
 
+// A RAW title SRV uses the byte stride sentinel. Only a program proven
+// independent of descriptor indexing can interpret it as whole records.
+// Require the complete static byte range even on a direct heap without a lease.
+constexpr bool MatchesNativeBufferStride(const translated_shader_cache::NativeView& view,
+                                         UINT encodedStride, UINT elements) noexcept
+{
+    using Kind=translated_shader_cache::NativeView::Kind;
+    const UINT64 bytes=UINT64{elements}*4;
+    if (!view.stride || !elements || bytes%view.stride) return false;
+    if (encodedStride==view.stride) return true;
+    return encodedStride==1 && view.kind==Kind::Structured && view.fixedScalarBytes &&
+           !view.variableAddress && !view.guestAddress && !(view.stride&3) && view.bytes &&
+           !(view.bytes&3) && bytes>=view.bytes;
+}
+
 // Typed image atomics require one fixed scalar width. A packed image,
 // alternate view or typed buffer must never satisfy the atomic contract.
 constexpr bool ValidNativeAtomicView(const translated_shader_cache::NativeView& view) noexcept

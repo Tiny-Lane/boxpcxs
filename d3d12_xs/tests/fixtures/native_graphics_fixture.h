@@ -555,7 +555,8 @@ enum class NativeLinkCase {
     ColdPredicated, ColdPredicatedWrong, LiveCoverage, LiveCoverageBypass, LiveCoverageUnknown, LiveCoverageEscape,
     SelectedDrain32, SelectedDrainClobber32,
     FlatHalfVop3, FlatHalfHigh, LiveTopTest, LiveTopEnd, FlatHalfHeapClobber,
-    LiveMaskNot, LiveMaskClobber, SurvivorLiteral, SurvivorStale, SelectedMux, SelectedMuxMissing
+    LiveMaskNot, LiveMaskClobber, SurvivorLiteral, SurvivorStale, SelectedMux, SelectedMuxMissing,
+    FixedScalarRaw
 };
 
 inline bool UsesSplitGradient(NativeLinkCase link)
@@ -592,7 +593,7 @@ inline bool UsesVertexRootSrv(NativeLinkCase link)
 inline bool UsesVertexBufferTable(NativeLinkCase link)
 {
     return link==NativeLinkCase::VccOffset || link==NativeLinkCase::VccOffsetNoWait ||
-           link==NativeLinkCase::VccOffsetPredicate ||
+           link==NativeLinkCase::VccOffsetPredicate || link==NativeLinkCase::FixedScalarRaw ||
            link==NativeLinkCase::RelativeHole || link==NativeLinkCase::RelativeUnproven ||
            link==NativeLinkCase::RelativeWrongMask || link==NativeLinkCase::RelativeWideMask ||
            link==NativeLinkCase::IndexedStructured || link==NativeLinkCase::PendingRelative ||
@@ -844,7 +845,15 @@ inline std::vector<uint8_t> NativeGraphicsShader(bool vertex, bool green, bool c
             link==Case::IndexedCbv ? 0xbf8c3f70u : 0xbf8c3f71u,
             0x06161f0b,0xf80008cf,0x0b0a0908,0xbf810000};
     }
-    if (structured || typedHeap) {
+    if (link==Case::FixedScalarRaw && vertex) {
+        // Clip W comes from the last DWORD of a reflected 16-byte record.
+        // No vertex-indexed fetch may participate in the fixed SMEM proof.
+        vs={0xbe890380,0xf4080004,0xfa000000,0xbf8cc07f,
+            0xf4200100,0xfa00000c,0xbf8cc07f,mov(11,4),
+            0x34020081,0x36020282,0x36000082,0x7e020d01,0x7e000d00,
+            0xd54b0008,fma(1,244,243),0xd54b0009,fma(0,245,242),
+            mov(10,128),0xf80008cf,0x0b0a0908,0xbf810000};
+    } else if (structured || typedHeap) {
         const bool offset=link==Case::VccOffset || link==Case::VccOffsetNoWait ||
                           link==Case::VccOffsetPredicate;
         if (typedHeap) {
@@ -2434,7 +2443,7 @@ inline std::vector<uint8_t> NativeGraphicsShader(bool vertex, bool green, bool c
     }
     if (cbv || structured) {
         r[10]=code+r[2]; r[12]=r[10]+20; r[14]=r[15]=1;
-        const UINT step=structured ? (link==Case::InvalidStride ? 2u : 4u) : 0u;
+        const UINT step=structured ? (link==Case::InvalidStride ? 2u : link==Case::FixedScalarRaw ? 16u : 4u) : 0u;
         const UINT binding[]{3,0,1,3,8, structured ? 0x300u : 0x302u,0,3,step,0x804};
         std::memcpy(p+r[10]/4,binding,sizeof(binding));
         const UINT psv[]{0x30565350,88,52,0,0,0,0,0,UINT32_MAX,1,0,0,0,0,0,0,
@@ -2450,7 +2459,7 @@ inline bool RecordGuestTriangle(ID3D12Device* guest, ID3D12Device* desktop, ID3D
                                   ID3D12RootSignature* root, ID3D12Resource* input, ID3D12Resource* output,
                                   ID3D12Resource* shortRoot=nullptr, bool mesh=false, bool typedHeap=false,
                                   bool counter=false, UINT polygonIa=0, bool expectGpuFault=false,
-                                  bool dynamicSampler=false)
+                                  bool dynamicSampler=false, bool fixedScalarRaw=false)
 {
     using Microsoft::WRL::ComPtr;
     ComPtr<ID3D12DescriptorHeap> views,samplers,targets;
@@ -2563,8 +2572,14 @@ inline bool RecordGuestTriangle(ID3D12Device* guest, ID3D12Device* desktop, ID3D
             D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
             srv.ViewDimension=D3D12_SRV_DIMENSION_BUFFER;
             srv.Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-            srv.Buffer.StructureByteStride=attempt==1 ? 8u : 4u;
-            srv.Buffer.NumElements=32u/srv.Buffer.StructureByteStride;
+            if (fixedScalarRaw) {
+                srv.Format=DXGI_FORMAT_R32_TYPELESS;
+                srv.Buffer.Flags=D3D12_BUFFER_SRV_FLAG_RAW;
+                srv.Buffer.NumElements=attempt==1 ? 3u : 8u; // Reject a truncated last word.
+            } else {
+                srv.Buffer.StructureByteStride=attempt==1 ? 8u : 4u;
+                srv.Buffer.NumElements=32u/srv.Buffer.StructureByteStride;
+            }
             guest->CreateShaderResourceView(input,&srv,{cpu(views.Get())});
         }
         if (views && (!typedHeap || attempt))
@@ -2669,6 +2684,7 @@ inline bool CheckNativeColor(ID3D12PipelineState* pipeline, ID3D12RootSignature*
     const bool sparse=link==NativeLinkCase::SparseTargets;
     const bool sample=UsesPixelSampler(link);
     const bool structured=link==NativeLinkCase::IndexedStructured || link==NativeLinkCase::VccOffset ||
+                          link==NativeLinkCase::FixedScalarRaw ||
                           link==NativeLinkCase::PendingRelative || link==NativeLinkCase::ScalarOffset;
     const bool typedHeap=link==NativeLinkCase::TypedHeap || UsesPixelPartition(link);
     const bool rootSrv=UsesVertexRootSrv(link);
@@ -2724,7 +2740,9 @@ inline bool CheckNativeColor(ID3D12PipelineState* pipeline, ID3D12RootSignature*
         list->ResourceBarrier(1,&ready);
     }
     if (structured) {
-        const UINT data[]{expectGpuFault ? 3u : 2u,UINT_MAX,0,1,0x10000,UINT_MAX,UINT_MAX,UINT_MAX};
+        const UINT data[]{expectGpuFault ? 3u : 2u,UINT_MAX,0,
+                          link==NativeLinkCase::FixedScalarRaw ? 0x3f800000u : 1u,
+                          0x10000,UINT_MAX,UINT_MAX,UINT_MAX};
         if (FAILED(CreateSeededUploadBuffer(device.Get(),data,sizeof(data),second))) return false;
     }
     if (typedHeap) {
@@ -2770,7 +2788,7 @@ inline bool CheckNativeColor(ID3D12PipelineState* pipeline, ID3D12RootSignature*
         if (!guest || FAILED(queue.SubmitAndWait()) ||
             !RecordGuestTriangle(static_cast<ID3D12Device*>(guest),device.Get(),pipeline,root,
                                    second.Get(),color.Get(),shortRoot.Get(),mesh,typedHeap,counter,polygonIa,
-                                   expectGpuFault,UsesDynamicPixelSampler(link)) ||
+                                   expectGpuFault,UsesDynamicPixelSampler(link),link==NativeLinkCase::FixedScalarRaw) ||
             FAILED(queue.BeginRecording())) return false;
         list=queue.List();
     }
@@ -3087,7 +3105,7 @@ inline bool CheckNativeVaryings(void* device, auto create, ID3D12RootSignature* 
                       Case::SurvivorStale, Case::SelectedMux, Case::SelectedMuxMissing,
                       Case::ColdPredicated, Case::ColdPredicatedWrong, Case::LiveCoverage,
                       Case::LiveCoverageBypass, Case::LiveCoverageUnknown, Case::LiveCoverageEscape,
-                      Case::IndexedStructured, Case::PendingRelative, Case::ScalarOffset,
+                      Case::IndexedStructured, Case::PendingRelative, Case::ScalarOffset, Case::FixedScalarRaw,
                       Case::VaryingFirstLane, Case::VaryingBufferIndex, Case::InvalidStride,
                       Case::VaryingFirstVote,
                       Case::VccOffset, Case::VccOffsetNoWait, Case::VccOffsetPredicate, Case::PixelVccWord, Case::PixelVccStale,
@@ -3203,6 +3221,7 @@ inline bool CheckNativeVaryings(void* device, auto create, ID3D12RootSignature* 
                            link==Case::VertexSampleNeighbor || link==Case::DynamicSampler ||
                            link==Case::StaticAndHeap || link==Case::BiasVote || link==Case::TexelVote || link==Case::SpillImage || link==Case::IndexedStructured ||
                            link==Case::VccOffset || link==Case::PendingRelative || link==Case::ScalarOffset ||
+                           link==Case::FixedScalarRaw ||
                            link==Case::PixelVccWord || link==Case::SelectedVccWord ||
                            link==Case::TypedHeap || link==Case::PixelCounter || link==Case::ImageCounter ||
                            link==Case::SelectedCounter || link==Case::CoveredCounter ||
