@@ -1171,6 +1171,16 @@ struct PixelExecution {
     std::vector<Parent> parents;
     PixelFlow::Predicates restCopies;
     UINT subset=UINT_MAX;
+    // MOV EXEC does not destroy its source. Keep that mask readable,
+    // but permit its next full predicate definition to retire the alias.
+    UINT releasedSave=UINT_MAX;
+
+    bool ReleasedPredicate(const Emitter& e,UINT dst) const
+    {
+        return dst<106 && dst==releasedSave && !join && !flow.Open() && parents.empty() &&
+               !inlineRestore && !drain && !repeat && survivors==UINT_MAX &&
+               scope==Scope::Selected && Mask(e,dst)==beforeSelect;
+    }
     size_t narrowedAt=0, armSaveEnd=0;
     UINT narrowing=0;
     UINT armPartition=UINT_MAX;
@@ -1502,7 +1512,8 @@ struct PixelExecution {
             // The original coverage and the live quad save both remain
             // owned by the enclosing selection. Boolean logic may touch
             // only ordinary mask temporaries until EXEC is restored.
-            if (!LiveSelection() || retiredSurvivors || Mask(e,survivors)!=Scope::Surviving)
+            if ((!LiveSelection() && !HasSurvivorRestore(e)) || retiredSurvivors ||
+                Mask(e,survivors)!=Scope::Surviving)
                 return false;
         } else if (!inlineRestore && !CanNarrowInline()) return false;
         const auto ready=[&](UINT src) {
@@ -1822,7 +1833,8 @@ struct PixelExecution {
     bool CanNarrowInline() const
     {
         return scope==Scope::Selected && !join && !inlineRestore && parents.empty() &&
-               !flow.Selected() && !drain && survivors==UINT_MAX && firstArm.none() &&
+               !flow.Selected() && !drain && firstArm.none() &&
+               (survivors==UINT_MAX || (LiveSelection() && !retiredSurvivors && flow.loops.empty())) &&
                (!flow.Open() || localSave<106);
     }
 
@@ -1952,6 +1964,7 @@ struct PixelExecution {
 
     bool Select(Emitter& e, UINT op, bool save=false)
     {
+        if (save && ((op>>16)&127)==releasedSave) releasedSave=UINT_MAX;
         // An EXEC split inside a live scalar loop is temporary. Either
         // save the whole parent now or narrow a freshly saved parent.
         // Move validates the exact pair and retires it before the latch.
@@ -2296,6 +2309,7 @@ struct PixelExecution {
     {
         if (!flow.arms.empty() && flow.arms.back().inheritedSave!=UINT_MAX) return false;
         const UINT src=op&255, dst=(op>>16)&127;
+        if (dst==releasedSave) releasedSave=UINT_MAX;
         if (repeat && repeat->retired && e.pc-1==repeat->restoreAt) {
             if (dst!=126 || src>=106 || !repeat->copies[src] || !e.IsPredicate(src) ||
                 !RepeatScope(e) || outstanding.any() || e.state.pendingScalar.any() ||
@@ -2361,7 +2375,12 @@ struct PixelExecution {
             e.body+="active="+e.Mask(src)+";\n";
             return true;
         }
-        if (dst==126 && CanNest(src==armPartition) && src==subset && narrowedAt && contents==Scope::Selected) {
+        // A branchless child may also be inside a live quad. Restore
+        // only the EXEC copied at that split, preserving the outer save
+        // for the subsequent complement and final coverage intersection.
+        const bool inlineChild=inlineNarrow && LiveSelection() && CanNarrowInline();
+        if (dst==126 && (CanNest(src==armPartition) || inlineChild) &&
+            src==subset && narrowedAt && contents==Scope::Selected) {
             armPartition=UINT_MAX;
             // With no EXECZ the scalar instructions ran unconditionally,
             // but newly written VGPRs belong only to the narrowed set.
@@ -2370,6 +2389,7 @@ struct PixelExecution {
             e.state.uniform&=restIncoming;
             e.state.quadUniform&=restQuad & restIncoming;
             selectedQuads=restQuads;
+            if (inlineChild) inlineNarrow=false;
             e.state.packed&=restPacked;
             e.state.zero&=restZero;
             firstArm=restFirst;
@@ -2446,6 +2466,7 @@ struct PixelExecution {
                 return false;
             if (scope==Scope::Selected) {
                 if (beforeSelect!=contents || outstanding.any()) return false;
+                if (!flow.Open() && survivors==UINT_MAX) releasedSave=src;
                 FinishSelection(e);
                 e.masked=contents==Scope::Surviving || contents==Scope::LiveQuad;
             }

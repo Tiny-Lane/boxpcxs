@@ -306,14 +306,18 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps,
     }
     // An inline narrowing need not have EXECZ. Compact arithmetic,
     // including FMAC's implicit accumulator, obeys the same saved EXEC
-    // as VOP3. Exclude carry writers, comparisons and lane operations.
+    // as VOP3. A non-CMPX compare writes a temporary predicate only.
     const UINT compact=op>>25, unary=(op>>9)&255;
+    const bool compare=compact==62 && !(op&0x200000);
+    const bool saveExec=(op&0xff80ffffu)==(e.waveSize==64 ? 0xbe80047eu : 0xbe80037eu);
     const bool arithmetic=(compact>=1 && compact<=0x27) || (compact>=0x2b && compact<=0x2d) ||
         (compact==63 && (op&511)!=250 && (unary==1 || (unary>=5 && unary<=0x3b)));
     if (ps && ps->survivors!=UINT_MAX && !ps->Live() && !ps->join && ps->parents.empty() &&
-        !((vector || family==0x33 || scalarConstant) && ps->LiveSelection()) &&
+        !((vector || family==0x33 || scalarConstant || (saveExec && ps->CanNarrowInline())) &&
+          ps->LiveSelection()) &&
         !ps->InlineMask(e,op) &&
-        !((family==0x35 || family==0x33 || arithmetic || scalarConstant) && ps->HasSurvivorRestore(e))) {
+        !((family==0x35 || family==0x33 || arithmetic || compare || scalarConstant) &&
+          ps->HasSurvivorRestore(e))) {
         const bool wide=e.waveSize==64;
         if ((op>>16)==0xbf80) return true;
         // The empty-wave epilogue may still retire earlier memory
@@ -326,7 +330,7 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps,
         if (ps->scope==PixelExecution::Scope::Empty || ps->scope==PixelExecution::Scope::ParentCoverage ||
             ps->scope==PixelExecution::Scope::SurvivingSubset ||
             (ps->scope==PixelExecution::Scope::Selected && !ps->excluded &&
-             ((op&0xff80ffffu)==(wide ? 0xbe80047eu : 0xbe80037eu) || vector)))
+             (saveExec || vector)))
             return ps->CoverageInstruction(e,op);
         if ((op&0xff80ff00)==(wide ? 0xbe800a00u : 0xbe800900u))
             return ps->ExpandSurvivors(e,op);
@@ -467,7 +471,8 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps,
                 // Keep all saved EXEC identities out of the write set.
                 if (!ps->join && !ps->inlineRestore &&
                     (ps->scope!=PixelExecution::Scope::Selected || !ps->parents.empty() ||
-                     (ps->survivors!=UINT_MAX && !ps->LiveSelection()))) return false;
+                     (ps->survivors!=UINT_MAX && !ps->LiveSelection() &&
+                      !(kind<256 && ps->HasSurvivorRestore(e))))) return false;
                 // VOP2 and VOP3B snapshot carry-in first. The shared
                 // decoder writes active && carry to the predicate and
                 // predicates the VGPR write separately. Neither output
@@ -495,7 +500,8 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps,
                 // belongs only to this arm, never to its EXECZ bypass.
                 if ((sdwa || !ps->join || kind>=256) && (dst==ps->localSave || dst==ps->survivors ||
                     dst==ps->expanded || dst==ps->subset ||
-                    ps->Mask(e,dst)!=PixelExecution::Scope::Unknown)) return false;
+                    (ps->Mask(e,dst)!=PixelExecution::Scope::Unknown &&
+                     !(kind<256 && ps->ReleasedPredicate(e,dst))))) return false;
                 ps->selectedPredicates.set(dst);
                 if (dst==106) ps->selectedVote=true; // Both VCMP and carry-out include EXEC.
             }

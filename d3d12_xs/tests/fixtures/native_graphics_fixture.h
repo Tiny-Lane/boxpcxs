@@ -556,7 +556,7 @@ enum class NativeLinkCase {
     SelectedDrain32, SelectedDrainClobber32,
     FlatHalfVop3, FlatHalfHigh, LiveTopTest, LiveTopEnd, FlatHalfHeapClobber,
     LiveMaskNot, LiveMaskClobber, SurvivorLiteral, SurvivorStale, SelectedMux, SelectedMuxMissing,
-    FixedScalarRaw
+    FixedScalarRaw, ReleasedMask, ReleasedMaskStale, LiveChild, LiveChildStale
 };
 
 inline bool UsesSplitGradient(NativeLinkCase link)
@@ -759,7 +759,8 @@ inline std::vector<uint8_t> NativeGraphicsShader(bool vertex, bool green, bool c
     const bool selectedDrain=link==Case::SelectedDrain32 || link==Case::SelectedDrainClobber32;
     const bool killSibling=link==Case::KillSibling || link==Case::KillWrongSubset || link==Case::KillWrongCoverage;
     const bool liveMask=link==Case::LiveMaskNot || link==Case::LiveMaskClobber;
-    const bool reenter=killSibling || liveSplit || liveBranch || liveCoverage || liveMask ||
+    const bool liveChild=link==Case::LiveChild || link==Case::LiveChildStale;
+    const bool reenter=killSibling || liveSplit || liveBranch || liveCoverage || liveMask || liveChild ||
                        link==Case::ReenterQuad32 || link==Case::ReenterQuad64 ||
                        link==Case::LiveBallot32 ||
                        link==Case::UnprovenHelpers || link==Case::QuadBeforeCoverage ||
@@ -1418,6 +1419,14 @@ inline std::vector<uint8_t> NativeGraphicsShader(bool vertex, bool green, bool c
                     mov(link==Case::MissingFirst ? 11 : 10,242),0x8afe7e08,0xbf880001,
                     mov(link==Case::MissingSecond ? 11 : 10,128),0xbefe0408,mov(6,266)});
             }
+            if (link==Case::ReleasedMask || link==Case::ReleasedMaskStale) {
+                // The first split consumed s8:s9. A comparison in the
+                // second split may reuse it, but cannot restore it.
+                ps.insert(ps.end()-3,{0xbe88047e,0x7c220880,0xbefe0408,
+                    0xbe8a047e,0x7c220af0,0xd4020008,0x00010080,
+                    0xd5010006,0x0021e480,
+                    link==Case::ReleasedMaskStale ? 0xbefe0408u : 0xbefe040au});
+            }
             if (link==Case::SelectedMux || link==Case::SelectedMuxMissing) {
                 // A uniform comparison chooses one for all selected
                 // pixels. The explicit predicate must actually exist.
@@ -1545,13 +1554,26 @@ inline std::vector<uint8_t> NativeGraphicsShader(bool vertex, bool green, bool c
                         link==Case::LiveMaskClobber ? 0x898cc110u : 0x8990c110u,
                         0xd5010006,0x004100f2,0xbefe040e});
                 }
+                if (liveChild) {
+                    // The child selects positive red inside the lower
+                    // half of the live quads. Only column 2 survives
+                    // both tests. Neither save may stand in for the other.
+                    ps[start+4]+=7;
+                    ps[start+14]+=7;
+                    ps[start+18]+=7;
+                    ps.insert(ps.end()-4,{0xbe8e047e,0x7c220af0,0xbe90047e,0x7c220880,
+                        mov(6,242),link==Case::LiveChildStale ? 0xbefe0412u : 0xbefe0410u,0xbefe040e});
+                }
                 if (liveCoverage) {
                     // Both scalar paths leave WQM and must initialize
                     // alpha. The first also predicates MOV/FMAC/MOV
                     // on Y without EXECZ before restoring its live mask.
                     ps.erase(ps.begin()+start+7,ps.end()-3);
-                    ps.insert(ps.end()-3,{mov(20,242),0xbf068080,0xbf840009,
+                    ps.insert(ps.end()-3,{mov(20,242),0xbf068080,0xbf84000f,
                         restore,mov(22,242),0xbe8e047e,0x7c220af0,mov(23,262),0x562e28f2,mov(6,279),
+                        // Both compact and extended compares use the same
+                        // selected EXEC. Check the FMAC result before MOV.
+                        0x7d840cf2,0xd4020010,0x00010080,0x87906a10,0xd5010006,0x0041e480,
                         link==Case::LiveCoverageEscape ? 0xbefe040au : 0xbefe040eu,0xbf820002,
                         link==Case::LiveCoverageBypass ? 0xbf800000u : restore,
                         mov(link==Case::LiveCoverageUnknown ? 23 : 22,242),mov(7,278)});
@@ -2862,11 +2884,14 @@ inline bool CheckNativeColor(ID3D12PipelineState* pipeline, ID3D12RootSignature*
         const bool reenter=split || link==NativeLinkCase::LiveIf || link==NativeLinkCase::LiveElse ||
                            link==NativeLinkCase::LiveCross || link==NativeLinkCase::LiveCoverage ||
                            link==NativeLinkCase::LiveTopTest || link==NativeLinkCase::LiveMaskNot ||
+                           link==NativeLinkCase::LiveChild ||
                            link==NativeLinkCase::ReenterQuad32 || link==NativeLinkCase::ReenterQuad64 ||
                            link==NativeLinkCase::LiveBallot32 ||
                            link==NativeLinkCase::DppQuad || link==NativeLinkCase::DppLiveVote ||
                            link==NativeLinkCase::LiveSpill || link==NativeLinkCase::LiveQuadVarying;
         const UINT blue=UsesPixelPartition(link) ? unit(y>=4 && x<4 ? 4 : 10) :
+                        (link==NativeLinkCase::ReleasedMask ||
+                         (link==NativeLinkCase::LiveChild && x==2)) && y>=4 ? 255 :
                         link==NativeLinkCase::SurvivorLiteral || (link==NativeLinkCase::LiveMaskNot && y>=4) ? 255 :
                         link==NativeLinkCase::LiveTopTest ? unit(4) :
                         (link==NativeLinkCase::ColdPredicated || link==NativeLinkCase::LiveCoverage) ?
@@ -3103,6 +3128,7 @@ inline bool CheckNativeVaryings(void* device, auto create, ID3D12RootSignature* 
                       Case::LiveTopTest, Case::LiveTopEnd,
                       Case::LiveMaskNot, Case::LiveMaskClobber, Case::SurvivorLiteral,
                       Case::SurvivorStale, Case::SelectedMux, Case::SelectedMuxMissing,
+                      Case::ReleasedMask, Case::ReleasedMaskStale, Case::LiveChild, Case::LiveChildStale,
                       Case::ColdPredicated, Case::ColdPredicatedWrong, Case::LiveCoverage,
                       Case::LiveCoverageBypass, Case::LiveCoverageUnknown, Case::LiveCoverageEscape,
                       Case::IndexedStructured, Case::PendingRelative, Case::ScalarOffset, Case::FixedScalarRaw,
@@ -3256,6 +3282,7 @@ inline bool CheckNativeVaryings(void* device, auto create, ID3D12RootSignature* 
                            link==Case::RepeatGuard || link==Case::ColdPredicated || link==Case::LiveCoverage ||
                            link==Case::SelectedDrain32 || link==Case::LiveTopTest ||
                            link==Case::LiveMaskNot || link==Case::SurvivorLiteral || link==Case::SelectedMux ||
+                           link==Case::ReleasedMask || link==Case::LiveChild ||
                            link==Case::DualSampler || link==Case::DualSamplerEarly ||
                            link==Case::DualResourceFirst || link==Case::DualResourceLate || link==Case::DualReusedKey ||
                            link==Case::SelectedCompare || link==Case::InlineCompare || link==Case::SplitDefinition ||
