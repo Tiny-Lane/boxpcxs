@@ -259,7 +259,7 @@ bool Emitter::LocalMemory(UINT op)
         return !load && !atomic && state.sparseLocal[reg] && !state.PendingVector(reg)
             ? V(reg) : Read(256+reg,0);
     };
-    const auto base="ldsBase"+to_string(temp++);
+    const auto base="ldsBase"+CycleId();
     body+="uint "+base+"="+storeOperand(addr)+";\n";
     for (UINT i=0;i<(pair ? 2u : 1u);++i) {
         const UINT off=offsets[i];
@@ -346,7 +346,7 @@ bool Emitter::PermutedBinary(UINT op, UINT dst, UINT src)
         // precise product is formed below before the masked write.
         const auto acc=Read(256+dst,0);
         if (!valid || state.HasSpill(dst)) return false;
-        product="product"+to_string(temp++);
+        product="product"+CycleId();
         result="asuint("+product+"+asfloat("+acc+"))";
         break;
     }
@@ -1087,7 +1087,7 @@ bool Emitter::Vector(UINT op, RelativeIndex relative)
             if (threads%waveSize) return false;
             EndBlock();
             exchange=true;
-            word="picked"+to_string(temp++);
+            word="picked"+CycleId();
             // READLANE ignores EXEC. Publish all lanes of each guest
             // wave and rendezvous again before scratch can be reused.
             body+="uint "+word+"=pickWord("+source+",lane,"+index+");\n";
@@ -2569,7 +2569,7 @@ bool Emitter::Vector(UINT op, RelativeIndex relative)
         const auto acc="asfloat("+(localSparse(256+dst) ? V(dst) : Read(256+dst,0))+")";
         if (kind==0x12b) expr="mad("+x+","+y+","+acc+")";
         else {
-            const auto product="product"+to_string(temp++);
+            const auto product="product"+CycleId();
             body+="precise float "+product+"="+(kind==0x106 ? "legacyMul("+x+","+y+")" : x+"*"+y)+";\n";
             expr=product+"+"+acc;
         }
@@ -2583,7 +2583,7 @@ bool Emitter::Vector(UINT op, RelativeIndex relative)
         const auto& addend=(kind&1) ? k : y;
         if (kind>=0x12c) expr="mad("+x+","+factor+","+addend+")";
         else {
-            const auto product="product"+to_string(temp++);
+            const auto product="product"+CycleId();
             body+="precise float "+product+"="+x+"*"+factor+";\n";
             expr=product+"+"+addend;
         }
@@ -2610,7 +2610,7 @@ bool Emitter::Vector(UINT op, RelativeIndex relative)
     case 0x140: case 0x141: {
         // V_MAD rounds the product separately from the sum. Do not
         // let DXC fuse the two steps into a single V_FMA.
-        const auto product="product"+to_string(temp++);
+        const auto product="product"+CycleId();
         body+="precise float "+product+"="+(kind==0x140 ? "legacyMul("+x+","+y+")" : x+"*"+y)+";\n";
         expr=product+"+asfloat("+value(c,4)+")";
         break;
@@ -2643,7 +2643,7 @@ bool Emitter::Vector(UINT op, RelativeIndex relative)
         // As in LARP fract(), x-floor(x) can round to one for tiny
         // negative inputs. The guest returns the preceding binary32
         // value. An ordered comparison leaves a NaN unchanged.
-        const auto part="fraction"+to_string(temp++);
+        const auto part="fraction"+CycleId();
         // A host Frc intrinsic may wrap a rounded 1 back to zero.
         // Keep the subtraction visible to the ordered correction.
         body+="precise float "+part+"=("+x+")-floor("+x+");\n";

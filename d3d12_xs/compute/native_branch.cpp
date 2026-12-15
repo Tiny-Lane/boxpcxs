@@ -177,9 +177,19 @@ bool Emitter::CloseLoop(size_t target, UINT kind)
     }
     // Every lane executes the latch, including waves parked at an exit
     // or skipping this loop altogether. Only backedges reset their PC.
-    const auto id=to_string(target);
-    body+="repeat"+id+"=jump<="+to_string(pc-1)+"u;"
-          "if(repeat"+id+")jump="+id+"u;}while(groupAny(repeat"+id+",lane));\n";
+    if (sharedLoops) {
+        // The uniform step counter visits even skipped blocks. Rewind it
+        // only at the synthetic latch, after all lanes have voted. The
+        // for-loop increment advances from headerStep-1 to the header.
+        const auto header=BlockArgument(UINT(target));
+        const auto previous=BlockArgument(loop.headerStep-1u);
+        body+="bool again=jump<="+PcValue(pc-1)+";if(again)jump="+header+
+              ";if(groupAny(again,lane))stepId="+previous+";\n";
+    } else {
+        const auto id=to_string(target);
+        body+="repeat"+id+"=jump<="+to_string(pc-1)+"u;"
+              "if(repeat"+id+")jump="+id+"u;}while(groupAny(repeat"+id+",lane));\n";
+    }
     // The scheduler funnels every backedge through this latch. A
     // pending exit can depend on the loop's incoming EXEC only if
     // the latch preserves that fact on all paths, including aliases.
@@ -342,7 +352,7 @@ bool Emitter::OpenLoop(size_t target)
     state.path=state.vccVote=0;
     state.wordWhen.fill(0);
     runtimeLoop=reduces=true;
-    body+="bool repeat"+to_string(target)+";[loop] do{\n";
+    if (!sharedLoops) body+="bool repeat"+to_string(target)+";[loop] do{\n";
     // A register carried around the loop can change after its first
     // iteration. Refrain from folding its initial numeric value.
     const auto literalHeader=uint8_t(1u<<loops.size());
@@ -382,6 +392,7 @@ bool Emitter::OpenLoop(size_t target)
         state.EditSpills().emplace(reg*64+lane,Unknown);
     }
     loops.push_back({target,state.s,state.literals,{},state.spills});
+    loops.back().headerStep=sharedStep;
     loops.back().imageAtHeader=state.imageMove.snapshot;
     loops.back().numericAtHeader=state.v|state.conditional;
     loops.back().enteredNonempty=invariant.depth==loops.size();

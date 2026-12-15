@@ -557,7 +557,7 @@ bool Emitter::SampleImage(UINT op, UINT arg, const ImageShape& shape,
                                    state.literals[ss+2],state.literals[ss+3]},
                               compare,gather && !explicitGather,slot)) return false;
     const auto sampler=heapSampler ? std::string("liveSampler") : "samp"+to_string(slot);
-    const auto name="sampled"+to_string(temp++);
+    const auto name="sampled"+CycleId();
     // Joined reads supply the receiver separately in each arm.
     const auto texture=direct ? std::string("directImage") : joined ? "" : "r"+to_string(index);
     const ImageAddress address{*this,op,coord};
@@ -837,7 +837,7 @@ bool Emitter::DirectImage(UINT op, UINT arg, UINT base, const ImageShape& shape)
         (query && d16) || !mask || data+ImageWords(mask,d16)>256 || !HeapImage(base)) return false;
     const ImageAddress address{*this,op,x};
     if (!address.Valid(query ? 1u : shape.coords+mip)) return false;
-    const auto name="image"+to_string(temp++), offset="heapOffset["+to_string(base/4)+"]";
+    const auto name="image"+CycleId(), offset="heapOffset["+to_string(base/4)+"]";
     const auto first=Read(256+x,0);
     if (!graphicsStage && !BeginImageCheck(*this,shape,offset,d16)) return false;
     body+="uint4 "+name+"=0u;";
@@ -925,7 +925,7 @@ static bool AtomicSurface(Emitter& e, UINT op, UINT arg, const ImageAddress& add
     if (wide) value="(uint64_t("+value+")|(uint64_t("+e.Read(257+data,0)+")<<32u))";
     if (encoding==0xf0481100) value="(0u-"+value+")";
     if (!e.valid) return false;
-    const auto resource="r"+to_string(index), old="old"+to_string(e.temp++);
+    const auto resource="r"+to_string(index), old="old"+e.CycleId();
     const bool needOld=returns || compare || encoding==0xf03c1100;
     if (needOld) e.body+=(wide ? "uint64_t " : "uint ")+old+"=0u;\n";
     if (e.masked) e.body+="if(active)";
@@ -1056,7 +1056,7 @@ bool Emitter::Image(UINT op, const std::bitset<256>* quadInputs)
                 if (view.kind!=Kind::Surface || mask!=3 || d16 || candidates.count()!=1) return false;
                 view.alternateUav=false;
                 imageReads.set(index);
-                const auto name="pair"+to_string(temp++);
+                const auto name="pair"+CycleId();
                 if (masked) body+="if(active){\n";
                 body+="uint64_t "+name+"=r"+to_string(index)+".Load("+position()+");\n";
                 PublishLoad(data,2,"uint2(uint("+name+"),uint("+name+">>32u))",true);
@@ -1076,7 +1076,7 @@ bool Emitter::Image(UINT op, const std::bitset<256>* quadInputs)
         // while the UAV descriptor already names a single mip.
         if (srv) coords="int"+to_string(shape->coords+1)+"("+coords+","+
                         (mip ? operand(shape->coords) : "0")+")";
-        const auto name = "texel"+to_string(temp++);
+        const auto name = "texel"+CycleId();
         // Address VGPRs may alias the data destination. Evaluate the
         // complete load once before publishing its packed components.
         const auto read=[&](UINT index) {

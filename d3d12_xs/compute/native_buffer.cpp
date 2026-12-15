@@ -243,7 +243,7 @@ bool Emitter::ScalarLoad(UINT op)
             const bool texture=width==8;
             if (texture) {
                 out.directTextureRead=true;
-                const auto dims="dims"+to_string(temp++);
+                const auto dims="dims"+CycleId();
                 // GFX10 splits width-1 over two DWORDs. The host SRV
                 // already starts at its first visible mip (base=0).
                 body+="uint4 "+dims+"=measureImage(heapOffset["+to_string(dst/4)+"],0u,0u);\n"+
@@ -331,7 +331,7 @@ bool Emitter::ScalarLoad(UINT op)
     if (toVcc) {
         DefinePredicate(106);
         if (!valid) return false;
-        ballot="loadedMask"+to_string(temp++);
+        ballot="loadedMask"+CycleId();
         body+="uint "+ballot+"["+to_string(width)+"];\n";
     }
     for (UINT i=0; i<width; ++i) state.pendingScalar.set(dst+i);
@@ -340,7 +340,7 @@ bool Emitter::ScalarLoad(UINT op)
     else {
         // Capture before writing any destination, including a SOFFSET
         // which aliases the low word of this load. SMEM ignores bits 0:1.
-        address="base"+to_string(temp++);
+        address="base"+CycleId();
         if (root) out.views[index].variableAddress=true;
         body+="uint "+address+"=("+scalarAddress+"+"+Bits(offset)+")&~3u;\n";
     }
@@ -440,7 +440,7 @@ bool Emitter::GlobalCodeLoad(UINT op)
     // Snapshot both the address and all return words before publishing a
     // destination that may overlap the address pair. One load ages vmcnt once.
     readsCode=true;
-    const auto name="codeLoad"+to_string(temp++);
+    const auto name="codeLoad"+CycleId();
     const auto type=width==1 ? std::string("uint") : "uint"+to_string(width);
     if (dynamic) {
         const auto check="("+high+"!=0u||("+low+"&3u)!=0u||"+low+"<"+
@@ -531,7 +531,7 @@ void Emitter::PublishLoad(UINT data, UINT width, const std::string& value, bool 
 void Emitter::PublishBuffer(UINT data, UINT width, const std::string& value, UINT format, UINT channels)
 {
     if (!format) return PublishLoad(data,width,value);
-    const auto result="converted"+to_string(temp++);
+    const auto result="converted"+CycleId();
     const std::string type=channels==1 ? "uint" : "uint"+to_string(channels);
     body+=type+" "+result+"="+type+"(";
     for (UINT i=0;i<channels;++i) {
@@ -566,7 +566,7 @@ bool Emitter::DirectBufferLoad(UINT base, UINT data, UINT addr, UINT width, UINT
                                bool indexed, bool byteOffset, UINT scalar, UINT format, UINT channels)
 {
     if (!DirectDescriptor(base) || (indexed && byteOffset && addr==255)) return false;
-    const auto value="direct"+to_string(temp++);
+    const auto value="direct"+CycleId();
     const auto suffix=width==1 ? std::string{} : to_string(width);
     // The t255 mirror is zero outside the direct-visible prefix. Check
     // the untyped stride and extent before indexing.
@@ -675,7 +675,7 @@ bool Emitter::BufferAccess(UINT op, UINT arg, UINT selected)
             // bits on each live lane. Snapshot before VDATA overwrites VADDR.
             const bool uniform=graphicsStage && !masked && (!indexEnabled || state.uniform[addr]);
             const auto element=indexEnabled ? Read(256+addr,0) : "0u";
-            const auto value="formatted"+to_string(temp++);
+            const auto value="formatted"+CycleId();
             body+="uint4 "+value+"=readTyped(heapOffset["+to_string(base/4)+"],"+element+");\n";
             PublishLoad(data,channels,value+(channels==1 ? ".x" : ""));
             if (uniform) for (UINT i=0;i<channels;++i) state.uniform.set(data+i);
@@ -828,7 +828,7 @@ bool Emitter::BufferAccess(UINT op, UINT arg, UINT selected)
         view.variableAddress|=indexEnabled;
         view.bytes=(std::max)(view.bytes,bias+end);
         const auto row=indexEnabled ? Read(256+addr,0) : "0u";
-        const auto value="constantLoad"+to_string(temp++);
+        const auto value="constantLoad"+CycleId();
         const auto type=width==1 ? std::string("uint") : "uint"+to_string(width);
         body+=type+" "+value+"="+type+"(";
         for (UINT i=0;i<width;++i) {
@@ -853,7 +853,7 @@ bool Emitter::BufferAccess(UINT op, UINT arg, UINT selected)
         view.bytes=4;
         view.alternateUav=false;
         view.variableAddress=true;
-        const auto r="r"+to_string(index), id=to_string(temp++);
+        const auto r="r"+to_string(index), id=CycleId();
         const auto element=indexEnabled ? Read(256+addr,0) : "0u";
         body+="uint count"+id+";"+r+".GetDimensions(count"+id+");\n";
         if (needOld) body+="uint old"+id+"=0u;\n";
@@ -873,7 +873,7 @@ bool Emitter::BufferAccess(UINT op, UINT arg, UINT selected)
     const bool structured=view.stride!=1;
     if ((structured && end>view.stride) || (!structured && indexEnabled)) return false;
     const std::string resource="r"+to_string(index);
-    const auto id=to_string(temp++);
+    const auto id=CycleId();
     std::string address=Bits(offset), condition;
     if (!indexEnabled && !offsetEnabled && noScalar) {
         view.bytes=(std::max)(view.bytes,end);

@@ -601,26 +601,36 @@ inline std::vector<uint8_t> LocalSubwordShader(UINT low=0xd8d8003c, UINT high=0x
 // A guest Wave64 repeatedly tests lane 32, which only the second host
 // wave sees. VCCZ must fall through and VCCNZ must skip its increment.
 // The invalid variant reads an undefined VGPR in the final repeated arm.
-inline std::vector<uint8_t> RepeatedForwardArms(bool invalid=false)
+inline std::vector<uint8_t> RepeatedForwardArms(bool invalid=false,bool nested=false)
 {
     std::vector<UINT> words{0xf4200506,0xfa000000,0xbf8cc07f,0x7e020214,0x7e040206,0x7da800c0};
-    const auto arms=[&](UINT steps) {
-        for (UINT i=0;i<1024;++i) {
+    const auto arms=[&](UINT steps,UINT count) {
+        for (UINT i=0;i<count;++i) {
+            // Different guest register numbers share one lowered scope.
+            // The asymmetric counts make swapped indices observable.
+            const bool swap=nested && i%3==0;
             words.insert(words.end(),{0x7d8400a0,0xbf860000u|steps});
-            words.insert(words.end(),steps,0x4a020281);
+            words.insert(words.end(),steps,swap ? 0x4a040481 : 0x4a020281);
             words.insert(words.end(),{0x7d8400a0,0xbf870000u|steps});
-            words.insert(words.end(),steps,0x4a040481);
+            words.insert(words.end(),steps,swap ? 0x4a020281 : 0x4a040481);
         }
     };
-    // The first region runs twice inside a scalar loop, the second
-    // once outside it. No case may cross the loop header or latch.
+    // The nested variant exceeds the ordinary emitter's source budget.
+    // Two loop latches rewind independent schedules, four visits in all.
+    if (nested) words.push_back(0xbe960380);
+    const UINT outer=UINT(words.size());
+    if (nested) words.push_back(0x81168116);
     words.push_back(0xbe950380);
     const UINT header=UINT(words.size());
     words.push_back(0x81158115);
-    arms(13);
+    arms(nested ? 28 : 13,nested ? 480 : 1024);
     words.push_back(0xbf0a8215);
     words.push_back(0xbf850000u|(65536u+header-UINT(words.size())-1u));
-    arms(16);
+    if (nested) {
+        words.push_back(0xbf0a8216);
+        words.push_back(0xbf850000u|(65536u+outer-UINT(words.size())-1u));
+    }
+    arms(nested ? 25 : 16,nested ? 648 : 1024);
     if (invalid) words.back()=0x4a0405fe;
     words.insert(words.end(),{0x7da40080,0xe0740000,0x80040100});
     return TwoTableProgram(words,9,64);

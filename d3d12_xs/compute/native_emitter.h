@@ -834,6 +834,21 @@ struct Emitter {
     // counter monotonic and number only their local HLSL names relatively.
     size_t sharedPc=SIZE_MAX;
     UINT sharedTemp=0;
+    // Only the oversized cyclic schedule parameterizes register numbers.
+    // Each local ID is private to its lowered scope. The register class
+    // remains part of the expression and the proof still uses guest IDs.
+    bool sharedLoops=false;
+    UINT sharedStep=0;
+    mutable std::vector<UINT> blockRegisters;
+    std::string RegisterIndex(UINT bank,UINT reg) const
+    {
+        if (!sharedLoops || sharedPc==SIZE_MAX || reg>255) return to_string(reg);
+        const auto id=bank*256+reg;
+        const auto it=std::find(blockRegisters.begin(),blockRegisters.end(),id);
+        const size_t index=it-blockRegisters.begin();
+        if (it==blockRegisters.end()) blockRegisters.push_back(id);
+        return "q"+to_string(index/4)+"."+"xyzw"[index%4];
+    }
     // In nested schedules, equal operations can jump to distinct exits
     // or materialize distinct guest PC literals. Keep those operands in
     // execution order. Their static proof still uses the original words.
@@ -851,6 +866,7 @@ struct Emitter {
         const auto id=temp++;
         return sharedPc==SIZE_MAX ? to_string(id) : "b"+to_string(id-sharedTemp);
     }
+    std::string CycleId() { return sharedLoops ? LocalId() : to_string(temp++); }
     std::string PcValue(size_t word) const
     {
         if (sharedPc==SIZE_MAX) return to_string(word)+"u";
@@ -914,6 +930,7 @@ struct Emitter {
         bool enteredNonempty=false, requiresNonempty=false;
         State::MaskCopies::Set execCopies;
         bool requiresCopies=false;
+        UINT headerStep=0;
     };
     std::vector<Loop> loops;
     bool runtimeLoop = false, firstActive = false;
@@ -933,9 +950,9 @@ struct Emitter {
         ++pc;
         return word;
     }
-    static std::string V(UINT i) { return "v[" + to_string(i) + "]"; }
-    static std::string S(UINT i) { return "s[" + to_string(i) + "]"; }
-    static std::string Mask(UINT i) { return "mask[" + to_string(i) + "]"; }
+    std::string V(UINT i) const { return "v[" + RegisterIndex(0,i) + "]"; }
+    std::string S(UINT i) const { return "s[" + RegisterIndex(1,i) + "]"; }
+    std::string Mask(UINT i) const { return "mask[" + RegisterIndex(2,i) + "]"; }
     static std::string Bits(UINT value) { return to_string(value)+"u"; }
     bool AppendCodeTable(std::string& source) const;
     bool AppendGroupHelpers();

@@ -215,12 +215,16 @@ struct ForwardBlocks {
     using Key=std::pair<std::string,std::vector<Emitter::TypedUse>>;
     std::map<Key,UINT> cases;
     std::vector<ComputeSchedule::ForwardRun> runs;
-    std::vector<UINT> order, offsets, data;
+    std::vector<UINT> order, offsets, data, registers;
     std::string tables;
     size_t current=0, offset=0, uses=0, bytes=0;
 
     void Find(const Emitter& e)
     {
+        if (e.sharedLoops) {
+            runs.push_back({0,e.code.size()/4-1,0});
+            return;
+        }
         // A packed entry is a 20-bit scheduled PC and a 12-bit case.
         // Avoid changing compiler input for ordinary register programs.
         if (e.code.size()>=256*1024 && e.code.size()/4<=(1u<<20) &&
@@ -240,28 +244,43 @@ struct ForwardBlocks {
     {
         if (current==runs.size()) return true;
         const auto [first,end,depth]=runs[current];
-        if (e.pc<first || (e.pc>first && e.pc<end && e.guarded)) return true;
-        if (e.pc>end || e.loops.size()!=depth || e.bitTemps.any() ||
+        const bool cyclic=e.sharedLoops;
+        if (e.pc<first || (e.pc>first && e.pc<end && e.guarded &&
+            !(cyclic && e.schedule.loops.contains(e.pc)))) return true;
+        if (e.pc>end || (!cyclic && e.loops.size()!=depth) || e.bitTemps.any() ||
             (e.pc==first)!=(e.sharedPc==SIZE_MAX)) return false;
         const auto suffix=current ? to_string(current) : std::string{};
-        if (depth && e.pc==first) e.blockData="blockData"+suffix;
+        if ((depth || cyclic) && e.pc==first) e.blockData="blockData"+suffix;
         e.EndBlock();
         if (e.sharedPc!=SIZE_MAX) {
-            Key key{e.body.substr(offset),std::vector<Emitter::TypedUse>(
+            // Register banks are part of the lowered text. Pack only
+            // their byte-sized indices, in first-use order per scope.
+            std::string prefix;
+            const auto firstRegister=registers.size();
+            for (size_t i=0;i<e.blockRegisters.size();i+=4) {
+                UINT packed=0;
+                for (size_t j=0;j<4 && i+j<e.blockRegisters.size();++j)
+                    packed|=(e.blockRegisters[i+j]&255u)<<(8*j);
+                registers.push_back(packed);
+                const auto index=to_string(i/4);
+                prefix+="uint4 q"+index+"=unpackRegs(regBase+"+index+"u);";
+            }
+            e.blockRegisters.clear();
+            Key key{prefix+e.body.substr(offset),std::vector<Emitter::TypedUse>(
                 e.typedUses.begin()+uses,e.typedUses.end())};
             for (auto& use:key.second) {
                 if (use.begin<offset || use.begin>use.end || use.end>e.body.size()) return false;
-                use.begin-=offset;
-                use.end-=offset;
+                use.begin=use.begin-offset+prefix.size();
+                use.end=use.end-offset+prefix.size();
             }
             const auto [it,added]=cases.try_emplace(std::move(key),UINT(cases.size()));
             if (added) bytes+=it->first.first.size();
             if (cases.size()>4096 || order.size()>=16384 ||
                 bytes+offset>kMaxNativeSourceBytes) return false;
             order.push_back((UINT(e.sharedPc)<<12)|it->second);
-            if (depth) {
-                if (data.size()+e.blockArgs.size()>16384) return false;
-                offsets.push_back(UINT(data.size()));
+            if (depth || cyclic) {
+                if (data.size()+e.blockArgs.size()>16384 || registers.size()>16384) return false;
+                offsets.push_back(UINT(data.size())|(UINT(firstRegister)<<16));
                 data.insert(data.end(),e.blockArgs.begin(),e.blockArgs.end());
                 e.blockArgs.clear();
             }
@@ -274,6 +293,7 @@ struct ForwardBlocks {
             uses=e.typedUses.size();
             e.sharedTemp=e.temp;
             e.sharedPc=e.pc;
+            e.sharedStep=UINT(order.size());
             return true;
         }
         if (order.empty()) return false;
@@ -282,12 +302,18 @@ struct ForwardBlocks {
             Table(e.blockData,data);
             Table("blockOffsets"+suffix,offsets);
         }
+        if (cyclic) {
+            if (data.empty() || registers.empty()) return false;
+            Table("blockRegisters",registers);
+            tables+="uint4 unpackRegs(uint i){return (blockRegisters[i]>>uint4(0u,8u,16u,24u))&255u;}\n";
+        }
         // All invocations follow the same immutable schedule, even those
         // parked at a later jump. Each case retains its own jump guard,
         // so both halves of Wave64 still rendezvous at every vote.
         e.body+="[loop]for(uint stepId=0u;stepId<"+to_string(order.size())+
                 "u;++stepId){uint entry=blockOrder"+suffix+"[stepId],blockPc=entry>>12;";
-        if (!data.empty()) e.body+="uint blockBase=blockOffsets"+suffix+"[stepId];";
+        if (cyclic) e.body+="uint bases=blockOffsets[stepId],blockBase=bases&65535u,regBase=bases>>16;";
+        else if (!data.empty()) e.body+="uint blockBase=blockOffsets"+suffix+"[stepId];";
         e.body+="switch(entry&4095u){\n";
         for (const auto& [key,id]:cases) {
             e.body+="case "+to_string(id)+"u:{\n";
@@ -305,6 +331,7 @@ struct ForwardBlocks {
         order.clear();
         offsets.clear();
         data.clear();
+        registers.clear();
         ++current;
         bytes=0;
         return tables.size()+e.body.size()<=kMaxNativeSourceBytes;
@@ -371,6 +398,15 @@ bool Emitter::Run(UINT config, UINT wave)
     // Allocate the proof state only for programs with a counted trailer.
     if (schedule.tableStart) state.codeFacts=std::make_shared<CodeFacts>();
     ForwardBlocks shared;
+    // Static replay can consume a different number of guest instructions
+    // per pass. Only fold a complete runtime schedule with a final END.
+    if (sharedLoops) {
+        UINT last=0;
+        if (!schedule.Active() || schedule.loops.empty() || !schedule.scalarEdges.empty() ||
+            code.size()/4>(1u<<20) || !program.resources || out.directRegister!=UINT_MAX ||
+            threads>waveSize || !ReadPod(code,code.size()-4,last) || last!=0xbf810000u)
+            return false;
+    }
     shared.Find(*this);
     out.rejection={"control-flow"};
     while (pc<code.size()/4) {
@@ -832,7 +868,7 @@ bool Emitter::AppendComputeSource(UINT x, UINT y, UINT z)
         return use.selector!=UINT_MAX ? joinedTyped.test(use.view) :
                out.views[use.view].floatChannels>use.width;
     };
-    const auto selector=[](const TypedUse& use) {
+    const auto selector=[&](const TypedUse& use) {
         return S(use.selector)+"="+Bits(use.view)+";\n";
     };
     auto bytes=out.source.size()+declarations.size()+body.size()+1;
@@ -879,10 +915,28 @@ bool LowerImageProgram(const native_shader::Program& program, Bytes psv, Bytes r
     if (!x || !y || !z || x>1024 || y>1024 || z>64 || x*y*z>1024) return false;
     out.rejection={"bindings"};
     if (!ReadImageBindings(program,psv,root,out,container)) return false;
-    const auto emit=[&](ImageProgram& image) {
+    const auto emit=[&](ImageProgram& image,const ImageProgram* previous=nullptr) {
         image.rejection={"user-data"};
-        rdna::Emitter emitter{program,image};
-        return emitter.Run(config,(flags&32) ? 32 : 64);
+        const UINT wave=(flags&32) ? 32 : 64;
+        {
+            rdna::Emitter emitter{program,image};
+            if (emitter.Run(config,wave)) return true;
+            if (std::string_view(image.rejection.stage)!="source-size" ||
+                emitter.schedule.loops.empty() || !emitter.schedule.scalarEdges.empty() ||
+                !program.resources || image.directRegister!=UINT_MAX || emitter.threads>wave)
+                return false;
+        }
+        // Never change existing compiler inputs. Retry an oversized
+        // schedule from original binding metadata, before any first-pass
+        // declarations, waits or descriptor identities were published.
+        ImageProgram compact{};
+        compact.group=image.group;
+        if (!ReadImageBindings(program,psv,root,compact,container,previous)) return false;
+        rdna::Emitter emitter{program,compact};
+        emitter.sharedLoops=true;
+        const bool ok=emitter.Run(config,wave);
+        image=std::move(compact);
+        return ok;
     };
     if (emit(out)) return true;
     if (out.unusedViews.none()) return false;
@@ -891,7 +945,7 @@ bool LowerImageProgram(const native_shader::Program& program, Bytes psv, Bytes r
     ImageProgram live{};
     live.group=out.group;
     if (!ReadImageBindings(program,psv,root,live,container,&out)) return false;
-    if (!emit(live)) {
+    if (!emit(live,&out)) {
         out.rejection=live.rejection;
         return false;
     }

@@ -7172,8 +7172,11 @@ bool RunWideTableGpuReadback(TestRunState& s)
                          0x10101010u,0xa110a110u),
                "LDS byte and halfword lane packing, extension, D16 and range checks")) return false;
     std::puts("PASS: LDS subword exchange, concurrent updates and last aligned halfword");
+    constexpr UINT nestedThird=160u*4u*28u+216u*25u;
     if (!check(rejectNative(RepeatedForwardArms(true)) &&
-               checkPair(RepeatedForwardArms(),canaries[0]+1024u*(2u*13u+16u),20u),
+               rejectNative(RepeatedForwardArms(true,true)) &&
+               checkPair(RepeatedForwardArms(),canaries[0]+1024u*(2u*13u+16u),20u) &&
+               checkPair(RepeatedForwardArms(false,true),canaries[0]+nestedThird*2u,20u+nestedThird),
                "repeated forward blocks preserve Wave64 votes and validate the last arm")) return false;
     const UINT high=static_cast<UINT>((UINT64{canaries[0]}*canaries[0])>>32);
     const UINT permuted=(high&0xff000000u)|(canaries[0]&0x00ffffffu);

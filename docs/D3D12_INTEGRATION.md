@@ -888,7 +888,12 @@ Compute reports `source-size` separately from instruction failures.
 Large single-wave Compute programs can share identical lowered blocks.
 The schedule records each occurrence, including its PC, branch operands
 and delayed typed reads. Every occurrence goes through the usual register,
-control-flow and resource checks. An interval stops at a loop boundary.
+control-flow and resource checks. Forward intervals stop at loop boundaries.
+When this still exceeds the source budget, a single-wave program with a
+complete loop schedule and no scalar edges can share a dispatch loop.
+Each step carries its original PC, branch operands and register indices.
+The latch rewinds the step counter only after the wave votes. Both passes
+start from the original binding metadata and enforce the same size limits.
 Wave64 votes execute in order even for lanes waiting at a later target.
 Direct heap kernels without guest writes require a lowered image check,
 complete view coverage and reflected metadata and fault resources. A
