@@ -2,8 +2,11 @@
 
 #include "c03_p05_barriers_state_oracles.h"
 #include "../../memory/scarlett_texture_readback.h"
+#include "../fixtures/environment_process_fixture.h"
 
 namespace pc_compat::tests {
+
+inline constexpr std::string_view kMappedTextureDmaChild = "--internal-mapped-texture-dma-child";
 
 inline test_runner::CaseResult RunMappedTextureDmaReadback(const test_runner::CaseContext&)
 {
@@ -177,13 +180,28 @@ inline test_runner::CaseResult RunMappedTextureDmaReadback(const test_runner::Ca
         : "Hardware COPY: mapped texel visible after COPY fence; unrelated COPY records no texture snapshots");
 }
 
+inline int RunMappedTextureDmaReadbackChild()
+{
+    const auto result = RunMappedTextureDmaReadback(test_runner::CaseContext{});
+    const bool passed = result.outcome == test_runner::CaseOutcome::Pass;
+    std::printf("[mapped-texture-dma-child] %s: %s\n", passed ? "PASS" : "FAIL", result.reason.c_str());
+    return passed ? 0 : 1;
+}
+
 inline void RegisterMappedTextureDmaReadbackCase(std::vector<test_runner::CaseSpec>& cases)
 {
     using namespace test_runner;
     cases.push_back(CaseSpec{
         "mapped-texture-dma-readback", "rendering", "copy,readback,submission", kDepGpu, true, true, false,
         "Title Map reflects DMA writes after the COPY fence, without extra DIRECT work",
-        &RunMappedTextureDmaReadback,
+        [](const CaseContext&) {
+            // Enable the Debug Layer before the first device in this process,
+            // not after another case has already created a hardware device.
+            const std::wstring probe(kMappedTextureDmaChild.begin(), kMappedTextureDmaChild.end());
+            return test_fixtures::RunSelfWithEnvironment(nullptr, nullptr, probe, 60000u)
+                ? CaseResult::Pass("Mapped readback verified in a fresh hardware debug process")
+                : CaseResult::Fail("Isolated mapped COPY readback failed; see child diagnostics");
+        },
     });
 }
 

@@ -14,6 +14,7 @@
 #include "tests/integration/uma_coherency_common.h"
 #include "tests/memory/p07_registry_stress_oracle.h"
 #include "tests/rendering/compute_depth_twin_presync_oracle.h"
+#include "tests/rendering/mapped_texture_dma_readback_oracle.h"
 #include "tests/submission/uma_copy_completion_oracle.h"
 
 #include <string_view>
@@ -25,6 +26,8 @@ int main(int argc, char** argv)
 
     if (argc == 2 && std::strcmp(argv[1], pc_compat::tests::kDepthPreSyncChild) == 0)
         return pc_compat::tests::RunDepthPreSyncChild();
+    if (argc == 2 && std::string_view(argv[1]) == pc_compat::tests::kMappedTextureDmaChild)
+        return pc_compat::tests::RunMappedTextureDmaReadbackChild();
 
     std::vector<CaseSpec> cases;
     cases.reserve(100u);
