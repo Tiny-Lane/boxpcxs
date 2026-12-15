@@ -400,7 +400,6 @@ struct ShaderValidationSdk final {
     const std::shared_ptr<NativeCompilerModules> modules = AcquireNativeCompilerModules();
     DxcCreateInstanceProc makeTools = nullptr;
     ComPtr<IDxcValidator> validator;
-    ComPtr<IDxcUtils> utils;
 
     HRESULT Open()
     {
@@ -408,9 +407,7 @@ struct ShaderValidationSdk final {
         if (hr != S_OK) return hr;
         makeTools = modules->toolsModule.factory;
         hr = modules->validatorModule.factory(CLSID_DxcValidator, IID_PPV_ARGS(validator.GetAddressOf()));
-        if (hr != S_OK || !validator) return FailureOrFail(hr);
-        hr = makeTools(CLSID_DxcUtils, IID_PPV_ARGS(utils.GetAddressOf()));
-        return hr == S_OK && utils ? S_OK : FailureOrFail(hr);
+        return hr == S_OK && validator ? S_OK : FailureOrFail(hr);
     }
 };
 
@@ -516,7 +513,7 @@ HRESULT InspectDepthStage(IDxcUtils& utils, std::span<const std::uint8_t> code,
     return S_OK;
 }
 
-HRESULT CompileDepthStage(ShaderValidationSdk& sdk, IDxcCompiler3& compiler, std::string_view hlsl,
+HRESULT CompileDepthStage(IDxcValidator& validator, IDxcUtils& utils, IDxcCompiler3& compiler, std::string_view hlsl,
     bool pixel, std::vector<std::uint8_t>& bytes, D3D12_SIGNATURE_PARAMETER_DESC& position)
 {
     const DxcBuffer source{hlsl.data(), hlsl.size(), DXC_CP_UTF8};
@@ -534,9 +531,9 @@ HRESULT CompileDepthStage(ShaderValidationSdk& sdk, IDxcCompiler3& compiler, std
     if (hr != S_OK || !SignedContainer(original)) return FailureOrFail(hr);
     // Save a distinct copy before validation, even if the SDK aliases its inputs.
     std::vector<std::uint8_t> candidate(original.begin(), original.end());
-    hr = ValidateUnchangedContainer(*sdk.validator.Get(), *compiled.Get(), candidate, checked);
+    hr = ValidateUnchangedContainer(validator, *compiled.Get(), candidate, checked);
     if (hr != S_OK) return hr;
-    hr = InspectDepthStage(*sdk.utils.Get(), Bytes(checked.Get()), pixel, position);
+    hr = InspectDepthStage(utils, Bytes(checked.Get()), pixel, position);
     if (hr != S_OK) return hr;
     bytes.swap(candidate);
     return S_OK;
@@ -561,11 +558,16 @@ try {
     hr = sdk.makeTools(CLSID_DxcCompiler, IID_PPV_ARGS(compiler.GetAddressOf()));
     if (hr != S_OK || !compiler) return FailureOrFail(hr);
 
+    // Only the depth pair needs reflection. Release its utility before the
+    // SDK modules and share it across the two stage checks.
+    ComPtr<IDxcUtils> utils;
+    hr = sdk.makeTools(CLSID_DxcUtils, IID_PPV_ARGS(utils.GetAddressOf()));
+    if (hr != S_OK || !utils) return FailureOrFail(hr);
     SignedDepthBlitStages candidate;
     D3D12_SIGNATURE_PARAMETER_DESC from{}, to{};
-    hr = CompileDepthStage(sdk, *compiler.Get(), vertexHlsl, false, candidate.vertex, from);
+    hr = CompileDepthStage(*sdk.validator.Get(), *utils.Get(), *compiler.Get(), vertexHlsl, false, candidate.vertex, from);
     if (hr != S_OK) return hr;
-    hr = CompileDepthStage(sdk, *compiler.Get(), pixelHlsl, true, candidate.pixel, to);
+    hr = CompileDepthStage(*sdk.validator.Get(), *utils.Get(), *compiler.Get(), pixelHlsl, true, candidate.pixel, to);
     if (hr != S_OK) return hr;
     // Both shapes above are exact SV_Position0 f32x4 on stream 0.
     if (from.Register != to.Register || (Reads(to) & ~Writes(from)) != 0u)

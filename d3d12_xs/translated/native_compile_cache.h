@@ -85,9 +85,9 @@ class NativeCompileCache {
         // Only fixed-size fields participate in map comparisons.
         size_t hash;
         size_t length;
-        Stage stage;
-        bool heapIndexed;
-        PixelProfile pixelProfile;
+        // The target literal includes both stage and shader model. Different
+        // feature requests can yield identical DXC inputs (e.g. ps_6_6).
+        std::wstring_view target;
         auto operator<=>(const Key&) const = default;
     };
     struct Result {
@@ -126,24 +126,28 @@ class NativeCompileCache {
         return true;
     }
 
+    static std::wstring_view Target(Stage stage, bool heapIndexed, PixelProfile pixelProfile) noexcept
+    {
+        if (pixelProfile > PixelProfile::HelperWaves ||
+            (stage != Stage::Pixel && pixelProfile != PixelProfile::Default)) return {};
+        switch (stage) {
+        case Stage::Vertex: return heapIndexed ? L"vs_6_6" : L"vs_6_0";
+        case Stage::Pixel:
+            if (pixelProfile == PixelProfile::HelperWaves) return L"ps_6_7";
+            if (heapIndexed || pixelProfile == PixelProfile::Helpers) return L"ps_6_6";
+            return pixelProfile == PixelProfile::Barycentrics ? L"ps_6_1" : L"ps_6_0";
+        case Stage::Compute: return heapIndexed ? L"cs_6_6" : L"cs_6_0";
+        case Stage::Mesh: return heapIndexed ? L"ms_6_6" : L"ms_6_5";
+        case Stage::Amplification: return heapIndexed ? L"as_6_6" : L"as_6_5";
+        default: return {};
+        }
+    }
+
     template<class Compiler>
     static HRESULT Build(const Key& key, std::string_view source, Compiler& compiler, HostCode& code) noexcept
     try {
-        const wchar_t* target = nullptr;
-        switch (key.stage) {
-        case Stage::Vertex: target = key.heapIndexed ? L"vs_6_6" : L"vs_6_0"; break;
-        case Stage::Pixel:
-            target = key.pixelProfile==PixelProfile::HelperWaves ? L"ps_6_7" :
-                key.heapIndexed || key.pixelProfile==PixelProfile::Helpers ? L"ps_6_6" :
-                key.pixelProfile==PixelProfile::Barycentrics ? L"ps_6_1" : L"ps_6_0";
-            break;
-        case Stage::Compute: target = key.heapIndexed ? L"cs_6_6" : L"cs_6_0"; break;
-        case Stage::Mesh: target = key.heapIndexed ? L"ms_6_6" : L"ms_6_5"; break;
-        case Stage::Amplification: target = key.heapIndexed ? L"as_6_6" : L"as_6_5"; break;
-        default: return DXGI_ERROR_UNSUPPORTED;
-        }
         auto candidate = std::make_shared<std::vector<uint8_t>>();
-        const HRESULT hr = compiler(source, target, *candidate);
+        const HRESULT hr = compiler(source, key.target.data(), *candidate);
         if (FAILED(hr)) return hr;
         if (hr != S_OK || candidate->empty()) return E_FAIL;
         code = std::move(candidate);
@@ -160,9 +164,9 @@ public:
                     PixelProfile pixelProfile=PixelProfile::Default)
     {
         out.reset();
-        if (pixelProfile>PixelProfile::HelperWaves ||
-            (stage!=Stage::Pixel && pixelProfile!=PixelProfile::Default)) return DXGI_ERROR_UNSUPPORTED;
-        const Key key{SourceHash{}(source), source.size(), stage, heapIndexed,pixelProfile};
+        const auto target = Target(stage, heapIndexed, pixelProfile);
+        if (target.empty()) return DXGI_ERROR_UNSUPPORTED;
+        const Key key{SourceHash{}(source), source.size(), target};
         uint64_t generation = 0;
         typename decltype(entries_)::node_type retired;
         std::unique_lock lock(mutex_);

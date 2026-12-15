@@ -804,7 +804,10 @@ Tools invoking DXC on large register programs must match the host's
 during compilation even when both source and DXIL fit their limits.
 The signed DXIL
 [compile cache](../d3d12_xs/translated/native_compile_cache.h) keys up to
-128 entries by full source, stage, pixel profile and heap indexing mode. A fixed-size
+128 entries by full source and resolved DXC target. Stage and feature
+requests are validated before lookup. Requests for the same stage and
+shader model share the compiled code even if different features selected
+that model. Only the depth reflection path creates DXC utilities. A fixed-size
 key locates candidates under the map lock. Readers pin a generation and
 compare its immutable source outside that lock, advancing to the next
 generation on a hash collision. Callers for the

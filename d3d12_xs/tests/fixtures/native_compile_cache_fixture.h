@@ -4,6 +4,7 @@
 
 #include <array>
 #include <chrono>
+#include <map>
 #include <thread>
 
 namespace pc_compat::test_fixtures {
@@ -151,12 +152,17 @@ inline bool TestNativeCompileCache()
         {Stage::Pixel, false, L"ps_6_0"}, {Stage::Pixel, true, L"ps_6_6"},
         {Stage::Pixel, false, L"ps_6_1",PixelProfile::Barycentrics},
         {Stage::Pixel, false, L"ps_6_6",PixelProfile::Helpers},
+        {Stage::Pixel, true, L"ps_6_6",PixelProfile::Helpers},
+        {Stage::Pixel, true, L"ps_6_6",PixelProfile::Barycentrics},
         {Stage::Pixel, false, L"ps_6_7",PixelProfile::HelperWaves},
         {Stage::Pixel, true, L"ps_6_7",PixelProfile::HelperWaves},
         {Stage::Compute, false, L"cs_6_0"}, {Stage::Compute, true, L"cs_6_6"},
         {Stage::Mesh, false, L"ms_6_5"}, {Stage::Mesh, true, L"ms_6_6"},
         {Stage::Amplification, false, L"as_6_5"}, {Stage::Amplification, true, L"as_6_6"}
     };
+    // Different feature combinations sharing a target must return the same
+    // immutable object. Every distinct target must still reach the compiler.
+    std::map<std::wstring_view, HostCode> byTarget;
     for (const auto& profile : profiles) {
         bool compiled = false;
         const auto check = [&](auto, std::wstring_view target, auto& out) {
@@ -165,11 +171,19 @@ inline bool TestNativeCompileCache()
             out.push_back(1);
             return S_OK;
         };
-        if (cache.Compile("profile", profile.stage, profile.heap, code, check,profile.pixel) != S_OK ||
-            !compiled || !code || code->front() != 1) return false;
+        if (cache.Compile("profile", profile.stage, profile.heap, code, check, profile.pixel) != S_OK ||
+            !code || code->front() != 1) return false;
+        const auto [entry, first] = byTarget.emplace(profile.target, code);
+        if (compiled != first || entry->second != code) return false;
     }
-    if (cache.Compile("profile", static_cast<Stage>(UINT_MAX), false, code, success) !=
-        DXGI_ERROR_UNSUPPORTED || code) return false;
+    if (cache.Compile("profile", static_cast<Stage>(UINT_MAX), false, code, success) != DXGI_ERROR_UNSUPPORTED || code ||
+        cache.Compile("profile", Stage::Compute, true, code, success, PixelProfile::Helpers) != DXGI_ERROR_UNSUPPORTED || code ||
+        cache.Compile("profile", Stage::Pixel, true, code, success, static_cast<PixelProfile>(255)) != DXGI_ERROR_UNSUPPORTED || code)
+        return false;
+    // A failed owner must leave the equivalent target available for retry.
+    if (cache.Compile("retry-ps", Stage::Pixel, true, code, [](auto, auto, auto&) { return E_ABORT; }) != E_ABORT ||
+        code || cache.Compile("retry-ps", Stage::Pixel, false, code, success, PixelProfile::Helpers) != S_OK ||
+        !code || code->front() != 3) return false;
     for (unsigned i = 0; i < 128; ++i)
         if (cache.Compile("evict" + std::to_string(i), Stage::Compute, false, code, success) != S_OK) return false;
     // A caller can retain an old object after its key has been evicted.
