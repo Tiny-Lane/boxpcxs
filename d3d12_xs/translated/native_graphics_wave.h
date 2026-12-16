@@ -2350,12 +2350,15 @@ struct PixelExecution {
                (!flow.Open() || localSave<106);
     }
 
-    bool CanSave(const Emitter& e,UINT dst) const
+    bool CanSave(const Emitter& e,UINT dst,bool oddHalf=false) const
     {
         // A dead copy can be reused as long as it is not the restore
         // of a still-open region. Replacing it destroys the old scope.
+        // oddHalf writes only the high word of this pair; a pending
+        // load to the low word does not alias that destination.
         if (dst>=106 || (dst==survivors && !HasSurvivorRestore(e)) ||
-            dst==localSave || dst==outerSave || dst==expanded || dst==savedSubset || e.state.pendingScalar[dst] ||
+            dst==localSave || dst==outerSave || dst==expanded || dst==savedSubset ||
+            (!oddHalf && e.state.pendingScalar[dst]) ||
             (e.waveSize==64 && ((dst&1) || e.state.pendingScalar[dst+1]))) return false;
         for (const auto& parent:parents) if (parent.mask==dst) return false;
         return true;

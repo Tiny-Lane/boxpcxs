@@ -730,8 +730,9 @@ inline bool PixelFirstLane(PixelExecution::Emitter& e,PixelExecution& ps,UINT op
     const auto scope=selected ? ps.beforeSelect : ps.scope;
     const bool quad=scope==Scope::Quad || scope==Scope::LiveQuad;
     const UINT pair=e.waveSize==64 ? dst&~1u : dst;
+    const bool oddHalf=e.waveSize==64 && (dst&1) && dst<106;
     if (ps.drain || (!quad && scope!=Scope::Covered && scope!=Scope::Surviving) ||
-        !ps.CanSave(e,pair)) return false;
+        !ps.CanSave(e,pair,oddHalf)) return false;
     size_t end=e.code.size()/4;
     if (selected) {
         if (!ps.join || !PixelCollectiveRegion(e,ps,quad,true) || !ps.TemporaryWord(e,dst)) return false;
