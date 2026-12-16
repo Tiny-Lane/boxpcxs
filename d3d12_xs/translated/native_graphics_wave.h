@@ -690,6 +690,188 @@ struct PixelRegion {
         }
         return Emit(start,exit,0);
     }
+
+    struct DfsFixup {
+        size_t at;
+        size_t target;
+        std::map<size_t,size_t> path;
+    };
+    struct DfsOutcome {
+        bool ok=false;
+        bool reachedExit=false;
+        bool unconditional=false;
+        size_t backedge=SIZE_MAX;
+        std::map<size_t,size_t> emitted;
+    };
+
+    // Per-entry tail duplication for regions the postdominator emit
+    // rejects: multi-entry loops and extra incoming edges. Each DFS
+    // arm carries the copy positions of its own ancestors, so a
+    // back edge retargets to the copy emitted on that same path
+    // while shared tails are duplicated per arm. EXECZ intervals
+    // are duplicated only when their bypass lands on the region
+    // exit or on an ancestor copy.
+    DfsOutcome EmitDfs(size_t pc,size_t exit,std::map<size_t,size_t> path,
+                       std::vector<DfsFixup>& fixups)
+    {
+        DfsOutcome out;
+        if (path.size()>128) return out;
+        const auto patch=[&](size_t at,size_t targetPos) {
+            const int64_t delta=int64_t(targetPos)-int64_t(at)-1;
+            if (delta<-32768 || delta>32767) return false;
+            result[at]=(result[at]&0xffff0000u)|static_cast<UINT>(static_cast<uint16_t>(delta));
+            return true;
+        };
+        while (pc!=exit) {
+            if (path.count(pc)) {
+                out.ok=true;
+                out.backedge=pc;
+                return out;
+            }
+            const auto bit=blocks.find(pc);
+            if (bit==blocks.end()) return out;
+            const Block& b=bit->second;
+            if (result.size()+(b.end-pc)>limit) return out;
+            path[pc]=result.size();
+            out.emitted[pc]=result.size();
+            const size_t emitEnd=(std::min)(b.end,exit);
+            if (trackPc && emitEnd>pc) copies.push_back({pc,emitEnd,result.size()});
+            result.insert(result.end(),words.begin()+pc,words.begin()+emitEnd);
+            if (emitEnd==exit) {
+                out.ok=true;
+                out.reachedExit=true;
+                return out;
+            }
+            if (b.branch) {
+                // An EXECZ interval may be duplicated only when its
+                // bypass lands on the region exit or on an ancestor
+                // copy already emitted on this path. Other EXECZ
+                // joins keep their exact original layout.
+                if ((b.branch>>16)>=0xbf88 && b.taken!=exit && !path.count(b.taken)) return out;
+                const size_t branchPos=result.size();
+                result.push_back(b.branch&0xffff0000u);
+                const size_t fixupMark=fixups.size();
+                DfsOutcome fall=EmitDfs(b.next,exit,path,fixups);
+                if (!fall.ok) return out;
+                // The synthetic join jump exists only when the
+                // fallthrough arm can actually reach it.
+                const size_t synthPos=result.size();
+                if (fall.reachedExit && !fall.unconditional) result.push_back(0xbf820000u);
+                DfsOutcome taken;
+                size_t takenPos=0;
+                if (path.count(b.taken)) {
+                    takenPos=path[b.taken];
+                    taken.ok=true;
+                    taken.backedge=b.taken;
+                } else {
+                    takenPos=result.size();
+                    taken=EmitDfs(b.taken,exit,path,fixups);
+                    if (!taken.ok) return out;
+                }
+                if (!patch(branchPos,takenPos)) return out;
+                if (fall.reachedExit && !fall.unconditional) {
+                    size_t synthTarget=result.size();
+                    if (!patch(synthPos,synthTarget)) return out;
+                }
+                for (size_t i=fixupMark;i<fixups.size();) {
+                    auto& fix=fixups[i];
+                    std::optional<size_t> dest;
+                    if (fall.emitted.count(fix.target)) dest=fall.emitted[fix.target];
+                    else if (taken.emitted.count(fix.target)) dest=taken.emitted[fix.target];
+                    else if (fix.path.count(fix.target)) dest=fix.path.at(fix.target);
+                    if (!dest) { ++i; continue; }
+                    if (!patch(fix.at,*dest)) return out;
+                    fixups.erase(fixups.begin()+static_cast<std::ptrdiff_t>(i));
+                }
+                for (const auto& [k,v]:fall.emitted) out.emitted[k]=v;
+                for (const auto& [k,v]:taken.emitted) out.emitted[k]=v;
+                out.ok=true;
+                out.reachedExit=fall.reachedExit || taken.reachedExit;
+                if (!out.reachedExit)
+                    out.backedge=fall.reachedExit ? taken.backedge : fall.backedge;
+                return out;
+            }
+            const size_t sequential=std::next(bit)->first;
+            if (!b.branch && b.end<words.size() && (words[b.end]>>16)==0xbf82 &&
+                b.next!=sequential) {
+                const size_t synthPos=result.size();
+                result.push_back(0xbf820000u);
+                if (path.count(b.next)) {
+                    if (!patch(synthPos,path[b.next])) return out;
+                } else {
+                    fixups.push_back({synthPos,b.next,path});
+                }
+                out.ok=true;
+                out.unconditional=true;
+                out.reachedExit=b.next==exit;
+                if (!out.reachedExit && path.count(b.next)) out.backedge=b.next;
+                return out;
+            }
+            pc=b.next;
+        }
+        out.ok=true;
+        out.reachedExit=true;
+        return out;
+    }
+
+    bool BuildDfs(const Edges& edges,size_t start,size_t exit)
+    {
+        blocks.clear();
+        result.clear();
+        copies.clear();
+        localExits.clear();
+        blocks[start];
+        blocks[exit];
+        for (const auto& [at,target]:edges) {
+            if (at<start || at>=exit) {
+                if (target>start && target<exit) return false;
+                continue;
+            }
+            // Targets inside the trimmed terminal suffix (at most
+            // the EXP_NULL and END words after the restore) land on
+            // the region exit copy.
+            if (target<start || target>exit+2) return false;
+            if ((words[at]>>16)==0xbf89) return false;
+            blocks[at+1];
+            blocks[std::min(target,exit)];
+            if (blocks.size()>96) return false;
+        }
+        for (auto it=blocks.begin();it->first!=exit;++it) {
+            auto& b=it->second;
+            b.next=b.end=std::next(it)->first;
+            const auto edge=edges.find(b.end-1);
+            if (edge==edges.end()) continue;
+            if ((words[edge->first]>>16)==0xbf89) return false;
+            const UINT op=words[--b.end];
+            if ((op>>16)==0xbf82) b.next=(std::min)(edge->second,exit);
+            else {
+                b.branch=op;
+                b.taken=(std::min)(edge->second,exit);
+            }
+        }
+        std::vector<DfsFixup> fixups;
+        DfsOutcome root=EmitDfs(start,exit,{},fixups);
+        if (!root.ok) return false;
+        // Words no copied path reaches may only be alignment padding.
+        // A real instruction there could be a misdecoded extension
+        // word, so it keeps the region on the rejecting path.
+        for (const auto& [at,b]:blocks) {
+            if (at>=exit || root.emitted.count(at)) continue;
+            for (size_t i=at;i<b.end && i<exit;++i)
+                if (words[i]!=0xbf800000) return false;
+        }
+        for (const auto& fix:fixups) {
+            std::optional<size_t> dest;
+            if (fix.target==exit) dest=result.size();
+            else if (fix.path.count(fix.target)) dest=fix.path.at(fix.target);
+            else if (root.emitted.count(fix.target)) dest=root.emitted[fix.target];
+            if (!dest) return false;
+            const int64_t delta=int64_t(*dest)-int64_t(fix.at)-1;
+            if (delta<-32768 || delta>32767) return false;
+            result[fix.at]=(result[fix.at]&0xffff0000u)|static_cast<UINT>(static_cast<uint16_t>(delta));
+        }
+        return true;
+    }
 };
 
 // A predicate computed from uniform words under full EXEC is either
@@ -872,6 +1054,43 @@ struct PixelFlow {
                 };
                 for (auto it=edges.lower_bound(start);it!=edges.end() && it->first<exit;++it)
                     exit=(std::max)(exit,it->second);
+                if (!execJoin) {
+                    // Additional guards may enter the shared suffix or
+                    // leave it for a farther exit. Grow the region to
+                    // include every such edge before building, so the
+                    // builder sees one closed interval instead of
+                    // rejecting the first extra entry or exit it meets.
+                    bool extended=true;
+                    while (extended) {
+                        extended=false;
+                        for (const auto& [from,to]:edges) {
+                            if (from<start && to>start && to<exit) {
+                                start=from;
+                                extended=true;
+                            } else if (from>=start && from<exit && to>exit) {
+                                exit=to;
+                                extended=true;
+                            }
+                        }
+                    }
+                }
+                // A MOV EXEC restore immediately before the terminal
+                // suffix ends the duplicated region: each copy keeps
+                // its own restore, and the suffix itself stays shared.
+                bool trimmedRestore=false;
+                if (!execJoin && exit>target+1 && boundary[target] &&
+                    (words[target]>>8==0xbefe03 || words[target]>>8==0xbefe04)) {
+                    bool innerTerminal=false;
+                    for (size_t pc=start;pc<=target;++pc)
+                        if (boundary[pc] && (words[pc]==0xbf810000 || words[pc]>>26==0x3e)) {
+                            innerTerminal=true;
+                            break;
+                        }
+                    if (!innerTerminal) {
+                        exit=target+1;
+                        trimmedRestore=true;
+                    }
+                }
                 if (execJoin) {
                     // A scalar bypass may already target the word after
                     // the restore. A prior EXP_NULL terminal can precede
@@ -884,7 +1103,7 @@ struct PixelFlow {
                         // A shared exit does not copy the EXP_NULL arm.
                         changed=foldExit();
                         if (changed) break;
-                        continue;
+                        if (!trimmedRestore) continue;
                     }
                     bool terminal=false;
                     for (size_t pc=start;pc<exit;++pc)
@@ -899,7 +1118,11 @@ struct PixelFlow {
                 if (!region.Build(edges,start,exit)) {
                     changed=foldExit();
                     if (changed) break;
-                    continue;
+                    // The postdominator emit cannot represent
+                    // multi-entry loops. Duplicate per entry path
+                    // instead, with back edges retargeted to the
+                    // copy emitted on their own path.
+                    if (!region.BuildDfs(edges,start,exit)) continue;
                 }
                 const auto& copy=region.result;
                 if (words.size()-(exit-start)+copy.size()>budget) return false;

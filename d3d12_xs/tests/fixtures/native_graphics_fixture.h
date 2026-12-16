@@ -512,7 +512,7 @@ enum class NativeLinkCase {
     VoteKeep, VoteRemove, VoteVarying, VoteOutside, ArmInterpolation, SplitInterpolation, MaskedInterpolation, EscapedParameter,
     LoopInterpolation, LoopOverwrittenBary,
     ReenterQuad32, ReenterQuad64, DppQuad, DppPartialBank, QuadRows, LiveSpill, LiveSpillWrongLane,
-    DynamicLaneLive,
+    DynamicLaneLive, CrossArmFree32, CrossArmLoop32,
     UnprovenHelpers, QuadBeforeCoverage,
     StaticAndHeap, StaticWrongAddress, StaticWrongVisibility, PositionOnly,
     DynamicSampler, DynamicSamplerPending, DynamicSamplerMissingFeature,
@@ -839,7 +839,8 @@ inline std::vector<uint8_t> NativeGraphicsShader(bool vertex, bool green, bool c
                        link==Case::LiveQuadVarying || link==Case::DppQuad || link==Case::DppPartialBank ||
                        link==Case::DppLiveVote || link==Case::DppLiveVarying ||
                        link==Case::LiveSpill || link==Case::LiveSpillWrongLane ||
-                       link==Case::DynamicLaneLive;
+                       link==Case::DynamicLaneLive || link==Case::CrossArmFree32 ||
+                       link==Case::CrossArmLoop32;
     const bool kill32=link==Case::Discard32 || link==Case::SecondDiscard32 ||
                       link==Case::VoteRemove || link==Case::ReenterQuad32 || link==Case::LiveSplit32 ||
                       link==Case::LiveBallot32;
@@ -2052,6 +2053,26 @@ inline std::vector<uint8_t> NativeGraphicsShader(bool vertex, bool green, bool c
                         0xbf880008,0xbe8e047e,0x7c280af0,0x8a8c7e0c,0xbf84000a,
                         0xbe900a0c,0x87fe107e,0xbe900a0c,0x87fe100e,
                         0xbe900a0c,0x87fe100a,restore});
+                }
+                if (link==Case::CrossArmLoop32) {
+                    // The external guard enters the loop body ahead
+                    // of its header copy. Duplication must give that
+                    // entry its own header copy and retarget the
+                    // latch back edge to it.
+                    ps.insert(ps.begin()+start+9,{mov(19,128),0x7e3c0514,0xbe9e031e,
+                        0xd760000e,0x00003d14,0xbf061e80,0xbf850003,0xbf850004,0xbf820003,
+                        0x4a262681,0x7d822682,0xbf86fffd});
+                    ps[start+4]+=12;
+                }
+                if (link==Case::CrossArmFree32) {
+                    // Two scalar guards enter the shared alpha move
+                    // from different offsets while the fallthrough
+                    // unconditional branch joins it directly. The
+                    // scalar move first clears any lane-fact interval
+                    // so the READLANE uses the general path.
+                    ps.insert(ps.begin()+start+9,{0x7e3c0514,0xbe9e031e,
+                        0xd760000e,0x00003d14,0xbf061e80,0xbf850002,0xbf850001,0xbf820000});
+                    ps[start+4]+=8;
                 }
                 if (link==Case::DynamicLaneLive) {
                     // A scalar move clears any lane-fact interval, so
@@ -3540,7 +3561,8 @@ inline bool CheckNativeColor(ID3D12PipelineState* pipeline, ID3D12RootSignature*
                            link==NativeLinkCase::LiveBallot32 ||
                            link==NativeLinkCase::DppQuad || link==NativeLinkCase::DppLiveVote ||
                            link==NativeLinkCase::LiveSpill || link==NativeLinkCase::LiveQuadVarying ||
-                           link==NativeLinkCase::DynamicLaneLive;
+                           link==NativeLinkCase::DynamicLaneLive || link==NativeLinkCase::CrossArmFree32 ||
+                           link==NativeLinkCase::CrossArmLoop32;
         const UINT blue=UsesPixelPartition(link) ? unit(y>=4 && x<4 ? 4 : 10) :
                         link==NativeLinkCase::LiveSharedExit || link==NativeLinkCase::LivePrivateExit ||
                         link==NativeLinkCase::LiveTailTake ||
@@ -3901,7 +3923,7 @@ inline bool CheckNativeVaryings(void* device, auto create, ID3D12RootSignature* 
                       Case::ReenterQuad32, Case::ReenterQuad64, Case::DppQuad, Case::DppPartialBank, Case::QuadRows, Case::UnprovenHelpers,
                       Case::LiveBallot32,
                       Case::DppLiveVote, Case::DppLiveVarying, Case::LiveSpill, Case::LiveSpillWrongLane,
-                     Case::DynamicLaneLive,
+                     Case::DynamicLaneLive, Case::CrossArmFree32, Case::CrossArmLoop32,
                       Case::ReduceMin32, Case::ReduceMax32, Case::ReduceOr32, Case::ReduceBranch32,
                       Case::ReduceBound32, Case::ReduceBoundWide, Case::ReduceBoundClobber,
                       Case::ReduceBranchWqm, Case::ReduceBranchEscape, Case::ReduceWrongNeutral,
@@ -4021,6 +4043,7 @@ inline bool CheckNativeVaryings(void* device, auto create, ID3D12RootSignature* 
                              link==Case::CrossPartitionVaryingHigh || link==Case::DppLiveVarying) &&
                             native_shader::SupportsPixelHelperWaves(adapter.Get())) ||
                            link==Case::DppLiveVote || link==Case::LiveSpill || link==Case::DynamicLaneLive ||
+                           link==Case::CrossArmFree32 || link==Case::CrossArmLoop32 ||
                            link==Case::ReduceMin32 || link==Case::ReduceMax32 || link==Case::ReduceOr32 ||
                            link==Case::ReduceBound32 ||
                            link==Case::ReduceBranch32 ||
