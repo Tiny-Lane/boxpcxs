@@ -1379,11 +1379,31 @@ inline std::optional<bool> ParkPixelBinding(PixelExecution::Emitter& e,PixelExec
     if (write) {
         const int tag=e.state.s[reg];
         const bool parameter=tag==PixelParameter;
-        if (!parameter && (tag<HeapSampler || tag>=DynamicSampler)) return {};
+        const bool heapTexture=tag>=HeapTexture && tag<HeapTextureTail+106;
+        if (!parameter && !heapTexture && (tag<HeapSampler || tag>=DynamicSampler)) return {};
         if (ps.parkedWords.size()>=DynamicSampler-HeapBuffer) return false;
         e.RequireIdentity(reg,1);
+        size_t issue=0;
+        if (heapTexture) {
+            // Snapshot the numeric word now. A later reuse of the
+            // source SGPRs cannot change the parked component, and
+            // the read side promotes only a complete tuple from one
+            // SMEM issue back to a heap base.
+            const bool tail=tag>=HeapTextureTail;
+            const UINT base=(reg&~3u)-(tail ? 4u : 0u), part=reg-base;
+            issue=e.state.descriptorDefined[base];
+            if (e.state.pendingScalar[reg] || e.expandedWords || !issue ||
+                issue>(UINT_MAX>>7) ||
+                compute_detail::rdna::Emitter::HeapWord(base,part,true)!=tag ||
+                !e.HeapImage(base)) return false;
+            for (UINT i=0;i<8;++i)
+                if (e.state.descriptorDefined[base+i]!=issue) return false;
+            const auto id=ps.parkedWords.size();
+            e.body+="uint parkedHeap"+std::to_string(id)+"="+
+                (part && part<4 ? e.S(reg) : "heapOffset["+std::to_string(base/4)+"]")+";\n";
+        }
         e.state.EditSpills()[key]=HeapBuffer+int(ps.parkedWords.size());
-        ps.parkedWords.push_back({e.pc-1,reg,PixelExecution::Scope::Unknown,tag});
+        ps.parkedWords.push_back({e.pc-1,reg,PixelExecution::Scope::Unknown,tag,issue});
         e.DefineVector(vg,false,true);
     } else {
         const auto* word=PixelLaneSlot(e,ps,key);
@@ -1395,6 +1415,41 @@ inline std::optional<bool> ParkPixelBinding(PixelExecution::Emitter& e,PixelExec
             // interpolation parameter identity, never a scalar word.
             e.state.s[reg]=tag;
             e.state.descriptorDefined[reg]=e.pc+1;
+            ++e.pc;
+            return e.valid;
+        }
+        if (tag>=HeapTexture && tag<HeapTextureTail+106) {
+            // Restore one component as a partial image. Only a
+            // complete tuple from the same issue in this block may
+            // publish heapOffset and the heap base tags, mirroring
+            // the B64 move promotion in the shared scalar decoder.
+            const UINT srcReg=word->source;
+            const bool tail=tag>=HeapTextureTail;
+            const UINT base=(srcReg&~3u)-(tail ? 4u : 0u), part=srcReg-base;
+            if (reg<part ||
+                compute_detail::rdna::Emitter::HeapWord(base,part,true)!=tag) return false;
+            const UINT dstBase=reg-part;
+            if ((dstBase&3) || dstBase+8>106 || e.state.pendingScalar[reg] ||
+                word->pc<e.blockStart || !word->issue) return false;
+            const UINT identity=(UINT(word->issue)<<7)|base;
+            const auto id=UINT(word-ps.parkedWords.data());
+            e.body+=e.S(reg)+"=parkedHeap"+std::to_string(id)+";\n";
+            e.state.s[reg]=PartialImage-int(part);
+            e.state.literals[reg]=identity;
+            e.state.descriptorDefined[reg]=e.pc+1;
+            bool complete=true;
+            for (UINT i=0;i<8;++i)
+                complete&=e.state.s[dstBase+i]==PartialImage-int(i) &&
+                    e.state.literals[dstBase+i]==identity &&
+                    e.state.descriptorDefined[dstBase+i]>e.blockStart &&
+                    !e.state.pendingScalar[dstBase+i];
+            if (complete) {
+                e.body+="heapOffset["+std::to_string(dstBase/4)+"]="+e.S(dstBase)+";\n";
+                for (UINT i=0;i<8;++i) {
+                    e.state.s[dstBase+i]=compute_detail::rdna::Emitter::HeapWord(dstBase,i,true);
+                    e.state.descriptorDefined[dstBase+i]=e.pc+1;
+                }
+            }
             ++e.pc;
             return e.valid;
         }

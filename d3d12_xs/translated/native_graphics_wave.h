@@ -1485,6 +1485,7 @@ struct PixelExecution {
         UINT source;
         Scope scope;
         int identity;
+        size_t issue=0;
     };
     std::vector<ParkedWord> parkedWords;
     size_t prefixHigh=SIZE_MAX; // Only this HI can finish the proven LO.
