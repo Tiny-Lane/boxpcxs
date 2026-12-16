@@ -24,6 +24,7 @@ struct PixelRegion {
     // A loop exit and its fallthrough can share a jump to a distant
     // successor. Aim each copied exit at the end of its own loop.
     std::map<size_t,size_t> localExits;
+    std::vector<size_t> contractedHeads;
 
     bool Visit(size_t pc)
     {
@@ -744,6 +745,14 @@ struct PixelRegion {
                 if (words[i]==0xbf810000) { emitEnd=i+1; truncated=true; break; }
             if (trackPc && emitEnd>pc) copies.push_back({pc,emitEnd,result.size()});
             result.insert(result.end(),words.begin()+pc,words.begin()+emitEnd);
+            {
+                const size_t base=result.size()-(emitEnd-pc);
+                for (auto it=localExits.lower_bound(pc);it!=localExits.end() && it->first<emitEnd;++it) {
+                    const auto [from,to]=*it;
+                    if (to<=from || to>emitEnd || to-from>32768) return out;
+                    if (!patch(base+from-pc,base+to-pc)) return out;
+                }
+            }
             if (truncated || emitEnd==exit) {
                 out.ok=true;
                 out.reachedExit=true;
@@ -784,15 +793,19 @@ struct PixelRegion {
                     // A back edge belongs to the arm that emitted it:
                     // prefer that arm's copy of its header, then an
                     // ancestor copy on the same path.
+                    bool siblingDest=false;
                     if (fix.takenSide) {
                         if (taken.emitted.count(fix.target)) dest=taken.emitted[fix.target];
                         else if (fix.path.count(fix.target)) dest=fix.path.at(fix.target);
-                        else if (fall.emitted.count(fix.target)) dest=fall.emitted[fix.target];
+                        else if (fall.emitted.count(fix.target)) { dest=fall.emitted[fix.target]; siblingDest=true; }
                     } else {
                         if (fall.emitted.count(fix.target)) dest=fall.emitted[fix.target];
                         else if (fix.path.count(fix.target)) dest=fix.path.at(fix.target);
-                        else if (taken.emitted.count(fix.target)) dest=taken.emitted[fix.target];
+                        else if (taken.emitted.count(fix.target)) { dest=taken.emitted[fix.target]; siblingDest=true; }
                     }
+                    if (siblingDest &&
+                        std::find(contractedHeads.begin(),contractedHeads.end(),fix.target)!=contractedHeads.end())
+                        return out;
                     if (!dest) { ++i; continue; }
                     if (!patch(fix.at,*dest)) return out;
                     fixups.erase(fixups.begin()+static_cast<std::ptrdiff_t>(i));
@@ -834,9 +847,64 @@ struct PixelRegion {
         result.clear();
         copies.clear();
         localExits.clear();
+        contractedHeads.clear();
+        // Contract single-entry loops exactly as Build does, so each
+        // duplicated arm copy contains one latch edge per header.
+        // Partially overlapping loops, multiple back edges to one
+        // header, an unconditional back edge, or a terminal word in
+        // the loop body keep this region on the rejecting path.
+        std::optional<Edges> contracted;
+        std::vector<std::pair<size_t,size_t>> intervals;
+        for (const auto& [at,target]:edges) {
+            const UINT kind=words[at]>>16;
+            if (at<start || at>=exit || target<start || target>=at ||
+                kind<0xbf84 || kind>0xbf87) continue;
+            const size_t after=at+1;
+            if (after-target<2) {std::fprintf(stderr,"cg degenerate start=%zu exit=%zu at=%zu target=%zu\n",start,exit,at,target);return false;}
+            for (size_t i=target;i<after;++i)
+                if (words[i]==0xbf810000) {std::fprintf(stderr,"cg end start=%zu exit=%zu at=%zu target=%zu i=%zu\n",start,exit,at,target,i);return false;}
+            if (std::find(contractedHeads.begin(),contractedHeads.end(),target)!=contractedHeads.end()) {
+                std::fprintf(stderr,"cg duphead start=%zu exit=%zu at=%zu target=%zu\n",start,exit,at,target);
+                return false;
+            }
+            for (const auto& [begin,end]:intervals)
+                if ((target<begin && begin<after && after<end) ||
+                    (begin<target && target<end && end<after)) return false;
+            size_t backedges=0;
+            for (const auto& [from,to]:edges) {
+                if (from>=target && from<after && to==target && ++backedges>1) {std::fprintf(stderr,"cg multiback start=%zu exit=%zu at=%zu target=%zu from=%zu\n",start,exit,at,target,from);return false;}
+                if (from>=target && from<after && to==target &&
+                    (words[from]>>16)==0xbf82) {std::fprintf(stderr,"cg bf82back start=%zu exit=%zu at=%zu target=%zu from=%zu\n",start,exit,at,target,from);return false;}
+            }
+            const auto next=edges.find(after);
+            const bool jump=after<exit && next!=edges.end() &&
+                            words[after]>>16==0xbf82 && next->second>after;
+            bool closed=true;
+            for (const auto& [from,to]:edges) {
+                if (from<target || from>=after) {
+                    if (to>target && to<after) { closed=false; break; }
+                } else if (to<target || to>after) {
+                    if (!jump || to!=next->second) { closed=false; break; }
+                }
+            }
+            if (!closed) continue;
+            if (!contracted) contracted.emplace(edges);
+            for (auto it=edges.lower_bound(target);it!=edges.end() && it->first<after;++it) {
+                if (it->second>after) localExits[it->first]=after;
+                contracted->erase(it->first);
+            }
+            contractedHeads.push_back(target);
+            intervals.emplace_back(target,after);
+        }
+        const auto& outer=contracted ? *contracted : edges;
+        for (const auto& [at,target]:outer) {
+            const UINT kind=words[at]>>16;
+            if (at>=start && at<exit && target>=start && target<at &&
+                kind>=0xbf84 && kind<=0xbf87) {std::fprintf(stderr,"cg residual start=%zu exit=%zu at=%zu target=%zu kind=%x\n",start,exit,at,target,kind);return false;}
+        }
         blocks[start];
         blocks[exit];
-        for (const auto& [at,target]:edges) {
+        for (const auto& [at,target]:outer) {
             if (at<start || at>=exit) {
                 if (target>start && target<exit) return false;
                 continue;
@@ -853,7 +921,7 @@ struct PixelRegion {
         for (auto it=blocks.begin();it->first!=exit;++it) {
             auto& b=it->second;
             b.next=b.end=std::next(it)->first;
-            const auto edge=edges.find(b.end-1);
+            const auto edge=outer.find(b.end-1);
             if (edge==edges.end()) continue;
             if ((words[edge->first]>>16)==0xbf89) return false;
             const UINT op=words[--b.end];
@@ -878,6 +946,7 @@ struct PixelRegion {
             std::optional<size_t> dest;
             if (fix.target==exit) dest=result.size();
             else if (fix.path.count(fix.target)) dest=fix.path.at(fix.target);
+            else if (std::find(contractedHeads.begin(),contractedHeads.end(),fix.target)!=contractedHeads.end()) return false;
             else if (root.emitted.count(fix.target)) dest=root.emitted[fix.target];
             if (!dest) return false;
             const int64_t delta=int64_t(*dest)-int64_t(fix.at)-1;
