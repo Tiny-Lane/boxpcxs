@@ -4911,8 +4911,7 @@ struct PixelExecution {
         const UINT inner=(op>>16)&127, predicate=op&255;
         const bool quad=beforeSelect==Scope::Quad || beforeSelect==Scope::LiveQuad;
         if (!join || firstArm.any() || outstanding.any() || !bypass || localSave==UINT_MAX ||
-            flow.arms.size()!=1 || flow.arms.back().alternate ||
-            flow.arms.back().end!=join+(quad ? 2 : 1) || join<e.pc ||
+            flow.arms.size()!=1 || flow.arms.back().alternate || join<e.pc ||
             (join-e.pc!=2 && (!quad || join-e.pc!=6)) ||
             !e.IsPredicate(predicate) || !selectedPredicates[predicate] ||
             inner>=106 || inner==localSave || e.state.pendingScalar[inner] ||
@@ -4930,6 +4929,11 @@ struct PixelExecution {
         };
         if (!retained(*bypass) || !retained(flow.arms.back().incoming) ||
             !e.Instruction(op) || !e.Instruction(remove)) return false;
+        const size_t armEnd=flow.arms.back().end;
+        // The inner EXECZ join sits inside this arm and at least the
+        // outer WQM/intersection pair remains before the arm ends.
+        // Anything between that pair and armEnd is decoded normally.
+        if (armEnd<join+(quad ? 2 : 1) || armEnd>e.code.size()/4) return false;
         liveParents.reset();
         survivors=live;
         saved[live]=Scope::Surviving;
