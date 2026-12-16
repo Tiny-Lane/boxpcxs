@@ -567,7 +567,7 @@ enum class NativeLinkCase {
     InlineScalar32, InlineScalar64, InlineScalarEndless64, InlineScalarOverwrite64,
     OppositeScalar32, OppositeScalar64, OppositeScalarClobber, OppositeScalarUnknown,
     FlatHalfVop3, FlatHalfHigh, LiveTopTest, LiveTopEnd, FlatHalfHeapClobber,
-    LiveMaskNot, LiveMaskClobber, SurvivorLiteral, SurvivorStale, SelectedMux, SelectedMuxMissing,
+    LiveMaskNot, LiveMaskClobber, SurvivorLiteral, SurvivorStale, SurvivorAdd, SelectedMux, SelectedMuxMissing,
     FixedScalarRaw, ReleasedMask, ReleasedMaskStale, LiveChild, LiveChildStale,
     PixelPrefix32, PixelPrefixMask32, PixelPrefix64, PixelQuadPrefix64, PixelQuadEscape64,
     PixelReloadMask64, PixelReloadStale64,
@@ -818,7 +818,8 @@ inline std::vector<uint8_t> NativeGraphicsShader(bool vertex, bool green, bool c
                           link==Case::BadDiscardTarget || link==Case::LostSurvivors;
     const bool vote=link==Case::VoteKeep || link==Case::VoteRemove ||
                     link==Case::VoteVarying || link==Case::VoteOutside;
-    const bool survivorLiteral=link==Case::SurvivorLiteral || link==Case::SurvivorStale;
+    const bool survivorLiteral=link==Case::SurvivorLiteral || link==Case::SurvivorStale ||
+        link==Case::SurvivorAdd;
     const bool kill=survivorLiteral || link==Case::Discard32 || link==Case::Discard64 || link==Case::InvalidEmptyPath ||
                     secondKill || vote;
     const bool liveSplit=link>=Case::LiveSplit32 && link<=Case::LiveStaleParent;
@@ -2188,9 +2189,15 @@ inline std::vector<uint8_t> NativeGraphicsShader(bool vertex, bool green, bool c
                 if (survivorLiteral) {
                     // Reuse the old low word after narrowing to survivors.
                     // Only the separate empty-wave edge still owns s8:s9.
-                    ps[ps.size()-5]+=4;
-                    ps.insert(ps.end()-3,{0xbe8803ff,0x3f800000,mov(6,8),
-                        link==Case::SurvivorStale ? 0xbefe0408u : 0xbf800000u});
+                    // SurvivorAdd then adds to the retired pair; the
+                    // live EXEC copy can still reconstruct coverage.
+                    ps[ps.size()-5]+=link==Case::SurvivorAdd ? 5 : 4;
+                    if (link==Case::SurvivorAdd) {
+                        ps.insert(ps.end()-3,{0xbe8803ff,0x3f800000,0x80088008,mov(6,8),0xbf800000u});
+                    } else {
+                        ps.insert(ps.end()-3,{0xbe8803ff,0x3f800000,mov(6,8),
+                            link==Case::SurvivorStale ? 0xbefe0408u : 0xbf800000u});
+                    }
                 }
                 if (vote) {
                     // For the bottom half, a uniform v11 chooses blue
@@ -3543,7 +3550,7 @@ inline bool CheckNativeColor(ID3D12PipelineState* pipeline, ID3D12RootSignature*
                         (link==NativeLinkCase::LivePrivateBypass || link==NativeLinkCase::LiveTailSkip) ? 0 :
                         (link==NativeLinkCase::ReleasedMask ||
                          (link==NativeLinkCase::LiveChild && x==2)) && y>=4 ? 255 :
-                        link==NativeLinkCase::SurvivorLiteral || (link==NativeLinkCase::LiveMaskNot && y>=4) ? 255 :
+                        link==NativeLinkCase::SurvivorLiteral || link==NativeLinkCase::SurvivorAdd || (link==NativeLinkCase::LiveMaskNot && y>=4) ? 255 :
                         link==NativeLinkCase::LiveTopTest ? unit(4) :
                         (link==NativeLinkCase::ColdPredicated || link==NativeLinkCase::LiveCoverage) ?
                             (y>=4 ? 255 : 0) :
@@ -3622,7 +3629,7 @@ inline bool CheckNativeColor(ID3D12PipelineState* pipeline, ID3D12RootSignature*
         const bool killed=link==NativeLinkCase::KillSibling ? (x>=2 || y<4) :
                           secondKill ? (x>=3 || y>=4) :
                           (link==NativeLinkCase::Discard32 || link==NativeLinkCase::Discard64 ||
-                           link==NativeLinkCase::SurvivorLiteral ||
+                           link==NativeLinkCase::SurvivorLiteral || link==NativeLinkCase::SurvivorAdd ||
                            link==NativeLinkCase::VoteKeep || link==NativeLinkCase::VoteVarying ||
                            link==NativeLinkCase::DppLiveVarying || reenter) && x>=3;
         const bool selectedRows=y<7 && (y>0 || link==NativeLinkCase::NestedUniformOuter ||
@@ -3824,7 +3831,7 @@ inline bool CheckNativeVaryings(void* device, auto create, ID3D12RootSignature* 
                       Case::ScalarTable32, Case::ScalarTable64, Case::ScalarTableWrap, Case::ScalarTableClobber,
                       Case::LiveTopTest, Case::LiveTopEnd,
                       Case::LiveMaskNot, Case::LiveMaskClobber, Case::SurvivorLiteral,
-                      Case::SurvivorStale, Case::SelectedMux, Case::SelectedMuxMissing,
+                      Case::SurvivorStale, Case::SurvivorAdd, Case::SelectedMux, Case::SelectedMuxMissing,
                       Case::ReleasedMask, Case::ReleasedMaskStale, Case::LiveChild, Case::LiveChildStale,
                       Case::LiveSharedExit, Case::LivePrivateExit, Case::LivePrivateBypass, Case::LivePrivateUndefined,
                       Case::LiveTailSkip, Case::LiveTailTake, Case::LiveTailMissing,
@@ -4027,7 +4034,7 @@ inline bool CheckNativeVaryings(void* device, auto create, ID3D12RootSignature* 
                            link==Case::InlineScalar32 || link==Case::InlineScalar64 ||
                            link==Case::OppositeScalar32 || link==Case::OppositeScalar64 ||
                            link==Case::ScalarTable32 || link==Case::ScalarTable64 ||
-                           link==Case::LiveMaskNot || link==Case::SurvivorLiteral || link==Case::SelectedMux ||
+                           link==Case::LiveMaskNot || link==Case::SurvivorLiteral || link==Case::SurvivorAdd || link==Case::SelectedMux ||
                            link==Case::ReleasedMask || link==Case::LiveChild ||
                            link==Case::LiveSharedExit || link==Case::LivePrivateExit || link==Case::LivePrivateBypass ||
                            link==Case::LiveTailSkip || link==Case::LiveTailTake ||

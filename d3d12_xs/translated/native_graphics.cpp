@@ -778,6 +778,18 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps,
             return false;
         if (e.masked && !ps->Live())
             return (!carry || ps->SelectedScc(e)) && ps->SelectedWord(e,op,true);
+        if (pair==ps->survivors && ps->CanReacquireCoverage()) {
+            // The live EXEC itself is the complete surviving coverage,
+            // so overwriting the retired pair cannot lose a restore
+            // that a later save cannot reconstruct from EXEC.
+            if (!e.Instruction(op) || !e.valid) return false;
+            ps->saved[pair]=PixelExecution::Scope::Unknown;
+            ps->liveParents.reset(pair);
+            ps->flow.uniform.reset(pair);
+            ps->flow.liveVotes.reset(pair);
+            ps->retiredSurvivors=true;
+            return true;
+        }
         if ((carry && (!e.state.scc || !e.state.uniformScc)) ||
             pair==ps->survivors || pair==ps->expanded || pair==ps->localSave) return false;
         ps->saved[pair]=PixelExecution::Scope::Unknown;
