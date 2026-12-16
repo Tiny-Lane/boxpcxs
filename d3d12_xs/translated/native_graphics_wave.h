@@ -734,20 +734,24 @@ struct PixelRegion {
             if (result.size()+(b.end-pc)>limit) return out;
             path[pc]=result.size();
             out.emitted[pc]=result.size();
-            const size_t emitEnd=(std::min)(b.end,exit);
+            size_t emitEnd=(std::min)(b.end,exit);
+            // An END word terminates this arm copy. Emit through it
+            // and stop the arm there, retaining the complete
+            // EXP/END epilogue in this copy only.
+            bool truncated=false;
+            for (size_t i=pc;i<emitEnd;++i)
+                if (words[i]==0xbf810000) { emitEnd=i+1; truncated=true; break; }
             if (trackPc && emitEnd>pc) copies.push_back({pc,emitEnd,result.size()});
             result.insert(result.end(),words.begin()+pc,words.begin()+emitEnd);
-            if (emitEnd==exit) {
+            if (truncated || emitEnd==exit) {
                 out.ok=true;
                 out.reachedExit=true;
                 return out;
             }
             if (b.branch) {
-                // An EXECZ interval may be duplicated only when its
-                // bypass lands on the region exit or on an ancestor
-                // copy already emitted on this path. Other EXECZ
-                // joins keep their exact original layout.
-                if ((b.branch>>16)>=0xbf88 && b.taken!=exit && !path.count(b.taken)) return out;
+                // EXECZ intervals duplicate like other guards here:
+                // each copy keeps its own bypass to the copy of its
+                // join emitted on the same path.
                 const size_t branchPos=result.size();
                 result.push_back(b.branch&0xffff0000u);
                 const size_t fixupMark=fixups.size();
@@ -1098,30 +1102,41 @@ struct PixelFlow {
                     if (exit>target+1) continue;
                     exit=target+1;
                 }
+                bool terminalRegion=false;
+                bool loopRegion=false;
+                for (const auto& [from,to]:edges)
+                    if (from>=start && from<exit && to<from) loopRegion=true;
+                const bool dfsTerminal=!execJoin && branch==0xbf82 && loopRegion;
                 if (execJoin || exit>firstEnd) {
                     if (!execJoin && (!earlyNull || start<=firstEnd)) {
                         // A shared exit does not copy the EXP_NULL arm.
                         changed=foldExit();
                         if (changed) break;
-                        if (!trimmedRestore) continue;
+                        if (!trimmedRestore && !dfsTerminal) continue;
                     }
-                    bool terminal=false;
                     for (size_t pc=start;pc<exit;++pc)
                         if (boundary[pc] && (words[pc]==0xbf810000 || words[pc]>>26==0x3e)) {
-                            terminal=true;
+                            terminalRegion=true;
                             break;
                         }
-                    if (terminal) continue;
+                    if (terminalRegion && !dfsTerminal) continue;
                 }
                 PixelRegion region{words,{}, {},(std::min)(4*(exit-start),budget-words.size()+exit-start),
                                    e.schedule.tableStart!=0,{}};
-                if (!region.Build(edges,start,exit)) {
+                // Terminal regions keep their epilogue in each copy
+                // through the DFS builder only; the postdominator
+                // emit would drop or misplace the EXP/END suffix.
+                if (!terminalRegion && !region.Build(edges,start,exit)) {
                     changed=foldExit();
                     if (changed) break;
                     // The postdominator emit cannot represent
                     // multi-entry loops. Duplicate per entry path
                     // instead, with back edges retargeted to the
                     // copy emitted on their own path.
+                    if (!region.BuildDfs(edges,start,exit)) continue;
+                } else if (terminalRegion) {
+                    changed=foldExit();
+                    if (changed) break;
                     if (!region.BuildDfs(edges,start,exit)) continue;
                 }
                 const auto& copy=region.result;
@@ -1688,6 +1703,9 @@ struct PixelExecution {
     PixelFlow flow;
     PixelProfile profile=PixelProfile::Default;
     bool coveredCollective=false;
+    // The EXP being decoded terminates the innermost arm copy. Its
+    // assignment stays inside that arm's generated block.
+    bool epilogueExport=false;
     // Only a lane chosen from this EXEC may index a register containing
     // values for the currently participating quads. A subset suffices
     // for counting, but FF1 also needs a nonempty set for READLANE.
@@ -4752,7 +4770,7 @@ struct PixelExecution {
 
     bool Export(Emitter& e, UINT op)
     {
-        if (!e.masked) return !nullPath;
+        if (!e.masked || epilogueExport) return !nullPath;
         if (scope!=Scope::Surviving || !emptyPath) return false;
         if (nullPath) {
             if (nullExport || (op&0x1fff)!=0x1890) return false;

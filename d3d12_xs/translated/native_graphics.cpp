@@ -1344,6 +1344,10 @@ bool Lower(Program& program, Stage stage, Bytes container, Bytes psv, std::strin
         return std::any_of(partial.begin(),partial.end(),[](UINT i){return i!=0;});
     };
     UINT written=0;
+    // An EXP inside a duplicated arm copy assigns the hoisted
+    // declaration inserted after decoding instead of declaring a
+    // block-local copy that later arms cannot reach.
+    bool armExport=false;
     while (e.pc<e.code.size()/4) {
         // A bypass cannot inherit a partial pair or the M0 loaded by
         // its sibling. Check before Begin consumes the join information.
@@ -1382,9 +1386,29 @@ bool Lower(Program& program, Stage stage, Bytes container, Bytes psv, std::strin
             execution.coveredWrites=true;
         // A partition entry is owned by PixelPartition and its own
         // Open-arm checks below; the blanket rejection applies only
-        // to non-partition terminators inside an open arm.
+        // to non-partition terminators inside an open arm. An EXP or
+        // END that is the remaining suffix of the innermost arm is
+        // the copied epilogue of a duplicated region: it terminates
+        // only this arm copy, so later copies still decode.
+        bool armEpilogue=false;
+        if (pixel && execution.flow.Open() && !execution.flow.arms.empty() &&
+            (op==0xbf810000 || (op>>26)==0x3e)) {
+            const size_t armEnd=execution.flow.arms.back().end;
+            bool suffix=true;
+            for (size_t pc2=e.pc-1;pc2<armEnd;) {
+                UINT w=0;
+                if (!ReadPod(e.code,pc2*4,w)) { suffix=false; break; }
+                if (w==0xbf810000) break;
+                if (w==0xbf800000) { ++pc2; continue; }
+                if ((w>>26)==0x3e) { pc2+=2; continue; }
+                suffix=false;
+                break;
+            }
+            armEpilogue=suffix && e.pc-1<armEnd;
+        }
+        execution.epilogueExport=armEpilogue && (op>>26)==0x3e;
         if (execution.flow.Open() && (op==0xbf810000 || (op>>26)==0x3e) &&
-            !(pixel && waveFlow.partitions.contains(e.pc-1))) return false;
+            !(pixel && waveFlow.partitions.contains(e.pc-1)) && !armEpilogue) return false;
         if (pixel && !execution.flow.loops.empty() && (op>>8)==0xbefc03 &&
             (!link.rows || (op&255)>=106)) return false;
         if (pixel && ((op>>16)==0xbf82 || (op>>18)==(0xbf84u>>2)) && partialPair()) return false;
@@ -1425,6 +1449,12 @@ bool Lower(Program& program, Stage stage, Bytes container, Bytes psv, std::strin
             }
         }
         if (op==0xbf810000) {
+            if (armEpilogue) {
+                // This copy terminates its own arm; later copies in
+                // the duplicated layout still decode normally.
+                e.body+="return;\n";
+                continue;
+            }
             // A final vertex prefix may leave EXEC narrowed. The Mesh
             // flow and export checks own its reconvergence and coverage.
             if (mesh) ended=true;
@@ -1441,6 +1471,11 @@ bool Lower(Program& program, Stage stage, Bytes container, Bytes psv, std::strin
             if (!e.valid || (op&0x400) || !execution.Export(e,op)) return false;
             if (execution.nullPath) {
                 if (extra) return false;
+                continue;
+            }
+            if (execution.epilogueExport && op==0xf8001890) {
+                outputs.nullExport=true;
+                e.body+="return;\n";
                 continue;
             }
             if (pixel && op==0xf8001890) {
@@ -1474,10 +1509,20 @@ bool Lower(Program& program, Stage stage, Bytes container, Bytes psv, std::strin
             if (!pixel && slot==12 && width==4 && !position) {
                 position=true;
                 e.body+="pos=asfloat("+value+");\n";
+            } else if (pixel && slot<8 && execution.epilogueExport) {
+                if (!outputs.widths[slot]) {
+                    outputs.widths[slot]=width;
+                    outputs.slots|=1u<<slot;
+                    armExport=true;
+                }
+                e.body+="exported"+std::to_string(slot)+"="+value+";\n";
             } else if (pixel && slot<8 && !outputs.widths[slot]) {
                 outputs.slots|=1u<<slot;
                 outputs.widths[slot]=width;
                 e.body+="uint"+to_string(width)+" exported"+to_string(slot)+"="+value+";\n";
+            } else if (pixel && slot==8 && width==1 && execution.epilogueExport) {
+                outputs.depth=true;
+                e.body+="depth=asfloat("+value+");\n";
             } else if (pixel && slot==8 && width==1 && !outputs.depth) {
                 outputs.depth=true;
                 e.body+="depth=asfloat("+value+");\n";
@@ -1587,6 +1632,13 @@ bool Lower(Program& program, Stage stage, Bytes container, Bytes psv, std::strin
         signature.directTextureRead=resources.directTextureRead;
         compute_detail::rdna::AppendHeapHelpers(resources,source,translated_shader_cache::kNativeRootBoundSpace);
         e.body.insert(0,"uint heapOffset[26];\n");
+    }
+    if (armExport) {
+        std::string decl;
+        for (UINT slot=0;slot<8;++slot)
+            if (outputs.slots&(1u<<slot))
+                decl+="uint"+std::to_string(outputs.widths[slot])+" exported"+std::to_string(slot)+";\n";
+        e.body.insert(0,decl);
     }
     if (resources.dynamicSampler) {
         if (!pixel) return false;
