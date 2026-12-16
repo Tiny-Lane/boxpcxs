@@ -836,7 +836,7 @@ inline std::optional<bool> PixelLaneStep(PixelExecution::Emitter& e,PixelExecuti
         (op&0xff80ff00)==0xbe801500u || (op&0xff80ff00)==0xbe801700u;
     const bool laneOp=first || countBits || firstZero || countZero || flbit;
     const bool intersect=tag==0x10eu+wide;
-    if (!facts.end && !intersect && !laneOp) return {};
+    if (!facts.end && !intersect && !laneOp && head!=0xd760) return {};
     const bool selected=e.waveSize==32 && e.masked && ps.scope==Scope::Selected &&
         ps.join && !ps.drain && !ps.repeat;
     // Wave64 counterpart of selected for BCNT/FF/FLBIT/BCNT0 only.
@@ -864,7 +864,7 @@ inline std::optional<bool> PixelLaneStep(PixelExecution::Emitter& e,PixelExecuti
     std::memcpy(w,e.code.data()+at*4,count*4);
     const auto length=compute_detail::InstructionLength({w,count},0);
     if (!length || length>count) return false;
-    facts.end=at+length;
+    if (facts.end || laneOp || intersect) facts.end=at+length;
     const auto forget=[&](UINT reg) {
         if (reg<106) {
             facts.first.reset(reg);
