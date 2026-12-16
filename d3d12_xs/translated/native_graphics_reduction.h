@@ -836,7 +836,10 @@ inline std::optional<bool> PixelLaneStep(PixelExecution::Emitter& e,PixelExecuti
         (op&0xff80ff00)==0xbe801500u || (op&0xff80ff00)==0xbe801700u;
     const bool laneOp=first || countBits || firstZero || countZero || flbit;
     const bool intersect=tag==0x10eu+wide;
-    if (!facts.end && !intersect && !laneOp && head!=0xd760) return {};
+    // OR/XOR predicate definitions establish the same subset facts as
+    // AND when they are consumed by a following lane operation.
+    const bool defTag=tag==0x110u+wide || tag==0x112u+wide;
+    if (!facts.end && !intersect && !defTag && !laneOp && head!=0xd760) return {};
     const bool selected=e.waveSize==32 && e.masked && ps.scope==Scope::Selected &&
         ps.join && !ps.drain && !ps.repeat;
     // Wave64 counterpart of selected for BCNT/FF/FLBIT/BCNT0 only.
@@ -864,7 +867,7 @@ inline std::optional<bool> PixelLaneStep(PixelExecution::Emitter& e,PixelExecuti
     std::memcpy(w,e.code.data()+at*4,count*4);
     const auto length=compute_detail::InstructionLength({w,count},0);
     if (!length || length>count) return false;
-    if (facts.end || laneOp || intersect) facts.end=at+length;
+    if (facts.end || laneOp || intersect || defTag) facts.end=at+length;
     const auto forget=[&](UINT reg) {
         if (reg<106) {
             facts.first.reset(reg);
@@ -907,7 +910,15 @@ inline std::optional<bool> PixelLaneStep(PixelExecution::Emitter& e,PixelExecuti
         return e.valid;
     }
     if ((intersect || tag==0x110u+wide || tag==0x112u+wide) && dst<106) {
-        const bool bounded=intersect ? subset(a) || subset(b) : subset(a) && subset(b);
+        // A voted VCC already includes the current EXEC (see the
+        // selectedVote assignment for VCMP/carry-out writes), so it
+        // counts as a subset operand even though LaneFacts cannot
+        // index register 106.
+        const bool vccSubset=ps.selectedPredicates[106] && ps.selectedVote &&
+            e.IsPredicate(106) && !e.state.pendingScalar[106] &&
+            (!wide || !e.state.pendingScalar[107]);
+        const bool bounded=intersect ? subset(a) || subset(b) :
+            (subset(a) || (a==106 && vccSubset)) && (subset(b) || (b==106 && vccSubset));
         // A live quad contains at least one survivor. Two arbitrary
         // nonempty subsets, in contrast, can be disjoint.
         const bool nonempty=intersect && ((a==126 && full(b)) || (b==126 && full(a)));
