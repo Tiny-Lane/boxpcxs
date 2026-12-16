@@ -5228,8 +5228,14 @@ struct PixelExecution {
         // open, so accept the equivalent wave vote directly.
         const bool wholeQuads=selectedQuads ||
             (selectedVote && flow.uniform[106] && e.IsPredicate(106));
+        // Scalar and selected latches keep every participating corner
+        // in the same trip. A varying latch can advance corners
+        // independently, so their current-trip writes cannot form a
+        // gradient for one another.
+        const bool uniformLoop=std::all_of(flow.loops.begin(),flow.loops.end(),
+            [](const auto& loop){return loop.scalar || loop.selectedJoin;});
         return flow.Selected() && scope==Scope::Selected && wholeQuads &&
-            quadInputs && join && !excluded && !drain && flow.loops.empty() &&
+            quadInputs && join && !excluded && !drain && uniformLoop &&
             (live || (beforeSelect==Scope::Quad && survivors==UINT_MAX)) &&
             std::all_of(parents.begin(),parents.end(),[](const auto& p){return p.wholeQuads;});
     }
