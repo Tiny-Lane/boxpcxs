@@ -695,6 +695,7 @@ struct PixelRegion {
         size_t at;
         size_t target;
         std::map<size_t,size_t> path;
+        bool takenSide=false;
     };
     struct DfsOutcome {
         bool ok=false;
@@ -712,7 +713,7 @@ struct PixelRegion {
     // are duplicated only when their bypass lands on the region
     // exit or on an ancestor copy.
     DfsOutcome EmitDfs(size_t pc,size_t exit,std::map<size_t,size_t> path,
-                       std::vector<DfsFixup>& fixups)
+                       std::vector<DfsFixup>& fixups,bool takenSide=false)
     {
         DfsOutcome out;
         if (path.size()>128) return out;
@@ -755,7 +756,7 @@ struct PixelRegion {
                 const size_t branchPos=result.size();
                 result.push_back(b.branch&0xffff0000u);
                 const size_t fixupMark=fixups.size();
-                DfsOutcome fall=EmitDfs(b.next,exit,path,fixups);
+                DfsOutcome fall=EmitDfs(b.next,exit,path,fixups,false);
                 if (!fall.ok) return out;
                 // The synthetic join jump exists only when the
                 // fallthrough arm can actually reach it.
@@ -769,7 +770,7 @@ struct PixelRegion {
                     taken.backedge=b.taken;
                 } else {
                     takenPos=result.size();
-                    taken=EmitDfs(b.taken,exit,path,fixups);
+                    taken=EmitDfs(b.taken,exit,path,fixups,true);
                     if (!taken.ok) return out;
                 }
                 if (!patch(branchPos,takenPos)) return out;
@@ -780,9 +781,18 @@ struct PixelRegion {
                 for (size_t i=fixupMark;i<fixups.size();) {
                     auto& fix=fixups[i];
                     std::optional<size_t> dest;
-                    if (fall.emitted.count(fix.target)) dest=fall.emitted[fix.target];
-                    else if (taken.emitted.count(fix.target)) dest=taken.emitted[fix.target];
-                    else if (fix.path.count(fix.target)) dest=fix.path.at(fix.target);
+                    // A back edge belongs to the arm that emitted it:
+                    // prefer that arm's copy of its header, then an
+                    // ancestor copy on the same path.
+                    if (fix.takenSide) {
+                        if (taken.emitted.count(fix.target)) dest=taken.emitted[fix.target];
+                        else if (fix.path.count(fix.target)) dest=fix.path.at(fix.target);
+                        else if (fall.emitted.count(fix.target)) dest=fall.emitted[fix.target];
+                    } else {
+                        if (fall.emitted.count(fix.target)) dest=fall.emitted[fix.target];
+                        else if (fix.path.count(fix.target)) dest=fix.path.at(fix.target);
+                        else if (taken.emitted.count(fix.target)) dest=taken.emitted[fix.target];
+                    }
                     if (!dest) { ++i; continue; }
                     if (!patch(fix.at,*dest)) return out;
                     fixups.erase(fixups.begin()+static_cast<std::ptrdiff_t>(i));
@@ -803,7 +813,7 @@ struct PixelRegion {
                 if (path.count(b.next)) {
                     if (!patch(synthPos,path[b.next])) return out;
                 } else {
-                    fixups.push_back({synthPos,b.next,path});
+                    fixups.push_back({synthPos,b.next,path,takenSide});
                 }
                 out.ok=true;
                 out.unconditional=true;
@@ -1074,6 +1084,21 @@ struct PixelFlow {
                             } else if (from>=start && from<exit && to>exit) {
                                 exit=to;
                                 extended=true;
+                            } else if (from>=exit && to>=start && to<exit) {
+                                // The block at the exit may branch back
+                                // into the region. Include that block
+                                // when an internal edge reaches it, so
+                                // the builder sees no external entry.
+                                bool hit=false;
+                                for (const auto& [innerFrom,innerTo]:edges)
+                                    if (innerFrom>=start && innerFrom<exit && innerTo==exit) {
+                                        hit=true;
+                                        break;
+                                    }
+                                if (hit) {
+                                    exit=from+1;
+                                    extended=true;
+                                }
                             }
                         }
                     }
@@ -1133,10 +1158,12 @@ struct PixelFlow {
                     // multi-entry loops. Duplicate per entry path
                     // instead, with back edges retargeted to the
                     // copy emitted on their own path.
+                    region.limit=budget-words.size()+exit-start;
                     if (!region.BuildDfs(edges,start,exit)) continue;
                 } else if (terminalRegion) {
                     changed=foldExit();
                     if (changed) break;
+                    region.limit=budget-words.size()+exit-start;
                     if (!region.BuildDfs(edges,start,exit)) continue;
                 }
                 const auto& copy=region.result;
@@ -3605,6 +3632,23 @@ struct PixelExecution {
             // restore EXEC before its bypass reaches the join.
             const auto offset=static_cast<int16_t>(op);
             const auto target=e.pc+offset;
+            if ((op>>16)==0xbf82) {
+                // A formatted copy places this S_BRANCH exactly at
+                // the innermost arm end, with the same inherited
+                // save. Only then can Alternate close the arm here
+                // without crossing a restore or a loop latch.
+                if (e.masked || join || flow.arms.empty() || flow.Selected() ||
+                    flow.arms.back().alternate ||
+                    flow.arms.back().inheritedSave!=localSave ||
+                    flow.arms.back().end!=e.pc || offset<=0 || target<=e.pc ||
+                    target>=e.code.size()/4 || Mask(e,localSave)!=scope ||
+                    e.state.pendingScalar[localSave] ||
+                    (e.waveSize==64 && e.state.pendingScalar[localSave+1]) ||
+                    (flow.arms.size()>1 && target>flow.arms[flow.arms.size()-2].end) ||
+                    (!flow.loops.empty() && target>flow.loops.back().end) ||
+                    (!parents.empty() && target>parents.back().join)) return false;
+                return flow.Branch(e,op,false) && ResumeAlternate(e);
+            }
             if (e.masked || join || op>>16==0xbf82 || offset<=0 || Mask(e,localSave)!=scope ||
                 (!flow.arms.empty() && target==flow.arms.back().end &&
                  flow.arms.back().inheritedSave!=localSave) ||
