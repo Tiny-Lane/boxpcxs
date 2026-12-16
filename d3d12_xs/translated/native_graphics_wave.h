@@ -2876,6 +2876,30 @@ struct PixelExecution {
             }
         }
         const bool constant=src==128 || src==193;
+        const auto numericTag=[](int tag) {
+            return tag==compute_detail::rdna::Data || tag==compute_detail::rdna::Unsigned16 ||
+                   tag==compute_detail::rdna::Aligned16 || tag==compute_detail::rdna::BoundedOffset ||
+                   tag==compute_detail::rdna::LoopInput || tag==compute_detail::rdna::Zero ||
+                   tag==compute_detail::rdna::Immediate;
+        };
+        if (!constant && src<105 && !(src&1) && dst<105 && !(dst&1) && CanSave(e,dst) &&
+            numericTag(e.state.s[src]) && numericTag(e.state.s[src+1]) &&
+            !e.state.pendingScalar[src] && !e.state.pendingScalar[src+1]) {
+            // A numeric pair copy is an ordinary B64 move on this side
+            // of the selection. It establishes no predicate identity.
+            if (!TemporaryWord(e,dst) || !TemporaryWord(e,dst+1)) return false;
+            e.body+="if(active){\n";
+            if (!e.Instruction(op)) return false;
+            e.body+="}\n";
+            selectedPredicates.reset(dst);
+            selectedPredicates.reset(dst+1);
+            selectedU16.reset(dst);
+            selectedU16.reset(dst+1);
+            if (e.state.s[dst]==compute_detail::rdna::Unsigned16) selectedU16.set(dst);
+            if (e.state.s[dst+1]==compute_detail::rdna::Unsigned16) selectedU16.set(dst+1);
+            uniformEnd=e.pc;
+            return e.valid;
+        }
         if (!CanSave(e,dst) || (!constant && !e.IsPredicate(src))) return false;
         const bool uniform=constant || flow.uniform[src];
         if (!TemporaryWord(e,dst) || !TemporaryWord(e,dst+1) ||

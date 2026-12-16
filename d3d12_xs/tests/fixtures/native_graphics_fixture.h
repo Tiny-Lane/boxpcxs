@@ -594,7 +594,7 @@ enum class NativeLinkCase {
     FlatCarry, FlatCarryLive, FlatCarryHigh, FlatCarryClobber, FlatCarryUv, FlatCarryBypass,
     ScalarTable32, ScalarTable64, ScalarTableWrap, ScalarTableClobber,
     UniformVoteSample32, PartialSample32, LaneParameter, LoopUniformVoteSample32,
-    LoopPartialVoteSample32
+    LoopPartialVoteSample32, NumericMaskCopy32
 };
 
 inline bool UsesSplitGradient(NativeLinkCase link)
@@ -603,7 +603,8 @@ inline bool UsesSplitGradient(NativeLinkCase link)
     return link==Case::SplitGradient || link==Case::SplitChangedUV || link==Case::SplitPartialUV ||
            link==Case::NestedSplitGradient || link==Case::NestedSplitPartial ||
            link==Case::UniformVoteSample32 || link==Case::PartialSample32 ||
-           link==Case::LoopUniformVoteSample32 || link==Case::LoopPartialVoteSample32;
+           link==Case::LoopUniformVoteSample32 || link==Case::LoopPartialVoteSample32 ||
+           link==Case::NumericMaskCopy32;
 }
 
 inline bool UsesSelectedLod(NativeLinkCase link)
@@ -2590,7 +2591,8 @@ inline std::vector<uint8_t> NativeGraphicsShader(bool vertex, bool green, bool c
             if (link==Case::EscapedMask) ps.insert(ps.end()-3,{0xd5010005,0x0009e480});
             if (link==Case::WaveScc) ps.insert(ps.end()-3,{0xbf840001,mov(4,128)});
         } else if (link==Case::UniformVoteSample32 || link==Case::PartialSample32 ||
-            link==Case::LoopUniformVoteSample32 || link==Case::LoopPartialVoteSample32) {
+            link==Case::LoopUniformVoteSample32 || link==Case::LoopPartialVoteSample32 ||
+            link==Case::NumericMaskCopy32) {
             // The agreeing CMPX retains every corner. A uniform
             // V_CMP_EQ VCC,0,0 then votes inside that arm, UV is defined
             // there, and the implicit-gradient sample runs inside the
@@ -2603,6 +2605,7 @@ inline std::vector<uint8_t> NativeGraphicsShader(bool vertex, bool green, bool c
                 link==Case::LoopPartialVoteSample32;
             const bool loop=link==Case::LoopUniformVoteSample32 ||
                 link==Case::LoopPartialVoteSample32;
+            const bool movCopy=link==Case::NumericMaskCopy32;
             ps.insert(ps.begin(),{0xbea8047e,0xbefe0a7e});
             if (partial) ps.insert(ps.begin()+2,mov(12,257));
             if (loop) {
@@ -2615,6 +2618,15 @@ inline std::vector<uint8_t> NativeGraphicsShader(bool vertex, bool green, bool c
                     mov(13,256),mov(14,257),0xbf860002,
                     0xf0800f08,0x0080040du,0xbf8c3f70,0xbefe0414,
                     0x4a262681,0x7e300513,0xbf068218,0xbf84ffee});
+            } else if (movCopy) {
+                // A numeric B64 move inside the arm copies s42:s43 to
+                // s62:s63 without creating a predicate. The copied
+                // pair dies at the join like every temporary word.
+                ps.insert(ps.end()-3,{mov(4,128),mov(5,128),0xbeaa03ff,0x3f800000,
+                    0xbeab03ff,0x3f800000,0xbe94047e,0x7da40880,0xbf880009,
+                    0xd402006a,0x00010080,0xbebe042a,
+                    mov(13,256),mov(14,257),0xbf860002,
+                    0xf0800f08,0x0080040du,0xbf8c3f70,0xbefe0414,0x87fe287e});
             } else {
                 ps.insert(ps.end()-3,{mov(4,128),mov(5,128),0xbe94047e,
                     partial ? 0x7c2218f2u : 0x7da40880u,0xbf880008,
@@ -3936,7 +3948,7 @@ inline bool CheckNativeVaryings(void* device, auto create, ID3D12RootSignature* 
                       Case::DualResourceLate, Case::DualReusedKey, Case::DualClobberedSampler,
                       Case::DualUnaligned, Case::DualWrongRestore, Case::PositionOnly,
                       Case::UniformVoteSample32, Case::PartialSample32, Case::LoopUniformVoteSample32,
-                      Case::LoopPartialVoteSample32, Case::Multiple}) {
+                      Case::LoopPartialVoteSample32, Case::NumericMaskCopy32, Case::Multiple}) {
         bytes=base;
         auto* selectedRoot=(link==Case::IndexedCbv || link==Case::MissingCbvWait) ? withCbv.Get() : root;
         const bool sample=UsesPixelSampler(link);
@@ -4074,7 +4086,8 @@ inline bool CheckNativeVaryings(void* device, auto create, ID3D12RootSignature* 
                            link==Case::MaskedImage || link==Case::SplitGradient ||
                            link==Case::SplitChangedUV || link==Case::NestedSplitGradient ||
                            link==Case::SelectedLod || link==Case::SplitLod ||
-                           link==Case::UniformVoteSample32 || link==Case::LoopUniformVoteSample32;
+                           link==Case::UniformVoteSample32 || link==Case::LoopUniformVoteSample32 ||
+                           link==Case::NumericMaskCopy32;
         if (bytes != original || (valid ?
             FAILED(hr) || !pipeline || !CheckNativeColor(pipeline.Get(),selectedRoot,0,link,device) ||
             ((link==Case::DynamicSampler || link==Case::IndexedStructured || link==Case::VccOffset ||
