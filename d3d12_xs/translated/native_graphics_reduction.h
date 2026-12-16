@@ -186,7 +186,10 @@ static bool SelectedProgress(const compute_detail::rdna::Emitter& e,const PixelF
             continue;
         }
         if (tag==0x17d) {
-            if (b!=3 && b!=7 && b!=0x0b && b!=0x13 && b!=0x3c && b!=0x3d) return false;
+            if (b!=3 && b!=7 && b!=0x0b && b!=0x13 && b!=0x3c && b!=0x3d &&
+                !((b==0x1b || b==0x1d) && dst<106) &&
+                !(e.waveSize==32 && dst<106 &&
+                  (b==0x0d || b==0x0f || b==0x11 || b==0x15 || b==0x17))) return false;
             if (b==0x3c || b==0x3d || dst==126) vector=UINT_MAX;
         } else if (tag!=0x100 && tag!=0x102 && tag!=0x103 && tag!=0x107 && tag!=0x109 && tag!=0x10a && tag!=0x10e &&
                    tag!=0x110 && tag!=0x112 && tag!=0x114 && tag!=0x11e &&
@@ -847,7 +850,13 @@ inline std::optional<bool> PixelLaneStep(PixelExecution::Emitter& e,PixelExecuti
     // proofs below rely on that restriction.
     const bool selectedLane=e.masked && ps.scope==Scope::Selected && ps.join &&
         !ps.drain && !ps.repeat;
-    if (ps.discarded || (!selected && !selectedLane &&
+    // Under a selected repeat the ballot paths above stay disabled,
+    // but a definition and its lane operation inside one trip still
+    // share a fact interval. The trip header is a branch destination,
+    // so the interval check below clears facts at every trip entry
+    // and replay; the generic ballot path then records its write in
+    // repeat->writes for invalidation at the restore.
+    if (ps.discarded || (!selected && !selectedLane && !ps.repeat &&
         (ps.flow.Open() || ps.join || !ps.WholeQuads() ||
          (ps.scope!=Scope::Quad && ps.scope!=Scope::LiveQuad)))) {
         facts={};
@@ -917,8 +926,15 @@ inline std::optional<bool> PixelLaneStep(PixelExecution::Emitter& e,PixelExecuti
         const bool vccSubset=ps.selectedPredicates[106] && ps.selectedVote &&
             e.IsPredicate(106) && !e.state.pendingScalar[106] &&
             (!wide || !e.state.pendingScalar[107]);
+        // Combining a selected predicate with EXEC keeps every bit
+        // outside the selection clear, for each of these operations.
+        const auto selectedOperand=[&](UINT r) {
+            return r<106 && ps.selectedPredicates[r] && e.IsPredicate(r) &&
+                !e.state.pendingScalar[r] && (!wide || !((r&1) || e.state.pendingScalar[r+1]));
+        };
+        const bool execPeer=(a==126 && selectedOperand(b)) || (b==126 && selectedOperand(a));
         const bool bounded=intersect ? subset(a) || subset(b) :
-            (subset(a) || (a==106 && vccSubset)) && (subset(b) || (b==106 && vccSubset));
+            ((subset(a) || (a==106 && vccSubset)) && (subset(b) || (b==106 && vccSubset))) || execPeer;
         // A live quad contains at least one survivor. Two arbitrary
         // nonempty subsets, in contrast, can be disjoint.
         const bool nonempty=intersect && ((a==126 && full(b)) || (b==126 && full(a)));
@@ -939,6 +955,10 @@ inline std::optional<bool> PixelLaneStep(PixelExecution::Emitter& e,PixelExecuti
     const auto publish=[&](UINT reg) {
         const UINT pair=wide ? reg&~1u : reg;
         e.state.s[reg]=compute_detail::rdna::Data;
+        if (ps.repeat) {
+            ps.repeat->writes.set(reg);
+            if (wide && reg+1<108) ps.repeat->writes.set(reg+1);
+        }
         e.state.wordWhen[reg]=e.state.wholeMask[reg]=0;
         e.state.quadPredicates.reset(pair);
         e.pixelParentPredicates.reset(pair);
@@ -1070,7 +1090,7 @@ inline std::optional<bool> PixelLaneStep(PixelExecution::Emitter& e,PixelExecuti
         if (first) facts.first.set(dst);
         else {
             e.body+="scc="+e.S(dst)+"!=0u;\n";
-            e.state.scc=e.state.uniformScc=true;
+            ps.localCompare=e.state.scc=e.state.uniformScc=true;
             e.state.knownScc=-1;
         }
         publish(dst);
