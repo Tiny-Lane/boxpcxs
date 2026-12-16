@@ -1371,6 +1371,10 @@ inline std::optional<bool> ParkPixelBinding(PixelExecution::Emitter& e,PixelExec
     const UINT src=arg&511,dst=op&255,lane=(arg>>9)&511;
     const UINT reg=write ? src : dst,vg=write ? dst : src&255;
     if (reg>=106 || (!write && src<256)) return {};
+    // A parked word is indexed by a physical pixel lane. The SGPR form
+    // of the lane operand is a runtime number, so it can neither form
+    // that index nor prove which lane the access would hit.
+    if (lane<128 || lane>=128+e.waveSize) return {};
     const UINT key=vg*64+lane-128;
     if (write) {
         const int tag=e.state.s[reg];
