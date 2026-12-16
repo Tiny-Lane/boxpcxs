@@ -1523,7 +1523,7 @@ bool TestScarlettPipelineStream(void* device, const FARPROC* vtable, ID3DBlob* r
     }
     // GETPC is relative to its own next word in each stage. Load a
     // literal whose neighbour looks like a branch into the table.
-    for (UINT mode=0;mode<12;++mode) {
+    for (UINT mode=0;mode<14;++mode) {
         using pc_compat::test_fixtures::NativeLinkCase;
         const UINT table[]{0xbf810000,2,0xbf82fffe,0x3f800000,0xbf810000,0xbf9f0000};
         const auto stage=[&](bool vertex) {
@@ -1543,6 +1543,17 @@ bool TestScarlettPipelineStream(void* device, const FARPROC* vtable, ID3DBlob* r
                     0xd70f020c,0x0000110c,0xd528020d,mode==5 ? 0x00081281u : 0x00081280u,
                     0xdc308000,0x0b7d000c,mode==7 ? 0xbf800000u : 0xbf8c3f70u};
                 return NativeGraphicsShader(true,false,false,0,NativeLinkCase::Single,0,ops,table);
+            }
+            if (mode>=12) {
+                // ADD of the GETPC low word inside an EXECZ arm writes
+                // a temporary that dies at the join. Mode 13 targets
+                // the saved EXEC pair itself and must stay rejected.
+                const UINT ops[]{0xbe881f00,0x8008ff08,84u,0x82098009,
+                    0x7e100280,0xbe94047e,0x7da41080,0xbf880003,
+                    mode==12 ? 0x800cff08u : 0x8014ff08u,0u,
+                    mode==12 ? 0x820d8009u : 0x82158009u,0xbefe0414,
+                    0xf4000284,0xfa000000,0xbf8cc07f,0x7e0a020au};
+                return NativeGraphicsShader(false,false,false,0,NativeLinkCase::Single,0,ops,table);
             }
             if (mode>=10) {
                 // Crossing SCC edges duplicate the shared NOP before
@@ -1566,7 +1577,7 @@ bool TestScarlettPipelineStream(void* device, const FARPROC* vtable, ID3DBlob* r
         put(0x18,D3D12_SHADER_BYTECODE{vs.data(),vs.size()});
         put(0x30,D3D12_SHADER_BYTECODE{ps.data(),ps.size()});
         const auto status=create(device,&stream,IID_PPV_ARGS(&pipeline));
-        if (mode!=0 && mode!=8 && mode!=10 ? (status!=DXGI_ERROR_UNSUPPORTED || pipeline) :
+        if (mode!=0 && mode!=8 && mode!=10 && mode!=12 ? (status!=DXGI_ERROR_UNSUPPORTED || pipeline) :
             (FAILED(status) || !pipeline ||
              !pc_compat::test_fixtures::CheckNativeColor(pipeline.Get(),root.Get(),0xffffffffu))) {
             std::fprintf(stderr,"FAIL: graphics PC-relative table mode=%u hr=0x%08lX\n",mode,status);

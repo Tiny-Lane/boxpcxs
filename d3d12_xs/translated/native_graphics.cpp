@@ -748,9 +748,9 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps,
             // GETPC writes a lane-uniform code address. Inside an
             // EXECZ selection it belongs to temporary words on this
             // side only; both halves die at the join like SelectedWord.
-            if (getPc && ps->scope==PixelExecution::Scope::Selected && ps->join &&
+            if ((getPc || add) && ps->scope==PixelExecution::Scope::Selected && ps->join &&
                 e.masked && !ps->Live() && !ps->flow.Open()) {
-                if (!ps->TemporaryWord(e,dst) || !ps->TemporaryWord(e,dst+1)) return false;
+                if (!ps->TemporaryWord(e,dst) || (getPc && !ps->TemporaryWord(e,dst+1))) return false;
                 e.body+="if(active){\n";
                 if (!e.Instruction(op) || !e.valid) return false;
                 e.body+="}\n";
