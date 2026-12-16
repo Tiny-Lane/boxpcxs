@@ -25,7 +25,7 @@ namespace pc_compat::native_shader {
 class GraphicsStageBucket {
 public:
     static constexpr size_t bucketCount = 256;
-    static constexpr size_t budget = (128u << 20) / bucketCount;
+    static constexpr size_t budget = (256u << 20) / bucketCount;
     static constexpr size_t slots = 64;
 
     struct Entry {
@@ -70,27 +70,31 @@ public:
 
         std::array<Hit, slots> retired;
         size_t weight = 0;
+        Hit insert;
+        auto entry = std::make_shared<Entry>();
+        entry->stage = stage;
+        entry->consumerFlatRows = consumerFlatRows;
+        entry->rows = UINT_MAX;
+        bool built = false, threw = false;
         try {
-            auto entry = std::make_shared<Entry>();
-            entry->stage = stage;
-            entry->consumerFlatRows = consumerFlatRows;
-            entry->rows = UINT_MAX;
-            if (build(*entry)) {
-                entry->sourceBytes = entry->source.size();
-                const size_t host = entry->code ? entry->code->size() : entry->sourceBytes;
-                if (!bytes.empty() && bytes.size() <= budget && host <= budget - bytes.size()) {
-                    entry->bytes = bytes;
-                    weight = bytes.size() + host;
-                    entry->bucket = this;
-                    entry->weight = weight;
-                }
-                job->result = std::move(entry);
-            }
+            built = build(*entry);
         } catch (...) {
-            // Release all joined callers before a later request retries.
+            threw = true;
+        }
+        if (built) {
+            entry->sourceBytes = entry->source.size();
+            const size_t host = entry->code ? entry->code->size() : entry->sourceBytes;
+            if (!bytes.empty() && bytes.size() <= budget && host <= budget - bytes.size()) {
+                entry->bytes = bytes;
+                weight = bytes.size() + host;
+                entry->bucket = this;
+                entry->weight = weight;
+            }
+            job->result = entry;
+            insert = std::move(entry);
         }
         lock.lock();
-        if (weight) InsertLocked(job->result, weight, retired);
+        if (weight) InsertLocked(insert, weight, retired);
         std::erase(pending_, job);
         lock.unlock();
         job->done.store(true, std::memory_order_release);
