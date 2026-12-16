@@ -24,6 +24,12 @@ struct PixelRegion {
     // A loop exit and its fallthrough can share a jump to a distant
     // successor. Aim each copied exit at the end of its own loop.
     std::map<size_t,size_t> localExits;
+    // Bound the per-entry DFS exploration. Both arms duplicate the
+    // shared tail, so an unbounded region can spend exponential time
+    // in EmitDfs without growing the result past its limit. Exceeding
+    // the budget fails this region only; Prepare keeps the original
+    // layout for the remaining passes.
+    size_t dfsWork=0;
 
     bool Visit(size_t pc)
     {
@@ -713,10 +719,10 @@ struct PixelRegion {
     // are duplicated only when their bypass lands on the region
     // exit or on an ancestor copy.
     DfsOutcome EmitDfs(size_t pc,size_t exit,std::map<size_t,size_t> path,
-                       std::vector<DfsFixup>& fixups,bool takenSide=false)
+                       std::vector<DfsFixup>& fixups,bool takenSide=false,int depth=0)
     {
         DfsOutcome out;
-        if (path.size()>128) return out;
+        if (path.size()>128 || depth>48 || ++dfsWork>200000) return out;
         const auto patch=[&](size_t at,size_t targetPos) {
             const int64_t delta=int64_t(targetPos)-int64_t(at)-1;
             if (delta<-32768 || delta>32767) return false;
@@ -756,7 +762,7 @@ struct PixelRegion {
                 const size_t branchPos=result.size();
                 result.push_back(b.branch&0xffff0000u);
                 const size_t fixupMark=fixups.size();
-                DfsOutcome fall=EmitDfs(b.next,exit,path,fixups,false);
+                DfsOutcome fall=EmitDfs(b.next,exit,path,fixups,false,depth+1);
                 if (!fall.ok) return out;
                 // The synthetic join jump exists only when the
                 // fallthrough arm can actually reach it.
@@ -770,7 +776,7 @@ struct PixelRegion {
                     taken.backedge=b.taken;
                 } else {
                     takenPos=result.size();
-                    taken=EmitDfs(b.taken,exit,path,fixups,true);
+                    taken=EmitDfs(b.taken,exit,path,fixups,true,depth+1);
                     if (!taken.ok) return out;
                 }
                 if (!patch(branchPos,takenPos)) return out;
@@ -834,6 +840,7 @@ struct PixelRegion {
         result.clear();
         copies.clear();
         localExits.clear();
+        dfsWork=0;
         blocks[start];
         blocks[exit];
         for (const auto& [at,target]:edges) {
