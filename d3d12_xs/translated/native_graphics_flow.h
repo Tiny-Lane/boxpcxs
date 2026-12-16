@@ -2419,6 +2419,11 @@ struct GraphicsWaveFlow {
             if (group.samplerKey!=UINT_MAX && group.descriptor!=UINT_MAX)
                 group.ResourceFirst();
             group.selected=true;
+            // The equality compare leaves only lanes whose key VGPR
+            // equals the broadcast scalar, so the key is uniform on
+            // the selected lanes. Later writes invalidate this fact
+            // through the ordinary Invalidate paths.
+            if (group.key<256) localUniform.set(group.key);
             return e.valid;
         }
         if (family==0x3d) {
