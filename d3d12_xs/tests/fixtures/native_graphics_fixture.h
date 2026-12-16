@@ -592,7 +592,7 @@ enum class NativeLinkCase {
     FlatSdwa, FlatSdwaLeft, FlatSdwaRight, FlatSdwaPartial,
     FlatCarry, FlatCarryLive, FlatCarryHigh, FlatCarryClobber, FlatCarryUv, FlatCarryBypass,
     ScalarTable32, ScalarTable64, ScalarTableWrap, ScalarTableClobber,
-    UniformVoteSample32, PartialSample32
+    UniformVoteSample32, PartialSample32, LaneParameter
 };
 
 inline bool UsesSplitGradient(NativeLinkCase link)
@@ -1808,6 +1808,14 @@ inline std::vector<uint8_t> NativeGraphicsShader(bool vertex, bool green, bool c
                 ps.insert(ps.begin(),{link==Case::WrongParameter ? 0xbe820309u : 0xbe820308u,
                     link==Case::ClobberedParameter ? 0xbe820380u : 0xbe880380u});
                 if (link==Case::NumericParameter) ps.insert(ps.begin()+2,mov(12,2));
+            }
+            if (link==Case::LaneParameter) {
+                // The primitive-mask token survives a lane round trip.
+                // Lanes 0..127 are not physical pixel lanes, so the
+                // parked word can only be read back by the same lane.
+                ps[0]=0xbefc0302;
+                ps.insert(ps.begin(),{0xd7610010,0x00010008,0xbe880380,
+                    0xd7600002,0x00010110});
             }
             if (position) {
                 // Red still interpolates X. Green comes from position.y
@@ -3830,7 +3838,7 @@ inline bool CheckNativeVaryings(void* device, auto create, ID3D12RootSignature* 
                       Case::RootSrvStatic, Case::RootSrvOffen, Case::RootSrvWrongSpace,
                       Case::RootSrvWrongRegister, Case::RootSrvBadStride, Case::RootSrvMissingScalarWait,
                       Case::RootSrvMissingVectorWait, Case::MovedParameter, Case::ClobberedParameter,
-                      Case::WrongParameter, Case::NumericParameter,
+                      Case::WrongParameter, Case::NumericParameter, Case::LaneParameter,
                       Case::ScalarMask32, Case::ScalarMask64, Case::MissingElseWord,
                       Case::OverwrittenSave, Case::EscapedMask, Case::WaveScc,
                       Case::SecondDiscard32, Case::SecondDiscard64, Case::BadDiscardTarget,
@@ -3929,6 +3937,7 @@ inline bool CheckNativeVaryings(void* device, auto create, ID3D12RootSignature* 
         const auto hr = create(device,&stream,IID_PPV_ARGS(&pipeline));
         const bool valid = link==Case::Multiple || link==Case::PixelPosition || link==Case::PositionOnly ||
                            link==Case::SparseTargets || link==Case::Quad || link==Case::QuadRows || link==Case::MovedParameter ||
+                           link==Case::LaneParameter ||
                            link==Case::QuadArm || link==Case::QuadArmBypass ||
                            link==Case::QuadArmFetch || link==Case::QuadArmMasked || link==Case::QuadSum ||
                            link==Case::QuadTexel ||

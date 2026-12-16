@@ -1374,7 +1374,8 @@ inline std::optional<bool> ParkPixelBinding(PixelExecution::Emitter& e,PixelExec
     const UINT key=vg*64+lane-128;
     if (write) {
         const int tag=e.state.s[reg];
-        if (tag<HeapSampler || tag>=DynamicSampler) return {};
+        const bool parameter=tag==PixelParameter;
+        if (!parameter && (tag<HeapSampler || tag>=DynamicSampler)) return {};
         if (ps.parkedWords.size()>=DynamicSampler-HeapBuffer) return false;
         e.RequireIdentity(reg,1);
         e.state.EditSpills()[key]=HeapBuffer+int(ps.parkedWords.size());
@@ -1384,6 +1385,15 @@ inline std::optional<bool> ParkPixelBinding(PixelExecution::Emitter& e,PixelExec
         const auto* word=PixelLaneSlot(e,ps,key);
         if (!word) return {};
         const int tag=word->identity;
+        if (tag==PixelParameter) {
+            // The primitive mask token carries no guest numeric value.
+            // Moving it through a lane round-trip preserves only the
+            // interpolation parameter identity, never a scalar word.
+            e.state.s[reg]=tag;
+            e.state.descriptorDefined[reg]=e.pc+1;
+            ++e.pc;
+            return e.valid;
+        }
         if (tag<HeapSampler || tag>=DynamicSampler) return false;
         if (tag>=RootWord && tag<RootSampler) {
             const bool scaled=tag>=RootSamplerOffset;
