@@ -135,10 +135,13 @@ bool Emitter::ScalarLoad(UINT op)
     UINT addend = 0;
     if (scalar<106 && state.pendingScalar[scalar]) return false;
     const bool fixed = scalar==125 || (scalar<106 && state.Constant(scalar,0,addend));
-    const bool dynamic = scalar<106 && (state.s[scalar]==Data || state.s[scalar]==BoundedOffset ||
+    // A graphics VCC word carries a numeric host SGPR once its ballot
+    // is defined and waited, so it may serve as a dynamic SMEM offset
+    // exactly like a Data word below 106.
+    const bool dynamic = GraphicsVccWord(scalar) || (scalar<106 && (state.s[scalar]==Data || state.s[scalar]==BoundedOffset ||
         state.s[scalar]==Aligned16 ||
         state.s[scalar]==LoopInput ||
-        (graphicsStage && state.s[scalar]>=RootWord && state.s[scalar]<RootSamplerOffset));
+        (graphicsStage && state.s[scalar]>=RootWord && state.s[scalar]<RootSamplerOffset)));
     if (fixed) offset+=addend;
     if (offset%4) return false;
     const bool indexedCode=graphicsStage && state.s[base]==IndexedCodeLow;
