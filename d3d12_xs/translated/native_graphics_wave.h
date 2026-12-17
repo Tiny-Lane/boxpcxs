@@ -4070,6 +4070,7 @@ struct PixelExecution {
         UINT remaining, restore, parent;
         bool laneCounter=false;
         std::bitset<108> writes, induction;
+        std::bitset<256> vectorWrites;
         PixelFlow::State entry;
     };
     std::unique_ptr<Drain> drain;
@@ -4391,6 +4392,7 @@ struct PixelExecution {
             saved[pair]=Scope::Unknown;
             flow.uniform.reset(pair);
         }
+        loop.vectorWrites=written;
         return true;
     }
 
@@ -4452,7 +4454,19 @@ struct PixelExecution {
             const UINT kind=(narrowing>>17)&255;
             if ((narrowing>>25)!=62 || (narrowing&511)<256 ||
                 (kind!=0xd2 && kind!=0x96) || !restCopies[parent]) return false;
-            for (UINT i=0;i<256;++i) if (e.state.PendingVector(i)) return false;
+            // A vector wait may cross neither trip boundary, but two
+            // kinds of pending register are harmless. At entry, a
+            // register outside the body's write set keeps its age in
+            // the zero-trip merge, and the body decoder still rejects
+            // any read or write of a pending register. At the latch, a
+            // register pending only because this trip's load has not
+            // retired carries its loaded value into the next trip and
+            // into the exit merge alike. The write-set disjointness
+            // check runs after CountedBody.
+            if (drain)
+                for (UINT i=0;i<256;++i)
+                    if (e.state.PendingVector(i) && !drain->vectorWrites[i] &&
+                        !drain->entry.PendingVector(i)) return false;
         } else if (selected) {
             UINT save=0;
             if (narrowing || restFirst.any() || !compute_detail::ReadPod(e.code,(start-1)*4,save) ||
@@ -4529,6 +4543,13 @@ struct PixelExecution {
             drain->laneCounter=counted;
             if (!(counted ? CountedBody(e,*drain) : DrainBody(e,*drain)) ||
                 (drain->entry.pendingScalar & drain->writes).any()) return false;
+            if (counted) {
+                const UINT operands[2]{narrowing&511,(narrowing>>9)&511};
+                for (UINT operand:operands)
+                    if (operand>=256 && drain->entry.PendingVector(operand-256)) return false;
+                for (UINT i=0;i<256;++i)
+                    if (drain->vectorWrites[i] && drain->entry.PendingVector(i)) return false;
+            }
             // CountedBody invalidated every written scalar pair. Only
             // untouched parent predicates remain uniform on all subsets.
             if (!counted) flow.uniform.reset();
