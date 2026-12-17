@@ -68,7 +68,9 @@ inline UmaProbeGeneration ObserveUmaProbeGeneration(const mapped_identity::Api& 
 {
     // A module without XMem has no alias metadata. An active XMem batch may
     // leave the legacy generation unchanged, so never reuse cache hits then.
-    if (!api.queryUmaRange) return {0ull, true};
+    // Without segment metadata the generation can never advance, so report
+    // it invalid: callers then probe fresh instead of reusing stale hits.
+    if (!api.queryUmaRange) return {0ull, false};
     UINT64 generation = 0ull;
     const bool stable = mapped_identity::TryGetStableMappingGeneration(generation);
     return {generation, stable};

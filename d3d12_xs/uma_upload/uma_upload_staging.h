@@ -264,7 +264,9 @@ inline HRESULT ScarlettUmaUploader::PrepareBufferStaging(
     const uint64_t srcVa = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(cpuSrc));
     const uma_upload::UmaRangeProbeResult probe =
         uma_upload::QueryUmaRangeStateZeroExcept(srcVa, copySize);
-    if (!probe.readable || probe.cpuVa != srcVa) {
+    // The probe may resolve an alias to a different CPU address; copy from
+    // the resolved address, as the texture path does.
+    if (!probe.readable || probe.cpuVa == 0) {
         RecordUnreadable();
         return HRESULT_FROM_WIN32(ERROR_NOACCESS);
     }
@@ -272,7 +274,7 @@ inline HRESULT ScarlettUmaUploader::PrepareBufferStaging(
     if (skipIfAllZero) {
         bool hasNonZero = false;
         if (!uma_upload_detail::ScanUmaBytesGuarded(
-                static_cast<const std::byte*>(cpuSrc), copySize, hasNonZero)) {
+                reinterpret_cast<const std::byte*>(static_cast<uintptr_t>(probe.cpuVa)), copySize, hasNonZero)) {
             uma_upload_detail::InvalidateUmaIntervalCacheSlot(srcVa);
             RecordUnreadable();
             return HRESULT_FROM_WIN32(ERROR_NOACCESS);

@@ -2057,6 +2057,7 @@ UmaBufferRefreshResult SyncBufferRangeNow(
                         try {
                             pendingSubHashes.push_back(PendingSubHashCommit{p, pageHash});
                         } catch (...) {
+                            ioReadFailed = true;
                         }
                     } else if (bSlot >= 0) {
                         pendingBoundaryHashVal[static_cast<size_t>(bSlot)] =
@@ -2132,6 +2133,7 @@ UmaBufferRefreshResult SyncBufferRangeNow(
             try {
                 pendingSubHashes.push_back(PendingSubHashCommit{p, pageHash});
             } catch (...) {
+                ioReadFailed = true;
             }
         } else if (bSlot >= 0) {
             pendingBoundaryHashVal[static_cast<size_t>(bSlot)] =
@@ -2165,6 +2167,7 @@ UmaBufferRefreshResult SyncBufferRangeNow(
                 queueProjectedBaseline(p, tls.pageReadBuf.data(), pageLen, hasNonZero);
             }
         } catch (...) {
+            ioReadFailed = true;
         }
     };
 
@@ -2283,6 +2286,7 @@ UmaBufferRefreshResult SyncBufferRangeNow(
             }
             return true;
         } catch (...) {
+            ioReadFailed = true;
             return false;
         }
     };
@@ -2358,6 +2362,7 @@ UmaBufferRefreshResult SyncBufferRangeNow(
                 }
                 UINT64 observedDirtyMax = maxEp;
                 std::vector<size_t> dirtyPages;
+                bool dirtyCollectFailed = false;
                 const auto collectDirty = [&](UINT64 queryBase) noexcept {
                     if (queryBase < 0x10000ull) {
                         return;
@@ -2373,10 +2378,10 @@ UmaBufferRefreshResult SyncBufferRangeNow(
                             if (dirtyPageVa >= baseAligned) {
                                 const size_t p = static_cast<size_t>((dirtyPageVa - baseAligned) >> kSmallPageShift);
                                 if (baseUnaligned && p > 0u && (p - 1u) < totalPages4k) {
-                                    try { dirtyPages.push_back(p - 1u); } catch (...) {}
+                                    try { dirtyPages.push_back(p - 1u); } catch (...) { dirtyCollectFailed = true; }
                                 }
                                 if (p < totalPages4k) {
-                                    try { dirtyPages.push_back(p); } catch (...) {}
+                                    try { dirtyPages.push_back(p); } catch (...) { dirtyCollectFailed = true; }
                                 }
                             }
                         });
@@ -2391,7 +2396,7 @@ UmaBufferRefreshResult SyncBufferRangeNow(
                     dirtyPages.erase(std::unique(dirtyPages.begin(), dirtyPages.end()), dirtyPages.end());
                 }
                 UINT64 uploadedDirty = 0ull;
-                bool anyReadFailed = false;
+                bool anyReadFailed = dirtyCollectFailed;
                 for (size_t p : dirtyPages) {
                     if (uploadDirty4kPage(p, /*clearGpuWritten=*/true, anyReadFailed)) {
                         ++uploadedDirty;
@@ -2479,6 +2484,7 @@ UmaBufferRefreshResult SyncBufferRangeNow(
                 const size_t spanFirstPage = static_cast<size_t>(spanBlkBegin >> kSmallPageShift);
                 const size_t spanLastPage = static_cast<size_t>((spanBlkEnd - 1ull) >> kSmallPageShift);
                 tls.wwDirtyPages.clear();
+                bool spanCollectFailed = false;
                 const auto collectSpanDirty = [&](UINT64 baseVa) noexcept {
                     if (baseVa < 0x10000ull || spanBlkBegin > UINT64_MAX - baseVa) {
                         return;
@@ -2494,13 +2500,13 @@ UmaBufferRefreshResult SyncBufferRangeNow(
                                     const size_t prevP = p - 1u;
                                     if (prevP >= spanFirstPage && prevP <= spanLastPage &&
                                         pageEp > rec->EffectiveBlockEpoch(prevP >> 4u)) {
-                                        try { tls.wwDirtyPages.emplace_back(prevP, pageEp); } catch (...) {}
+                                        try { tls.wwDirtyPages.emplace_back(prevP, pageEp); } catch (...) { spanCollectFailed = true; }
                                     }
                                 }
                                 if (p >= spanFirstPage && p <= spanLastPage) {
                                     const size_t b = p >> 4u;
                                     if (pageEp > rec->EffectiveBlockEpoch(b)) {
-                                        try { tls.wwDirtyPages.emplace_back(p, pageEp); } catch (...) {}
+                                        try { tls.wwDirtyPages.emplace_back(p, pageEp); } catch (...) { spanCollectFailed = true; }
                                     }
                                 }
                             }
@@ -2551,12 +2557,12 @@ UmaBufferRefreshResult SyncBufferRangeNow(
                     }
                     if (blkReadFailed) {
                         anyReadFailed = true;
-                    } else if (!wholeSpanRef || !haveQuiescentEp || blkMaxEp > floorCand) {
+                    } else if (!spanCollectFailed && (!wholeSpanRef || !haveQuiescentEp || blkMaxEp > floorCand)) {
                         const UINT64 targetEp = (std::max)(blkMaxEp, floorCand);
-                        try { pendingBlocksToAdvance.push_back(PendingBlockEpochCommit{curBlk, targetEp}); } catch (...) {}
+                        try { pendingBlocksToAdvance.push_back(PendingBlockEpochCommit{curBlk, targetEp}); } catch (...) { anyReadFailed = true; }
                     }
                 }
-                if (!anyReadFailed && haveQuiescentEp) {
+                if (!anyReadFailed && !spanCollectFailed && haveQuiescentEp) {
                     if (wholeSpanRef) {
                         if (floorCand > pendingFloorEpoch) {
                             pendingFloorEpoch = floorCand;
