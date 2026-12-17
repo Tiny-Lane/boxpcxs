@@ -794,6 +794,9 @@ struct AsyncPsoCompiler::Impl {
     // Shader digests of cold jobs currently executing, by digest -> worker count
     // of jobs using it. Guarded by mutex; inserted at cold pop, erased at finish.
     std::unordered_map<std::array<uint8_t, 32>, size_t, ShaderKeyHash> executingShaderKeys;
+    // Narrow copies of currently executing cold job keys (guarded by mutex),
+    // exported for crash triage: which jobs were in flight when the process died.
+    std::vector<std::string> activeColdJobKeys;
     std::vector<HANDLE> workers;
     unsigned spawnedCacheWorkers = 0u;
     unsigned idleCacheWorkers = 0u;
@@ -1542,6 +1545,10 @@ struct AsyncPsoCompiler::Impl {
                             for (const auto& shaderKey : job->shaderKeys) {
                                 ++executingShaderKeys[shaderKey];
                             }
+                            std::string narrow;
+                            narrow.reserve(job->key.size());
+                            for (wchar_t c : job->key) narrow.push_back(c < 128 ? static_cast<char>(c) : '?');
+                            activeColdJobKeys.push_back(std::move(narrow));
                         }
                         if (job->enqueuedAt != Clock::time_point{}) {
                             queueWaitUs = pso_internal::ElapsedUs(job->enqueuedAt);
@@ -1786,6 +1793,13 @@ struct AsyncPsoCompiler::Impl {
                     const auto it = executingShaderKeys.find(shaderKey);
                     if (it != executingShaderKeys.end() && --it->second == 0u)
                         executingShaderKeys.erase(it);
+                }
+                if (countedCold) {
+                    std::string narrow;
+                    narrow.reserve(job->key.size());
+                    for (wchar_t c : job->key) narrow.push_back(c < 128 ? static_cast<char>(c) : '?');
+                    const auto kit = std::find(activeColdJobKeys.begin(), activeColdJobKeys.end(), narrow);
+                    if (kit != activeColdJobKeys.end()) activeColdJobKeys.erase(kit);
                 }
             }
             // Publication can block. Wake workers as soon as stages are free.
@@ -2383,6 +2397,10 @@ struct AsyncPsoCompiler::Impl {
             t.commitPressure = commitPressure;
             t.moderateMemoryPressure = moderateMemoryPressure;
             t.slowThrottleActive = ShouldThrottleSlowLocked();
+            for (const auto& key : activeColdJobKeys) {
+                if (!t.activeColdKeys.empty()) t.activeColdKeys.push_back(',');
+                t.activeColdKeys += key;
+            }
         }
         return t;
     }

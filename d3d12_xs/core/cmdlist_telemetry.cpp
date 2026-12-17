@@ -957,6 +957,9 @@ private:
                         ull(libTel.pendingStoreFailureCount), ull(libTel.saveCount),
                         ull(libTel.blobBytes), ull(libTel.diskScopeDeniedCount),
                         ull(libTel.fingerprintConflictCount)));
+                    if (!poolTel.activeColdKeys.empty())
+                        appendFmt(std::snprintf(line, sizeof(line),
+                            "[pc_compat][pso_inflight] jobs=%s\n", poolTel.activeColdKeys.c_str()));
                 }
                 UINT64 gfxIdx = 0ull, gfxInst = 0ull, gfxMesh = 0ull, gfxNoOv = 0ull;
                 pc_compat::translated_gfx::TranslatedGraphicsSkipBreakdown gfxBk{};

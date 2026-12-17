@@ -243,6 +243,8 @@ struct PsoWorkerPoolTelemetry {
     bool slowThrottleActive = false;
     uint64_t priorityBoostCount = 0ull;
     uint64_t coldOomCount = 0ull;
+    // Comma-joined narrow keys of cold jobs executing at snapshot time.
+    std::string activeColdKeys;
 };
 
 [[nodiscard]] StablePipelineAdapterIdentity QueryStablePipelineAdapterIdentity(
