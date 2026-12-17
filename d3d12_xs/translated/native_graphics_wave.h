@@ -2629,13 +2629,20 @@ struct PixelExecution {
         const bool stableLive=Live() && !join && parents.empty() && !testSurvivors &&
                               !retiredSurvivors && localSave==UINT_MAX && expanded==UINT_MAX &&
                               outstanding.none() && !discarded;
+        // A masked scalar loop may keep the arm's local EXEC save at
+        // its header: the body takes its own copies beside it and
+        // restores EXEC by identity intersects, so the participating
+        // set and the HLSL guard stay unchanged across trips.
+        const bool loopStable=Live() && !join && parents.empty() && !testSurvivors &&
+                              !retiredSurvivors && expanded==UINT_MAX &&
+                              outstanding.none() && !discarded;
         // A masked latch must return to its original live domain or
         // remain inside the same scalar arm as its selected counter.
-        if (MaskedLoop() && e.pc==flow.loops.back().end && !stableLive &&
+        if (MaskedLoop() && e.pc==flow.loops.back().end && !loopStable &&
             !(flow.Selected() && scope==Scope::Selected && e.pc<join &&
               e.pc<flow.arms.back().end)) return false;
         const bool liveQuads=stableLive && scope==Scope::LiveQuad && WholeQuads();
-        return (outstanding&e.state.v).none() && flow.Begin(e,stableLive,0,0,liveQuads);
+        return (outstanding&e.state.v).none() && flow.Begin(e,loopStable,0,0,liveQuads);
     }
 
     bool CanNest(bool paired=false) const
@@ -3365,6 +3372,14 @@ struct PixelExecution {
             dst!=expanded && dst!=savedSubset && dst!=outerSave &&
             std::none_of(parents.begin(),parents.end(),[&](const auto& p){return p.mask==dst;}) &&
             (dst!=savedParent || Mask(e,savedParent)!=beforeSelect);
+        // A masked live loop may take a second EXEC copy beside the
+        // arm's local save. It registers as a local copy only; the
+        // canonical save keeps its identity for the latch checks.
+        const bool loopCopy=MaskedLoop() && Live() && src==126 && dst!=126 && dst!=localSave &&
+            !flow.arms.empty() && flow.arms.back().inheritedSave==UINT_MAX && !flow.arms.back().alternate &&
+            Mask(e,localSave)==scope && liveParents[localSave] && !join && parents.empty() &&
+            expanded==UINT_MAX && outerSave==UINT_MAX && CanSave(e,dst) &&
+            (Mask(e,dst)==Scope::Unknown || deadCopy || (localCopies[dst] && Mask(e,dst)==scope));
         if (!flow.arms.empty() && flow.arms.back().inheritedSave!=UINT_MAX && !inheritedCopy) return false;
         if (dst==releasedSave) releasedSave=UINT_MAX;
         if (repeat && repeat->retired && e.pc-1==repeat->restoreAt) {
@@ -3405,7 +3420,7 @@ struct PixelExecution {
                                    Mask(e,src)==Scope::Selected;
             if (!flow.Selected() || scope!=Scope::Selected ||
                 (src!=126 && (dst!=126 || (!child && !inlineChild)))) return false;
-        } else if (MaskedLoop() && (Live() ? src!=126 || (localSave!=UINT_MAX && !inheritedCopy) || !CanSave(e,dst) :
+        } else if (MaskedLoop() && (Live() ? src!=126 || (localSave!=UINT_MAX && !inheritedCopy && !loopCopy) || !CanSave(e,dst) :
                              scope!=Scope::Selected || !LoopParent(e))) return false;
         if (dst==126 && src!=subset && !inlineParents.empty()) {
             const auto it=std::find_if(inlineParents.begin(),inlineParents.end(),
@@ -3529,9 +3544,9 @@ struct PixelExecution {
         // waterfall. The first save remains the only legal arm restore.
         if (src==126 && flow.Open() && localSave!=UINT_MAX &&
             Mask(e,localSave)==scope && (!e.masked || Live()) && CanSave(e,dst) &&
-            (flow.loops.empty() || inheritedCopy) &&
+            (flow.loops.empty() || inheritedCopy || loopCopy) &&
             (Mask(e,dst)==Scope::Unknown || deadCopy ||
-             (inheritedCopy && Mask(e,dst)==scope))) {
+             (inheritedCopy && Mask(e,dst)==scope) || (loopCopy && Mask(e,dst)==scope))) {
             e.DefinePredicate(dst);
             saved[dst]=scope;
             localCopies.set(dst);
@@ -3732,6 +3747,17 @@ struct PixelExecution {
         flow.execVote=false;
         const UINT src=op&255, other=(op>>8)&255;
         const auto a=Mask(e,src), b=Mask(e,other);
+        // Intersecting EXEC with a copy taken from the same live EXEC
+        // inside this loop is an identity: intervening narrowing only
+        // removed lanes, and every wider restore is gated elsewhere.
+        if (MaskedLoop() && Live() && scope==Scope::LiveQuad && !join && parents.empty() &&
+            expanded==UINT_MAX && survivors==UINT_MAX && !outstanding.any()) {
+            const UINT peer=src==126 ? other : (other==126 ? src : UINT_MAX);
+            if (peer<106 && (peer==localSave || localCopies[peer]) &&
+                Mask(e,peer)==Scope::LiveQuad && liveParents[peer] && e.IsPredicate(peer) &&
+                !e.state.pendingScalar[peer] && (e.waveSize!=64 || !e.state.pendingScalar[peer+1]))
+                return e.Instruction(op);
+        }
         if (flow.Open() && (survivors==UINT_MAX || scope==Scope::LiveQuad)) {
             // A bypass retaining helpers must never join a covered-only
             // edge. Both sides must intersect the same parent coverage.
