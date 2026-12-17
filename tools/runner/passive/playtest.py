@@ -255,14 +255,17 @@ def _atomic_write_text(path: Path, text: str) -> None:
     try:
         with os.fdopen(fd, "wb") as f:
             f.write(text.encode("utf-8"))
-        for attempt in range(5):
+        # The game input reader briefly holds the live file open on
+        # every poll; under full CPU load a replace can contend for
+        # seconds. Retry across a two-second window before failing.
+        for attempt in range(100):
             try:
                 os.replace(tmp, path)
                 return
             except OSError:
-                if attempt == 4:
+                if attempt == 99:
                     raise
-                time.sleep(0.015)
+                time.sleep(0.02)
     finally:
         Path(tmp).unlink(missing_ok=True)
 
