@@ -264,7 +264,7 @@ class NativeCompileCache {
         std::atomic<bool> joined{false};
     };
 
-    static constexpr size_t kCapacity = 128;
+    static constexpr size_t kCapacity = 512;
     std::mutex mutex_;
     std::condition_variable spaceAvailable_;
     NativeCompileAdmission admission_;

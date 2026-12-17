@@ -280,7 +280,7 @@ inline bool TestNativeCompileCache()
     if (cache.Compile("retry-ps", Stage::Pixel, true, code, [](auto, auto, auto&) { return E_ABORT; }) != E_ABORT ||
         code || cache.Compile("retry-ps", Stage::Pixel, false, code, success, PixelProfile::Helpers) != S_OK ||
         !code || code->front() != 3) return false;
-    for (unsigned i = 0; i < 128; ++i)
+    for (unsigned i = 0; i < 512; ++i)
         if (cache.Compile("evict" + std::to_string(i), Stage::Compute, false, code, success) != S_OK) return false;
     // A caller can retain an old object after its key has been evicted.
     return retry(success) == S_OK && code && code != original && original->front() == 1;

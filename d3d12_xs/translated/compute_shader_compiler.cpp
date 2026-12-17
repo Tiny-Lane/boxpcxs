@@ -599,7 +599,7 @@ try {
     if (hr != S_OK || !compiler) return FailureOrFail(hr);
 
     const DxcBuffer source{hlsl.data(), hlsl.size(), DXC_CP_UTF8};
-    LPCWSTR flags[]{L"-E", L"main", L"-T", profile, L"-HV", L"2021", L"-Ges", L"-O3"};
+    LPCWSTR flags[]{L"-E", L"main", L"-T", profile, L"-HV", L"2021", L"-Ges", L"-O2"};
     ComPtr<IDxcResult> result;
     hr = compiler->Compile(&source, flags, static_cast<UINT32>(std::size(flags)), nullptr,
         IID_PPV_ARGS(result.GetAddressOf()));
