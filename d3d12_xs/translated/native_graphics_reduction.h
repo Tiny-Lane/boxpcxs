@@ -1639,11 +1639,15 @@ inline bool LowerVertexReduction(GraphicsWaveFlow::Emitter& e,GraphicsWaveFlow& 
     // The wave operation masks contributions by active, so a
     // uniformly narrowed EXEC is as admissible as a full one; an
     // open arm is checked against the restore position below.
+    // A loop body may contain the reduction: the interval checks below
+    // keep the sequence straight-line and clear of latch, arm-end and
+    // partition boundaries, and the loop retry recomputes body state
+    // from the joined header state on every pass.
     if (e.waveSize!=64 || save>=106 || (save&1) || e.state.pendingScalar[save] ||
         e.state.pendingScalar[save+1] ||
         !(flow.Full() || flow.exec.kind==GraphicsWaveFlow::Kind::Subset ||
           flow.exec.kind==GraphicsWaveFlow::Kind::Uniform) ||
-        !flow.loops.empty() || flow.partition || flow.narrowing || flow.restore ||
+        flow.partition || flow.narrowing || flow.restore ||
         flow.alternate || flow.deferredBarrier || !flow.parked.empty()) return false;
     const auto domain=flow.exec;
     const auto start=e.pc;
