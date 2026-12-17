@@ -398,6 +398,11 @@ struct GraphicsWaveFlow {
     };
     std::map<size_t,size_t> partitions;
     std::optional<Partition> partition;
+    // Key VGPR of the current and previous waterfall segments. A
+    // segment whose key register matches the previous segment may
+    // reuse the uniformity recorded by its own compare even after
+    // the flow exec has returned to Full between segments.
+    UINT partitionKey=UINT_MAX,lastPartitionKey=UINT_MAX;
     // Straight-line VS scalar facts. Track both fixed zeroes and ones.
     // Never infer an array length from a stride or carry a definition
     // across a control-flow join.
@@ -2367,15 +2372,56 @@ struct GraphicsWaveFlow {
             // It may escape the waterfall only if all participating lanes
             // select the same descriptor. Limit the result to a scratch
             // word of this SRV, never the loop mask or table base.
-            const UINT dst=head&127,base=group.descriptor;
-            if (!group.selected || group.read || group.key>=256 || base>98 ||
-                dst-base>=8 || !group.writes[dst] || group.inputs[dst] ||
+            const UINT dst=head&127,base=group.descriptor,src=op&255;
+            // When the extract source is independent of this segment's
+            // SMEM descriptor, the result does not depend on the
+            // selected descriptor class: every trip extracts the same
+            // fields from the same source, so it may escape the
+            // waterfall. Require source and result to lie outside the
+            // descriptor window and this segment's write set, without
+            // overwriting the input base pair or the broadcast scalar.
+            const bool outside=group.selected && !group.read && group.key<256 &&
+                dst<106 && src<106 && !group.writes[dst] && !group.writes[src] &&
+                !group.inputs[dst] && dst!=group.scalar && src!=group.scalar && dst!=src &&
+                !e.state.pendingScalar[dst] && !e.state.pendingScalar[src] &&
+                (dst<base || dst-base>=8) && (src<base || src-base>=8) &&
+                ((op>>8)&255)==255 && base<=98 && e.HeapImage(base);
+            bool keyUniform=group.key<256 && UniformWord(e,256+group.key);
+            if (!keyUniform && group.key<256 && group.key==lastPartitionKey &&
+                localUniform[group.key]) {
+                // Reused uniformity is valid only when the result is
+                // consumed inside this segment. Exporting the final
+                // class's scalar past the latch is rejected.
+                const size_t scanStart=e.pc+(((op>>8)&255)==255 && e.waveSize==64 ? 1:0);
+                for (size_t pc=scanStart;pc<group.edge;) {
+                    UINT words[5]{};
+                    const auto count=(std::min)(std::size(words),group.edge-pc);
+                    std::memcpy(words,e.code.data()+pc*4,count*4);
+                    const auto n=compute_detail::InstructionLength({words,count},0);
+                    if (!n || n>count) break;
+                    bool read=false;
+                    compute_detail::ComputeSchedule::ScalarOperands({words,n},0,e.waveSize,
+                        [](UINT,UINT){},[&](UINT reg){ if (reg==dst) read=true; });
+                    if (read) { keyUniform=true; break; }
+                    pc+=n;
+                }
+            }
+            // Scratch results may also live outside the descriptor
+            // window, provided they were not written this segment and
+            // do not overwrite the broadcast scalar or an input base.
+            const bool scratch=(dst-base<8 && group.writes[dst]) ||
+                (dst==group.scalar && group.writes[dst]) ||
+                (dst!=group.scalar && !group.writes[dst] && !group.inputs[dst] &&
+                 !e.state.pendingScalar[dst]);
+            if (!outside && (!group.selected || group.read || group.key>=256 || base>98 ||
+                !scratch || group.inputs[dst] ||
                 (op&255u)-base>=8 || ((op>>8)&255)!=255 ||
-                !UniformWord(e,256+group.key) || !e.HeapImage(base) ||
-                !e.Instruction(op) || !e.valid || e.pc>group.edge) return false;
+                !keyUniform || !e.HeapImage(base))) return false;
+            if (!e.Instruction(op) || !e.valid || e.pc>group.edge) return false;
             for (const auto& shape:compute_detail::imageShapes)
                 e.out.directTextureLoadMask|=1u<<shape.dim;
             Invalidate(dst,1,true);
+            group.writes.set(dst);
             group.uniformExtent=dst;
             group.read=true;
             return true;
@@ -2389,6 +2435,8 @@ struct GraphicsWaveFlow {
             // comparison below must select on this same unmodified VGPR.
             const auto word=e.Read(256+key,0);
             if (!e.valid) return false;
+            lastPartitionKey=partitionKey;
+            partitionKey=key;
             group.key=key;
             group.scalar=dst;
             group.writes.set(dst);
