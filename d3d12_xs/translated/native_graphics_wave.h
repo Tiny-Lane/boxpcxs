@@ -1663,7 +1663,10 @@ struct PixelFlow {
         execVote=false;
         if (kind==0xbf82) return !(op&0x8000) && Alternate(e,e.pc+(op&65535));
         if (scalar) {
-            if (!e.state.scc || !e.state.uniformScc) return false;
+            // A ballot over the participating lanes proves the same
+            // whole-wave agreement as uniformScc for a forward edge.
+            // Backward latches never receive one (see UniformBranch).
+            if (!e.state.scc || (!e.state.uniformScc && ballot.empty())) return false;
             if ((op&0x8000) && loops.empty()) {
                 // Branch already limits both trips and total emitted words.
                 if (e.pc-1!=scalarEdge || e.state.knownScc<0 || e.state.pendingScalar.any()) return false;
@@ -1676,7 +1679,7 @@ struct PixelFlow {
             if (arms.size()>=8 || target>=e.code.size()/4 || !Contains(target)) return false;
             arms.push_back({target,e.state,uniform,false,false,false,rounding});
             arms.back().split=e.body.size();
-            if (scalar) e.body+=nonzero ? "if(!scc){\n" : "if(scc){\n";
+            if (scalar && ballot.empty()) e.body+=nonzero ? "if(!scc){\n" : "if(scc){\n";
             else if (!ballot.empty()) e.body+=(nonzero ? "if(!" : "if(")+ballot+"){\n";
             else e.body+=nonzero ? "if(!mask[106]){\n" : "if(mask[106]){\n";
             return true;
@@ -2154,7 +2157,7 @@ struct PixelExecution {
 
     bool SelectedCounter(Emitter& e,size_t edge) const;
     bool SelectedBallot(Emitter& e,std::string& condition);
-    void EmitBallot(Emitter& e,bool quad,std::string& condition);
+    void EmitBallot(Emitter& e,bool quad,std::string& condition,const char* predicate="mask[106]");
 
     bool InlineMask(const Emitter& e, UINT op) const
     {
@@ -3677,6 +3680,20 @@ struct PixelExecution {
                 !flow.loops.empty() || drain || testSurvivors || discarded || expanded!=UINT_MAX)
                 return false;
             EmitBallot(e,quad,ballot);
+        } else if ((op>>16)==0xbf84 || (op>>16)==0xbf85) {
+            // A 64-bit mask ALU leaves SCC as a per-lane predicate. The
+            // guest SCC is the nonzero test of the whole result, so a
+            // ballot over the participating lanes (the same gates as
+            // the VCC vote above) proves forward-edge agreement.
+            if (!(op&0x8000) && flow.loops.empty() && e.state.scc && !e.state.uniformScc) {
+                const bool quad=scope==Scope::Quad || scope==Scope::LiveQuad;
+                if (join || !parents.empty() || (e.masked && !flow.execVote)) return false;
+                if (quad ? !WholeQuads() :
+                    scope!=Scope::Surviving || !Live() || !e.masked || flow.Selected() ||
+                    !flow.loops.empty() || drain || testSurvivors || discarded || expanded!=UINT_MAX)
+                    return false;
+                EmitBallot(e,quad,ballot,"scc");
+            }
         }
         if (!flow.Branch(e,op,Live(),ballot)) return false;
         return op>>16!=0xbf82 || ResumeAlternate(e);

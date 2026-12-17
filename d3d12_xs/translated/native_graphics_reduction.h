@@ -706,7 +706,7 @@ inline bool PixelExecution::SelectedBallot(Emitter& e,std::string& condition)
     return true;
 }
 
-inline void PixelExecution::EmitBallot(Emitter& e,bool quad,std::string& condition)
+inline void PixelExecution::EmitBallot(Emitter& e,bool quad,std::string& condition,const char* predicate)
 {
     // Raster waves have no fixed mapping to a second host wave. Ballot
     // only participating lanes in this group. WaveActiveBallot zeros
@@ -717,7 +717,7 @@ inline void PixelExecution::EmitBallot(Emitter& e,bool quad,std::string& conditi
     if (quad) profile=PixelProfile::HelperWaves;
     else coveredCollective=true;
     condition="vccAny"+std::to_string(++e.temp);
-    const std::string vote=quad ? "active&&mask[106]" : "rasterLane&&active&&mask[106]";
+    const std::string vote=std::string(quad ? "active&&" : "rasterLane&&active&&")+predicate;
     if (e.waveSize==64)
         e.body+="bool "+condition+";{uint4 votes=WaveActiveBallot("+vote+");"
                 "uint base=(WaveGetLaneIndex()>>5u)&~1u;"+condition+
