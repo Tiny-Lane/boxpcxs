@@ -252,6 +252,9 @@ struct GraphicsWaveFlow {
         size_t start;
         UINT remaining, previous;
         bool closing=false, drained=false, priorStore=false;
+        // Counter form: start holds a scalar increment and a vector move.
+        // updateWhenMask selects the guard polarity matching the VCC latch.
+        bool counter=false, updateWhenMask=false;
     };
     // A per-lane exit before the loop's scalar or remaining-mask latch.
     // Keep the state of the retiring lanes until the ordinary latch
@@ -564,8 +567,8 @@ struct GraphicsWaveFlow {
         loops.push_back({e.pc,it->second,arms.size(),e.body.size(),exec,state,masks,localUniform,copied});
         if (entry!=entries.end()) {
             const auto& block=entry->second;
-            if (!e.IsPredicate(block.remaining) || masks[block.remaining]!=exec ||
-                state.pendingScalar[block.remaining] || state.pendingScalar[block.remaining+1]) return false;
+            if (!block.counter && (!e.IsPredicate(block.remaining) || masks[block.remaining]!=exec ||
+                state.pendingScalar[block.remaining] || state.pendingScalar[block.remaining+1])) return false;
             loops.back().advance=block;
             // Only stores in the repeated region can be reordered by
             // retiring lanes separately. Preserve a preheader write for
@@ -584,17 +587,42 @@ struct GraphicsWaveFlow {
         // the original live mask, then intersecting with the pre-CMPX
         // EXEC. No header jump, literal or data word can stand in for it.
         const auto it=latches.find(start);
-        UINT remove=0, intersect=0;
         if (it==latches.end() || e.waveSize!=64 || partition || latches.contains(target) ||
-            target>=it->second || (!arms.empty() && it->second>=arms.back().end) ||
-            !compute_detail::ReadPod(e.code,(it->second-1)*4,remove) ||
-            !compute_detail::ReadPod(e.code,start*4,intersect) ||
-            remove>>23!=0x115 || ((remove>>8)&255)!=126 || intersect>>16!=0x87fe) return false;
-        const UINT remaining=remove&255, a=intersect&255, b=(intersect>>8)&255;
-        const UINT previous=a==remaining ? b : a;
-        if (remaining>=106 || remaining!=((remove>>16)&127) || previous>=106 || previous==remaining ||
-            (a!=remaining && b!=remaining) || (previous&1)) return false;
-        const auto [where,inserted]=entries.emplace(target,ContinueBlock{start,remaining,previous});
+            target>=it->second || (!arms.empty() && it->second>=arms.back().end)) return false;
+        UINT remove=0, intersect=0;
+        if (compute_detail::ReadPod(e.code,(it->second-1)*4,remove) &&
+            compute_detail::ReadPod(e.code,start*4,intersect) &&
+            remove>>23==0x115 && ((remove>>8)&255)==126 && intersect>>16==0x87fe) {
+            const UINT remaining=remove&255, a=intersect&255, b=(intersect>>8)&255;
+            const UINT previous=a==remaining ? b : a;
+            if (remaining>=106 || remaining!=((remove>>16)&127) || previous>=106 || previous==remaining ||
+                (a!=remaining && b!=remaining) || (previous&1)) return false;
+            const auto [where,inserted]=entries.emplace(target,ContinueBlock{start,remaining,previous});
+            if (!inserted && where->second.start!=start) return false;
+            e.pc=target;
+            return true;
+        }
+        // Counter form: the backedge returns to a scalar increment and a
+        // vector move, the first trip reads the move target through
+        // READFIRSTLANE, and a scalar AND two words later rewrites the
+        // SCC the increment produced. The latch is a whole-wave VCC
+        // branch back to the increment, never to the header.
+        UINT latch=0, add=0, vmov=0, readlane=0, maskand=0;
+        if (!compute_detail::ReadPod(e.code,it->second*4,latch) ||
+            !compute_detail::ReadPod(e.code,start*4,add) ||
+            !compute_detail::ReadPod(e.code,(start+1)*4,vmov) ||
+            !compute_detail::ReadPod(e.code,target*4,readlane) ||
+            !compute_detail::ReadPod(e.code,(target+2)*4,maskand)) return false;
+        const UINT addDst=(add>>16)&127, addSrc=add&255, vmovDst=(vmov>>17)&255;
+        if (target!=start+2 || ((latch>>16)!=0xbf86 && (latch>>16)!=0xbf87) ||
+            it->second+1-start!=65536u-(latch&65535u) ||
+            add>>23!=0x102 || addDst>=106 || addSrc>=106 || ((add>>8)&255)!=129 ||
+            e.state.pendingScalar[addDst] ||
+            vmov>>25!=63 || ((vmov>>9)&255)!=1 || (vmov&511)!=addDst || !e.state.v[vmovDst] ||
+            readlane>>25!=63 || ((readlane>>9)&255)!=2 || (readlane&511)!=vmovDst+256 ||
+            maskand>>23!=0x10e) return false;
+        const auto [where,inserted]=entries.emplace(target,
+            ContinueBlock{start,UINT_MAX,UINT_MAX,false,false,false,true,(latch>>16)==0xbf87});
         if (!inserted && where->second.start!=start) return false;
         e.pc=target;
         return true;
@@ -603,6 +631,25 @@ struct GraphicsWaveFlow {
     bool EmitContinue(Emitter& e,Loop& loop)
     {
         auto& block=*loop.advance;
+        if (block.counter) {
+            // The guest runs the increment only on trips that continue.
+            // Guard the replay with the same whole-wave VCC result the
+            // latch tests, then restore the latch state so facts reaching
+            // the exit describe the body end, not the skipped update.
+            if (e.hasStore) return false;
+            e.body+=block.updateWhenMask ? "if(mask[106]){\n" : "if(!mask[106]){\n";
+            const auto saved=e.state;
+            const auto after=e.pc;
+            e.pc=block.start;
+            const bool replayed=e.Instruction(e.Next()) && e.valid && !e.hasStore &&
+                                 e.Instruction(e.Next()) && e.valid && !e.hasStore &&
+                                 e.pc==loop.header;
+            e.state=saved;
+            e.pc=after;
+            if (!replayed) return false;
+            e.body+="}\n";
+            return true;
+        }
         if (!block.drained || !e.state.scc || e.hasStore || !e.IsPredicate(block.previous) ||
             masks[block.previous]!=loop.domain || !e.IsPredicate(block.remaining)) return false;
         // A lane that just finished skips the update. No cross-lane
@@ -831,7 +878,7 @@ struct GraphicsWaveFlow {
             // A parked word may cross a loop only if every slot
             // keeps its exact reaching definition on the backedge.
             state.spills!=loop.incoming.spills ||
-            (loop.advance ? op>>16!=0xbf85 :
+            (loop.advance ? (loop.advance->counter ? (!vcc || !UniformVote(e)) : op>>16!=0xbf85) :
              vcc ? !UniformVote(e) : (!state.scc || !state.uniformScc)) ||
             (state.pendingScalar&~loop.incoming.pendingScalar).any() ||
             ((loop.advance || loop.retired) && std::any_of(state.pendingLocal.begin(),state.pendingLocal.end(),
@@ -879,7 +926,7 @@ struct GraphicsWaveFlow {
             e.body.resize(loop.body);
         } else {
             const bool nonzero=(op>>16)&1;
-            if (loop.advance || loop.retired) {
+            if ((loop.advance && !loop.advance->counter) || loop.retired) {
                 if (!loop.rendezvous.empty()) {
                     if (!loop.advance || loop.exits) return false;
                     if (loop.retired) e.body+="}\n";
