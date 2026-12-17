@@ -1046,7 +1046,9 @@ struct AsyncPsoCompiler::Impl {
     // default 1 MiB thread stack overflows on pathological shaders
     // (observed as 0xC0000409 fastfail during long prewarm). Spawn
     // workers with an explicit large stack instead of std::thread.
-    static constexpr SIZE_T kWorkerStackBytes = 8u * 1024u * 1024u;
+    // DXC itself overflows 8 MiB on multi-megabyte generated HLSL
+    // (offline repro record with 2 MiB source), hence 64 MiB.
+    static constexpr SIZE_T kWorkerStackBytes = 64u * 1024u * 1024u;
     struct WorkerStart {
         Impl* self;
         WorkerRole role;
