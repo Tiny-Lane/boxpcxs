@@ -39,8 +39,8 @@ struct KnownSdkVersion final {
 };
 constexpr std::array<KnownSdkVersion, 1> kKnownSdkVersions{{
     {L"10.0.28000.0",
-     "906501ce1df5540f7960b70da99a7eb76361d42e714605bb4ad15df8ff25152a",
-     "6733bfe8829c830a04456ab77d96124c81d3a582e703d160743c83c4c1e9ad9d"},
+     "75c83916fcdfd7cb557af2b2a30d30c50cc182967fb0e3b6a3797fa635943722",
+     "530c200f4d2e626eb0f35bd37561aa41360a1fe7ef4e18326d98d0fd3c45abd6"},
 }};
 
 struct ResolvedSdkPair final {
