@@ -31,18 +31,39 @@ struct PixelRegion {
     // layout for the remaining passes.
     size_t dfsWork=0;
 
-    bool Visit(size_t pc)
+    // Iterative postdominator DFS: a long block chain would overflow the
+    // worker-thread stack with native recursion. Semantics match the
+    // recursive form exactly (already-visited shortcut, busy = cycle).
+    bool Visit(size_t root)
     {
-        auto& block=blocks.at(pc);
-        if (block.parent!=SIZE_MAX) return true;
-        // Size is bounded before traversal. A real cycle belongs to
-        // the loop lowerer, never to tail duplication.
-        if (block.busy) return false;
-        block.busy=true;
-        if (!Visit(block.next)) return false;
-        size_t common=block.next;
-        if (block.branch) {
-            if (!Visit(block.taken)) return false;
+        struct Frame { size_t pc; uint8_t stage; size_t common; };
+        std::vector<Frame> stack;
+        stack.push_back({root,0,0});
+        while (!stack.empty()) {
+            Frame& frame=stack.back();
+            auto& block=blocks.at(frame.pc);
+            if (frame.stage==0) {
+                if (block.parent!=SIZE_MAX) { stack.pop_back(); continue; }
+                // A real cycle belongs to the loop lowerer, never to
+                // tail duplication.
+                if (block.busy) return false;
+                block.busy=true;
+                frame.stage=1;
+                stack.push_back({block.next,0,0});
+                continue;
+            }
+            if (frame.stage==1) {
+                frame.common=block.next;
+                if (!block.branch) {
+                    block.parent=frame.common;
+                    stack.pop_back();
+                    continue;
+                }
+                frame.stage=2;
+                stack.push_back({block.taken,0,0});
+                continue;
+            }
+            size_t common=frame.common;
             // Both postdominator chains terminate at the sole exit.
             for (;;) {
                 size_t ancestor=block.taken;
@@ -51,8 +72,9 @@ struct PixelRegion {
                 if (ancestor==common) break;
                 common=blocks.at(common).parent;
             }
+            block.parent=common;
+            stack.pop_back();
         }
-        block.parent=common;
         return true;
     }
 
