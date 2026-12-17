@@ -108,6 +108,9 @@ struct Program {
 HRESULT Unpack(Bytes part, Stage stage, Program& out);
 HRESULT Compile(std::string source, Stage stage, bool heapIndexed, HostCode& out,
                 PixelProfile pixelProfile=PixelProfile::Default);
+// Deterministic-failure cache counters for telemetry (see NativeFailureCache).
+[[nodiscard]] uint64_t NativeFailureCacheHits() noexcept;
+[[nodiscard]] uint64_t NativeFailureCacheStored() noexcept;
 bool TranslateGraphics(const D3D12_SHADER_BYTECODE& bc, Stage stage, HostCode& out, UINT& varyingRows,
                        GraphicsSignature* signature = nullptr, UINT consumerFlatRows = 0) noexcept;
 

@@ -11,6 +11,7 @@
 #include "../translated/translated_depth_plane_blit.h"
 #include "../translated/translated_graphics_bridge.h"
 #include "../translated/translated_indirect_clamp.h"
+#include "../translated/native_program.h"
 #include "../translated/translated_pipeline_library.h"
 #include "../translated/translated_root_signature_cache.h"
 #include "../translated/startup_prewarm.h"
@@ -931,7 +932,8 @@ private:
                         "intern(rsHit=%llu rsMiss=%llu rsEnt=%llu) "
                         "stageUs(queue=%llu/%llu/%llu prep=%llu/%llu/%llu cache=%llu/%llu/%llu cold=%llu/%llu/%llu memThr=%llu/%llu/%llu) "
                         "startup(held=%u finished=%u total=%u hits=%u failed=%u pausedMs=%llu) running=%u waiting=%u "
-                        "startupUs(stages=%llu pipeline=%llu) startupFailures(stages=%u pipeline=%u)\n",
+                        "startupUs(stages=%llu pipeline=%llu) startupFailures(stages=%u pipeline=%u) "
+                        "negDxc(hit=%llu stored=%llu)\n",
                         libTel.warmOnDisk ? 1u : 0u, libTel.warmCacheServing ? 1u : 0u, libTel.materializedLibraryShardCount,
                         poolTel.cacheLoadWorkers, poolTel.coldCompileWorkers, poolTel.screenWorkers,
                         poolTel.cacheQueueDepth, poolTel.coldQueueDepth, poolTel.screenQueueDepth,
@@ -948,7 +950,9 @@ private:
                         ull(libTel.memoryThrottle.count), ull(libTel.memoryThrottle.totalUs), ull(libTel.memoryThrottle.maxUs),
                         startup.held ? 1u : 0u, startup.finished, startup.total, startup.hits, startup.failed,
                         ull(startup.pausedMs), startup.running, startup.Waiting(),
-                        ull(startup.stageUs), ull(startup.pipelineUs), startup.stageFailures, startup.pipelineFailures));
+                        ull(startup.stageUs), ull(startup.pipelineUs), startup.stageFailures, startup.pipelineFailures,
+                        ull(pc_compat::native_shader::NativeFailureCacheHits()),
+                        ull(pc_compat::native_shader::NativeFailureCacheStored())));
                 }
                 UINT64 gfxIdx = 0ull, gfxInst = 0ull, gfxMesh = 0ull, gfxNoOv = 0ull;
                 pc_compat::translated_gfx::TranslatedGraphicsSkipBreakdown gfxBk{};

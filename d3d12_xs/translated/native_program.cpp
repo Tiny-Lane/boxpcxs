@@ -96,10 +96,19 @@ HRESULT Unpack(Bytes part, Stage stage, Program& out)
     return S_OK;
 }
 
+namespace {
+
+NativeFailureCache nativeFailures;
+
+} // namespace
+
+uint64_t NativeFailureCacheHits() noexcept { return nativeFailures.Hits(); }
+uint64_t NativeFailureCacheStored() noexcept { return nativeFailures.Stored(); }
+
 HRESULT Compile(std::string source, Stage stage, bool heapIndexed, HostCode& out, PixelProfile pixelProfile)
 try {
     static NativeCompileCache<> cache;
-    static NativeFailureCache failures;
+    auto& failures = nativeFailures;
     using namespace translated_shader_cache::owned_cpp_compute;
     const auto target = NativeCompileCache<>::TargetOf(stage, heapIndexed, pixelProfile);
     const uint64_t epoch = target.empty() ? 0 : translated_shader_cache::QuerySelfModuleContentHash();
