@@ -382,11 +382,15 @@ struct ComputeBuild {
     size_t bytes = 0, unpacked = 0;
     compute_detail::NativeComputeOutput output;
     const PsoDigest sourceDigest;
+    // Guest container digest for crash triage (in-flight telemetry).
+    const PsoDigest guestDigest;
 
     ComputeBuild(compute_detail::NativeComputeOutput&& input,
-                 const translated_shader_cache::AsyncPsoCompiler& compiler)
+                 const translated_shader_cache::AsyncPsoCompiler& compiler,
+                 std::span<const uint8_t> guestContainer = {})
         : output(std::move(input)),
-          sourceDigest(ComputeSha256Array(output.source.data(), output.source.size()))
+          sourceDigest(ComputeSha256Array(output.source.data(), output.source.size())),
+          guestDigest(ComputeSha256Array(guestContainer.data(), guestContainer.size()))
     {
         auto& text = output.source;
         if (text.size() >= 32u * 1024u) {
@@ -527,6 +531,7 @@ HRESULT QueueComputePipeline(
     options.priority = PsoCompilePriority::BackgroundPrewarm;
     // Two PSOs with distinct roots can share a DXC owner. Leave the
     // second one queued instead of occupying a worker waiting on it.
+    options.shaderKeys.push_back(build->guestDigest);
     options.shaderKeys.push_back(build->sourceDigest);
     // A large register program can occupy DXC and the driver for minutes.
     // Classify by original HLSL size, never compressed storage size. The
@@ -644,7 +649,9 @@ HRESULT TryCreateNativeComputeX(
                 auto compiler = fast->psoState->EnsureTranslatedCompiler(self->desktop.Get(), &library);
                 if (compiler) {
                     outTr.synthesizedRootSignature = bool(translated.root);
-                    auto build = std::make_shared<ComputeBuild>(std::move(translated), *compiler);
+                    auto build = std::make_shared<ComputeBuild>(std::move(translated), *compiler,
+                        std::span<const uint8_t>(static_cast<const uint8_t*>(desc.CS.pShaderBytecode),
+                                                 desc.CS.BytecodeLength));
                     return WrapComputePipeline(self, nullptr, iid, out, &desc, outTr.inspection,
                         sourceSlot, nullptr, compiler, build, outTr.synthesizedRootSignature, library);
                 }

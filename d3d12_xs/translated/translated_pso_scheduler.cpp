@@ -1503,6 +1503,29 @@ struct AsyncPsoCompiler::Impl {
         job->doneCv.notify_all();
     }
 
+    // Short in-flight tag: first shader digest (guest container for both
+    // stages) as 16 hex chars, so a crash names its candidate shaders
+    // without blowing the telemetry line budget on full job keys.
+    static std::string InflightTag(const std::shared_ptr<Job>& job)
+    {
+        if (job->shaderKeys.empty()) {
+            std::string narrow;
+            narrow.reserve(job->key.size());
+            for (wchar_t c : job->key) narrow.push_back(c < 128 ? static_cast<char>(c) : '?');
+            return narrow.substr(0, 40);
+        }
+        static constexpr char digits[] = "0123456789abcdef";
+        std::string tag;
+        tag.reserve(17);
+        tag.push_back(job->key.rfind(L"indexed_cs_", 0) == 0 || job->key.rfind(L"direct_cs_", 0) == 0 ? 'c' : 'g');
+        for (size_t i = 0; i < 8; ++i) {
+            const uint8_t byte = job->shaderKeys[0][i];
+            tag.push_back(digits[byte >> 4]);
+            tag.push_back(digits[byte & 15]);
+        }
+        return tag;
+    }
+
     void RunWorker(WorkerRole role)
     {
         // Make host CPU samples attributable to the scheduler lane that owns the thread.
@@ -1545,10 +1568,7 @@ struct AsyncPsoCompiler::Impl {
                             for (const auto& shaderKey : job->shaderKeys) {
                                 ++executingShaderKeys[shaderKey];
                             }
-                            std::string narrow;
-                            narrow.reserve(job->key.size());
-                            for (wchar_t c : job->key) narrow.push_back(c < 128 ? static_cast<char>(c) : '?');
-                            activeColdJobKeys.push_back(std::move(narrow));
+                            activeColdJobKeys.push_back(InflightTag(job));
                         }
                         if (job->enqueuedAt != Clock::time_point{}) {
                             queueWaitUs = pso_internal::ElapsedUs(job->enqueuedAt);
@@ -1795,10 +1815,7 @@ struct AsyncPsoCompiler::Impl {
                         executingShaderKeys.erase(it);
                 }
                 if (countedCold) {
-                    std::string narrow;
-                    narrow.reserve(job->key.size());
-                    for (wchar_t c : job->key) narrow.push_back(c < 128 ? static_cast<char>(c) : '?');
-                    const auto kit = std::find(activeColdJobKeys.begin(), activeColdJobKeys.end(), narrow);
+                    const auto kit = std::find(activeColdJobKeys.begin(), activeColdJobKeys.end(), InflightTag(job));
                     if (kit != activeColdJobKeys.end()) activeColdJobKeys.erase(kit);
                 }
             }
