@@ -83,9 +83,13 @@ inline bool QueryCachedTriStateBool(std::atomic<uint8_t>& slot, ID3D12Device* de
     const uint8_t state = slot.load(std::memory_order_acquire);
     if (state != 0u) return state == 2u;
     if (!desktop) return false;
-    const bool supported = probe(desktop);
-    slot.store(supported ? 2u : 1u, std::memory_order_release);
-    return supported;
+    // Probe result: positive supported, zero definitively unsupported,
+    // negative unknown (transient failure) - unknown stays uncached so the
+    // next query retries instead of permanently disabling the feature.
+    const int probed = probe(desktop);
+    if (probed < 0) return false;
+    slot.store(probed != 0 ? 2u : 1u, std::memory_order_release);
+    return probed != 0;
 }
 
 template <typename DescT, typename DesktopCreateFn, typename BridgeCreateFn>
@@ -146,6 +150,9 @@ DeviceFastState::EnsureTranslatedPageDirectory(ScarlettDevice* self) noexcept
         } catch (...) {
             translatedPageDirectory.reset();
         }
+        // A failed first attempt must not permanently disable the page
+        // directory; the next gate query retries initialization.
+        if (!translatedPageDirectory) translatedPageDirectoryAttempted = false;
     }
     return translatedPageDirectory;
 }
@@ -160,15 +167,17 @@ bool DeviceFastState::QueryDepthBoundsTestSupportedCached(ID3D12Device* desktop)
 {
     return QueryCachedTriStateBool(depthBoundsTestSupport, desktop, [](ID3D12Device* dev) noexcept {
         D3D12_FEATURE_DATA_D3D12_OPTIONS2 opt2{};
-        return SUCCEEDED(dev->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS2, &opt2, sizeof(opt2))) &&
-               opt2.DepthBoundsTestSupported != FALSE;
+        if (FAILED(dev->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS2, &opt2, sizeof(opt2)))) return -1;
+        return opt2.DepthBoundsTestSupported != FALSE ? 1 : 0;
     });
 }
 
 bool DeviceFastState::QueryIndependentStencilMasksSupportedCached(ID3D12Device* desktop) noexcept
 {
     return QueryCachedTriStateBool(independentStencilMaskSupport, desktop, [](ID3D12Device* dev) noexcept {
-        return translated_gfx::SupportsIndependentStencilMasks(dev);
+        D3D12_FEATURE_DATA_D3D12_OPTIONS14 opt14{};
+        if (FAILED(dev->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS14, &opt14, sizeof(opt14)))) return -1;
+        return opt14.IndependentFrontAndBackStencilRefMaskSupported != FALSE ? 1 : 0;
     });
 }
 
@@ -176,8 +185,8 @@ bool DeviceFastState::QueryMeshShaderSupportedCached(ID3D12Device* desktop) noex
 {
     return QueryCachedTriStateBool(meshShaderSupport, desktop, [](ID3D12Device* dev) noexcept {
         D3D12_FEATURE_DATA_D3D12_OPTIONS7 opt7{};
-        return SUCCEEDED(dev->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS7, &opt7, sizeof(opt7))) &&
-               opt7.MeshShaderTier >= D3D12_MESH_SHADER_TIER_1;
+        if (FAILED(dev->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS7, &opt7, sizeof(opt7)))) return -1;
+        return opt7.MeshShaderTier >= D3D12_MESH_SHADER_TIER_1 ? 1 : 0;
     });
 }
 
@@ -205,8 +214,10 @@ NativeDevicePsoState::EnsureLibrary(ID3D12Device* desktop) noexcept
                 translatedLib = std::move(lib);
             }
         } catch (...) {
+            libraryInitAttempted = false;
             return {};
         }
+        if (!translatedLib) libraryInitAttempted = false;
     }
     return translatedLib;
 }
