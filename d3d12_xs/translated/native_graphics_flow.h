@@ -2541,8 +2541,12 @@ struct GraphicsWaveFlow {
             const bool keyedSampler=e.pixelShader && scalar==samplerOffset &&
                                     e.state.s[base]==compute_detail::rdna::SamplerHeap;
             if (keyedSampler) {
+                // The offset register identity and the sampler-heap
+                // base tag already pin this load's role; the offset
+                // word need only be a defined numeric value.
                 if (kind!=2 || group.sampler!=UINT_MAX ||
-                    e.state.s[scalar]!=compute_detail::rdna::Aligned16) return false;
+                    (e.state.s[scalar]!=compute_detail::rdna::Aligned16 &&
+                     e.state.s[scalar]!=compute_detail::rdna::Data)) return false;
                 group.sampler=dst;
             } else if (scalar==group.scalar) {
                 if (e.state.s[base]!=compute_detail::rdna::ResourceHeap ||

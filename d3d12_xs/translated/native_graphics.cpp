@@ -1124,9 +1124,25 @@ bool PixelPartition(Emitter& e, PixelExecution& ps, GraphicsWaveFlow& wave, size
         // EXECZ arm. A bypass must never observe the private SGPRs.
         // A uniform arm can enclose the selection only when its own
         // saved EXEC survives until after the inner restore and join.
-        if (!masked || !ps.CanNest() || edge+1>=ps.join ||
-            (ps.flow.Open() && (ps.localSave==UINT_MAX || !ps.flow.Contains(ps.join+1))) ||
-            !ps.bypass || ps.selectedCopies.count()<2) return false;
+        // Inside a selected arm the parent copies are the canonical
+        // subset and its aliases: the arm-local save that the uniform
+        // arm rule consults is only established outside the arm, so
+        // the restore point itself must stay inside the arm instead.
+        const bool armSelected=ps.flow.Selected();
+        size_t restorePC=SIZE_MAX;
+        if (armSelected) {
+            UINT rw=0;
+            size_t rp=edge+1;
+            while (rp<e.code.size()/4 && compute_detail::ReadPod(e.code,rp*4,rw) &&
+                   (rw>>16)==0xbf80) ++rp;
+            restorePC=rp;
+        }
+        auto parentSet=ps.selectedCopies|ps.subsetCopies;
+        if (ps.subset<106) parentSet.set(ps.subset);
+        if (!masked || !ps.CanNest(armSelected) || edge+1>=ps.join ||
+            (ps.flow.Open() && (armSelected ? !ps.flow.Contains(restorePC) :
+                (ps.localSave==UINT_MAX || !ps.flow.Contains(ps.join+1)))) ||
+            !ps.bypass || parentSet.count()<2) return false;
     } else if (ps.join || !ps.parents.empty() || !ps.quadInputs || ps.flow.Selected() ||
                (ps.flow.Open() && (ps.localSave==UINT_MAX || !ps.flow.Contains(edge+1))) ||
                !(ps.scope==Scope::Quad || (ps.scope==Scope::LiveQuad && ps.Live()))) return false;
@@ -1134,7 +1150,8 @@ bool PixelPartition(Emitter& e, PixelExecution& ps, GraphicsWaveFlow& wave, size
     const auto parent=[&](UINT reg) {
         if (reg>=106 || !e.IsPredicate(reg) || e.state.pendingScalar[reg] ||
             (wide && e.state.pendingScalar[reg+1])) return false;
-        if (selected) return ps.selectedCopies.test(reg) && ps.selectedPredicates.test(reg);
+        if (selected) return (ps.selectedCopies.test(reg) || ps.subsetCopies.test(reg) ||
+                              reg==ps.subset) && ps.selectedPredicates.test(reg);
         if (ps.flow.Open() && reg!=ps.localSave && !ps.localCopies[reg]) return false;
         return ps.Mask(e,reg)==ps.scope && (!masked || ps.liveParents[reg]);
     };
@@ -1206,6 +1223,7 @@ bool PixelPartition(Emitter& e, PixelExecution& ps, GraphicsWaveFlow& wave, size
             ps.saved[remaining]=Scope::Unknown;
             ps.liveParents.reset(remaining);
             ps.selectedCopies.reset(remaining);
+            ps.subsetCopies.reset(remaining);
             if (remaining==ps.subset) ps.subset=UINT_MAX;
             ps.flow.uniform.reset(remaining);
         }
