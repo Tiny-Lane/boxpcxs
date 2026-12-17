@@ -1625,6 +1625,16 @@ bool Lower(Program& program, Stage stage, Bytes container, Bytes psv, std::strin
         if (!translated_shader_cache::detail::FindDxbcChunk(container,"SFI0",sfi) ||
             !ReadPod(sfi,0,features) || (features&required)!=required) return false;
     }
+    if (resources.dynamicSampler) {
+        if (!pixel) return false;
+        signature.dynamicSampler=true;
+    }
+    if (vertex && resources.registerFaults) signature.vertexFaults=true;
+    // Validation declarations must precede the heap helpers, whose
+    // checkImage definition already references registerFaults.
+    if (resources.dynamicSampler || signature.vertexFaults) {
+        compute_detail::rdna::AppendValidationHelpers(resources,source,translated_shader_cache::kNativeRootBoundSpace);
+    }
     // Heap bases can be carried by shared stage prologues. A direct
     // resource access additionally needs a validated runtime heap lease.
     if (directResources) {
@@ -1639,14 +1649,6 @@ bool Lower(Program& program, Stage stage, Bytes container, Bytes psv, std::strin
             if (outputs.slots&(1u<<slot))
                 decl+="uint"+std::to_string(outputs.widths[slot])+" exported"+std::to_string(slot)+";\n";
         e.body.insert(0,decl);
-    }
-    if (resources.dynamicSampler) {
-        if (!pixel) return false;
-        signature.dynamicSampler=true;
-    }
-    if (vertex && resources.registerFaults) signature.vertexFaults=true;
-    if (resources.dynamicSampler || signature.vertexFaults) {
-        compute_detail::rdna::AppendValidationHelpers(resources,source,translated_shader_cache::kNativeRootBoundSpace);
     }
     if (!e.AppendCodeTable(source) || !FinishGraphicsBindings(e,source,signature)) return false;
     signature.layout.views=std::move(resources.views);
