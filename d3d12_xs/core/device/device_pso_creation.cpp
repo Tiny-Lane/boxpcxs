@@ -498,7 +498,7 @@ HRESULT QueueComputePipeline(
                 IID_PPV_ARGS(result.ReleaseAndGetAddressOf()), tr, library, output.code);
         }, [&] { return device_detail::TryReclaimVramOnOom(owner); });
     };
-    phases.publish = [pending, ready, build](HRESULT hr, ComPtr<ID3D12PipelineState> pso, bool, bool) noexcept {
+    phases.publish = [pending, ready, build](HRESULT hr, ComPtr<ID3D12PipelineState> pso, bool, bool) {
         auto& output = build->output;
         if (SUCCEEDED(hr) && !pso) hr = E_FAIL;
         // Coalesced submissions did not run their own DXC. Recover the
@@ -785,89 +785,6 @@ HRESULT TranslateScarlettGraphicsPsoFormats(
     }
     desc.DSVFormat = TranslateScarlettPsoDsvFormat(desc.DSVFormat);
     return S_OK;
-}
-
-void ClampScarlettGraphicsPsoSampleDesc(
-    ScarlettDevice* self,
-    D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc) noexcept
-{
-    const UINT requestedCount = desc.SampleDesc.Count;
-    if (requestedCount <= 1u) {
-        desc.SampleDesc = {1u, 0u};
-        return;
-    }
-    if (!self || !self->desktop) {
-        desc.SampleDesc = {requestedCount, 0u};
-        return;
-    }
-    device_detail::DeviceFastState* fast = device_detail::GetOrCreateDeviceFastState(self);
-    auto supportsFormat = [&](DXGI_FORMAT fmt, UINT count) noexcept -> bool {
-        return fast && fast->QueryMsaaSampleCountCached(self->desktop.Get(), fmt, count);
-    };
-    auto supportsAllActiveTargets = [&](UINT count) noexcept -> bool {
-        bool anyTarget = false;
-        for (UINT i = 0u; i < desc.NumRenderTargets && i < D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT; ++i) {
-            if (desc.RTVFormats[i] == DXGI_FORMAT_UNKNOWN) continue;
-            anyTarget = true;
-            if (!supportsFormat(desc.RTVFormats[i], count)) return false;
-        }
-        if (desc.DSVFormat != DXGI_FORMAT_UNKNOWN) {
-            anyTarget = true;
-            if (!supportsFormat(desc.DSVFormat, count)) return false;
-        }
-        return anyTarget || supportsFormat(DXGI_FORMAT_R8G8B8A8_UNORM, count);
-    };
-    UINT selectedCount = 1u;
-    if (supportsAllActiveTargets(requestedCount)) {
-        selectedCount = requestedCount;
-    } else {
-        for (const UINT candidate : {16u, 8u, 4u, 2u}) {
-            if (candidate < requestedCount && supportsAllActiveTargets(candidate)) {
-                selectedCount = candidate;
-                break;
-            }
-        }
-    }
-    UINT selectedQuality = 0u;
-    if (selectedCount == requestedCount && desc.SampleDesc.Quality != 0u) {
-        // Keep the requested quality pattern only when every active target
-        // offers that level at the selected count (mirrors resource desc
-        // sanitization); a clamped count resets the pattern to 0.
-        const UINT requestedQuality = desc.SampleDesc.Quality;
-        UINT allowedLevels = UINT_MAX;
-        const auto considerFormat = [&](DXGI_FORMAT fmt) noexcept {
-            if (fmt == DXGI_FORMAT_UNKNOWN) {
-                return;
-            }
-            D3D12_FEATURE_DATA_MULTISAMPLE_QUALITY_LEVELS levels{};
-            levels.Format = fmt;
-            levels.SampleCount = selectedCount;
-            const UINT count = SUCCEEDED(self->desktop->CheckFeatureSupport(
-                    D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS, &levels, sizeof(levels)))
-                ? levels.NumQualityLevels : 0u;
-            allowedLevels = (std::min)(allowedLevels, count);
-        };
-        bool anyTarget = false;
-        for (UINT i = 0u; i < desc.NumRenderTargets && i < D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT; ++i) {
-            if (desc.RTVFormats[i] != DXGI_FORMAT_UNKNOWN) {
-                anyTarget = true;
-                considerFormat(desc.RTVFormats[i]);
-            }
-        }
-        considerFormat(desc.DSVFormat);
-        if (desc.DSVFormat != DXGI_FORMAT_UNKNOWN) {
-            anyTarget = true;
-        }
-        if (!anyTarget) {
-            considerFormat(DXGI_FORMAT_R8G8B8A8_UNORM);
-        }
-        // Predefined pattern constants are valid at any level count.
-        selectedQuality = (requestedQuality == D3D12_STANDARD_MULTISAMPLE_PATTERN ||
-                           requestedQuality == D3D12_CENTER_MULTISAMPLE_PATTERN ||
-                           requestedQuality < allowedLevels)
-            ? requestedQuality : 0u;
-    }
-    desc.SampleDesc = {selectedCount, selectedQuality};
 }
 
 void GateGraphicsDepthStencilState(
@@ -1742,6 +1659,25 @@ struct SubobjectLayout {
     }
 };
 
+// Intel Windows adapters except Xe-HPG (device ids 0x56xx/0x7dxx) crash in
+// their compiler on bound non-integer targets with write mask 0. The adapter
+// identity is stable per device, so cache the verdict by LUID.
+inline bool IntelMaskedBlendRewrite(ScarlettDevice* self) noexcept
+{
+    thread_local LUID cachedLuid{};
+    thread_local bool cached = false;
+    thread_local bool verdict = false;
+    const LUID luid = self && self->desktop ? self->desktop->GetAdapterLuid() : LUID{};
+    if (cached && luid.LowPart == cachedLuid.LowPart && luid.HighPart == cachedLuid.HighPart)
+        return verdict;
+    const auto identity = translated_shader_cache::QueryStablePipelineAdapterIdentity(luid);
+    verdict = identity.vendorId == 0x8086u &&
+        (identity.deviceId & 0xff00u) != 0x5600u && (identity.deviceId & 0xff00u) != 0x7d00u;
+    cachedLuid = luid;
+    cached = true;
+    return verdict;
+}
+
 HRESULT TranslateScarlettPipelineStateStream(
     ScarlettDevice* self,
     const D3D12_PIPELINE_STATE_STREAM_DESC& stream,
@@ -2097,7 +2033,7 @@ HRESULT TranslateScarlettPipelineStateStream(
     }
     if (hasBlend) {
         pc_compat::translated_shader_cache::detail::SanitizeIntegerRtBlend(
-            blend, rts.RTFormats, rts.NumRenderTargets);
+            blend, rts.RTFormats, rts.NumRenderTargets, IntelMaskedBlendRewrite(self));
         if (!appendDesktop(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, &blend,
                            sizeof(blend), alignof(D3D12_BLEND_DESC))) return E_OUTOFMEMORY;
     } else {
@@ -2283,14 +2219,17 @@ try {
         }, [&] { return device_detail::TryReclaimVramOnOom(owner); });
     };
     phases.publish=[weak=std::weak_ptr(slot),attempt,build,root=identity.root](
-        HRESULT result, ComPtr<ID3D12PipelineState> pipeline,bool,bool) noexcept {
+        HRESULT result, ComPtr<ID3D12PipelineState> pipeline,bool,bool) {
         const auto target=weak.lock();
         if (!target) return;
         // Only the leader executed compileAndStore. Followers share the
         // validated stages but keep their own guest layout and root.
         if (SUCCEEDED(result) && !pipeline) result=E_FAIL;
         if (SUCCEEDED(result) && !build->stages.vertex.code) result=build->ResolveStages();
-        if (FAILED(result)) target->FinishLazyCompileFailure(attempt,result,true);
+        // Transient failures (OOM, abort, shutdown) stay retryable; only
+        // deterministic failures terminate the lazy slot.
+        if (FAILED(result)) target->FinishLazyCompileFailure(attempt,result,
+            !translated_shader_cache::IsRetryablePsoCompileFailure(result));
         else target->PublishLazyOverlay(attempt,{std::move(pipeline),root,build->stages.plan});
     };
     hr=compiler->SubmitPhased(std::move(key),std::move(phases),options);
@@ -2627,7 +2566,8 @@ HRESULT STDMETHODCALLTYPE CreateGraphicsPipelineStateWithOomRecovery(
         stages.samples=sanitizedDesc.SampleDesc.Count;
         stages.sampleMask=sanitizedDesc.SampleMask;
         pc_compat::translated_shader_cache::detail::SanitizeIntegerRtBlend(
-            sanitizedDesc.BlendState, sanitizedDesc.RTVFormats, sanitizedDesc.NumRenderTargets);
+            sanitizedDesc.BlendState, sanitizedDesc.RTVFormats, sanitizedDesc.NumRenderTargets,
+            IntelMaskedBlendRewrite(self));
         if (!stages.Plan(self,sanitizedDesc.pRootSignature, sanitizedDesc.InputLayout,
                            sanitizedDesc.NumRenderTargets, sanitizedDesc.RTVFormats, sanitizedDesc.DSVFormat,
                            sanitizedDesc.BlendState, sanitizedDesc.DepthStencilState)) {

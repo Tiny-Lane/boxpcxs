@@ -916,26 +916,49 @@ inline void PopulatePlanInputElements(
 }
 
 // Console hardware ignores blend state on integer render targets, while Desktop D3D12
-// rejects pipelines that leave BlendEnable=TRUE on integer RTV formats.
+// rejects pipelines that leave BlendEnable=TRUE on integer RTV formats. On Intel
+// Windows adapters (except Xe-HPG, where the rewrite only recompiles pipelines),
+// a bound non-integer target with write mask 0 makes the Intel compiler drop the
+// masked output and crash; such targets get a no-op 0*Src+1*Dst blend instead.
 inline bool SanitizeIntegerRtBlend(D3D12_BLEND_DESC& blend,
-    const DXGI_FORMAT* formats, UINT targetCount) noexcept
+    const DXGI_FORMAT* formats, UINT targetCount, bool intelMaskedRewrite=false) noexcept
 {
     const UINT count = (std::min)(targetCount, static_cast<UINT>(D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT));
-    if (!blend.IndependentBlendEnable && !blend.RenderTarget[0].BlendEnable) return false;
-    bool changed = false;
+    const auto source = [&](UINT i) -> const D3D12_RENDER_TARGET_BLEND_DESC& {
+        return blend.RenderTarget[blend.IndependentBlendEnable ? i : 0];
+    };
+    bool integerBlend = false, masked = false;
+    for (UINT i = 0; i < count; ++i) {
+        if (pc_compat::srv_backing::IsIntegerUmaSrvFormat(formats[i]))
+            integerBlend = integerBlend || source(i).BlendEnable != FALSE;
+        else if (intelMaskedRewrite && formats[i] != DXGI_FORMAT_UNKNOWN &&
+                 source(i).RenderTargetWriteMask == 0)
+            masked = true;
+    }
+    if (!integerBlend && !masked) return false;
+    bool changed = masked;
+    // Expand shared state once, before changing even RT0. A later float
+    // attachment must keep the original blend factors and write mask.
+    if (!blend.IndependentBlendEnable) {
+        for (UINT other = 1; other < D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT; ++other)
+            blend.RenderTarget[other] = blend.RenderTarget[0];
+        blend.IndependentBlendEnable = TRUE;
+    }
     for (UINT i = 0; i < count; ++i) {
         if (!pc_compat::srv_backing::IsIntegerUmaSrvFormat(formats[i])) continue;
-        // Expand shared state once, before changing even RT0. A later float
-        // attachment must keep the original blend factors and write mask.
-        if (!blend.IndependentBlendEnable) {
-            for (UINT other = 1; other < D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT; ++other)
-                blend.RenderTarget[other] = blend.RenderTarget[0];
-            blend.IndependentBlendEnable = TRUE;
-        }
         if (blend.RenderTarget[i].BlendEnable) {
             blend.RenderTarget[i].BlendEnable = FALSE;
             changed = true;
         }
+    }
+    for (UINT i = 0; masked && i < count; ++i) {
+        if (formats[i] == DXGI_FORMAT_UNKNOWN ||
+            pc_compat::srv_backing::IsIntegerUmaSrvFormat(formats[i]) ||
+            blend.RenderTarget[i].RenderTargetWriteMask != 0) continue;
+        blend.RenderTarget[i] = D3D12_RENDER_TARGET_BLEND_DESC{
+            TRUE, FALSE, D3D12_BLEND_ZERO, D3D12_BLEND_ONE, D3D12_BLEND_OP_ADD,
+            D3D12_BLEND_ZERO, D3D12_BLEND_ONE, D3D12_BLEND_OP_ADD,
+            D3D12_LOGIC_OP_NOOP, D3D12_COLOR_WRITE_ENABLE_ALL};
     }
     return changed;
 }
