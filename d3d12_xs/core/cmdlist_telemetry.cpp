@@ -933,7 +933,8 @@ private:
                         "stageUs(queue=%llu/%llu/%llu prep=%llu/%llu/%llu cache=%llu/%llu/%llu cold=%llu/%llu/%llu memThr=%llu/%llu/%llu) "
                         "startup(held=%u finished=%u total=%u hits=%u failed=%u pausedMs=%llu) running=%u waiting=%u "
                         "startupUs(stages=%llu pipeline=%llu) startupFailures(stages=%u pipeline=%u) "
-                        "negDxc(hit=%llu stored=%llu)\n",
+                        "negDxc(hit=%llu stored=%llu) libExtra(pendStoreFail=%llu saves=%llu blobBytes=%llu "
+                        "diskDenied=%llu fpConflict=%llu)\n",
                         libTel.warmOnDisk ? 1u : 0u, libTel.warmCacheServing ? 1u : 0u, libTel.materializedLibraryShardCount,
                         poolTel.cacheLoadWorkers, poolTel.coldCompileWorkers, poolTel.screenWorkers,
                         poolTel.cacheQueueDepth, poolTel.coldQueueDepth, poolTel.screenQueueDepth,
@@ -952,7 +953,10 @@ private:
                         ull(startup.pausedMs), startup.running, startup.Waiting(),
                         ull(startup.stageUs), ull(startup.pipelineUs), startup.stageFailures, startup.pipelineFailures,
                         ull(pc_compat::native_shader::NativeFailureCacheHits()),
-                        ull(pc_compat::native_shader::NativeFailureCacheStored())));
+                        ull(pc_compat::native_shader::NativeFailureCacheStored()),
+                        ull(libTel.pendingStoreFailureCount), ull(libTel.saveCount),
+                        ull(libTel.blobBytes), ull(libTel.diskScopeDeniedCount),
+                        ull(libTel.fingerprintConflictCount)));
                 }
                 UINT64 gfxIdx = 0ull, gfxInst = 0ull, gfxMesh = 0ull, gfxNoOv = 0ull;
                 pc_compat::translated_gfx::TranslatedGraphicsSkipBreakdown gfxBk{};

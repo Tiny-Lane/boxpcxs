@@ -421,6 +421,11 @@ struct PsoBuildPhaseCallbacks {
     std::function<std::wstring()> resolveColdKey;
 };
 
+// Native-source size at or above which a background job counts as heavy
+// for slow-lane routing and concurrency caps. Single definition so the
+// compute and graphics submission sites cannot drift apart.
+inline constexpr size_t kHeavySourceBytes = 512u * 1024u;
+
 struct PsoBuildExecutionOptions {
     PsoCompilePriority priority = PsoCompilePriority::Normal;
     bool sync = false;

@@ -532,9 +532,8 @@ HRESULT QueueComputePipeline(
     // Classify by original HLSL size, never compressed storage size. The
     // shared scheduler limits speculative DXC work even on a warm library,
     // but dispatch promotion still bypasses that limit.
-    constexpr size_t largeSourceBytes = 512u * 1024u;
     options.nativeSourceBytes = build->unpacked ? build->unpacked : input.source.size();
-    options.isHeavyOrSlow = options.nativeSourceBytes >= largeSourceBytes;
+    options.isHeavyOrSlow = options.nativeSourceBytes >= translated_shader_cache::kHeavySourceBytes;
     return compiler->SubmitPhased(std::move(key), std::move(phases), options);
 }
 
@@ -2192,7 +2191,7 @@ try {
         options.nativeSourceBytes+=stage->prepared->sourceBytes;
         std::memset(build->desktopBytes.data()+stage->offset,0,sizeof(guest));
     }
-    options.isHeavyOrSlow=options.nativeSourceBytes>=512u*1024u;
+    options.isHeavyOrSlow=options.nativeSourceBytes>=translated_shader_cache::kHeavySourceBytes;
     std::shared_ptr<Registry::TranslatedOverlaySlot> slot;
     ComPtr<ID3D12PipelineState> proxy;
     HRESULT hr=pipeline_binding::GraphicsPipelineView::CreatePending(*self->pipelineRegistry,

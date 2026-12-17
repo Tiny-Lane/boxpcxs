@@ -1358,9 +1358,10 @@ struct AsyncPsoCompiler::Impl {
                 std::shared_ptr<Job> j;
                 const bool startupSlow=!foregroundBusy && !moderateMemoryPressure &&
                     !coldBackgroundSlowQueue.empty() && coldBackgroundSlowQueue.front()->startupOwner;
-                // Run one slow owner alongside short compiles during the
-                // initial hold. A previous foreground miss keeps priority.
-                const bool startLong=startupSlow && !activeColdHeavyWorkers && coldCap>1 &&
+                // Run slow owners alongside short compiles during the
+                // initial hold, up to the nominal background heavy cap.
+                // A previous foreground miss keeps priority.
+                const bool startLong=startupSlow && activeColdHeavyWorkers<maxColdHeavyBackground && coldCap>1 &&
                     (coldBackgroundQueue.empty() || !coldBackgroundQueue.front()->previouslyDemanded);
                 if (allowHeavyBg && !coldBackgroundSlowQueue.empty() &&
                     (coldBackgroundSlowQueue.front()->previouslyDemanded || startLong))
@@ -1369,7 +1370,10 @@ struct AsyncPsoCompiler::Impl {
                 // The slow lane protects short compiles during the startup
                 // burst. Once only long kernels remain, lend it idle slots
                 // but reserve one worker for demand once input is enabled.
-                // Reevaluate on every pop, including after a promotion.
+                // This idle borrow may exceed the nominal heavy cap while
+                // no short, cache, or foreground work is queued; the cap
+                // binds only while such work exists. Reevaluate on every
+                // pop, including after a promotion.
                 const bool idleCapacity = !foregroundBusy && !moderateMemoryPressure &&
                     coldBackgroundQueue.empty() && TotalCacheQueueDepthLocked() == 0u &&
                     activeColdWorkers + (startupSlow ? 0u : 1u) < coldCap;
