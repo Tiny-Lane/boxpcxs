@@ -17,7 +17,7 @@ public:
         UINT stageFailures{}, pipelineFailures{};
         bool held{};
 
-        UINT Waiting() const noexcept { return total-finished-running; }
+        UINT Waiting() const noexcept { return total>finished+running ? total-finished-running : 0u; }
     };
 
     // Sum worker time, including waits on a shared stage. A failed callback
@@ -52,7 +52,7 @@ public:
         const std::lock_guard lock(mutex_);
         if (!success) ++status_.failed;
         else if (hit) ++status_.hits;
-        if (++status_.finished==status_.total) drained_=now;
+        if (++status_.finished>=status_.total) drained_=now;
     }
 
     // Count actual execution, not the pool size. A cache miss can requeue or
@@ -109,7 +109,7 @@ public:
             drained_=now;
         }
         constexpr ULONGLONG quietMs=3000;
-        if (!streams_ && status_.total==status_.finished && now>=drained_+quietMs)
+        if (!streams_ && status_.finished>=status_.total && now>=drained_+quietMs)
             status_.held=false;
     }
 

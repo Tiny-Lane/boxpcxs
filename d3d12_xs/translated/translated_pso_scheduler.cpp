@@ -1418,6 +1418,13 @@ struct AsyncPsoCompiler::Impl {
         bool fromCache,
         bool fromDedup) noexcept
     {
+        // Completion is single-shot: a duplicate finish must not recount
+        // startup ownership or republish results.
+        {
+            const std::lock_guard doneLock(job->doneMutex);
+            if (job->finished) return;
+            job->finished = true;
+        }
         std::vector<PhasedCompletionFn> pendingCompletions;
         bool wakeWorkers = false;
         {
@@ -2026,7 +2033,7 @@ struct AsyncPsoCompiler::Impl {
         return S_OK;
     }
 
-    void WaitOnSyncCoalescedJob(
+    HRESULT WaitOnSyncCoalescedJob(
         const std::shared_ptr<Job>& waitJob,
         const PhasedCompletionFn& completion) noexcept
     {
@@ -2065,6 +2072,7 @@ struct AsyncPsoCompiler::Impl {
             waitFromDedup = waitJob->resultFromDedup;
         }
         CompletePhased(completion, waitHr, std::move(waitPso), waitFromCache, waitFromDedup);
+        return waitHr;
     }
 
     HRESULT SubmitPhasedInternal(
@@ -2090,8 +2098,7 @@ struct AsyncPsoCompiler::Impl {
                 return resHr;
             }
             if (waitJob) {
-                WaitOnSyncCoalescedJob(waitJob, phases.publish);
-                return S_OK;
+                return WaitOnSyncCoalescedJob(waitJob, phases.publish);
             }
             struct InlineJobCleanupGuard {
                 Impl& owner;
@@ -2121,7 +2128,7 @@ struct AsyncPsoCompiler::Impl {
                 return S_OK;
             case PrepareLoadOutcome::Kind::Failed:
                 finishInline(preLoad.hr, nullptr, false, false);
-                return S_OK;
+                return preLoad.hr;
             case PrepareLoadOutcome::Kind::InspectMiss:
                 finishInline(S_FALSE, nullptr, false, false);
                 return S_OK;
@@ -2144,7 +2151,7 @@ struct AsyncPsoCompiler::Impl {
                 EnsureSaverStartedLocked();
             }
             finishInline(hr, std::move(pso), fromCache, fromDedup);
-            return S_OK;
+            return hr;
         }
 
         // Native source-keyed builds cannot look up the final DXIL key

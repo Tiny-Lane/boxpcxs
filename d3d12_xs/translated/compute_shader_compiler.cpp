@@ -617,6 +617,22 @@ try {
     hr = Status(*result.Get());
     if (hr != S_OK) {
         if (failureClass) *failureClass = NativeCompileFailureClass::DxcCompile;
+        // Surface the bounded compiler diagnostic for failure triage; the
+        // failure cache stores only the HRESULT, so this is the only place
+        // the reason (syntax vs internal) remains visible.
+        ComPtr<IDxcBlob> errors;
+        if (SUCCEEDED(result->GetOutput(DXC_OUT_ERRORS, IID_PPV_ARGS(errors.GetAddressOf()), nullptr)) &&
+            errors && errors->GetBufferPointer()) {
+            char message[4200]{};
+            const char* prefix = "pc_compat DXC compile failed: ";
+            const size_t prefixLen = std::strlen(prefix);
+            std::memcpy(message, prefix, prefixLen);
+            const size_t available = static_cast<size_t>(errors->GetBufferSize());
+            const size_t take = (std::min)(available, sizeof(message) - prefixLen - 1);
+            std::memcpy(message + prefixLen, errors->GetBufferPointer(), take);
+            message[prefixLen + take] = '\0';
+            OutputDebugStringA(message);
+        }
         return FailureOrFail(hr);
     }
 
