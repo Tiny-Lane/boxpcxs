@@ -1065,6 +1065,22 @@ bool RegisterInstruction(Emitter& e, UINT op, PixelExecution* ps,
                 }
             }
         }
+        // A WQM expansion in Quad scope produces a whole-quad predicate
+        // in the destination pair. The shared decoder emits the ballot
+        // expansion; register the result in this scope for Intersect.
+        if (!e.masked && !ps->join && wide &&
+            ps->scope==PixelExecution::Scope::Quad &&
+            (op&0xff80ff00)==0xbe800a00u) {
+            const UINT dst=(op>>16)&127;
+            if (dst>=106 || (dst&1) || e.state.pendingScalar[dst] ||
+                e.state.pendingScalar[dst+1]) return false;
+            if (!e.Instruction(op) || !e.valid) return false;
+            ps->saved[dst]=PixelExecution::Scope::Quad;
+            ps->liveParents.reset(dst);
+            ps->flow.uniform.reset(dst);
+            ps->selectedCopies.reset(dst);
+            return true;
+        }
         if (ps->outstanding.any() && family==0x3d) ps->mixedLgkm=true;
     }
     // SampleImage validates explicit LOD and gradient forms for VS/MS.

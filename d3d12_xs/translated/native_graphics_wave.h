@@ -1882,7 +1882,12 @@ struct PixelExecution {
     bool selectedQuads=false, restQuads=false;
     bool WholeQuads(bool inlineAlu=false) const
     {
-        if (!quadInputs || !flow.loops.empty() || flow.Selected()) return false;
+        if (!quadInputs || flow.Selected()) return false;
+        // A scalar loop condition is wave-uniform, so every corner runs
+        // the same trips and the same dominating definitions. Varying
+        // counted loops (including selected-join loops, which also
+        // imply Selected above) keep their corners on different trips.
+        for (const auto& loop:flow.loops) if (!loop.scalar) return false;
         if (scope==Scope::Quad) return true;
         // ExpandSurvivors takes the OR of all four corners. Intersect
         // admits LiveQuad only after AND with the saved whole-quad EXEC.
