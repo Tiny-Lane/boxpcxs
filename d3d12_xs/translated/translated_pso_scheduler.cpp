@@ -21,6 +21,7 @@
 #include <new>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -793,14 +794,14 @@ struct AsyncPsoCompiler::Impl {
     // Shader digests of cold jobs currently executing, by digest -> worker count
     // of jobs using it. Guarded by mutex; inserted at cold pop, erased at finish.
     std::unordered_map<std::array<uint8_t, 32>, size_t, ShaderKeyHash> executingShaderKeys;
-    std::vector<std::thread> workers;
+    std::vector<HANDLE> workers;
     unsigned spawnedCacheWorkers = 0u;
     unsigned idleCacheWorkers = 0u;
     unsigned spawnedScreenWorkers = 0u;
     unsigned idleScreenWorkers = 0u;
     unsigned spawnedColdWorkers = 0u;
     unsigned idleColdWorkers = 0u;
-    std::thread saver;
+    HANDLE saver = nullptr;
     bool stopping = false;
     std::atomic<uint64_t> submissionState{0ull};
     std::atomic<uint64_t> priorityBoostCount{0ull};
@@ -1038,6 +1039,45 @@ struct AsyncPsoCompiler::Impl {
             coldHighWaitQueue.size() + coldHighQueue.size();
     }
 
+    // Translation and DXC both recurse over program structure; the
+    // default 1 MiB thread stack overflows on pathological shaders
+    // (observed as 0xC0000409 fastfail during long prewarm). Spawn
+    // workers with an explicit large stack instead of std::thread.
+    static constexpr SIZE_T kWorkerStackBytes = 8u * 1024u * 1024u;
+    struct WorkerStart {
+        Impl* self;
+        WorkerRole role;
+        bool saver;
+    };
+    static DWORD WINAPI WorkerThreadEntry(LPVOID param)
+    {
+        std::unique_ptr<WorkerStart> start(static_cast<WorkerStart*>(param));
+        if (start->saver) start->self->RunSaver();
+        else start->self->RunWorker(start->role);
+        return 0;
+    }
+    HANDLE SpawnThread(WorkerRole role, bool saverThread)
+    {
+        auto* start = new WorkerStart{this, role, saverThread};
+        HANDLE handle = CreateThread(nullptr, kWorkerStackBytes, &WorkerThreadEntry, start, 0, nullptr);
+        if (!handle) {
+            delete start;
+            throw std::system_error(static_cast<int>(GetLastError()), std::system_category());
+        }
+        return handle;
+    }
+    void SpawnWorker(WorkerRole role)
+    {
+        HANDLE handle = SpawnThread(role, false);
+        try {
+            workers.push_back(handle);
+        } catch (...) {
+            // OOM only: the running thread owns its start context and the
+            // handle is intentionally leaked rather than closed under it.
+            throw;
+        }
+    }
+
     void EnsureWorkersForRoleLocked(WorkerRole role, size_t pendingCount)
     {
         if (stopping || pendingCount == 0u) {
@@ -1074,7 +1114,7 @@ struct AsyncPsoCompiler::Impl {
         const size_t toSpawn = (std::min)(deficit, room);
         for (size_t i = 0u; i < toSpawn; ++i) {
             try {
-                workers.emplace_back([this, role] { RunWorker(role); });
+                SpawnWorker(role);
                 ++(*spawned);
             } catch (...) {
                 // Keep going if at least one worker is already alive for this role.
@@ -1122,11 +1162,11 @@ struct AsyncPsoCompiler::Impl {
 
     void EnsureSaverStartedLocked() noexcept
     {
-        if (stopping || saver.joinable() || !library || FAILED(library->Status())) {
+        if (stopping || saver || !library || FAILED(library->Status())) {
             return;
         }
         try {
-            saver = std::thread([this] { RunSaver(); });
+            saver = SpawnThread(WorkerRole::ColdCompile, true);
         } catch (...) {
         }
     }
@@ -2375,7 +2415,7 @@ struct AsyncPsoCompiler::Impl {
                 // worker exists before releasing mutex and joining workers.
                 if (!jobs.empty() && spawnedColdWorkers == 0u && alloc.coldWorkers > 0u) {
                     try {
-                        workers.emplace_back([this] { RunWorker(WorkerRole::ColdCompile); });
+                        SpawnWorker(WorkerRole::ColdCompile);
                         ++spawnedColdWorkers;
                     } catch (...) {
                     }
@@ -2402,14 +2442,15 @@ struct AsyncPsoCompiler::Impl {
                 bg->doneCv.notify_all();
             }
 
-            for (auto& worker : workers) {
-                if (worker.joinable()) {
-                    worker.join();
-                }
+            for (HANDLE worker : workers) {
+                WaitForSingleObject(worker, INFINITE);
+                CloseHandle(worker);
             }
             workers.clear();
-            if (saver.joinable()) {
-                saver.join();
+            if (saver) {
+                WaitForSingleObject(saver, INFINITE);
+                CloseHandle(saver);
+                saver = nullptr;
             }
             shutdownResult = library ? library->SaveIfDirty(true) : S_FALSE;
         });
