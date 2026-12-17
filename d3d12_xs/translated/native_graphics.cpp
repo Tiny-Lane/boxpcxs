@@ -1130,7 +1130,7 @@ bool PixelPartition(Emitter& e, PixelExecution& ps, GraphicsWaveFlow& wave, size
     } else if (ps.join || !ps.parents.empty() || !ps.quadInputs || ps.flow.Selected() ||
                (ps.flow.Open() && (ps.localSave==UINT_MAX || !ps.flow.Contains(edge+1))) ||
                !(ps.scope==Scope::Quad || (ps.scope==Scope::LiveQuad && ps.Live()))) return false;
-    const auto quadOperands=selected && !ps.WholeQuads() ? ps.QuadOperands() : e.state.v;
+    const auto quadOperands=selected && !ps.WholeQuads() ? ps.QuadOperands(e) : e.state.v;
     const auto parent=[&](UINT reg) {
         if (reg>=106 || !e.IsPredicate(reg) || e.state.pendingScalar[reg] ||
             (wide && e.state.pendingScalar[reg+1])) return false;

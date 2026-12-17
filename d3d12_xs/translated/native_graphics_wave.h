@@ -5202,7 +5202,7 @@ struct PixelExecution {
             // The inactive corners must have a reaching definition at
             // the outer split. Active writes replace only their own lanes.
             e.quadSplit=e.body.size();
-            e.quadSources=QuadOperands() & e.state.v;
+            e.quadSources=QuadOperands(e) & e.state.v;
             for (UINT i=0;i<256;++i)
                 if (e.state.PendingVector(i)) e.quadSources.reset(i);
         }
@@ -5362,15 +5362,29 @@ struct PixelExecution {
         return true;
     }
 
-    const std::bitset<256>& QuadOperands() const
+    std::bitset<256> QuadOperands(const Emitter& e) const
     {
         // Use the entry to the first partial selection. A parent
         // containing complete quads can define fresh coordinates for
         // every participating corner before the next narrowing.
-        static constexpr std::bitset<256> none{};
         const auto parent=scope==Scope::Selected ? beforeSelect : scope;
-        if (parent==Scope::Surviving) return survivorInputs;
-        if (!quadInputs || (parent!=Scope::Quad && parent!=Scope::LiveQuad)) return none;
+        if (parent==Scope::Surviving) {
+            std::bitset<256> result=survivorInputs;
+            if (!parents.empty()) {
+                // survivorInputs is reset by some Selected->Surviving
+                // transitions. Registers defined at every enclosing
+                // snapshot (current entry, each parent's entry snapshot
+                // and incoming state) were defined before the first
+                // partial split on every participating corner.
+                std::bitset<256> common=quadEntry&~outstanding;
+                for (const auto& frame:parents) common&=frame.quadEntry&frame.incoming;
+                for (UINT i=0;i<256;++i)
+                    if (e.state.PendingVector(i)) common.reset(i);
+                result|=common;
+            }
+            return result;
+        }
+        if (!quadInputs || (parent!=Scope::Quad && parent!=Scope::LiveQuad)) return {};
         for (const auto& frame:parents)
             if (!frame.wholeQuads) return frame.quadEntry;
         return quadEntry;
@@ -5570,8 +5584,9 @@ struct PixelExecution {
             // SelectedBranch owns the gradient proof. Passing entry
             // definitions here would bypass that snapshot handling.
             static constexpr std::bitset<256> noSources{};
+            const std::bitset<256> quadOps=QuadOperands(e);
             const auto& sources=LocalQuadArm(e) ? e.state.v :
-                (flow.Selected() ? noSources : QuadOperands());
+                (flow.Selected() ? noSources : quadOps);
             // AcrossPixelPaths closes scalar arms, never a physical
             // loop. Do not reconverge with corners on another trip.
             const auto split=e.quadSplit;
@@ -5633,12 +5648,13 @@ struct PixelExecution {
         if (dpp) {
             if ((arg&0xfff30000u)!=0xff000000u || !quadInputs) return false;
             if (fetchInactive && !WholeQuads() && !LocalQuadArm(e) &&
-                !(flow.Selected() ? e.quadSources[src] : QuadOperands()[src])) return false;
+                !(flow.Selected() ? e.quadSources[src] : QuadOperands(e)[src])) return false;
             op=0x8000u|((arg>>8)&255);
         }
         const auto whole=scope==Scope::Selected ? beforeSelect : scope;
         if (!e.valid || (!dpp && (arg&0xffff00)) || outstanding[dst] || e.state.pendingBuffer[dst] ||
-            (whole!=Scope::Quad && whole!=Scope::LiveQuad))
+            (whole!=Scope::Quad && whole!=Scope::LiveQuad &&
+             !(fetchInactive && whole==Scope::Surviving)))
             return false;
         if (!dpp) mixedLgkm|=e.state.pendingScalar.any();
         // Bit 15 selects a two-bit source per corner. The alternate
