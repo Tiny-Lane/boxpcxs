@@ -25,8 +25,20 @@ inline constexpr std::size_t kMaxNativeSourceBytes = 2u * 1024u * 1024u;
 struct NativeCompilerModules;
 [[nodiscard]] std::shared_ptr<NativeCompilerModules> AcquireNativeCompilerModules();
 
+// Which step failed. Only DxcCompile/DxcOutput describe the source itself;
+// SdkOpen and Validator describe the toolchain and must not be remembered
+// per source.
+enum class NativeCompileFailureClass : uint8_t {
+    None,
+    SdkOpen,
+    DxcCompile,
+    DxcOutput,
+    Validator,
+};
+
 // Input must be generated from the checked instruction IR, never guest text.
-HRESULT CompileNativeSource(std::string_view source, const wchar_t* profile, std::vector<uint8_t>& dxil) noexcept;
+HRESULT CompileNativeSource(std::string_view source, const wchar_t* profile, std::vector<uint8_t>& dxil,
+                            NativeCompileFailureClass* failureClass = nullptr) noexcept;
 
 #if defined(PC_COMPAT_ENABLE_OWNED_DEPTH_BLIT_IR)
 // Only for the fixed, owned depth-blit emitter. Publish both stages or neither.

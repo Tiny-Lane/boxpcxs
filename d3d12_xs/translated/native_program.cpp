@@ -1,6 +1,7 @@
 #include "native_program.h"
 #include "native_compile_cache.h"
 #include "compute_shader_compiler.h"
+#include "../../common/sha256.h"
 #include "../../third_party/libdeflate/include/libdeflate.h"
 
 namespace pc_compat::native_shader {
@@ -98,8 +99,40 @@ HRESULT Unpack(Bytes part, Stage stage, Program& out)
 HRESULT Compile(std::string source, Stage stage, bool heapIndexed, HostCode& out, PixelProfile pixelProfile)
 try {
     static NativeCompileCache<> cache;
-    return cache.Compile(std::move(source), stage, heapIndexed, out,
-        translated_shader_cache::owned_cpp_compute::CompileNativeSource,pixelProfile);
+    static NativeFailureCache failures;
+    using namespace translated_shader_cache::owned_cpp_compute;
+    const auto target = NativeCompileCache<>::TargetOf(stage, heapIndexed, pixelProfile);
+    const uint64_t epoch = target.empty() ? 0 : translated_shader_cache::QuerySelfModuleContentHash();
+    const NativeFailureCache::Key key{epoch, ComputeSha256Array(source.data(), source.size()),
+                                      source.size(), target};
+    // Only background prewarm may reuse a remembered deterministic failure.
+    // Demand compiles have no such context (or a demand priority) and always
+    // execute, preserving NativeCompileCache's delete-on-failure contract.
+    const auto* outcome = translated_shader_cache::pso_internal::g_activeCompileOutcome;
+    const bool background = outcome && outcome->priority &&
+        outcome->priority->load(std::memory_order_relaxed) ==
+            translated_shader_cache::PsoCompilePriority::BackgroundPrewarm;
+    HRESULT recorded = E_FAIL;
+    if (epoch && background && failures.Lookup(key, recorded)) {
+        out.reset();
+        return recorded;
+    }
+    NativeCompileFailureClass failureClass = NativeCompileFailureClass::None;
+    auto compile = [&failureClass](std::string_view text, const wchar_t* profile,
+                                   std::vector<uint8_t>& bytes) noexcept {
+        return CompileNativeSource(text, profile, bytes, &failureClass);
+    };
+    const HRESULT hr = cache.Compile(std::move(source), stage, heapIndexed, out, compile, pixelProfile);
+    if (epoch) {
+        if (hr == S_OK) {
+            failures.Erase(key);
+        } else if (!translated_shader_cache::IsRetryablePsoCompileFailure(hr) &&
+                   (failureClass == NativeCompileFailureClass::DxcCompile ||
+                    failureClass == NativeCompileFailureClass::DxcOutput)) {
+            failures.Record(key, hr);
+        }
+    }
+    return hr;
 } catch (const std::bad_alloc&) {
     return E_OUTOFMEMORY;
 } catch (...) {

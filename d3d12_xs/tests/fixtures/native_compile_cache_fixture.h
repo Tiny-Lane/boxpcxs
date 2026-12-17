@@ -15,6 +15,7 @@ inline bool TestNativeCompileCache()
 {
     using native_shader::HostCode;
     using native_shader::NativeCompileCache;
+    using native_shader::NativeFailureCache;
     using native_shader::PixelProfile;
     using native_shader::Stage;
     using namespace std::chrono_literals;
@@ -283,7 +284,40 @@ inline bool TestNativeCompileCache()
     for (unsigned i = 0; i < 512; ++i)
         if (cache.Compile("evict" + std::to_string(i), Stage::Compute, false, code, success) != S_OK) return false;
     // A caller can retain an old object after its key has been evicted.
-    return retry(success) == S_OK && code && code != original && original->front() == 1;
+    if (retry(success) != S_OK || !code || code == original || original->front() != 1) return false;
+
+    // The failure cache matches only the same epoch, digest, length and
+    // target, and Erase removes the record so a demand retry can compile.
+    NativeFailureCache failures;
+    std::array<uint8_t, 32> digest{};
+    digest.fill(7);
+    const NativeFailureCache::Key key{42, digest, 100, L"ps_6_0"};
+    HRESULT recorded = S_OK;
+    if (failures.Lookup(key, recorded)) return false;
+    failures.Record(key, E_FAIL);
+    if (!failures.Lookup(key, recorded) || recorded != E_FAIL) return false;
+    NativeFailureCache::Key other = key;
+    other.epoch = 43;
+    if (failures.Lookup(other, recorded)) return false;
+    other = key;
+    other.target = L"ps_6_6";
+    if (failures.Lookup(other, recorded)) return false;
+    other = key;
+    other.length = 101;
+    if (failures.Lookup(other, recorded)) return false;
+    other = key;
+    other.digest[0] = 8;
+    if (failures.Lookup(other, recorded)) return false;
+    failures.Erase(key);
+    if (failures.Lookup(key, recorded)) return false;
+    for (unsigned i = 0; i < 512; ++i) {
+        NativeFailureCache::Key filler = key;
+        filler.digest[0] = static_cast<uint8_t>(i & 255);
+        filler.digest[1] = static_cast<uint8_t>((i >> 8) & 255);
+        filler.length = 1000 + i;
+        failures.Record(filler, E_FAIL);
+    }
+    return !failures.Lookup(key, recorded);
 }
 
 } // namespace pc_compat::test_fixtures

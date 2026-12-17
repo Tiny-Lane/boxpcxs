@@ -323,6 +323,12 @@ class NativeCompileCache {
     }
 
 public:
+    [[nodiscard]] static std::wstring_view TargetOf(Stage stage, bool heapIndexed,
+                                                    PixelProfile pixelProfile) noexcept
+    {
+        return Target(stage, heapIndexed, pixelProfile);
+    }
+
     template<class Compiler>
     HRESULT Compile(std::string source, Stage stage, bool heapIndexed, HostCode& out, Compiler&& compiler,
                     PixelProfile pixelProfile=PixelProfile::Default)
@@ -392,6 +398,77 @@ public:
         if (full) spaceAvailable_.notify_all();
         return hr;
     }
+};
+
+// Deterministic DXC failures remembered per source digest for the rest of
+// this process. NativeCompileCache deletes failed entries, so every later
+// pipeline variant sharing the stage would otherwise rerun DXC (seconds
+// each). Callers consult this only for background prewarm; demand compiles
+// always execute and retry, and a later success erases the record. The
+// epoch binds records to the loaded module build: any translator or DXC
+// flag change yields a new module hash and misses every old record. A zero
+// epoch (module hash unavailable) disables the cache entirely. Records
+// hold no source text, code or COM object.
+class NativeFailureCache {
+public:
+    struct Key {
+        uint64_t epoch = 0;
+        std::array<uint8_t, 32> digest{};
+        size_t length = 0;
+        std::wstring_view target;
+        auto operator<=>(const Key&) const = default;
+    };
+
+    bool Lookup(const Key& key, HRESULT& hr) noexcept
+    {
+        std::lock_guard lock(mutex_);
+        const auto it = entries_.find(key);
+        if (it == entries_.end()) return false;
+        it->second.lastUse = ++clock_;
+        hr = it->second.hr;
+        ++hits_;
+        return true;
+    }
+
+    void Record(const Key& key, HRESULT hr) noexcept
+    {
+        try {
+            std::lock_guard lock(mutex_);
+            if (!entries_.contains(key) && entries_.size() >= kCapacity) {
+                auto oldest = entries_.begin();
+                for (auto it = entries_.begin(); it != entries_.end(); ++it)
+                    if (it->second.lastUse < oldest->second.lastUse) oldest = it;
+                entries_.erase(oldest);
+            }
+            entries_[key] = Value{hr, ++clock_};
+            ++stored_;
+        } catch (...) {
+            ++dropped_;
+        }
+    }
+
+    void Erase(const Key& key) noexcept
+    {
+        std::lock_guard lock(mutex_);
+        entries_.erase(key);
+    }
+
+    [[nodiscard]] uint64_t Hits() const noexcept { return hits_.load(std::memory_order_relaxed); }
+    [[nodiscard]] uint64_t Stored() const noexcept { return stored_.load(std::memory_order_relaxed); }
+    [[nodiscard]] uint64_t Dropped() const noexcept { return dropped_.load(std::memory_order_relaxed); }
+
+private:
+    struct Value {
+        HRESULT hr = E_FAIL;
+        uint64_t lastUse = 0;
+    };
+    static constexpr size_t kCapacity = 512;
+    std::mutex mutex_;
+    std::map<Key, Value> entries_;
+    uint64_t clock_ = 0;
+    std::atomic<uint64_t> hits_ = 0;
+    std::atomic<uint64_t> stored_ = 0;
+    std::atomic<uint64_t> dropped_ = 0;
 };
 
 } // namespace pc_compat::native_shader
