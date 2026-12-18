@@ -26,9 +26,9 @@ namespace pc_compat::translated_shader_cache::owned_cpp_compute {
 namespace {
 
 using Microsoft::WRL::ComPtr;
-// Large register programs can produce more than 1 MiB of DXIL even
-// without debug data. Bound both SDK outputs before copying either one.
-constexpr std::size_t kMaxDxilBytes = 2u * 1024u * 1024u;
+// Unoptimized register programs can produce several MiB of DXIL.
+// Bound both SDK outputs before copying either one.
+constexpr std::size_t kMaxDxilBytes = 8u * 1024u * 1024u;
 constexpr LONGLONG kMaxSdkFileBytes = 32LL * 1024LL * 1024LL;
 // Keep trusted SDK pairs in descending preference order. Never select an
 // unregistered installation just because its directory sorts last.
@@ -606,14 +606,12 @@ try {
     }
 
     const DxcBuffer source{hlsl.data(), hlsl.size(), DXC_CP_UTF8};
-    // Optimized DXIL above roughly half a megabyte can abort the
-    // NVIDIA driver's LLVM 7.0.1 bitcode reader at PSO creation
-    // (0xC0000409, reproduced offline on record d93be5da...). The
-    // unoptimized lowering keeps functions separate and the driver
-    // accepts it; retry oversized results without optimization.
-    for (int attempt = 0; attempt < 2; ++attempt) {
-    LPCWSTR flags[]{L"-E", L"main", L"-T", profile, L"-HV", L"2021", L"-Ges",
-                    attempt == 0 ? L"-O2" : L"-Od"};
+    // Optimized DXIL aborts the NVIDIA driver's LLVM 7.0.1 bitcode
+    // reader at PSO creation (0xC0000409 "Invalid record"); both -O2
+    // and -O1 outputs trigger it on different shaders, optimized or
+    // unoptimized size is no reliable predictor. -Od is accepted for
+    // every reproduced case, including 211 KiB and 772 KiB records.
+    LPCWSTR flags[]{L"-E", L"main", L"-T", profile, L"-HV", L"2021", L"-Ges", L"-Od"};
     ComPtr<IDxcResult> result;
     hr = compiler->Compile(&source, flags, static_cast<UINT32>(std::size(flags)), nullptr,
         IID_PPV_ARGS(result.GetAddressOf()));
@@ -658,11 +656,8 @@ try {
         if (failureClass) *failureClass = NativeCompileFailureClass::Validator;
         return hr;
     }
-    if (attempt == 0 && candidate.size() > (512ull << 10)) continue;
     out.swap(candidate);
     return S_OK;
-    }
-    return E_FAIL;
 } catch (const std::bad_alloc&) {
     return E_OUTOFMEMORY;
 } catch (...) {
